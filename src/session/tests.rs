@@ -9,7 +9,7 @@ use super::control::{connection, Daemon};
 use super::query::Opening;
 use crate::event::{BinUp, MicMsg};
 use crate::hub::Hub;
-use crate::session::link::Path;
+use crate::session::link::{Declared, Path};
 use crate::session::sender::Way;
 use crate::wire::Byte;
 use crate::wire::{Capability, Down, Frame, Framer, Holds, Sequence, Track, Up};
@@ -145,7 +145,7 @@ fn attach_holding(c: &Capability, holds: Holds) -> Vec<u8> {
 /// A lane opened to `hub` with `bytes` first: the relay's end.
 async fn open_lane(hub: &Arc<Hub>, bytes: &[u8]) -> UnixStream {
     let (mut relay, ours) = UnixStream::pair().unwrap();
-    tokio::spawn(super::lane::lane(ours, hub.clone()));
+    tokio::spawn(super::lane::lane(ours, hub.clone(), Declared::Nothing));
     relay.write_all(bytes).await.unwrap();
     relay
 }
@@ -208,7 +208,7 @@ async fn a_lane_takes_its_statement_or_nothing() {
         let handed: usize = with.iter().sum();
         let datagram = rng.below(2) == 0;
         let (lane_end, ours) = UnixStream::pair().unwrap();
-        tokio::spawn(super::lane::lane(ours, hub.clone()));
+        tokio::spawn(super::lane::lane(ours, hub.clone(), Declared::Nothing));
         let mut pipes = Vec::new();
         for (bytes, n) in writes.into_iter().zip(with) {
             let mut descriptors = Vec::new();
@@ -345,6 +345,77 @@ fn statement() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     .unwrap()
 }
 
+/// A lane no statement comes with has the path the daemon's owner declared: over generated
+/// declarations (nothing, or a generated round trip and rate), a lane that hands nothing
+/// over attaches with exactly the declared path, or with its path not stated when nothing
+/// is declared.
+#[tokio::test]
+async fn a_lane_with_no_statement_has_the_declared_path() {
+    let mut rng = crate::xorshift::Xorshift::new(0x3c6e_f372_fe94_f82b);
+    let hub = Hub::new(crate::hub::tests::hello()).unwrap();
+    let d = daemon(&hub);
+    let mut relay = Relay::open(&d).await;
+    let (c, _) = relay.greeted().await;
+    let client = hub.clients.lock()[0].clone();
+    let mut seen = [0; 2];
+    for run in 0..200 {
+        let declared = declaration(&mut rng);
+        let (mut lane, ours) = UnixStream::pair().unwrap();
+        tokio::spawn(super::lane::lane(ours, hub.clone(), declared));
+        lane.write_all(&attach(&c)).await.unwrap();
+        assert_eq!(relay.next().await.0, Said::Attached, "run {run}");
+        let want = match declared {
+            Declared::Nothing => {
+                seen[0] += 1;
+                Path::Unstated
+            }
+            Declared::Path(known) => {
+                seen[1] += 1;
+                Path::Known(known)
+            }
+        };
+        assert_eq!(path_of(&client), want, "run {run}");
+    }
+    assert!(seen.iter().all(|n| *n > 40), "{seen:?}");
+}
+
+/// A generated declaration: nothing, or a path of a generated round trip and rate.
+fn declaration(rng: &mut crate::xorshift::Xorshift) -> Declared {
+    use crate::session::link::{BytesPerSecond, Known};
+    match rng.below(3) {
+        0 => Declared::Nothing,
+        1.. => Declared::Path(Known {
+            round_trip: Duration::from_millis(rng.range(1, 2_000)),
+            rate: BytesPerSecond(rng.range(1, 1 << 40)),
+        }),
+    }
+}
+
+/// A declared path is never a stated lane's: over generated declarations, a lane that
+/// hands its statement over attaches with nothing known of its path, whatever is declared,
+/// until its statement says one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lane_with_a_statement_never_has_the_declared_path() {
+    use std::os::fd::AsRawFd;
+    let mut rng = crate::xorshift::Xorshift::new(0xbb67_ae85_84ca_a73b);
+    let hub = Hub::new(crate::hub::tests::hello()).unwrap();
+    let d = daemon(&hub);
+    let mut relay = Relay::open(&d).await;
+    let (c, _) = relay.greeted().await;
+    let client = hub.clients.lock()[0].clone();
+    for run in 0..100 {
+        let declared = declaration(&mut rng);
+        let (reading, _writing) = statement();
+        let (lane, ours) = UnixStream::pair().unwrap();
+        tokio::spawn(super::lane::lane(ours, hub.clone(), declared));
+        hand(&lane, &attach(&c), &[reading.as_raw_fd()]);
+        drop(reading);
+        assert_eq!(relay.next().await.0, Said::Attached, "run {run}");
+        assert_eq!(path_of(&client), Path::Unknown, "run {run}: {declared:?}");
+    }
+}
+
 /// A lane's path is what its statement says, and nothing once it ends. Through the real
 /// lane socket's reader and a real `SOCK_SEQPACKET` pair, over generated lanes: the
 /// reading end is handed over with the first of the capability's bytes, cut at a generated
@@ -377,7 +448,7 @@ async fn a_lanes_path_is_what_its_statement_says() {
     let (one, _a) = statement();
     let (other, _b) = statement();
     let (mut two, ours) = UnixStream::pair().unwrap();
-    tokio::spawn(super::lane::lane(ours, hub.clone()));
+    tokio::spawn(super::lane::lane(ours, hub.clone(), Declared::Nothing));
     hand(&two, &attach(&c), &[one.as_raw_fd(), other.as_raw_fd()]);
     assert!(to_the_end(&mut two).await.is_empty());
     assert!(
@@ -390,7 +461,7 @@ async fn a_lanes_path_is_what_its_statement_says() {
         let capability = attach(&c);
         let cut = rng.range(1, 33) as usize;
         let (mut lane, ours) = UnixStream::pair().unwrap();
-        tokio::spawn(super::lane::lane(ours, hub.clone()));
+        tokio::spawn(super::lane::lane(ours, hub.clone(), Declared::Nothing));
         hand(&lane, &capability[..cut], &[reading.as_raw_fd()]);
         drop(reading);
         lane.write_all(&capability[cut..]).await.unwrap();

@@ -64,8 +64,10 @@ browser page --WebSocket, 127.0.0.1--> voxl relay (the viewer's machine)
   gone untaken longer than twice the round trip, plus the response time, plus its own
   bytes' time at the path's rate. The path is what the transport states: the tunnel server
   hands the lane's socket, with its first bytes, a statement of its connection's least
-  round trip and delivery rate, and voxl estimates nothing. Until the first record comes,
-  or on a lane whose transport states nothing, a frame not yet taken holds the next. A screen is captured while any viewer's link lets one go. A slow
+  round trip and delivery rate, and voxl estimates nothing. A lane whose transport states
+  nothing has the path the daemon was told (`--path`), which its owner knows and voxl does
+  not measure. Until a statement's first record comes, or on such a lane of a daemon told
+  no path, a frame not yet taken holds the next. A screen is captured while any viewer's link lets one go. A slow
   link or a slow page lowers its own viewer's frame rate, and the newest screen goes next;
   it holds no other viewer, nor a recording, back: frames go on without it, and it starts
   again on a keyframe once its link lets one go. Every frame is coded whole, at one
@@ -190,6 +192,11 @@ flag with its default, and `voxl --version` prints the version.
 | `--runtime`       | `/run/voxl` | the folder of the sockets and the microphone FIFO   |
 | `--resize-scale`  | `1.5`       | desktop pixels per CSS pixel of the viewer's window |
 | `--audio-enabled` | `true`      | desktop audio                                       |
+| `--path`          | `unstated`  | the path of a lane whose transport states none      |
+
+`--path` is `unstated`, or the path's round trip in milliseconds and its rate in bytes a
+second, each a whole number over 0, as `40:12500000`. A transport that states its own path
+is believed over it.
 
 It needs `DISPLAY` (the X display it streams) and `HOME` (the folder the Files panel
 reaches, opening and uploading into `Downloads`), and starts nothing without them. The clipboard, the Files panel, the microphone and dynamic resolution (the
@@ -199,17 +206,22 @@ desktop follows the viewer's window) are always on.
 
 ```sh
 voxl relay --proxy HOST:PORT --ssh DESTINATION --port PORT [--runtime DIR] [--place localhost:PORT]
+voxl relay --lane-socket PATH --ssh DESTINATION --port PORT [--runtime DIR]
 ```
 
-| Flag        |                                                                                                  |
-| ----------- | ------------------------------------------------------------------------------------------------ |
-| `--proxy`   | the HTTP proxy the lane goes through (`host:port`; an IPv6 address in brackets)                  |
-| `--ssh`     | where `voxl attach` and `voxl files` run: anything `ssh` takes as its destination                |
-| `--port`    | the page's port on `127.0.0.1`                                                                   |
-| `--runtime` | the runtime folder of the daemon `voxl attach` reaches, on the server; else the daemon's default |
-| `--place`   | where the lane goes, as the server's proxy is asked for it; else the protocol's `localhost:6901` |
+| Flag            |                                                                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--proxy`       | the HTTP proxy the lane goes through (`host:port`; an IPv6 address in brackets)                                                      |
+| `--ssh`         | where `voxl attach` and `voxl files` run: anything `ssh` takes as its destination                                                    |
+| `--port`        | the page's port on `127.0.0.1`                                                                                                       |
+| `--runtime`     | the runtime folder of the daemon `voxl attach` reaches, on the server; else the daemon's default                                     |
+| `--place`       | where the lane goes, as the server's proxy is asked for it; else the protocol's `localhost:6901`                                     |
+| `--lane-socket` | a unix socket of this machine that is the lane: a tunnel's local end, whose other end is the daemon's lane socket (an absolute path) |
 
-`--proxy`, `--ssh` and `--port` are required; `--runtime` and `--place` are for a server
+`--ssh` and `--port` are required, and so is the lane's way, which is one of two:
+`--proxy`, or `--lane-socket` for a tunnel that is no HTTP proxy (it carries each
+connection to its socket, as it is, to the daemon's `lane-stream`; `--place` is a proxy's,
+and is refused with it). `--runtime` and `--place` are for a server
 that runs more than one daemon, each in a folder of its own with its lane at a port of its
 own on the server's loopback (`localhost:PORT`). The relay listens on `127.0.0.1` only, and
 answers only requests for an IP address or `localhost`, from its own page. That keeps out

@@ -124,8 +124,13 @@ pub struct Sockets {
 
 #[cfg(target_os = "linux")]
 /// Binds the daemon's two sockets and serves sessions on them until the daemon ends; a
-/// socket that cannot be bound is the error, and nothing is served.
-pub async fn serve(sockets: &Sockets, daemon: Arc<control::Daemon>) -> Result<(), listen::Unbound> {
+/// socket that cannot be bound is the error, and nothing is served. A lane whose transport
+/// states no path has the path `declared` says (`--path`).
+pub async fn serve(
+    sockets: &Sockets,
+    daemon: Arc<control::Daemon>,
+    declared: link::Declared,
+) -> Result<(), listen::Unbound> {
     let control = listen::control(&sockets.control)?;
     let lane = listen::lane(&sockets.lane)?;
     log::info!(
@@ -133,7 +138,7 @@ pub async fn serve(sockets: &Sockets, daemon: Arc<control::Daemon>) -> Result<()
         sockets.control.display(),
         sockets.lane.display()
     );
-    tokio::spawn(lane::lanes(lane, daemon.hub.clone()));
+    tokio::spawn(lane::lanes(lane, daemon.hub.clone(), declared));
     control::serve(control, daemon).await;
     Ok(())
 }

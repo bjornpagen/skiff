@@ -75,7 +75,8 @@ impl BytesPerSecond {
 pub enum Path {
     /// No statement came with the lane, and none can come later: its transport states no
     /// path (one paced to a rate its owner declared measures none), or what handed the
-    /// lane over passes no descriptor. Nothing will ever be known of it.
+    /// lane over passes no descriptor; and the daemon's owner declared none for such lanes
+    /// ([`Declared`]). Nothing will ever be known of it.
     Unstated,
     /// A statement came with the lane, and says nothing now: its transport has yet to
     /// measure the path, or the statement has ended.
@@ -84,7 +85,31 @@ pub enum Path {
     Known(Known),
 }
 
-/// A path's least round trip and the rate it delivers, as its transport states them.
+/// What the daemon's owner says of the path of a lane whose transport states none
+/// (`--path`). A transport that measures no path, or a proxy that passes no descriptor,
+/// brings a lane nothing is known of; an owner who knows the path such lanes cross says it
+/// once, and each of them has that path for as long as it lasts. Nothing is estimated: the
+/// path is still only what someone who knows it said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declared {
+    /// Nothing: such a lane's path is not stated.
+    Nothing,
+    /// The path every such lane crosses.
+    Path(Known),
+}
+
+impl Declared {
+    /// The path of a lane no statement came with.
+    pub fn unstated(self) -> Path {
+        match self {
+            Declared::Nothing => Path::Unstated,
+            Declared::Path(known) => Path::Known(known),
+        }
+    }
+}
+
+/// A path's least round trip and the rate it delivers, as its transport states them, or as
+/// the daemon's owner declared them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Known {
     #[serde(rename = "round_trip_us", serialize_with = "micros")]

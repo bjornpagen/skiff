@@ -43,23 +43,54 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::Notify;
 use turn::{Turn, Untaken};
 
+/// How a session gets its lane's stream: one way, said once on the command line.
+#[derive(Debug, PartialEq)]
+pub enum Way {
+    /// By an HTTP CONNECT through `proxy` to `place`, as the server's proxy is asked for
+    /// it: that daemon's lane.
+    Proxy {
+        proxy: proxy::Endpoint,
+        place: proxy::Place,
+    },
+    /// By connecting a unix socket of this machine, the local end of a tunnel that
+    /// carries each connection, as it is, to the daemon's lane socket.
+    Socket(Socket),
+}
+
+/// A lane socket's path (`--lane-socket`): absolute, so it names the same socket wherever
+/// the relay was started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Socket(PathBuf);
+
+impl Socket {
+    pub fn parse(v: &str) -> Result<Socket, String> {
+        match Path::new(v).is_absolute() {
+            true => Ok(Socket(PathBuf::from(v))),
+            false => Err(format!("--lane-socket {v:?}: not an absolute path")),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// What every session is started with.
 pub struct Config {
-    /// The HTTP CONNECT proxy the lane goes through.
-    pub proxy: proxy::Endpoint,
+    /// How the lane's stream is got.
+    pub lane: Way,
     pub ssh: ssh::Destination,
     /// Which daemon on the server `voxl attach` reaches.
     pub daemon: ssh::Daemon,
-    /// Where the lane goes, as the server's proxy is asked for it: that daemon's lane.
-    pub place: proxy::Place,
     /// Where the files routes learn the shared folder from a session's hello.
     pub files: Arc<files::Files>,
 }
@@ -123,6 +154,8 @@ pub enum End {
     Capability,
     /// The lane could not be opened through the proxy.
     Proxy(ProxyError),
+    /// The lane's socket could not be connected.
+    Socket(std::io::Error),
     /// The lane ended before it was attached: the daemon or the transport refuses it.
     LaneEnded(String),
     /// The lane carried something that is not a frame.
@@ -145,6 +178,7 @@ impl fmt::Display for End {
             End::Text(e) => write!(f, "the server's voxl sent text that is no message: {e}"),
             End::Capability => write!(f, "the server's voxl did not open the session as expected"),
             End::Proxy(error) => write!(f, "the lane: {error}"),
+            End::Socket(e) => write!(f, "the lane: its socket: {e}"),
             End::LaneEnded(why) => write!(f, "the lane ended before it was attached: {why}"),
             End::Lane(error) => write!(f, "the lane is broken: {error}"),
         }
@@ -178,6 +212,7 @@ async fn run(socket: WebSocket, cfg: Arc<Config>) {
         | End::Text(_)
         | End::Capability
         | End::Proxy(_)
+        | End::Socket(_)
         | End::LaneEnded(_)
         | End::Lane(_) => {
             let close = serde_json::json!({ "t": "close", "why": end.to_string() }).to_string();
@@ -324,7 +359,8 @@ async fn upward(
     }
 }
 
-/// How the lane's stream is got: from the proxy, in a session; in the tests, in memory.
+/// How the lane's stream is got: from the proxy or the lane socket, in a session; in the
+/// tests, in memory.
 trait Door: Clone + Send {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
     /// Asks for the lane's stream. It needs nothing of the session, so it is asked for as
@@ -332,10 +368,11 @@ trait Door: Clone + Send {
     fn connect(self) -> impl Future<Output = Result<Connected<Self::Stream>, End>> + Send;
 }
 
-/// The lane's stream as the proxy gave it: nothing has been sent on it.
+/// The lane's stream as its door gave it: nothing has been sent on it.
 struct Connected<S> {
     stream: S,
-    /// What came with the proxy's answer, past its head: the lane's first bytes.
+    /// What came with the proxy's answer, past its head: the lane's first bytes. A lane
+    /// socket's stream comes with none.
     framer: Framer,
 }
 
@@ -350,7 +387,7 @@ impl<S: AsyncWrite + Unpin> Connected<S> {
             self.stream
                 .write_all(bytes)
                 .await
-                .map_err(|e| End::Proxy(ProxyError::Io(e)))?;
+                .map_err(|e| End::LaneEnded(format!("writing its first bytes: {e}")))?;
         }
         Ok(Open {
             stream: self.stream,
@@ -423,7 +460,7 @@ impl<S: AsyncRead + Unpin> Open<S> {
     /// before it is done, it has read nothing.
     async fn read(&mut self) -> Result<(), String> {
         match self.stream.read(&mut self.read).await {
-            Ok(0) => Err("the proxy closed it".to_string()),
+            Ok(0) => Err("its other end closed it".to_string()),
             Ok(n) => {
                 self.framer.push(&self.read[..n]);
                 Ok(())
@@ -592,15 +629,18 @@ impl Control for Ssh<'_> {
     }
 }
 
-/// The way to the daemon's lane in a session: an HTTP CONNECT through the proxy.
+/// A way to the daemon's lane in a session: an HTTP CONNECT through the proxy.
 #[derive(Clone, Copy)]
-struct Proxied<'a>(&'a Config);
+struct Proxied<'a> {
+    proxy: &'a proxy::Endpoint,
+    place: &'a proxy::Place,
+}
 
 impl Door for Proxied<'_> {
     type Stream = TcpStream;
 
     async fn connect(self) -> Result<Connected<TcpStream>, End> {
-        let reader = proxy::connect(&self.0.proxy, &self.0.place)
+        let reader = proxy::connect(self.proxy, self.place)
             .await
             .map_err(End::Proxy)?;
         let mut framer = Framer::new();
@@ -608,6 +648,24 @@ impl Door for Proxied<'_> {
         Ok(Connected {
             stream: reader.into_inner(),
             framer,
+        })
+    }
+}
+
+/// A way to the daemon's lane in a session: a unix socket of this machine, connected. Its
+/// stream is the lane's from its first byte, with no asking and no answer.
+#[derive(Clone, Copy)]
+struct Socketed<'a>(&'a Socket);
+
+impl Door for Socketed<'_> {
+    type Stream = UnixStream;
+
+    async fn connect(self) -> Result<Connected<UnixStream>, End> {
+        Ok(Connected {
+            stream: UnixStream::connect(self.0.path())
+                .await
+                .map_err(End::Socket)?,
+            framer: Framer::new(),
         })
     }
 }
@@ -630,15 +688,17 @@ async fn session(
         from_daemon,
         child,
     };
-    converse(
-        &cfg.files,
-        Proxied(cfg),
-        control,
-        to_daemon,
-        from_page,
-        page,
-    )
-    .await
+    let files = &cfg.files;
+    match &cfg.lane {
+        Way::Proxy { proxy, place } => {
+            let door = Proxied { proxy, place };
+            converse(files, door, control, to_daemon, from_page, page).await
+        }
+        Way::Socket(socket) => {
+            let door = Socketed(socket);
+            converse(files, door, control, to_daemon, from_page, page).await
+        }
+    }
 }
 
 /// A session over its streams, until it ends: its two halves, each waiting on its own. One
@@ -1903,26 +1963,44 @@ mod tests {
         }
     }
 
+    /// What a door's lane sends when it is attached: the session's capability, what its
+    /// page holds, and nothing else. `sent` is what the door's other end read until the
+    /// relay's end closed.
+    async fn attaches_with_the_capability(
+        door: impl Door,
+        sent: tokio::task::JoinHandle<Vec<u8>>,
+        seed: u64,
+    ) {
+        let capability = Capability::mint().unwrap();
+        let connected = door.connect().await.unwrap_or_else(|end| panic!("{end}"));
+        let mut rng = Xorshift::new(seed);
+        let holds = Holds::Through(wire::Version(rng.next() as u32));
+        let open = connected
+            .attach(&capability, holds)
+            .await
+            .unwrap_or_else(|end| panic!("{end}"));
+        assert_eq!(open.standing, Standing::Unconfirmed);
+        // The relay's end closes: the other end has read all the lane sent.
+        drop(open);
+        let sent = sent.await.unwrap();
+        let Some((presented, said)) = sent.split_first_chunk::<{ wire::CAPABILITY }>() else {
+            panic!("the lane sent {} bytes", sent.len());
+        };
+        assert!(Capability::presented(presented).matches(&capability));
+        assert_eq!(Holds::decode(said), Ok(holds));
+    }
+
     /// A lane's stream comes from the proxy by a CONNECT, and attaching it sends the
-    /// session's capability, what its page holds, and nothing else. Against a proxy on 127.0.0.1 that answers the
-    /// CONNECT and reads what follows until the relay's end closes.
+    /// session's capability, what its page holds, and nothing else. Against a proxy on
+    /// 127.0.0.1 that answers the CONNECT and reads what follows until the relay's end
+    /// closes.
     #[tokio::test]
-    async fn a_lane_attaches_with_the_capability() {
+    async fn a_proxied_lane_attaches_with_the_capability() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let ssh = ssh::Destination::parse("desktop").unwrap();
-        let cfg = Config {
-            proxy: proxy::Endpoint::parse(&format!("127.0.0.1:{port}")).unwrap(),
-            ssh: ssh.clone(),
-            daemon: ssh::Daemon::Default,
-            place: proxy::Place::protocol(),
-            files: Arc::new(files::Files {
-                to: ssh,
-                grant: parking_lot::Mutex::new(None),
-            }),
-        };
-        let capability = Capability::mint().unwrap();
-        let proxy = tokio::spawn(async move {
+        let proxy = proxy::Endpoint::parse(&format!("127.0.0.1:{port}")).unwrap();
+        let place = proxy::Place::protocol();
+        let sent = tokio::spawn(async move {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let mut asked = Vec::new();
             while !asked.ends_with(b"\r\n\r\n") {
@@ -1935,24 +2013,30 @@ mod tests {
             tcp.read_to_end(&mut sent).await.unwrap();
             sent
         });
-        let connected = Proxied(&cfg)
-            .connect()
-            .await
-            .unwrap_or_else(|end| panic!("{end}"));
-        let mut rng = Xorshift::new(0xa54f_f53a_5f1d_36f1);
-        let holds = Holds::Through(wire::Version(rng.next() as u32));
-        let open = connected
-            .attach(&capability, holds)
-            .await
-            .unwrap_or_else(|end| panic!("{end}"));
-        assert_eq!(open.standing, Standing::Unconfirmed);
-        // The relay's end closes: the proxy has read all the lane sent.
-        drop(open);
-        let sent = proxy.await.unwrap();
-        let Some((presented, said)) = sent.split_first_chunk::<{ wire::CAPABILITY }>() else {
-            panic!("the lane sent {} bytes", sent.len());
+        let door = Proxied {
+            proxy: &proxy,
+            place: &place,
         };
-        assert!(Capability::presented(presented).matches(&capability));
-        assert_eq!(Holds::decode(said), Ok(holds));
+        attaches_with_the_capability(door, sent, 0xa54f_f53a_5f1d_36f1).await;
+    }
+
+    /// A lane's stream comes from a lane socket by connecting it, and attaching it sends
+    /// the same and nothing before it: no asking, as the socket's other end is the lane.
+    /// Against a unix socket whose listener reads what comes until the relay's end closes.
+    #[tokio::test]
+    async fn a_socketed_lane_attaches_with_the_capability() {
+        let dir = std::env::temp_dir().join(format!("voxl-lane-socket-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("lane");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let socket = Socket::parse(path.to_str().unwrap()).unwrap();
+        let sent = tokio::spawn(async move {
+            let (mut unix, _) = listener.accept().await.unwrap();
+            let mut sent = Vec::new();
+            unix.read_to_end(&mut sent).await.unwrap();
+            sent
+        });
+        attaches_with_the_capability(Socketed(&socket), sent, 0x51c6_3be1_9d0e_a427).await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

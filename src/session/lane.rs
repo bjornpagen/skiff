@@ -10,10 +10,11 @@
 //! descriptor (`statement`): read for as long as the lane is its session's, each path it
 //! says is the lane's path from then (`link::Path`), and the capture loop is woken to look
 //! at the gate again. A lane that brings no descriptor has no statement, and its path is
-//! not stated; one that brings a descriptor that is no statement, or more than one, is
-//! closed as a lane with no capability is.
+//! what the daemon's owner declared for such lanes (`--path`), or not stated; one that
+//! brings a descriptor that is no statement, or more than one, is closed as a lane with no
+//! capability is.
 
-use super::link::Path;
+use super::link::{Declared, Path};
 use super::sender::{Next, Writer};
 use super::statement::{self, Handed, Said, Statement};
 use crate::hub::{Client, Hub};
@@ -24,12 +25,13 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixListener;
 
 #[cfg(target_os = "linux")]
-/// Accepts lanes on `listener` for `hub`'s sessions, until the daemon ends.
-pub async fn lanes(listener: UnixListener, hub: Arc<Hub>) {
+/// Accepts lanes on `listener` for `hub`'s sessions, until the daemon ends: a lane no
+/// statement comes with has the path `declared` says.
+pub async fn lanes(listener: UnixListener, hub: Arc<Hub>, declared: Declared) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(lane(stream, hub.clone()));
+                tokio::spawn(lane(stream, hub.clone(), declared));
             }
             Err(e) => log::warn!("lane accept: {e}"),
         }
@@ -38,9 +40,10 @@ pub async fn lanes(listener: UnixListener, hub: Arc<Hub>) {
 
 /// A lane: the capability it presents and what its page holds, read into buffers of their
 /// sizes and nothing more, with the statement of its path, if one was handed over with
-/// them; then, attached, its writer, and beside it the reader of its statement. When the lane ends the capture loop
-/// is woken, to look again at who watches with a lane.
-pub(super) async fn lane(stream: tokio::net::UnixStream, hub: Arc<Hub>) {
+/// them; then, attached, its writer, and beside it the reader of its statement. A lane with
+/// no statement has the path `declared` says. When the lane ends the capture loop is woken,
+/// to look again at who watches with a lane.
+pub(super) async fn lane(stream: tokio::net::UnixStream, hub: Arc<Hub>, declared: Declared) {
     let mut first = [0u8; CAPABILITY];
     let Ok(handed) = statement::first(&stream, &mut first).await else {
         return;
@@ -79,7 +82,7 @@ pub(super) async fn lane(stream: tokio::net::UnixStream, hub: Arc<Hub>) {
         }
     };
     let path = match statement {
-        None => Path::Unstated,
+        None => declared.unstated(),
         Some(_) => Path::Unknown,
     };
     let Some((session, writer)) = hub.attach(&presented, path, holds) else {

@@ -1,10 +1,12 @@
 //! `voxl relay`: the viewer's side of a session, run on the viewer's machine. It serves the
 //! page on 127.0.0.1 and, for each page that connects, runs a session: `ssh <host> voxl
 //! attach` for the control stream (to the daemon of `--runtime`'s folder, when it is given),
-//! and one lane, through a proxy, to `--place` on the server (the protocol's `localhost:6901`
-//! by default), for video and audio.
+//! and one lane for video and audio: through a proxy, to `--place` on the server (the
+//! protocol's `localhost:6901` by default), or through a unix socket of this machine
+//! (`--lane-socket`), the local end of a tunnel to the daemon's lane socket.
 //!
-//! **The lane.** One stream through `--proxy`, an HTTP CONNECT proxy, asked for as the
+//! **The lane.** One stream, through `--proxy`, an HTTP CONNECT proxy, or from
+//! `--lane-socket`, asked for as the
 //! session begins: the transport delivers every byte, in order, and the relay gives
 //! the page each frame as it is, one at a time, reading the next only once the page has said
 //! it took the one before; each update the page took it tells the daemon on the control
@@ -27,12 +29,14 @@ use axum::Router;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-/// What `voxl relay` is told: each flag given once, every one but `--runtime` and `--place`
-/// required.
+/// What `voxl relay` is told: each flag given once; `--ssh` and `--port` required, and the
+/// lane's way, which is `--proxy` or `--lane-socket` and never both.
 #[derive(Debug, PartialEq)]
 struct Flags {
-    /// `--proxy`: the HTTP proxy the lane goes through.
-    proxy: proxy::Endpoint,
+    /// The lane's way: `--proxy`, the HTTP proxy it goes through, with `--place`, where it
+    /// goes as the server's proxy is asked for it (when not given, the protocol's); or
+    /// `--lane-socket`, the unix socket of this machine it is.
+    lane: session::Way,
     /// `--ssh`: where `voxl attach` and `voxl files` run.
     ssh: ssh::Destination,
     /// `--port`: the page's port on 127.0.0.1.
@@ -40,19 +44,23 @@ struct Flags {
     /// `--runtime`: the folder of the daemon `voxl attach` reaches, on the server; not
     /// given, the daemon in the server's default folder.
     daemon: ssh::Daemon,
-    /// `--place`: where the lane goes, as the server's proxy is asked for it; when not
-    /// given, the protocol's.
-    place: proxy::Place,
 }
 
 /// The relay's flags, every one it reads.
-const FLAGS: [&str; 5] = ["--proxy", "--ssh", "--port", "--runtime", "--place"];
+const FLAGS: [&str; 6] = [
+    "--proxy",
+    "--ssh",
+    "--port",
+    "--runtime",
+    "--place",
+    "--lane-socket",
+];
 
-const USAGE: &str = "usage: voxl relay --proxy HOST:PORT --ssh DESTINATION --port PORT [--runtime DIR] [--place localhost:PORT]";
+const USAGE: &str = "usage: voxl relay (--proxy HOST:PORT [--place localhost:PORT] | --lane-socket PATH) --ssh DESTINATION --port PORT [--runtime DIR]";
 
 impl Flags {
-    /// `--name value` or `--name=value`, each at most once, the three required ones
-    /// exactly once, and nothing else.
+    /// `--name value` or `--name=value`, each at most once, the required ones exactly
+    /// once, one way for the lane, and nothing else.
     fn parse(args: &[String]) -> Result<Flags, String> {
         // What each flag was given, in `FLAGS`' order.
         let mut given = FLAGS.map(|_| None);
@@ -74,11 +82,30 @@ impl Flags {
                 return Err(format!("{name} is given twice"));
             }
         }
-        let [proxy, ssh, port, runtime, place] = given;
+        let [proxy, ssh, port, runtime, place, socket] = given;
         let need = |v: Option<String>, name: &str| v.ok_or_else(|| format!("{name} is required"));
         let port = need(port, "--port")?;
+        let lane = match (proxy, socket, place) {
+            (Some(proxy), None, place) => session::Way::Proxy {
+                proxy: proxy::Endpoint::parse(&proxy)?,
+                place: match place {
+                    Some(p) => proxy::Place::parse(&p)?,
+                    None => proxy::Place::protocol(),
+                },
+            },
+            (None, Some(socket), None) => session::Way::Socket(session::Socket::parse(&socket)?),
+            (None, Some(_), Some(_)) => {
+                return Err("--place is where a proxy is asked for the lane: it goes with --proxy, and a lane socket is the lane".to_string())
+            }
+            (Some(_), Some(_), Some(_) | None) => {
+                return Err("--proxy and --lane-socket are each the lane's way: give one".to_string())
+            }
+            (None, None, Some(_) | None) => {
+                return Err("the lane's way is required: --proxy or --lane-socket".to_string())
+            }
+        };
         Ok(Flags {
-            proxy: proxy::Endpoint::parse(&need(proxy, "--proxy")?)?,
+            lane,
             ssh: ssh::Destination::parse(&need(ssh, "--ssh")?)?,
             port: port
                 .parse::<std::num::NonZeroU16>()
@@ -87,10 +114,6 @@ impl Flags {
             daemon: match runtime {
                 Some(r) => ssh::Daemon::In(ssh::Runtime::parse(&r)?),
                 None => ssh::Daemon::Default,
-            },
-            place: match place {
-                Some(p) => proxy::Place::parse(&p)?,
-                None => proxy::Place::protocol(),
             },
         })
     }
@@ -135,10 +158,9 @@ async fn serve(flags: Flags) -> std::io::Result<()> {
         grant: parking_lot::Mutex::new(None),
     });
     let sessions = Arc::new(session::Config {
-        proxy: flags.proxy,
+        lane: flags.lane,
         ssh: flags.ssh,
         daemon: flags.daemon,
-        place: flags.place,
         files: files.clone(),
     });
     let app = router(sessions, files);
@@ -233,14 +255,16 @@ mod tests {
     use super::*;
     use crate::xorshift::Xorshift;
 
-    /// Over drawn command lines (each of the five flags given zero, one or two times, in
+    /// Over drawn command lines (each of the six flags given zero, one or two times, in
     /// either spelling, with a value or without one at the end, ports good and bad,
-    /// proxies, destinations, runtime folders and places good and bad, an unknown flag now and then,
-    /// in any order): a line is read exactly when each required flag is given once,
-    /// `--runtime` and `--place` at most once, each with a value it takes, and nothing else
-    /// is; and it is read as the values given, a runtime folder not given read as none and a
-    /// place not given as the protocol's. The oracle is the drawing's
-    /// record of what it put in the line.
+    /// proxies, destinations, runtime folders, places and lane sockets good and bad, an
+    /// unknown flag now and then, in any order): a line is read exactly when `--ssh` and
+    /// `--port` are given once, `--runtime` at most once, the lane's way is one (`--proxy`
+    /// once with `--place` at most once and no `--lane-socket`, or `--lane-socket` once
+    /// with neither of the others), each with a value it takes, and nothing else is; and
+    /// it is read as the values given, a runtime folder not given read as none and a place
+    /// not given as the protocol's. The oracle is the drawing's record of what it put in
+    /// the line.
     #[test]
     fn the_relay_takes_exactly_its_flags() {
         let mut rng = Xorshift::new(0xC6A4A7935BD1E995);
@@ -263,22 +287,33 @@ mod tests {
             "127.0.0.1:6901",
             "",
         ];
-        let mut read = 0;
+        let sockets = [
+            "/Users/me/.tunnel/voxl.sock",
+            "/tmp/a b",
+            "voxl.sock",
+            "./voxl.sock",
+            "",
+        ];
+        // The lines read, by the lane's way: through a proxy, and from a lane socket.
+        let mut read = [0, 0];
         for _ in 0..40_000 {
             // Per flag: the values given, in order.
-            let mut given: [Vec<String>; 5] = Default::default();
+            let mut given: [Vec<String>; 6] = Default::default();
             let mut words: Vec<Vec<String>> = Vec::new();
-            for (f, name) in ["--proxy", "--ssh", "--port", "--runtime", "--place"]
-                .into_iter()
-                .enumerate()
-            {
-                for _ in 0..[0, 1, 1, 1, 2][rng.below(5) as usize] {
+            for (f, name) in FLAGS.into_iter().enumerate() {
+                // A way's flags are drawn rarer, so that lines with one way are common.
+                let times = match f {
+                    0 | 4 | 5 => [0, 0, 0, 1, 1, 1, 2],
+                    1..=3 | 6.. => [0, 1, 1, 1, 1, 1, 2],
+                };
+                for _ in 0..times[rng.below(times.len() as u64) as usize] {
                     let v = match f {
                         0 => proxies[rng.below(proxies.len() as u64) as usize].to_string(),
                         1 => dests[rng.below(dests.len() as u64) as usize].to_string(),
                         3 => runtimes[rng.below(runtimes.len() as u64) as usize].to_string(),
                         4 => places[rng.below(places.len() as u64) as usize].to_string(),
-                        2 | 5.. => ports[rng.below(ports.len() as u64) as usize].to_string(),
+                        5 => sockets[rng.below(sockets.len() as u64) as usize].to_string(),
+                        2 | 6.. => ports[rng.below(ports.len() as u64) as usize].to_string(),
                     };
                     given[f].push(v.clone());
                     words.push(match rng.below(2) {
@@ -301,20 +336,45 @@ mod tests {
             if cut {
                 args.pop();
             }
-            let once =
-                given[..3].iter().all(|g| g.len() == 1) && given[3..].iter().all(|g| g.len() <= 1);
-            let valid = once
+            let [proxy, dest, port, runtime, place, socket] = &given;
+            // The lane's way as the line gives it, when it gives one with values it takes.
+            let lane = match (&proxy[..], &socket[..], &place[..]) {
+                ([proxy], [], []) => {
+                    proxy::Endpoint::parse(proxy)
+                        .ok()
+                        .map(|proxy| session::Way::Proxy {
+                            proxy,
+                            place: proxy::Place::protocol(),
+                        })
+                }
+                ([proxy], [], [place]) => proxy::Endpoint::parse(proxy)
+                    .ok()
+                    .zip(proxy::Place::parse(place).ok())
+                    .map(|(proxy, place)| session::Way::Proxy { proxy, place }),
+                ([], [socket], []) => std::path::Path::new(socket)
+                    .is_absolute()
+                    .then(|| session::Way::Socket(session::Socket::parse(socket).unwrap())),
+                ([..], [..], [..]) => None,
+            };
+            let valid = dest.len() == 1
+                && port.len() == 1
+                && runtime.len() <= 1
                 && !unknown
                 && !cut
-                && proxy::Endpoint::parse(&given[0][0]).is_ok()
-                && ssh::Destination::parse(&given[1][0]).is_ok()
-                && given[2][0].parse::<u16>().is_ok_and(|p| p != 0)
-                && given[3].iter().all(|r| !r.is_empty())
-                && given[4].iter().all(|p| proxy::Place::parse(p).is_ok());
+                && ssh::Destination::parse(&dest[0]).is_ok()
+                && port[0].parse::<u16>().is_ok_and(|p| p != 0)
+                && runtime.iter().all(|r| !r.is_empty());
             match Flags::parse(&args) {
                 Ok(flags) => {
                     assert!(valid, "{args:?} read");
-                    assert_eq!(flags.proxy, proxy::Endpoint::parse(&given[0][0]).unwrap());
+                    let Some(lane) = lane else {
+                        panic!("{args:?} read");
+                    };
+                    read[match lane {
+                        session::Way::Proxy { .. } => 0,
+                        session::Way::Socket(_) => 1,
+                    }] += 1;
+                    assert_eq!(flags.lane, lane);
                     assert_eq!(flags.ssh, ssh::Destination::parse(&given[1][0]).unwrap());
                     assert_eq!(flags.port.to_string(), given[2][0]);
                     assert_eq!(
@@ -325,18 +385,10 @@ mod tests {
                                 ssh::Runtime::parse(r).unwrap()
                             ))
                     );
-                    assert_eq!(
-                        flags.place,
-                        given[4]
-                            .first()
-                            .map_or_else(proxy::Place::protocol, |p| proxy::Place::parse(p)
-                                .unwrap())
-                    );
-                    read += 1;
                 }
-                Err(_) => assert!(!valid, "{args:?} refused"),
+                Err(_) => assert!(!valid || lane.is_none(), "{args:?} refused"),
             }
         }
-        assert!(read > 100, "{read}");
+        assert!(read.iter().all(|way| *way > 40), "{read:?}");
     }
 }

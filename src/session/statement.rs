@@ -11,9 +11,10 @@
 //! one writes no record).
 //!
 //! A transport that states no path, and a lane socket reached by something that passes no
-//! descriptor, bring the bytes alone: such a lane's path is `Path::Unstated` for good, and
-//! it is sent one frame at a time. Nothing here estimates a path: the daemon knows of one
-//! exactly what its transport said.
+//! descriptor, bring the bytes alone: such a lane's path is what the daemon's owner declared
+//! for such lanes (`--path`, `link::Declared`), for good; with nothing declared it is
+//! `Path::Unstated`, and the lane is sent one frame at a time. Nothing here estimates a
+//! path: the daemon knows of one exactly what its transport, or its owner, said.
 
 use super::link::{BytesPerSecond, Known};
 use std::io;
