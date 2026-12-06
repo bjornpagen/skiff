@@ -6,8 +6,8 @@
 //! Its socket takes whatever the daemon writes, far past what has arrived: the transport's
 //! window is megabytes deep. So nothing here reads the socket for what the link carries.
 //! What was delivered is told on the control stream: the lane keeps what it was sent and
-//! has not been told taken (`link::Outstanding`), and its path as its transport states it
-//! (`statement`, `link::Path`). From those comes the gate (`link.rs`), which every frame
+//! has not been told taken, and the least time a frame of it was on the way
+//! (`link::Outstanding`). From those comes the gate (`link.rs`), which every frame
 //! passes: a video frame goes onto the lane only if its gate was open when the frame's
 //! capture was planned, and an Opus packet only while it is open. The gate is this lane's
 //! alone: when its path slows or stalls, the frames planned meanwhile go on without it, and
@@ -26,7 +26,7 @@
 //! task (`lane.rs`) takes that lock for each write, so what it writes is its session's lane
 //! as it is at that moment, and a lane that has ended gets not one byte more.
 
-use super::link::{Gate, Outstanding, Path, Stats};
+use super::link::{Gate, Outstanding, Stats};
 use crate::hub::Out;
 use crate::wire::{Capability, Frame, Sequence, Track, PLAYER_PACKETS};
 use std::collections::VecDeque;
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 pub enum Way {
     /// A session with no lane: none has attached, or the last one's socket broke.
     Unattached,
-    /// Its lane: what is on the way, the path as it is known, and the gate.
+    /// Its lane: what is on the way, its fastest frame's time, and the gate.
     Lane(Stats),
     Recording,
     /// A session whose control connection closed.
@@ -99,7 +99,7 @@ impl Session {
         loop {
             match lane.gate(now) {
                 Gate::Open => {}
-                Gate::Full | Gate::Late => return,
+                Gate::Late => return,
             }
             let Some(packet) = lane.held.pop_front() else {
                 return;
@@ -111,7 +111,7 @@ impl Session {
 }
 
 /// A session's lane: the frames waiting for its socket, the Opus packets held while the gate
-/// is not open, what it was sent and has not been told taken, and its path. Dropped, it is the
+/// is not open, and what it was sent and has not been told taken. Dropped, it is the
 /// session's lane no longer, and its writer is woken to find that out.
 struct Lane {
     writer: Writer,
@@ -124,10 +124,9 @@ struct Lane {
     /// The newest Opus packets that came while the gate was not open, oldest first: at most
     /// [`PLAYER_PACKETS`], what the page's player holds, so a stall keeps no older sound.
     held: VecDeque<Vec<u8>>,
+    /// What it was sent and its fastest frame's time: this lane's alone, since the next
+    /// lane may cross another path.
     sent: Outstanding,
-    /// The path it crosses, as its transport states it: this lane's alone, since the next
-    /// lane may cross another.
-    path: Path,
 }
 
 /// A lane's writer's hold on its lane: what wakes it, and what its session knows the lane
@@ -165,8 +164,8 @@ impl Drop for Lane {
 }
 
 impl Lane {
-    /// A lane whose path is `path` as it attaches: not stated, or not yet.
-    fn new(writer: Writer, path: Path) -> Lane {
+    /// A lane as it attaches: nothing on the way, and no took.
+    fn new(writer: Writer) -> Lane {
         Lane {
             writer,
             messages: VecDeque::new(),
@@ -174,13 +173,12 @@ impl Lane {
             spare: Vec::new(),
             held: VecDeque::with_capacity(PLAYER_PACKETS),
             sent: Outstanding::default(),
-            path,
         }
     }
 
     /// Whether it takes a capture at `now`.
     fn gate(&self, now: Instant) -> Gate {
-        self.sent.gate(self.path, now)
+        self.sent.gate(now)
     }
 
     /// A buffer to fill: a spare one if one is left, else a new one.
@@ -280,13 +278,13 @@ impl Sender {
         }
     }
 
-    /// A lane attaches, its path `path` (not stated, or not yet): it takes the place of the
-    /// lane before, which is the session's no longer, and starts with nothing on the way.
+    /// A lane attaches: it takes the place of the lane before, which is the session's no
+    /// longer, and starts with nothing on the way and no took.
     /// Its writer's hold on it; none for a closed session or a recording, which take no
     /// lane.
-    pub fn attach(&mut self, path: Path) -> Option<Writer> {
+    pub fn attach(&mut self) -> Option<Writer> {
         let writer = Writer(Arc::new(tokio::sync::Notify::new()));
-        let lane = Lane::new(writer.clone(), path);
+        let lane = Lane::new(writer.clone());
         // The lane before, if any, is dropped here, which wakes its writer to end.
         let (state, attached) = match std::mem::replace(&mut self.state, State::Closed) {
             State::Unattached(s) | State::Attached(s, _) => {
@@ -312,23 +310,10 @@ impl Sender {
         }
     }
 
-    /// The statement of the lane `writer` writes said at `now` that its path is `path`,
-    /// which may open the gate to the sound the lane holds. A lane that is the session's no
-    /// longer is told nothing: its statement is not the next lane's.
-    pub(crate) fn stated(&mut self, writer: &Writer, path: Path, now: Instant) {
-        match &mut self.state {
-            State::Attached(s, lane) if lane.writer.is(writer) => {
-                lane.path = path;
-                s.flow(lane, now);
-            }
-            State::Attached(_, _) | State::Unattached(_) | State::Recording(_) | State::Closed => {}
-        }
-    }
-
     /// What `voxl stats` says of it at `now`.
     pub fn stats(&self, now: Instant) -> Way {
         match &self.state {
-            State::Attached(_, lane) => Way::Lane(lane.sent.stats(lane.path, now)),
+            State::Attached(_, lane) => Way::Lane(lane.sent.stats(now)),
             State::Unattached(_) => Way::Unattached,
             State::Recording(_) => Way::Recording,
             State::Closed => Way::Closed,
@@ -482,13 +467,10 @@ impl Sender {
         }
     }
 
-    /// A session's sender with a lane attached, its path not stated, which no writer
-    /// drains: a test reads it.
+    /// A session's sender with a lane attached, which no writer drains: a test reads it.
     pub fn with_lane() -> (Sender, Writer) {
         let mut s = Sender::new(Capability::mint().expect("a random source"));
-        let writer = s
-            .attach(Path::Unstated)
-            .expect("an open session takes a lane");
+        let writer = s.attach().expect("an open session takes a lane");
         (s, writer)
     }
 }
@@ -508,7 +490,7 @@ fn video(frames: Vec<(Sequence, Track, Vec<u8>)>) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::link::Path;
+    use crate::session::link::RESPONSE;
     use crate::xorshift::Xorshift;
     use std::collections::HashSet;
     use std::time::Duration;
@@ -530,35 +512,12 @@ mod tests {
         Tick,
         /// A new lane takes the place of the one before.
         Replace,
-        /// The lane's statement says its path, or ends.
-        State,
-        /// The statement of a lane since replaced says a path.
-        StaleState,
-    }
-
-    /// A lane's path as it attaches: not stated, or not yet.
-    fn new_path(rng: &mut Xorshift) -> Path {
-        [Path::Unstated, Path::Unknown][rng.below(2) as usize]
-    }
-
-    /// A path a statement says: any rate from 20 KB/s to 40 MB/s and any round trip from 1
-    /// to 400 ms; or, one time in five, its end.
-    fn said(rng: &mut Xorshift) -> Path {
-        match rng.below(5) {
-            0 => Path::Unknown,
-            1.. => Path::Known(crate::session::link::Known {
-                round_trip: Duration::from_micros(rng.range(1_000, 400_000)),
-                rate: crate::session::link::BytesPerSecond(
-                    (20_000u64 << rng.below(11)) + rng.below(20_000),
-                ),
-            }),
-        }
     }
 
     /// The steps a session is drawn from, each as often as it is listed: sound comes more
     /// often than anything else, as it does (100 packets a second), and tooks less, so the
     /// gate is shut for long runs of it.
-    const STEPS: [Step; 15] = [
+    const STEPS: [Step; 12] = [
         Step::Capture,
         Step::Capture,
         Step::Packet,
@@ -571,24 +530,20 @@ mod tests {
         Step::Tick,
         Step::Tick,
         Step::Replace,
-        Step::State,
-        Step::State,
-        Step::StaleState,
     ];
 
     /// Every frame of a lane is told taken by its name, and a shut gate keeps only the newest
     /// sound. Over generated sessions of captures (each only while the gate is open, as the
     /// capture loop starts them), Opus packets, tooks of frames on the lane, tooks of frames
     /// of lanes since replaced and of names never sent, stalls, and lanes replaced; the gate
-    /// is the session's own, read as the capture loop reads it, on a path its lane's
-    /// statement says and says again (and the statement of a lane since replaced says to
-    /// nobody). The model keeps, apart from
-    /// the sender, the packets not yet sent (the newest of them, at most the player's) and
-    /// the frames on the lane not yet named. After every step:
+    /// is the session's own, read as the capture loop reads it. The model keeps, apart from
+    /// the sender, the packets not yet sent (the newest of them, at most the player's), the
+    /// frames on the lane not yet named with when each went, and the least time a frame of
+    /// the lane was on the way. After every step:
     /// - every frame that went onto the lane has a name no frame of the session had before;
     /// - a packet goes onto the lane only from the front of the model's held packets, in
-    ///   order, and none goes in a step that began with the gate shut, unless a took or a
-    ///   path stated opened it: while the gate is shut, no sound goes and at most the player's packets wait,
+    ///   order, and none goes in a step that began with the gate shut, unless a took opened
+    ///   it: while the gate is shut, no sound goes and at most the player's packets wait,
     ///   the newest;
     /// - with the gate open, no packet waits;
     /// - a took takes exactly the frames up to the one it names on the lane, and a took of
@@ -597,28 +552,32 @@ mod tests {
     /// - each frame a took takes is told once, in the lane's order, with its track and the
     ///   time from its going onto the lane to that took, by the model's own record of when
     ///   each went; a frame of a lane replaced, and a took that names nothing, tell none;
-    /// - the lane's path is exactly what its own statement said last, or what it attached
-    ///   with;
-    /// - the gate's bound covers the sound's bytes: with the path unknown, frames on the way
-    ///   (sound alone too) hold the gate, and with it known, more on the way than the window
-    ///   holds it.
+    /// - the lane's fastest is the time its own tooks told of the last frame that went onto
+    ///   it with nothing on the way, or the least told since, and none on a lane no took has
+    ///   named a frame of: a lane that takes another's place starts with none, whatever the
+    ///   lane before showed, and a took that names nothing changes none;
+    /// - the gate is shut exactly while the oldest frame on the way, sound or video, went
+    ///   longer ago than that fastest and the response time: so more than one frame is on
+    ///   the way at an open gate, on a lane with a took and on one with none yet, and time
+    ///   alone shuts it.
     #[test]
     fn every_frame_is_told_taken_and_a_shut_gate_keeps_only_the_newest_sound() {
         let mut rng = Xorshift::new(0x5BE0_CD19_137E_2179);
         let (mut shut, mut dropped, mut released, mut stale) = (0, 0, 0, 0);
-        let (mut sound_alone, mut over_window, mut cumulative) = (0, 0, 0);
-        let (mut stated, mut stale_stated) = (0, 0);
+        let (mut late, mut several, mut first_flight, mut cumulative) = (0, 0, 0, 0);
+        let (mut started_over, mut timed_out, mut afresh) = (0, 0, 0);
         let (mut told_video, mut told_audio, mut long) = (0, 0, 0);
         for case in 0..400 {
-            let (mut s, mut writer) = Sender::with_lane();
-            let (mut path, mut old) = (Path::Unstated, None);
+            let (mut s, _writer) = Sender::with_lane();
+            // The least time a frame of the lane was on the way, as the model has it.
+            let mut fastest: Option<Duration> = None;
             let mut now = Instant::now();
             let mut held: VecDeque<u32> = VecDeque::new();
             let mut on: Vec<(Sequence, Track, u64)> = Vec::new();
             // When each frame on the lane went onto it, in step with `on`; and every frame
             // told taken, its track and its time on the way, as the model has them (`taken`)
             // and as the sender told them (`told`).
-            let mut went: Vec<Instant> = Vec::new();
+            let mut went: Vec<(Instant, bool)> = Vec::new();
             let (mut taken, mut told) = (Vec::new(), Vec::new());
             let mut names: HashSet<Sequence> = HashSet::new();
             let mut gone: Vec<Sequence> = Vec::new();
@@ -635,7 +594,7 @@ mod tests {
                             };
                             s.video(&bytes::Bytes::from(vec![7; len as usize]), now)
                         }
-                        Some(Gate::Full | Gate::Late) | None => {}
+                        Some(Gate::Late) | None => {}
                     },
                     Step::Packet => {
                         let mut packet = packets.to_be_bytes().to_vec();
@@ -649,7 +608,7 @@ mod tests {
                         }
                         match before {
                             Some(Gate::Open) => {}
-                            Some(Gate::Full | Gate::Late) | None => shut += 1,
+                            Some(Gate::Late) | None => shut += 1,
                         }
                     }
                     Step::Took => match on.len() {
@@ -659,10 +618,15 @@ mod tests {
                             s.took(on[upto].0, now, |track, time| told.push((track, time)));
                             cumulative += upto;
                             // Each frame it took, by when the frame went onto the lane.
-                            for ((name, track, _), sent) in
+                            for ((name, track, _), (sent, alone)) in
                                 on.drain(..=upto).zip(went.drain(..=upto))
                             {
                                 taken.push((track, now - sent));
+                                fastest = Some(match (alone, fastest) {
+                                    (true, _) | (false, None) => now - sent,
+                                    (false, Some(f)) => f.min(now - sent),
+                                });
+                                afresh += usize::from(alone);
                                 gone.push(name);
                                 match track {
                                     Track::Video => told_video += 1,
@@ -692,23 +656,11 @@ mod tests {
                     Step::Stall => now += Duration::from_millis(rng.range(500, 30_000)),
                     Step::Tick => now += Duration::from_millis(rng.range(1, 50)),
                     Step::Replace => {
-                        path = new_path(&mut rng);
-                        let new = s.attach(path).expect("an open session takes a lane");
-                        old = Some(std::mem::replace(&mut writer, new));
+                        s.attach().expect("an open session takes a lane");
+                        started_over += usize::from(fastest.take().is_some());
                         gone.extend(on.drain(..).map(|(name, _, _)| name));
                         went.clear();
                         held.clear();
-                    }
-                    Step::State => {
-                        path = said(&mut rng);
-                        s.stated(&writer, path, now);
-                        stated += 1;
-                    }
-                    Step::StaleState => {
-                        if let Some(old) = &old {
-                            s.stated(old, said(&mut rng), now);
-                            stale_stated += 1;
-                        }
                     }
                 }
                 let at = format!("case {case} step {step} ({does:?})");
@@ -718,8 +670,8 @@ mod tests {
                         Track::Video => assert_eq!(does, Step::Capture, "{at}"),
                         Track::Audio => {
                             match (before, does) {
-                                (Some(Gate::Open), _) | (_, Step::Took | Step::State) => {}
-                                (Some(Gate::Full | Gate::Late) | None, _) => {
+                                (Some(Gate::Open), _) | (_, Step::Took) => {}
+                                (Some(Gate::Late) | None, _) => {
                                     panic!("{at}: sound went while the gate was shut")
                                 }
                             }
@@ -728,8 +680,8 @@ mod tests {
                             released += 1;
                         }
                     }
+                    went.push((now, on.is_empty()));
                     on.push((sequence, track, bytes.len() as u64));
-                    went.push(now);
                 }
                 assert!(s.held() <= PLAYER_PACKETS, "{at}");
                 assert_eq!(s.held(), held.len(), "{at}");
@@ -739,26 +691,35 @@ mod tests {
                     panic!("{at}: a session with a lane says its lane");
                 };
                 assert_eq!(stats.outstanding_frames, on.len(), "{at}");
-                assert_eq!(stats.path, path, "{at}");
+                assert_eq!(stats.fastest, fastest, "{at}");
                 assert_eq!(told, taken, "{at}: the frames a took took, and their times");
                 match (stats.gate, held.len()) {
-                    (Gate::Open, 0) | (Gate::Full | Gate::Late, _) => {}
+                    (Gate::Open, 0) | (Gate::Late, _) => {}
                     (Gate::Open, 1..) => panic!("{at}: sound waits at an open gate"),
                 }
-                let sound_only = on.iter().all(|(_, t, _)| *t == Track::Audio);
-                match (stats.path, on.len()) {
-                    (Path::Unstated | Path::Unknown, 0) => {}
-                    (Path::Unstated | Path::Unknown, 1..) => {
-                        assert_ne!(stats.gate, Gate::Open, "{at}: the first flight let more");
-                        sound_alone += usize::from(sound_only);
-                    }
-                    (Path::Known(known), _) => {
-                        if on_bytes > known.window() {
-                            assert_ne!(stats.gate, Gate::Open, "{at}: over the window");
-                            over_window += 1;
-                        }
-                    }
+                let allowed = fastest.map_or(RESPONSE, |f| f + RESPONSE);
+                let want = match went.first() {
+                    Some((oldest, _)) if now - *oldest > allowed => Gate::Late,
+                    Some(_) | None => Gate::Open,
+                };
+                assert_eq!(
+                    stats.gate,
+                    want,
+                    "{at}: {fastest:?}, {} on the way",
+                    on.len()
+                );
+                match (stats.gate, on.len(), fastest) {
+                    (Gate::Late, _, _) => late += 1,
+                    (Gate::Open, 2.., Some(_)) => several += 1,
+                    (Gate::Open, 2.., None) => first_flight += 1,
+                    (Gate::Open, 0 | 1, _) => {}
                 }
+                // Time alone shut it: it was open as the step began, and only time passed.
+                timed_out += usize::from(
+                    before == Some(Gate::Open)
+                        && stats.gate == Gate::Late
+                        && matches!(does, Step::Stall | Step::Tick),
+                );
             }
         }
         assert!(
@@ -766,12 +727,12 @@ mod tests {
             "{shut} {dropped} {released} {stale}"
         );
         assert!(
-            sound_alone > 1_500 && over_window > 1_200 && cumulative > 2_000,
-            "{sound_alone} {over_window} {cumulative}"
+            late > 10_000 && several > 8_000 && first_flight > 8_000 && cumulative > 3_000,
+            "{late} {several} {first_flight} {cumulative}"
         );
         assert!(
-            stated > 4_000 && stale_stated > 1_000,
-            "{stated} {stale_stated}"
+            started_over > 1_400 && timed_out > 1_800 && afresh > 2_000,
+            "{started_over} {timed_out} {afresh}"
         );
         assert!(
             told_video > 1_000 && told_audio > 4_000 && long > 500,

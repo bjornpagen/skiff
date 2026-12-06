@@ -4,7 +4,7 @@
 use crate::event::Switch;
 use crate::histogram::Histogram;
 use crate::session::control::Audio;
-use crate::session::link::{Gate, Path};
+use crate::session::link::Gate;
 use crate::session::sender::{Sender, Writer};
 pub use crate::wire::Holds;
 use crate::wire::{Capability, Sequence, Track, Version};
@@ -297,16 +297,12 @@ pub(crate) fn planned(viewer: Viewer, gate: Gate, head: Option<Version>) -> (Par
         (Viewer::Watching(Holds::Through(_) | Holds::Nothing), Gate::Open) => {
             (Part::Starts, Viewer::Promised)
         }
-        (Viewer::Started { through }, Gate::Full | Gate::Late) => {
+        (Viewer::Started { through }, Gate::Late) => {
             (Part::Skipped, Viewer::Watching(Holds::Through(through)))
         }
-        (Viewer::Promised, Gate::Full | Gate::Late) => {
-            (Part::Skipped, Viewer::Watching(Holds::Nothing))
-        }
-        (viewer @ Viewer::Watching(_), Gate::Full | Gate::Late)
-        | (viewer @ Viewer::NotWatching(_), Gate::Open | Gate::Full | Gate::Late) => {
-            (Part::Skipped, viewer)
-        }
+        (Viewer::Promised, Gate::Late) => (Part::Skipped, Viewer::Watching(Holds::Nothing)),
+        (viewer @ Viewer::Watching(_), Gate::Late)
+        | (viewer @ Viewer::NotWatching(_), Gate::Open | Gate::Late) => (Part::Skipped, viewer),
     }
 }
 
@@ -461,12 +457,6 @@ impl Client {
         });
     }
 
-    /// The statement of the lane `writer` writes said its path is `path`.
-    pub fn stated(&self, writer: &Writer, path: Path) {
-        let mut v = self.viewing.lock();
-        v.sender.stated(writer, path, Instant::now());
-    }
-
     /// What `voxl stats` says of it now, as one read of it sees it.
     pub fn stats(&self) -> serde_json::Value {
         let v = self.viewing.lock();
@@ -564,14 +554,14 @@ impl Client {
         }
     }
 
-    /// A lane attached with its capability, in place of any before, its path `path` (not
-    /// stated, or not yet), its page holding `holds`: the viewer holds that (`reattached`),
+    /// A lane attached with its capability, in place of any before, its page
+    /// holding `holds`: the viewer holds that (`reattached`),
     /// so a page that decoded the stream's newest frame goes on with the next on this lane,
     /// and any other starts on a keyframe sent on it. The lane's writer's hold on it, if the
     /// session took it.
-    pub fn attach(&self, path: Path, holds: Holds) -> Option<Writer> {
+    pub fn attach(&self, holds: Holds) -> Option<Writer> {
         let mut v = self.viewing.lock();
-        let writer = v.sender.attach(path)?;
+        let writer = v.sender.attach()?;
         v.viewer = reattached(v.viewer, holds);
         Some(writer)
     }
@@ -811,20 +801,14 @@ impl Hub {
 
     /// A lane presenting a capability: it joins the session whose capability it is, which
     /// is told so on its control stream. Every open session's capability is compared, each
-    /// in constant time. The lane's path is `path` as it attaches, and its page holds
-    /// `holds`. The session that took it and the lane's writer's hold on it, if one did.
-    pub fn attach(
-        &self,
-        presented: &Capability,
-        path: Path,
-        holds: Holds,
-    ) -> Option<(Arc<Client>, Writer)> {
+    /// in constant time. Its page holds `holds`. The session that took it and the lane's writer's hold on it, if one did.
+    pub fn attach(&self, presented: &Capability, holds: Holds) -> Option<(Arc<Client>, Writer)> {
         let clients = self.clients.lock().clone();
         let whose = clients.into_iter().fold(None, |found, c| {
             let is = c.lane(|s| s.is(presented));
             found.or(is.then_some(c))
         })?;
-        let writer = whose.attach(path, holds)?;
+        let writer = whose.attach(holds)?;
         whose.send(Out::Attached);
         self.wake();
         Some((whose, writer))
@@ -983,7 +967,6 @@ pub(crate) mod tests {
                     Step::Lose(i),
                     Step::Leave(i),
                     Step::Link(i, Gate::Open),
-                    Step::Link(i, Gate::Full),
                     Step::Link(i, Gate::Late),
                 ]),
                 Kind::Recording => {}
@@ -1188,8 +1171,7 @@ pub(crate) mod tests {
 
     /// A lane attaches to `c`, its page holding `holds`: its writer's hold on it.
     fn attach(c: &Client, holds: Holds) -> Writer {
-        c.attach(Path::Unstated, holds)
-            .expect("an open session takes a lane")
+        c.attach(holds).expect("an open session takes a lane")
     }
 
     /// A real client of `hub` as `seat` says: a page with the writer of the lane it was last
@@ -1318,7 +1300,7 @@ pub(crate) mod tests {
                 for (x, s) in &seen {
                     match s.gate {
                         Gate::Open => open[at(x.id)] = true,
-                        Gate::Full | Gate::Late => shut[at(x.id)] = true,
+                        Gate::Late => shut[at(x.id)] = true,
                     }
                 }
                 let mut chain = Chain { head: m.head };
@@ -1589,7 +1571,7 @@ pub(crate) mod tests {
                 let step = steps[rng.below(steps.len() as u64) as usize];
                 let reopens = match step {
                     Step::Link(i, Gate::Open) => !gone[i] || m.c[i].gate == Gate::Open,
-                    Step::Link(_, Gate::Full | Gate::Late)
+                    Step::Link(_, Gate::Late)
                     | Step::Watch(_)
                     | Step::StopWatching(_)
                     | Step::Attach(_)

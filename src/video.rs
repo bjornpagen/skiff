@@ -1159,7 +1159,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::hub::{Chain, Holds, Part, Seen, Viewer};
     use crate::session::link::tests::{Link, Simulated};
-    use crate::session::link::{Gate, Path};
+    use crate::session::link::Gate;
     use crate::session::sender::Sender;
     use crate::xorshift::Xorshift;
 
@@ -1421,13 +1421,15 @@ pub(crate) mod tests {
     /// real encode loop, a replaced lane included, and a page that takes nothing holds no one
     /// back: over generated runs, a viewer watches from the start, a second joins partway, a
     /// third's lane is replaced partway (the relay reopened it) and again later, and a
-    /// fourth's page takes nothing after the first keyframe, so its gate stays shut. Each
+    /// fourth's page takes nothing at all, so its gate shuts once its first frame is late
+    /// and never opens. Each
     /// frame is planned as the capture loop plans it (`Chain`), and each page but the
     /// fourth takes what its lane carried before the next is planned. The first viewer's
     /// lane is the whole stream, every frame planned. Each lane's updates begin with a
     /// keyframe and are a run of the whole stream's, in its order, none left out: what a
     /// viewer is sent refers only to what it was sent before. The fourth's lane carries the
-    /// first keyframe and nothing after.
+    /// stream from its first keyframe for as long as its gate was open, none left out, and
+    /// nothing from the frame its gate first passed it by at.
     #[test]
     fn every_lane_starts_on_a_keyframe_and_misses_nothing_after() {
         let (w, h) = (64u32, 64u32);
@@ -1468,7 +1470,7 @@ pub(crate) mod tests {
                 if f == reopen || f == again {
                     lanes.push(std::mem::take(&mut now));
                     moved
-                        .attach(Path::Unstated, Holds::Nothing)
+                        .attach(Holds::Nothing)
                         .expect("an open session takes a lane");
                 }
                 let mut seen = Vec::new();
@@ -1494,7 +1496,12 @@ pub(crate) mod tests {
                 61,
                 "case {case}: the first viewer missed a frame"
             );
-            assert_eq!(updates(&stuck), all[..1], "case {case}: the stuck lane");
+            let stuck = updates(&stuck);
+            assert!(
+                !stuck.is_empty() && all.starts_with(&stuck),
+                "case {case}: the stuck lane carried {} updates that are not the stream's first",
+                stuck.len()
+            );
             for (l, got) in lanes.iter().enumerate() {
                 assert!(!got.is_empty(), "case {case}: lane {l} carried nothing");
                 assert!(
@@ -2258,7 +2265,7 @@ pub(crate) mod tests {
             Viewer::Watching(Holds::Through(Version(3))),
             Viewer::Watching(Holds::Nothing),
         ];
-        let gates = [Gate::Open, Gate::Full, Gate::Late];
+        let gates = [Gate::Open, Gate::Late];
         let lets = |s: &Step<(), ()>| matches!(s, Step::Start(()) | Step::Capture(()));
         let (mut despite, mut looks) = (0, 0);
         for _ in 0..300 {
@@ -2266,7 +2273,7 @@ pub(crate) mod tests {
             let look: Vec<Seen> = (0..rng.range(1, 7))
                 .map(|_| Seen {
                     viewer: viewers[rng.below(5) as usize],
-                    gate: gates[rng.below(3) as usize],
+                    gate: gates[rng.below(2) as usize],
                 })
                 .collect();
             let open = |s: &Seen| s.gate == Gate::Open;
@@ -2441,41 +2448,31 @@ pub(crate) mod tests {
 
     /// A frame a simulated session showed: when its change was drawn (a keyframe with no
     /// change behind it, when it was let go), when it was sent and told taken, its bytes,
-    /// what the link knew of the path when it was sent, and how long the path was silent
-    /// while it was on the way.
+    /// and how long the path was silent while it was on the way.
     struct Shown {
         drawn: Instant,
         sent: Instant,
         took: Instant,
-        bytes: u64,
-        path: Path,
         silent: Duration,
         /// A keyframe is the whole screen, and starts its viewer.
         coding: Coding,
-        /// The bytes sent before it and not yet told taken, when it was sent.
-        ahead: u64,
-        /// What the link let be on the way when its capture was let go: its window, or
-        /// nothing while it knew nothing of the path.
-        allowed: u64,
+        /// When the oldest frame sent before it and not yet told taken went, as it was sent.
+        oldest: Option<Instant>,
+        /// When its capture was let go, and how long the link then let a frame be on the
+        /// way.
+        let_go: Instant,
+        allowed: Duration,
         /// The gate held its capture back, at a look before the one that let it go.
         held: bool,
     }
 
     impl Shown {
-        /// The round trip the link knew when it was sent, once it knew the path.
-        fn fastest(&self) -> Option<Duration> {
-            match self.path {
-                Path::Known(known) => Some(known.round_trip),
-                Path::Unstated | Path::Unknown => None,
-            }
-        }
-
-        /// The rate the link knew when it was sent, in bytes a second.
-        fn rate(&self) -> Option<u64> {
-            match self.path {
-                Path::Known(known) => Some(known.rate.0),
-                Path::Unstated | Path::Unknown => None,
-            }
+        /// Whether what was on the way as it was sent was within what the gate allowed when
+        /// its capture was let go: no frame is coded but one the gate let go, and nothing
+        /// joins what is on the way between a capture and its send.
+        fn behind_nothing_late(&self) -> bool {
+            self.oldest
+                .is_none_or(|oldest| self.let_go.saturating_duration_since(oldest) <= self.allowed)
         }
     }
 
@@ -2528,7 +2525,8 @@ pub(crate) mod tests {
         drawn: Instant,
         bytes: u64,
         coding: Coding,
-        allowed: u64,
+        let_go: Instant,
+        allowed: Duration,
         held: bool,
     }
 
@@ -2545,9 +2543,8 @@ pub(crate) mod tests {
     /// bytes the screen then codes to; a whole screen, a keyframe, codes to `whole`); the
     /// capture loop's own decision (`step`) says what to do at each look, with the gate the
     /// session's link gives; a capture is coded for a time within `CODING_MS` and sent if
-    /// its viewer is in the chain, and the path says each frame taken, and states itself as
-    /// a transport does: nothing before it has carried a frame, and from the first took its
-    /// own round trip and rate, as they then are. The screen as it is goes next: a change drawn while another waits replaces it, and a keyframe holds both.
+    /// its viewer is in the chain, and the path says each frame taken; nothing tells the link
+    /// of the path but that. The screen as it is goes next: a change drawn while another waits replaces it, and a keyframe holds both.
     ///
     /// Around `step`, the session does what the capture loop and the hub do: a stream ends
     /// when its screen is resized, once its encoder has sent what it holds, and the loop
@@ -2567,9 +2564,7 @@ pub(crate) mod tests {
     ) -> Vec<Shown> {
         let interval = Duration::from_secs_f64(1.0 / f64::from(FRAMERATE));
         let min_interval = interval.mul_f64(MIN_INTERVAL_SHARE);
-        let mut link = Link::new(Path::Unknown);
-        // The path has carried a frame: its transport has measured it, and states it.
-        let mut measured = false;
+        let mut link = Link::default();
         let (mut shown, mut next) = (Vec::new(), 0u32);
         let mut coding_times = Xorshift::new(0x1b87_3593_cc9e_2d51);
         // The change waiting to be captured: when the first of it was drawn, and its bytes.
@@ -2599,13 +2594,7 @@ pub(crate) mod tests {
                     Turn::Watch => viewer = crate::hub::watching(viewer),
                 }
             }
-            path.tell(now, |sequence, at| {
-                link.took(sequence, at);
-                measured = true;
-            });
-            if measured {
-                link.path = Path::Known(path.known());
-            }
+            path.tell(now, |sequence, at| link.took(sequence, at));
             if let Sim::Busy(frame) = sim {
                 if frame.done <= now {
                     sim = Sim::Idle;
@@ -2624,7 +2613,7 @@ pub(crate) mod tests {
                         let Work {
                             done, drawn, bytes, ..
                         } = frame;
-                        let stats = link.stats(done);
+                        let oldest = link.oldest();
                         let sequence = crate::wire::Sequence(next);
                         next += 1;
                         link.sent(sequence, bytes, done);
@@ -2633,11 +2622,10 @@ pub(crate) mod tests {
                             drawn,
                             sent: done,
                             took,
-                            bytes,
-                            path: stats.path,
                             silent: path.silent(done, took),
                             coding: frame.coding,
-                            ahead: stats.outstanding_bytes,
+                            oldest,
+                            let_go: frame.let_go,
                             allowed: frame.allowed,
                             held: frame.held,
                         });
@@ -2713,10 +2701,8 @@ pub(crate) mod tests {
                         drawn: first,
                         bytes,
                         coding,
-                        allowed: match link.stats(now).path {
-                            Path::Known(known) => known.window(),
-                            Path::Unstated | Path::Unknown => 0,
-                        },
+                        let_go: now,
+                        allowed: link.allowed(),
                         held: std::mem::take(&mut held),
                     });
                     None
@@ -2766,39 +2752,44 @@ pub(crate) mod tests {
     /// @scope `sessions_over_the_measured_paths`
     /// @evidence the test's own output (`--nocapture`): it prints every session's frames a
     /// second and the percentiles of its frames' time on the way
-    /// @observed 2026-11-19, the measuring machine's local day
-    /// @environment the path simulated in `session::link`'s tests, on a virtual clock, stating
-    /// itself from its first took, as the two paths were measured: one of 1,860 KB/s and a round trip of 236 ms that goes
-    /// silent both ways for 0.43 s every 1.8 s; one of 2,400 KB/s, no silences, whose round
-    /// trip steps from 106 to 243 ms halfway
+    /// @observed 2026-12-06, the measuring machine's local day
+    /// @environment the path simulated in `session::link`'s tests, on a virtual clock, which
+    /// tells the link nothing but each frame taken, as the two paths were measured: one of
+    /// 1,860 KB/s and a round trip of 236 ms that goes silent both ways for 0.43 s every
+    /// 1.8 s; one of 2,400 KB/s, no silences, whose round trip steps from 106 to 243 ms
+    /// halfway
     /// @workload a keyframe of 400 KB, then for 30 s: a scroll (a frame of 20 to 25 KB wanted
     /// every sixtieth of a second), typing (2 KB every 120 ms), and typing with a whole
     /// screen of 400 KB every 5 s; a frame coded in 15 to 27 ms (`CODING_MS`), which alone
     /// leaves a scroll 47.6 frames a second
     /// @result frames a second, and a frame's time from its send to its took at the median,
-    /// the 90th percentile and the most. The silent path: scroll 38.43 (249, 635, 679 ms);
-    /// typing 8.03 (237, 604, 615 ms); with whole screens 8.17 (237, 605, 881 ms). The
-    /// other: scroll 45.67 (251, 253, 273 ms), the same before its round trip steps as
-    /// after; typing 8.03 (244, 244, 273 ms); with whole screens 8.20 (244, 244, 410 ms).
-    /// With the path guessed from the tooks, before the transport stated it, the same
-    /// sessions showed 36.70, 8.03, 7.43, 45.57, 8.03 and 7.83
+    /// the 90th percentile and the most. The silent path: scroll 29.63 (249, 646, 679 ms);
+    /// typing 6.13 (237, 607, 614 ms); with whole screens 6.30 (237, 607, 881 ms); with the
+    /// path not silent, no frame of the three was longer on the way than 451 ms. The other:
+    /// scroll 45.17 (251, 253, 273 ms); typing 8.03 (244, 244, 273 ms); with whole screens
+    /// 8.20 (244, 244, 410 ms). Under the gate before this one, a window of bytes sized
+    /// from a round trip and a rate the lane's transport stated, the same sessions showed
+    /// 38.43, 8.03, 8.17, 45.67, 8.03 and 8.20: on the path that goes silent this gate
+    /// sends nothing into a silence past the response time and waits for what it sent to
+    /// be told taken, where that one sent a window's worth into it. With the fastest held
+    /// to the least a lane ever showed, and not taken afresh from a lane at rest, the path
+    /// whose round trip steps showed a scroll 33.90, half its rate after the step
     /// @decision each measured rate less a hundredth of a frame a second: a floor, not a
     /// goal
     /// @revalidate a change to the link's gate, or to the capture decision
-    const SHOWN_A_SECOND: [f64; 6] = [38.42, 8.02, 8.16, 45.66, 8.02, 8.19];
+    const SHOWN_A_SECOND: [f64; 6] = [29.62, 6.12, 6.29, 45.16, 8.02, 8.19];
 
     /// Sessions over the two paths as they were measured, the capture loop's own decision
     /// driving them: a scroll, typing, and typing with whole-screen changes, each after a
     /// keyframe. With the path's own word as the oracle:
-    /// - every frame is told taken within twice the round trip the link knew when it was
-    ///   sent, the response time, its own bytes' time on the path, and the time the path
-    ///   was silent while it was on the way: no frame waits behind more than a window;
+    /// - no frame goes behind one that was late when its capture was let go: whatever was
+    ///   on the way as a frame was sent had gone no longer before that capture than the
+    ///   gate then allowed;
     /// - each session shows no fewer frames a second than it was measured to
-    ///   (`SHOWN_A_SECOND`): the path's silences cost the frames drawn during them and no
-    ///   others, and a round trip grown longer costs none.
+    ///   (`SHOWN_A_SECOND`): a round trip grown longer costs a scroll one flight and no
+    ///   more.
     #[test]
     fn sessions_over_the_measured_paths() {
-        use crate::session::link::RESPONSE;
         let start = Instant::now();
         let secs = Duration::from_secs_f64;
         let long = 30.0;
@@ -2836,41 +2827,29 @@ pub(crate) mod tests {
                 path.holes = holes;
                 let mut shown = session(&mut path, key, draws, step_to, &[], end);
                 shown.retain(|f| f.took <= end);
-                let mut steady = 0;
                 for f in &shown {
-                    let Some(fastest) = f.fastest() else {
-                        continue;
-                    };
-                    let (lag, own) = (f.took - f.sent, path.time(f.bytes));
-                    let grown = match step_to {
-                        Some((_, Change::RoundTrip(to))) => to,
-                        None => Duration::ZERO,
-                    };
                     assert!(
-                        lag <= fastest * 2 + RESPONSE + own + f.silent + grown,
-                        "{name}, {work}: a frame {lag:?} on the way, the round trip {fastest:?}"
+                        f.behind_nothing_late(),
+                        "{name}, {work}: a frame went behind one later than {:?}",
+                        f.allowed
                     );
-                    steady += usize::from(lag <= fastest + RESPONSE + own + f.silent);
                 }
                 let a_second = shown.len() as f64 / long;
                 let mut on_the_way: Vec<Duration> = shown.iter().map(|f| f.took - f.sent).collect();
                 let mut seen: Vec<Duration> = shown.iter().map(|f| f.took - f.drawn).collect();
-                let lowest = shown
-                    .iter()
-                    .filter(|f| f.sent > start + secs(3.0))
-                    .filter_map(|f| f.rate())
-                    .min();
+                let quiet = shown.iter().filter(|f| f.silent == Duration::ZERO);
+                let mut unbroken: Vec<Duration> = quiet.map(|f| f.took - f.sent).collect();
                 println!(
                     "{name}, {work}: {a_second:.2} frames a second; sent to taken p50 {:?}, p90 \
-                     {:?}, most {:?}; drawn to taken p50 {:?}, p90 {:?}, most {:?}; {steady} of \
-                     {} within the steady bound; the least rate after 3 s {lowest:?}",
+                     {:?}, most {:?}, and {:?} at most with the path not silent; drawn to taken \
+                     p50 {:?}, p90 {:?}, most {:?}",
                     percentile(&mut on_the_way, 50),
                     percentile(&mut on_the_way, 90),
                     percentile(&mut on_the_way, 100),
+                    percentile(&mut unbroken, 100),
                     percentile(&mut seen, 50),
                     percentile(&mut seen, 90),
                     percentile(&mut seen, 100),
-                    shown.len(),
                 );
                 let floor = least.next().expect("a floor for every session");
                 assert!(
@@ -2884,12 +2863,11 @@ pub(crate) mod tests {
     /// No frame is coded but one the gate let go, a stream's first as any other. Over
     /// generated sessions on generated paths that stall (silent both ways for seconds at
     /// a time), a scroll running throughout, with resizes, `v,0` then `v,1`, and `v,1`
-    /// again, most of them while the path is stalled: whenever a frame is sent, what was
-    /// sent before it and not yet told taken is no more than the link allowed on the way
-    /// when its capture was let go (its window; nothing, while it knew nothing of the
-    /// path). So what is on the way is never more than that and the one frame let go,
-    /// however many streams start meanwhile. The sessions are held to have started streams
-    /// that the gate held back, and streams that it did not.
+    /// again, most of them while the path is stalled: whenever a frame is sent, whatever
+    /// was sent before it and not yet told taken had gone no longer before its capture was
+    /// let go than the link then allowed a frame to be on the way. So nothing goes behind a
+    /// frame that was late, however many streams start meanwhile. The sessions are held to
+    /// have started streams that the gate held back, and streams that it did not.
     #[test]
     fn a_stream_starts_only_when_the_gate_lets_it() {
         let mut rng = Xorshift::new(0x3c6e_f372_fe94_f82b);
@@ -2932,10 +2910,8 @@ pub(crate) mod tests {
             let shown = session(&mut path, (start, whole), &draws, None, &turns, end);
             for f in &shown {
                 assert!(
-                    f.ahead <= f.allowed,
-                    "case {case}: a frame of {} went behind {} on the way, {} allowed",
-                    f.bytes,
-                    f.ahead,
+                    f.behind_nothing_late(),
+                    "case {case}: a frame went behind one later than {:?}",
                     f.allowed
                 );
             }

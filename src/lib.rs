@@ -72,9 +72,6 @@ enum Which {
     /// choice, set to 2 for a retina viewer.
     ResizeScale,
     AudioEnabled,
-    /// The path of a lane whose transport states none: the daemon's owner, who knows the
-    /// path such lanes cross, says it here, and the daemon estimates nothing.
-    Path,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -97,11 +94,6 @@ impl Which {
                 default: "true",
                 says: "desktop audio, true or false (alone, true)",
             },
-            Which::Path => Flag {
-                name: "path",
-                default: UNSTATED,
-                says: "the path of a lane whose transport states none: unstated, or its round trip in milliseconds and its rate in bytes a second, as 40:12500000",
-            },
         }
     }
 }
@@ -110,16 +102,7 @@ impl Which {
 /// error at startup, not a flag quietly ignored. Production sets the runtime folder and
 /// the scale; the bench turns the desktop's audio off where no sound server runs.
 #[cfg(any(target_os = "linux", test))]
-const FLAGS: [Which; 4] = [
-    Which::Runtime,
-    Which::ResizeScale,
-    Which::AudioEnabled,
-    Which::Path,
-];
-
-/// The word `--path` takes for no path at all: such a lane's path is not stated.
-#[cfg(any(target_os = "linux", test))]
-const UNSTATED: &str = "unstated";
+const FLAGS: [Which; 3] = [Which::Runtime, Which::ResizeScale, Which::AudioEnabled];
 
 /// The words `--audio-enabled` takes, and what each is: a word that is none of these is no
 /// value of it.
@@ -217,8 +200,6 @@ struct Flags {
     /// Desktop pixels per CSS pixel of the viewer's window.
     resize: hub::Resize,
     audio: session::control::Audio,
-    /// The path of a lane whose transport states none.
-    declared: session::link::Declared,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -230,7 +211,6 @@ impl Flags {
             runtime: folder(given(&mut a, Which::Runtime))?,
             resize: scale(given(&mut a, Which::ResizeScale))?,
             audio: switch(given(&mut a, Which::AudioEnabled))?,
-            declared: path(given(&mut a, Which::Path))?,
         })
     }
 }
@@ -293,35 +273,6 @@ fn switch((flag, given): (Which, Given)) -> Result<session::control::Audio, Flag
                 takes: "true or false",
             }),
         },
-    }
-}
-
-/// A declared path: [`UNSTATED`], or a round trip in whole milliseconds and a rate in whole
-/// bytes a second, each over 0, with a colon between them. A path with a zero in it is no
-/// path, as a statement's record with a zero field is none.
-#[cfg(any(target_os = "linux", test))]
-fn path((flag, given): (Which, Given)) -> Result<session::link::Declared, FlagError> {
-    use session::link::{BytesPerSecond, Declared, Known};
-    let refused = |value| FlagError::Malformed {
-        flag: flag.flag().name,
-        value,
-        takes: "unstated, or milliseconds:bytes-a-second, each a whole number over 0",
-    };
-    match given {
-        Given::Alone => Err(refused(Given::Alone)),
-        Given::Value(v) if v == UNSTATED => Ok(Declared::Nothing),
-        Given::Value(v) => {
-            let fields = v
-                .split_once(':')
-                .map(|(round_trip, rate)| (round_trip.parse::<u64>(), rate.parse::<u64>()));
-            match fields {
-                Some((Ok(round_trip @ 1..), Ok(rate @ 1..))) => Ok(Declared::Path(Known {
-                    round_trip: std::time::Duration::from_millis(round_trip),
-                    rate: BytesPerSecond(rate),
-                })),
-                Some((Ok(_) | Err(_), Ok(_) | Err(_))) | None => Err(refused(Given::Value(v))),
-            }
-        }
     }
 }
 
@@ -617,7 +568,7 @@ async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
         max_record: MAX_RECORD,
     });
     tokio::spawn(stop_on_signal(hub.clone(), finished));
-    if let Err(e) = session::serve(&runtime.sockets(), daemon, flags.declared).await {
+    if let Err(e) = session::serve(&runtime.sockets(), daemon).await {
         log::error!("{e}");
         logging::exit(1);
     }
@@ -714,7 +665,6 @@ mod tests {
                 runtime: "/run/voxl".into(),
                 resize: hub::Resize { scale: 1.5 },
                 audio: session::control::Audio::Sent,
-                declared: session::link::Declared::Nothing,
             }
         );
         let given = FLAGS.map(|f| format!("--{}={}", f.flag().name, f.flag().default));
@@ -729,16 +679,10 @@ mod tests {
     #[test]
     fn a_malformed_flag_is_refused_naming_it() {
         use session::control::Audio;
-        use session::link::{BytesPerSecond, Declared, Known};
         let mut rng = Xorshift::new(0x1f83_d9ab_fb41_bd6b);
         let pieces = [
-            "", "-", "0", "1", "2.5", ".", "e3", "inf", "NaN", "true", "false", "x", " ", ":",
-            "40", "unstated",
+            "", "-", "0", "1", "2.5", ".", "e3", "inf", "NaN", "true", "false", "x", " ",
         ];
-        // A declared path's two numbers, by the rule written apart: digits alone, not all 0.
-        let whole = |n: &str| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.bytes().any(|b| b != b'0')
-        };
         for _ in 0..20_000 {
             let v: String = (0..rng.below(4))
                 .map(|_| pieces[rng.below(pieces.len() as u64) as usize])
@@ -758,11 +702,7 @@ mod tests {
                         v.parse::<f64>().is_ok_and(|s| s.is_finite() && s > 0.0)
                     }
                     (Which::AudioEnabled, Given::Value(v)) => v == "true" || v == "false",
-                    (Which::Path, Given::Value(v)) => {
-                        v == "unstated"
-                            || v.split_once(':').is_some_and(|(a, b)| whole(a) && whole(b))
-                    }
-                    (Which::Runtime | Which::ResizeScale | Which::Path, Given::Alone) => false,
+                    (Which::Runtime | Which::ResizeScale, Given::Alone) => false,
                     (Which::AudioEnabled, Given::Alone) => true,
                 };
                 match (got, takes) {
@@ -776,19 +716,7 @@ mod tests {
                                 (flags.audio == Audio::Sent) == (v == "true")
                             }
                             (Which::AudioEnabled, Given::Alone) => flags.audio == Audio::Sent,
-                            (Which::Path, Given::Value(v)) => match v.split_once(':') {
-                                None => flags.declared == Declared::Nothing,
-                                Some((round_trip, rate)) => {
-                                    flags.declared
-                                        == Declared::Path(Known {
-                                            round_trip: std::time::Duration::from_millis(
-                                                round_trip.parse().unwrap(),
-                                            ),
-                                            rate: BytesPerSecond(rate.parse().unwrap()),
-                                        })
-                                }
-                            },
-                            (Which::Runtime | Which::ResizeScale | Which::Path, Given::Alone) => {
+                            (Which::Runtime | Which::ResizeScale, Given::Alone) => {
                                 unreachable!("--{name} alone is refused")
                             }
                         };

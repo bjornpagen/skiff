@@ -58,16 +58,15 @@ browser page --WebSocket, 127.0.0.1--> voxl relay (the viewer's machine)
   otherwise hold about a megabyte where no one sees it. The relay tells the daemon each
   frame the page took, update or Opus packet, on the control stream, and that is all the
   daemon knows of delivery: its socket accepts far more than has arrived. A screen is
-  sent to a viewer only
-  while what was sent it and not yet taken is within what its path carries in its round
-  trip and the response time (a tenth of a second), and no frame is late: none sent has
-  gone untaken longer than twice the round trip, plus the response time, plus its own
-  bytes' time at the path's rate. The path is what the transport states: the tunnel server
-  hands the lane's socket, with its first bytes, a statement of its connection's least
-  round trip and delivery rate, and voxl estimates nothing. A lane whose transport states
-  nothing has the path the daemon was told (`--path`), which its owner knows and voxl does
-  not measure. Until a statement's first record comes, or on such a lane of a daemon told
-  no path, a frame not yet taken holds the next. A screen is captured while any viewer's link lets one go. A slow
+  sent to a viewer only while no frame sent it is late: while the oldest frame it has not
+  taken was sent no longer ago than its fastest frame took to be taken, plus the response
+  time (a tenth of a second). That is the whole rule, and nothing configures it: voxl is
+  told no round trip and no rate, and knows only how long each frame took to be taken. The fastest is
+  taken afresh from each frame that goes when nothing is on the way, so a path that grows
+  longer is followed. On a path that carries the stream, no frame is held back. On one
+  that stalls, or carries less than the stream, what was sent stops being taken in time,
+  nothing more is sent, and the newest screen goes at the took that clears it: frames are
+  dropped, never queued. A screen is captured while any viewer's link lets one go. A slow
   link or a slow page lowers its own viewer's frame rate, and the newest screen goes next;
   it holds no other viewer, nor a recording, back: frames go on without it, and it starts
   again on a keyframe once its link lets one go. Every frame is coded whole, at one
@@ -192,11 +191,6 @@ flag with its default, and `voxl --version` prints the version.
 | `--runtime`       | `/run/voxl` | the folder of the sockets and the microphone FIFO   |
 | `--resize-scale`  | `1.5`       | desktop pixels per CSS pixel of the viewer's window |
 | `--audio-enabled` | `true`      | desktop audio                                       |
-| `--path`          | `unstated`  | the path of a lane whose transport states none      |
-
-`--path` is `unstated`, or the path's round trip in milliseconds and its rate in bytes a
-second, each a whole number over 0, as `40:12500000`. A transport that states its own path
-is believed over it.
 
 It needs `DISPLAY` (the X display it streams) and `HOME` (the folder the Files panel
 reaches, opening and uploading into `Downloads`), and starts nothing without them. The clipboard, the Files panel, the microphone and dynamic resolution (the
