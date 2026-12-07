@@ -1,0 +1,48 @@
+# The app's Xcode project, as xcodegen makes it: `xcodegen` here writes Voxl.xcodeproj,
+# which is not in the repository. Whose app it is, and which app group it reads, are no
+# part of it either (App.xcconfig).
+name: Voxl
+options:
+  deploymentTarget:
+    iOS: "26.0"
+configFiles:
+  Debug: App.xcconfig
+  Release: App.xcconfig
+packages:
+  Voxl:
+    path: ..
+targets:
+  VoxlApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+      - path: AppIcon.icon
+    dependencies:
+      - package: Voxl
+        product: Voxl
+      - package: Voxl
+        product: VoxlSockets
+      - package: Voxl
+        product: VoxlView
+    settings:
+      base:
+        # The app is Voxl; its own module is not, for the package's is.
+        PRODUCT_NAME: Voxl
+        PRODUCT_MODULE_NAME: VoxlApp
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Voxl.entitlements
+        # Info.plist holds what the build's own keys cannot say; the rest is here.
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Voxl
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        # A mouse's or trackpad's buttons arrive as the mouse's, not as a finger's.
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
