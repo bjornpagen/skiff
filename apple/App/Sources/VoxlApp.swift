@@ -14,14 +14,8 @@
 // try where one may now succeed; nothing is tried on a clock. A notice is shown only where
 // trying again cannot succeed by itself, with its cause and one thing to do.
 //
-// What the desktop opens (`voxl open`) opens in another app, never in this one: a web link
-// in the system's handler of it, and a file in the Files app, fetched whole from the
-// desktop's files and saved where the Files app shows it (`DesktopFile.receive`). The app
-// holds no viewer: while a file is fetched its name is said in a line over the desktop,
-// and if it cannot be handed on, why, for a moment. Nothing of it waits on the session: a
-// fetch is a connection of its own, and goes on or fails by itself across a reconnect.
-// Where the mount serves that service, a control in the picture's top corner browses the
-// desktop's files, downloads them and uploads into them (`FilesBrowser`).
+// What the desktop opens (`voxl open`), a web link, opens in the system's handler of it,
+// never in this app.
 //
 // A URL of the scheme `voxl` opens the app (Info.plist), and that is all it does: nothing
 // of the URL is read, and coming to the front is what looks for the desktop.
@@ -36,11 +30,7 @@
 //
 // What has run: an earlier build, on a device, connected to a real mount. The hold as it
 // is here has run in its tests alone (ConnectionTests), against a folder of the tests'
-// making: not in the simulator, not on a device, not against a network that changes. The
-// hand-off of an opened file has run in the simulator, against a stand-in mount: a page and
-// a picture opened in the Files app, and a refusal and a refused connection were said. The
-// first file it ever handed on opened the Files app without the file: the Files app had
-// not yet seen the app's Documents. Every one after opened as it should.
+// making: not in the simulator, not on a device, not against a network that changes.
 import Network
 import SwiftUI
 import Voxl
@@ -111,11 +101,6 @@ private struct Desk: View {
     /// The picture the last session showed, and the mount it is of: in memory, and
     /// nowhere else.
     @State private var kept = Kept.nothing
-    /// The desktop's files, browsed over it, if they are.
-    @State private var browsing: Browsing?
-    /// The file the desktop opened last, on its way to the Files app, or why it did not
-    /// get there, if that is being said.
-    @State private var handing: Handing?
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
 
@@ -142,7 +127,7 @@ private struct Desk: View {
                     transport: transport, last: kept.last(of: mount),
                     diagnostics: Desk.diagnostics, pace: Desk.pace,
                     onLive: { happen(.live(id)) },
-                    onTold: { told in self.told(told, by: id, of: mount) },
+                    onTold: { told in self.told(told) },
                     onEnd: { end, last in
                         kept = .picture(of: mount, last)
                         happen(.ended(id, end))
@@ -150,38 +135,11 @@ private struct Desk: View {
                 )
                 // Another connection is another screen.
                 .id(id)
-                .overlay(alignment: .topTrailing) {
-                    if let shared = heard[id], let files = mount.files(in: folder) {
-                        Button {
-                            browsing = Browsing(place: FilesPlace(files: files, shared: shared))
-                        } label: {
-                            Label("Files", systemImage: "folder").labelStyle(.iconOnly)
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
-                        .padding()
-                    }
-                }
             case .stuck(let stuck):
                 notice(stuck)
                     // The desktop stays where it was, dimmed, under what is said of it.
                     .background { VoxlStill(kept.last(of: stuck.mount)) }
             }
-        }
-        .overlay(alignment: .top) {
-            if let handing {
-                Said(handing).onTapGesture { self.handing = nil }
-            }
-        }
-        // What could not be handed on is said for a moment, then goes.
-        .task(id: handing) {
-            guard case .failed? = handing?.what else { return }
-            let said = handing
-            try? await Task.sleep(for: Handing.failureSaid)
-            if handing == said { handing = nil }
-        }
-        .sheet(item: $browsing) { browsing in
-            FilesBrowser(place: browsing.place) { self.browsing = nil }
         }
         // The app's becoming active, at its launch and on each return, is a signal.
         .onChange(of: phase, initial: true) { _, now in
@@ -192,9 +150,6 @@ private struct Desk: View {
             for await _ in Signals.of(folder: folder) { happen(.changed) }
         }
     }
-
-    /// Where each session's hello said the desktop's files are, by its transport.
-    @State private var heard: [SocketTransport.ID: Hello.Files] = [:]
 
     /// Steps the connection with `event`, and does what each step says, looking at the
     /// folder and connecting to a mount there, until a step says nothing more.
@@ -264,31 +219,11 @@ private struct Desk: View {
         UserDefaults.standard.bool(forKey: "VoxlSystemPace") ? .systems : .full
     }
 
-    /// What a session said for the app: where the desktop's files are, kept with the
-    /// session; or something the desktop opens, in another app: a link in the system's own
-    /// handler of it, a file in the Files app.
-    private func told(_ told: Told, by id: SocketTransport.ID, of mount: Mount) {
+    /// What a session said for the app: a web link the desktop opens, in the system's own
+    /// handler of it.
+    private func told(_ told: Told) {
         switch told {
-        case .files(let files): heard = [id: files]
-        case .open(.link(let link)): UIApplication.shared.open(link.url)
-        case .open(.file(let file)): hand(file, of: mount)
-        }
-    }
-
-    /// Fetches `file` from `mount`'s files into the app's Documents, and opens it
-    /// in the Files app; said over the desktop while it is fetched, and if it fails, why.
-    private func hand(_ file: DesktopFile, of mount: Mount) {
-        let fetching = Handing(name: file.name, what: .fetching)
-        handing = fetching
-        Task {
-            do throws(Unhanded) {
-                guard let files = mount.files(in: folder) else { throw .unserved }
-                let url = try await file.receive(from: files, into: .documentsDirectory)
-                guard await UIApplication.shared.open(url) else { throw .unopened }
-                if handing == fetching { handing = nil }
-            } catch {
-                handing = Handing(name: file.name, what: .failed(error.why))
-            }
+        case .open(let link): UIApplication.shared.open(link.url)
         }
     }
 
@@ -349,65 +284,6 @@ private enum Signals {
                 files?.cancel()
             }
         }
-    }
-}
-
-/// The desktop's files, browsed over it, each time anew.
-private struct Browsing: Identifiable {
-    let id = UUID()
-    let place: FilesPlace
-}
-
-/// A file the desktop opened, on its way to the Files app, each time anew.
-private struct Handing: Equatable {
-    /// How long why a file could not be handed on is said before it goes: long enough to
-    /// read its line, and a tap takes it away sooner. Provisional: unmeasured; what would
-    /// measure it is how long its words take to read.
-    static let failureSaid = Duration.seconds(6)
-
-    enum What: Equatable {
-        /// It is being fetched from the desktop.
-        case fetching
-        /// It was not handed on, and why.
-        case failed(String)
-    }
-
-    let id = UUID()
-    /// Its name.
-    let name: String
-    let what: What
-}
-
-/// What is said of a file on its way to the Files app: a line on the system's glass at the
-/// top of the desktop.
-private struct Said: View {
-    let handing: Handing
-
-    init(_ handing: Handing) {
-        self.handing = handing
-    }
-
-    var body: some View {
-        VStack(spacing: 4) {
-            switch handing.what {
-            case .fetching:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Opening \(handing.name)").font(.callout.weight(.semibold))
-                }
-            case .failed(let why):
-                Label("\(handing.name) could not be opened.", systemImage: "exclamationmark.triangle")
-                    .font(.callout.weight(.semibold))
-                Text(why).font(.footnote.monospaced()).foregroundStyle(.secondary)
-            }
-        }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .glassEffect(.regular, in: .rect(cornerRadius: 22))
-        .frame(maxWidth: 520)
-        .padding(.top, 24)
-        .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 

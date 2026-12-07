@@ -87,7 +87,7 @@ public protocol AudioDecoder: Sendable {
 /// What a session shows its viewer besides the picture and the sound. Each is awaited before
 /// the session goes on, so they arrive in the daemon's order.
 public protocol Viewer: Sendable {
-    /// The session's hello: its codec, where its files are, its scale.
+    /// The session's hello: its codec, its scale.
     func hello(_ hello: Hello) async
     /// The desktop's cursor changed.
     func cursor(_ cursor: Cursor) async
@@ -95,8 +95,8 @@ public protocol Viewer: Sendable {
     func clipboard(_ clipboard: Clipboard) async
     /// Whether the desktop's microphone is this viewer's.
     func microphone(on: Bool) async
-    /// Something on the desktop opens a link or a file.
-    func open(_ opened: Opened) async
+    /// Something on the desktop opens a web link.
+    func open(_ link: WebLink) async
 }
 
 /// What a viewer does to a session while it runs. The session's close is the end of the

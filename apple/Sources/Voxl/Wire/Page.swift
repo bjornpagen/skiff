@@ -22,21 +22,7 @@ public struct Hello: Equatable, Sendable {
     /// The stream's codec as WebCodecs names it (`av01.P.LLT.DD`), of the largest picture
     /// the desktop can be resized to.
     public var codec: String
-    public var files: Files
     public var resize: Resize
-
-    /// Where a viewer's files are.
-    public struct Files: Equatable, Sendable {
-        /// The shared folder on the server, which `voxl files` is handed.
-        public var root: String
-        /// The folder, relative to the shared root, the panel opens and uploads into.
-        public var dir: String
-
-        public init(root: String, dir: String) {
-            self.root = root
-            self.dir = dir
-        }
-    }
 
     /// Dynamic resolution, the one way a desktop is sized: the daemon makes the desktop
     /// the viewer's window's size, at `scale` desktop pixels per point.
@@ -48,9 +34,8 @@ public struct Hello: Equatable, Sendable {
         }
     }
 
-    public init(codec: String, files: Files, resize: Resize) {
+    public init(codec: String, resize: Resize) {
         self.codec = codec
-        self.files = files
         self.resize = resize
     }
 }
@@ -63,8 +48,8 @@ public enum Said: Equatable, Sendable {
     case clip(String)
     /// Whether the desktop's microphone is this viewer's.
     case mic(on: Bool)
-    /// Something on the desktop opens a link or a file, for the viewer to open.
-    case open(Opened)
+    /// Something on the desktop opens a web link, for the viewer to open.
+    case open(WebLink)
     case close(why: String)
 
     /// Why a text is none of these.
@@ -74,12 +59,10 @@ public enum Said: Equatable, Sendable {
         /// A message of a kind there is no reader for.
         case kind(String)
         case helloWithoutItsCodec
-        case helloWithoutItsFiles
         case helloWithoutItsResize
         case clipboardWithoutItsText
         case microphoneWithoutItsWord
-        /// An open that is not a web link alone (`link`), nor a file's absolute path and its
-        /// type alone (`file`, `type`).
+        /// An open whose link (`link`) is not a web link said once, as text.
         case openWithoutItsTarget
         case closeWithoutItsCause
     }
@@ -91,21 +74,10 @@ public enum Said: Equatable, Sendable {
             guard case .string(let codec)? = message.members(named: "codec").last else {
                 throw .helloWithoutItsCodec
             }
-            // The relay reads the shared folder, and refuses one named twice; the page
-            // reads the folder the panel opens too.
-            guard message.members(named: "files").count == 1,
-                let files = message.members(named: "files").last,
-                files.members(named: "root").count == 1,
-                case .string(let root)? = files.members(named: "root").last,
-                case .string(let dir)? = files.members(named: "dir").last
-            else { throw .helloWithoutItsFiles }
             guard case .number(let scale)? = message.members(named: "resize").last?
                 .members(named: "scale").last
             else { throw .helloWithoutItsResize }
-            return .hello(
-                Hello(
-                    codec: codec, files: Hello.Files(root: root, dir: dir),
-                    resize: Hello.Resize(scale: scale)))
+            return .hello(Hello(codec: codec, resize: Hello.Resize(scale: scale)))
         },
         "clip": { (message: JSON) throws(Fault) in
             guard case .string(let text)? = message.members(named: "d").last else {
@@ -120,23 +92,13 @@ public enum Said: Equatable, Sendable {
             return .mic(on: on)
         },
         "open": { (message: JSON) throws(Fault) in
-            // A link alone, or a file and its type alone, each said once, as text.
-            let (link, file, type) = (
-                message.members(named: "link"), message.members(named: "file"),
-                message.members(named: "type")
-            )
-            switch (link.first, file.first, type.first, link.count + file.count + type.count) {
-            case (.string(let link)?, nil, nil, 1):
-                do throws(WebLink.NotOne) { return .open(.link(try WebLink(link))) } catch {
-                    throw .openWithoutItsTarget
-                }
-            case (nil, .string(let path)?, .string(let type)?, 2):
-                do throws(DesktopFile.NotOne) {
-                    return .open(.file(try DesktopFile(path: path, type: type)))
-                } catch {
-                    throw .openWithoutItsTarget
-                }
-            default: throw .openWithoutItsTarget
+            // A web link, said once, as text.
+            let link = message.members(named: "link")
+            guard link.count == 1, case .string(let text)? = link.first else {
+                throw .openWithoutItsTarget
+            }
+            do throws(WebLink.NotOne) { return .open(try WebLink(text)) } catch {
+                throw .openWithoutItsTarget
             }
         },
         "close": { (message: JSON) throws(Fault) in

@@ -85,9 +85,9 @@ enum Daemon {
         }
     }
 
-    /// A hello: the stream's codec, files nowhere, and the desktop's scale.
+    /// A hello: the stream's codec, and the desktop's scale.
     static func hello(codec: String, scale: Double) -> Down {
-        .text(#"{"t":"hello","codec":"\#(codec)","files":{"root":"/","dir":""},"resize":{"scale":\#(scale)}}"#)
+        .text(#"{"t":"hello","codec":"\#(codec)","resize":{"scale":\#(scale)}}"#)
     }
 
     /// The word that the session ends, and why.

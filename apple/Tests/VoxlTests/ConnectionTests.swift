@@ -22,7 +22,7 @@ private struct World {
 
     /// The folder's files: each mount's session sockets.
     var listing: [String] {
-        served.flatMap { mount in Service.session.map { "\(mount.name).\($0.rawValue)" } }
+        served.flatMap { mount in Service.allCases.map { "\(mount.name).\($0.rawValue)" } }
     }
 
     /// Steps the hold with `event`, and does what each step says until one says nothing:
@@ -49,7 +49,7 @@ private struct World {
 }
 
 @Suite struct TheHoldOnADesktop {
-    private static let mounts = ["a", "b", "c"].map { Mount(name: $0, services: Service.session) }
+    private static let mounts = ["a", "b", "c"].map { Mount(name: $0) }
     private static let mends: [End] = [.controlEnded("eof"), .laneUnopened("no"), .laneEnded("eof"), .told("bye")]
     private static let breaks: [End] = [.capability, .screen(.decoder("none")), .screen(.secondHello)]
 

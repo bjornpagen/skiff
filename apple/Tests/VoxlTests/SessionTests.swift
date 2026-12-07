@@ -32,7 +32,7 @@ private enum Does {
 private enum Tell {
     case clip(String)
     case mic(Bool)
-    case open(Opened)
+    case open(WebLink)
     case cursor(Cursor)
     case image([UInt8])
 }
@@ -41,9 +41,8 @@ private enum Tell {
 private func tell(_ rng: inout Xorshift, _ i: Int) -> Does {
     switch rng.below(6) {
     case 4:
-        let path = "/home/v/\(rng.pick(["a", "b c", "d"]))/\(i).html"
-        let file = try! DesktopFile(path: path, type: "text/html")
-        return .tell(.text(#"{"t":"open","file":"\#(path)","type":"text/html"}"#), .open(.file(file)))
+        let text = "\(rng.pick(["http", "https"]))://\(rng.pick(["example.com", "127.0.0.1:8080"]))/\(i)"
+        return .tell(.text(#"{"t":"open","link":"\#(text)"}"#), .open(try! WebLink(text)))
     case 0:
         let text = rng.pick(["same", "again", "\(i)"])
         return .tell(.text(#"{"t":"clip","d":"\#(text)"}"#), .clip(text))
@@ -82,11 +81,8 @@ func update(_ rng: inout Xorshift, _ coding: Coding, most: Int) -> VideoUpdate {
         picture: rng.bytes(rng.range(1, most)))
 }
 
-let helloText =
-    #"{"t":"hello","codec":"av01.0.08M.08","audio":true,"files":{"root":"/r","dir":"d"},"resize":{"scale":1.5}}"#
-let greeting = Hello(
-    codec: "av01.0.08M.08", files: Hello.Files(root: "/r", dir: "d"),
-    resize: Hello.Resize(scale: 1.5))
+let helloText = #"{"t":"hello","codec":"av01.0.08M.08","audio":true,"resize":{"scale":1.5}}"#
+let greeting = Hello(codec: "av01.0.08M.08", resize: Hello.Resize(scale: 1.5))
 
 /// A session between a fake daemon and a fake host, all values: what the session did is
 /// held to what a session may do as it does it, and kept to be read at the end.
@@ -296,7 +292,7 @@ private struct Rig {
             case .clip(let text)?:
                 if echo.remote(text) { expectedTold.append(.clipboard(.text(text))) }
             case .mic(let on)?: expectedTold.append(.microphone(on: on))
-            case .open(let opened)?: expectedTold.append(.open(opened))
+            case .open(let link)?: expectedTold.append(.open(link))
             case .cursor(let cursor)?: expectedTold.append(.cursor(cursor))
             case .image(let png)?: expectedTold.append(.clipboard(.image(png)))
             case nil: break
@@ -840,10 +836,9 @@ private struct Rig {
                     let length = Wire.maxMessage + rng.range(1, 1000)
                     (ended, cause) = (onLane(bigEndian(UInt32(length))), .lane(.long(length)))
                 case .notAMessage:
-                    // What the relay refuses: no JSON, no kind, a hello with no files.
+                    // What the relay refuses: no JSON, no kind.
                     let (text, fault): (String, Said.Fault) = rng.pick([
                         ("not JSON", .notAMessage), (#"{"d":"no kind"}"#, .notAMessage),
-                        (#"{"t":"hello","codec":"no files"}"#, .helloWithoutItsFiles),
                     ])
                     (ended, cause) = (control(Down.text(text).framed), .text(fault))
                 case .notThePages:
@@ -851,6 +846,7 @@ private struct Rig {
                     let (text, fault): (String, Said.Fault) = rng.pick([
                         (#"{"t":"clip"}"#, .clipboardWithoutItsText), (#"{"t":"other","d":"x"}"#, .kind("other")),
                         (#"{"t":"mic","on":1}"#, .microphoneWithoutItsWord), (#"{"t":"close"}"#, .closeWithoutItsCause),
+                        (#"{"t":"hello","codec":"no resize"}"#, .helloWithoutItsResize),
                     ])
                     (ended, cause) = (control(Down.text(text).framed), .text(fault))
                 case .notABinary:

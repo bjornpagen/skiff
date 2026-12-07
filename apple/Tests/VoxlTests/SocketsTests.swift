@@ -246,83 +246,6 @@ private func write(
             #expect(await read(said.1.count, of: try lane.accept()) == said.1)
         }
     }
-
-    /// The files service, over a mount's files socket, against a stand-in that reads each
-    /// request on a connection of its own and answers it: a request arrives as its line and
-    /// its upload's bytes, and its answer reads as the service said it, a download's bytes
-    /// whole; a refusal is the service's refusal, and a download cut short is a fault.
-    @Test func eachFilesRequestIsAConnectionOfItsOwn() async throws {
-        var rng = Xorshift(0x9B05_688C_2B3E_6C1F)
-        let folder = try Folder()
-        let name = "desk"
-        _ = try Listening(at: "\(folder.path)/\(name).voxl")
-        _ = try Listening(at: "\(folder.path)/\(name).voxl-lane")
-        let service = try Listening(at: "\(folder.path)/\(name).voxl-files")
-        guard case .one(let mount) = Mounts(in: try folder.listing), let files = mount.files(in: folder.path)
-        else {
-            Issue.record("\(try folder.listing) is not one mount serving files")
-            return
-        }
-        /// The stand-in: the next connection's request, `wanted` bytes after its line, and
-        /// `answer` written back before it closes.
-        func serve(_ answer: [UInt8], after wanted: Int) async throws -> [UInt8] {
-            let far = try service.accept()
-            var cut = AnswerLine()
-            var line: [UInt8] = []
-            var body: [UInt8] = []
-            while true {
-                guard case .bytes(let bytes) = await far.read() else { break }
-                if let (first, after) = cut.take(bytes) {
-                    line = first + [UInt8(ascii: "\n")]
-                    body = after
-                    break
-                }
-            }
-            body += await read(wanted - body.count, of: far)
-            try await far.write(answer)
-            await far.close()
-            return line + body
-        }
-        for _ in 0..<20 {
-            let root = "/home/v/\(rng.pick(["a", "b c", "é\"q\""]))"
-            let bytes = rng.bytes(rng.range(1, 70_000))
-            // An upload.
-            let saved = Array(#"{"path":"up/n","size":\#(bytes.count)}"#.utf8) + [10]
-            async let put = files.write(root: root, folder: "up", name: "n", bytes: bytes)
-            let request = FilesRequest.put(root: root, folder: "up", name: "n", bytes: UInt64(bytes.count))
-            #expect(try await serve(saved, after: bytes.count) == request.line + bytes)
-            #expect(try await put == FilesSaved(path: "up/n", size: UInt64(bytes.count)))
-            // A download, whole, and cut short.
-            let line = Array(#"{"name":"n","type":"text/html","size":\#(bytes.count)}"#.utf8) + [10]
-            // Read as they come: the stand-in writes them all before it is done.
-            func read() async throws(FilesFault) -> (FilesDownload, [UInt8]) {
-                let reading = try await files.read(root: root, path: "up/n")
-                return (reading.download, try await reading.whole())
-            }
-            async let got = read()
-            #expect(try await serve(line + bytes, after: 0) == FilesRequest.get(root: root, path: "up/n").line)
-            let (download, body) = try await got
-            #expect(download == FilesDownload(name: "n", type: "text/html", size: .bytes(UInt64(bytes.count))))
-            #expect(body == bytes)
-            async let short = read()
-            _ = try await serve(line + bytes.dropLast(1), after: 0)
-            do {
-                _ = try await short
-                Issue.record("a download cut short was taken whole")
-            } catch let fault as FilesFault {
-                #expect(fault == .cut(after: UInt64(bytes.count - 1), of: UInt64(bytes.count)))
-            }
-            // A refusal.
-            async let refused = files.list(root: root, path: "..")
-            _ = try await serve(Array(#"{"error":"invalid path","status":400}"#.utf8) + [10], after: 0)
-            do {
-                _ = try await refused
-                Issue.record("a refusal was taken for a listing")
-            } catch let fault as FilesFault {
-                #expect(fault == .refused("invalid path"))
-            }
-        }
-    }
 }
 
 @Suite struct TheMounts {
@@ -338,32 +261,29 @@ private func write(
     /// A folder's listing: names from few enough that they meet, each with any of a mount's
     /// sockets or none, among files that are no mount's.
     private func listing(_ rng: inout Xorshift) -> [String] {
-        let names = ["", "1", "2", "10", "a", "a.voxl", "a.voxl-lane", "b-lane", "c d", "e.voxl-files"]
-        let endings = [
-            ".voxl", ".voxl-lane", ".voxl-files", "", ".vox", ".voxl-lanes", ".VOXL", ".voxl.part",
-            ".voxl-file",
-        ]
+        let names = ["", "1", "2", "10", "a", "a.voxl", "a.voxl-lane", "b-lane", "c d"]
+        let endings = [".voxl", ".voxl-lane", "", ".vox", ".voxl-lanes", ".VOXL", ".voxl.part", ".voxl-"]
         return (0..<rng.range(0, 40)).map { _ in rng.pick(names) + rng.pick(endings) }
     }
 
-    /// The services whose sockets `files` has for the name `name`, by the roster.
-    private func served(_ name: String, in files: [String]) -> Set<Service> {
-        Set(Service.allCases.filter { files.contains("\(name).\($0.rawValue)") })
+    /// Whether `files` has every socket of a session for the name `name`, by the roster.
+    private func serves(_ name: String, in files: [String]) -> Bool {
+        Service.allCases.allSatisfy { files.contains("\(name).\($0.rawValue)") }
     }
 
-    @Test func aMountIsANameWithItsSessionsSocketsAndServesWhatElseItHas() {
+    @Test func aMountIsANameWithItsSessionsSockets() {
         var rng = Xorshift(0xBB67_AE85_84CA_A73B)
-        var filesServed = 0
+        var found = 0
         for _ in 0..<2000 {
             let files = listing(&rng)
             let mounts = Mounts(in: files)
             // Every name a file could be a socket of: a mount is exactly each of them that
-            // has the session's sockets, with every service it has a socket of.
+            // has the session's sockets.
             let names = Set(files.flatMap { file in (0...file.count).map { String(file.prefix($0)) } })
-            let both = names.filter { !$0.isEmpty && served($0, in: files).isSuperset(of: Service.session) }
-            let wanted = Set(both.map { Mount(name: $0, services: served($0, in: files)) })
+            let both = names.filter { !$0.isEmpty && serves($0, in: files) }
+            let wanted = Set(both.map { Mount(name: $0) })
             #expect(all(mounts) == wanted)
-            filesServed += wanted.filter { $0.services.contains(.files) }.count
+            found += wanted.count
             // The arm is how many there are.
             switch mounts {
             case .none: #expect(both.isEmpty)
@@ -375,24 +295,20 @@ private func write(
             for index in shuffled.indices { shuffled.swapAt(index, rng.range(index, shuffled.count)) }
             #expect(Mounts(in: shuffled) == mounts)
         }
-        #expect(filesServed > 100, "\(filesServed)")
+        #expect(found > 100, "\(found)")
     }
 
-    /// A mount whose session's socket goes is gone, and no other is; one whose files socket
-    /// goes is the same mount, serving no files.
-    @Test func aMountWhoseSocketGoesServesWhatIsLeft() {
+    /// A mount whose socket goes is gone, and no other is.
+    @Test func aMountWhoseSocketGoesIsGone() {
         var rng = Xorshift(0xCBBB_9D5D_C105_9ED8)
         var gone = 0
         for _ in 0..<2000 {
             let files = listing(&rng)
             let mounts = all(Mounts(in: files))
             for mount in mounts {
-                for service in mount.services {
+                for service in Service.allCases {
                     let without = files.filter { $0 != "\(mount.name).\(service.rawValue)" }
-                    let left = Mount(name: mount.name, services: mount.services.subtracting([service]))
-                    let others = mounts.subtracting([mount])
-                    let wanted = Service.session.contains(service) ? others : others.union([left])
-                    #expect(all(Mounts(in: without)) == wanted)
+                    #expect(all(Mounts(in: without)) == mounts.subtracting([mount]))
                     gone += 1
                 }
             }

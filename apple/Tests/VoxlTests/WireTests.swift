@@ -215,20 +215,10 @@ private func check<Message: Equatable>(
             case "hello":
                 let scale = try #require(UInt64(try of["scale"].string, radix: 16))
                 stated = .hello(
-                    Hello(
-                        codec: try of["codec"].text,
-                        files: Hello.Files(root: try of["root"].text, dir: try of["dir"].text),
-                        resize: Hello.Resize(scale: Double(bitPattern: scale))))
+                    Hello(codec: try of["codec"].text, resize: Hello.Resize(scale: Double(bitPattern: scale))))
             case "clip": stated = .clip(try of.text)
             case "mic": stated = .mic(on: try of.bool)
-            case "open":
-                // A link alone, or a file and its type.
-                if let link = try of.field("link") {
-                    stated = .open(.link(try WebLink(try link.text)))
-                } else {
-                    let path = try of["file"].text
-                    stated = .open(.file(try DesktopFile(path: path, type: try of["type"].text)))
-                }
+            case "open": stated = .open(try WebLink(try of["link"].text))
             case "close": stated = .close(why: try of.text)
             default: throw Vector.Missing(description: "\(vector): no such message")
             }
@@ -245,24 +235,20 @@ private func check<Message: Equatable>(
 
     /// A text the relay refuses (`Greeting` in src/relay/session.rs) is refused; one it
     /// reads is JSON with its kind, so it is read or refused by the page's rule for its
-    /// kind; and a hello the relay reads names the shared folder the viewer reads. Over
-    /// the daemon's own texts with one thing wrong, and JSON's edges.
+    /// kind. Over the daemon's own texts with one thing wrong, and JSON's edges.
     @Test func aTextTheRelayRefusesIsRefused() throws {
         var seen: [String: Int] = [:]
         for vector in try vectors("wire.jsonl", kind: "relayed") {
             let text = try vector["text"].text
-            let (relay, of) = try vector["relay"].arm()
+            let (relay, _) = try vector["relay"].arm()
             let read = Result { () throws(Said.Fault) in try Said(reading: text) }
             switch (relay, read) {
             case ("refused", .failure):
                 seen["refused", default: 0] += 1
-            case ("hello", .success(.hello(let hello))):
-                #expect(hello.files.root == (try of.text), "\(vector)")
+            case ("hello", .success(.hello)):
                 seen["hello read", default: 0] += 1
             case ("hello", .failure(let fault)):
-                let pages: [Said.Fault] = [
-                    .helloWithoutItsCodec, .helloWithoutItsFiles, .helloWithoutItsResize,
-                ]
+                let pages: [Said.Fault] = [.helloWithoutItsCodec, .helloWithoutItsResize]
                 #expect(pages.contains(fault), "\(vector): \(fault)")
                 seen["hello the page refuses", default: 0] += 1
             case ("other", .success(.clip)), ("other", .success(.mic)), ("other", .success(.open)),
@@ -332,6 +318,34 @@ private func check<Message: Equatable>(
             case nil: #expect(read == .failure(.type(byte)))
             }
         }
+    }
+}
+
+@Suite struct WhatTheDesktopOpens {
+    /// A link is one exactly when its scheme is http or https in any case, `//` and a host
+    /// follow it: over generated links of the web's schemes and others, with hosts and
+    /// none, and paths.
+    @Test func onlyAWebLinkIsALink() {
+        var rng = Xorshift(0x6A09_E667_F3BC_C908)
+        let schemes = ["http", "HTTPS", "Https", "ftp", "mailto", "javascript", "x-y+z.1", "file", "voxl"]
+        let hosts = ["example.com", "", "127.0.0.1:8080", "[::1]", "u@h"]
+        let paths = ["", "/", "/a%20b", "/a?q=1#f", "?x", "/%C3%A9"]
+        var read = 0
+        for _ in 0..<5000 {
+            let (scheme, host, path) = (rng.pick(schemes), rng.pick(hosts), rng.pick(paths))
+            let slashes = rng.below(4) == 0 ? "" : "//"
+            let link = "\(scheme):\(slashes)\(host)\(path)"
+            let web = ["http", "https"].contains(scheme.lowercased())
+            let wanted = web && slashes == "//" && !host.isEmpty
+            switch Result(catching: { () throws(WebLink.NotOne) in try WebLink(link) }) {
+            case .success(let opened):
+                #expect(wanted, "\(link) read")
+                #expect(opened.url.absoluteString == link)
+                read += 1
+            case .failure: #expect(!wanted, "\(link) refused")
+            }
+        }
+        #expect(read > 500)
     }
 }
 

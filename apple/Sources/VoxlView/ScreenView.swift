@@ -58,7 +58,7 @@
         }
 
         func hello(_ hello: Hello) async {
-            screen?.greeted(hello)
+            screen?.greeted()
         }
 
         func cursor(_ cursor: Voxl.Cursor) async {
@@ -71,16 +71,15 @@
 
         func microphone(on: Bool) async {}
 
-        func open(_ opened: Opened) async {
-            screen?.told(.open(opened))
+        func open(_ link: WebLink) async {
+            screen?.told(.open(link))
         }
     }
 
-    /// What a session tells the app that shows it, besides its picture: where the desktop's
-    /// files are, as its hello says, and each thing the desktop opens.
+    /// What a session tells the app that shows it, besides its picture: each web link the
+    /// desktop opens.
     public enum Told: Sendable {
-        case files(Hello.Files)
-        case open(Opened)
+        case open(WebLink)
     }
 
     /// The picture a screen showed last, for the screen of the session that follows it to
@@ -663,14 +662,12 @@
             }
         }
 
-        /// The session's hello came: what the screen waits for now is its first picture,
-        /// and the app is told where the desktop's files are.
-        fileprivate func greeted(_ hello: Hello) {
+        /// The session's hello came: what the screen waits for now is its first picture.
+        fileprivate func greeted() {
             if case .nothing(.hello) = showing {
                 showing = .nothing(.picture)
                 mark()
             }
-            onTold(.files(hello.files))
         }
 
         /// The app is told what the session says for it.
