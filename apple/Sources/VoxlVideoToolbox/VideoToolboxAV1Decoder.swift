@@ -9,12 +9,18 @@ import Voxl
 /// `VTDecompressionSession` made for the stream its keyframe begins, and its picture handed
 /// to `show`.
 ///
-/// **UNTESTED.** This has been compiled and never run. The Mac it was written on (an M2 Max)
-/// has no AV1 decoder in VideoToolbox: `VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)`
-/// is false there, and making a session for AV1 returns -12906. Nothing here has decoded a
-/// picture; it is to be tested on a device that has the decoder (an iPad with an M5). What
-/// it is built from is tested: the stream's configuration and its `av1C` (`AV1` in Voxl) are
-/// held to streams the daemon's encoder coded and the record its recorder wrote.
+/// **What has run, and what has not.** On 2026-12-07 the smoke app (`apple/Smoke`) played
+/// the package's recording through this decoder on an iPad Pro 13-inch (M5): six AV1
+/// streams (64 x 64 and 640 x 360 av01.0.04M.08, 1280 x 720 av01.0.08M.08, 1920 x 1080
+/// av01.0.09M.08, 3024 x 1898 and 3840 x 2160 av01.0.13M.08), a keyframe and a delta each,
+/// and all twelve pictures were decoded and shown. That is all it has decoded. It has not
+/// run in a live session, on a stream longer than two pictures, or on one whose size
+/// changes on the way; and on no other device. The Mac it was written on (an M2 Max) has
+/// no AV1 decoder in VideoToolbox (`VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)` is
+/// false there, and making a session for AV1 returns -12906), and neither has the
+/// simulator on it. What it is built from is tested: the stream's configuration and its
+/// `av1C` (`AV1` in Voxl) are held to streams the daemon's encoder coded and the record its
+/// recorder wrote.
 ///
 /// There is no other decoder behind it and no software one: a device that cannot decode the
 /// session's codec ends the session at its hello, for that cause, as the page does.

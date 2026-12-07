@@ -309,11 +309,14 @@ clipboard on its way to the desktop, since reading it asks the person each time,
 paste shortcut pastes what the desktop's clipboard holds; and the page's other gestures (a
 hold, the trackpad mode, the pinch that zooms the view).
 
-**None of this has run on a device.** The Mac it was written on has no AV1 decoder, so the
-VideoToolbox decoder compiles and has never decoded a picture, there or in the simulator.
-The screen has run in the simulator only, on a stand-in for the decoder, with the fingers,
-the mouse and the keys a UI test makes; no hardware keyboard, mouse, trackpad or pencil has
-been tried on it.
+**What has run on a device, and what has not.** On 2026-12-07 the smoke app's decode mode
+ran on an iPad Pro 13-inch (M5): the VideoToolbox decoder decoded all six recorded streams
+(64 x 64 to 3840 x 2160, a keyframe and a delta each), and the screen drew the twelve
+pictures. Nothing else has run on a device: no live session, no real transport, no input
+(fingers, a hardware keyboard, a mouse, a trackpad, a pencil), no desktop whose size
+changes on the way; and two fingers panning has run nowhere. The Mac it was written on has no AV1 decoder, and neither has the
+simulator on it; there the screen has run on a stand-in for the decoder, with the fingers,
+the mouse and the keys a UI test makes.
 
 ### The smoke app
 

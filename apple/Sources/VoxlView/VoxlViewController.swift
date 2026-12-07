@@ -2,7 +2,8 @@
 // transport, it runs one session and shows it; the host learns the session's end, and
 // closes it by closing the screen or letting it go.
 //
-// **It has run in the simulator only, and never on a device** (see ScreenView.swift).
+// What of it has run, in the simulator and on a device, and what has not, is in
+// ScreenView.swift.
 #if canImport(UIKit)
     import SwiftUI
     import UIKit

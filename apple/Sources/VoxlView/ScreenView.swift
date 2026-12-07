@@ -8,12 +8,15 @@
 // `HardwareKeyboard`, `Mouse`, `Pointer`), which tests hold; this file hands them UIKit's
 // events and does what they say.
 //
-// **It has run in the simulator only, and never on a device.** There it has drawn the
-// pictures of a stand-in for the decoder, and taken the fingers, the mouse and the keys a
-// UI test makes. No picture a device's AV1 decoder put out has been drawn by it; no
-// hardware keyboard, mouse, trackpad or pencil has been tried on it; and two fingers
-// panning, a mouse's buttons past the second and the desktop's clipboard image have not
-// run at all.
+// **What has run, and what has not.** In the simulator it has drawn the pictures of a
+// stand-in for the decoder, and taken the fingers, the mouse and the keys a UI test makes.
+// On a device it has done one thing: on 2026-12-07, on an iPad Pro 13-inch (M5), it drew
+// the twelve pictures the device's AV1 decoder put out of the package's recording (the
+// smoke app's decode mode). It has not run a live session or over a real transport; no
+// input has been tried on a device (no finger, hardware keyboard, mouse, trackpad or
+// pencil); a desktop whose size changes on the way has been drawn only in the simulator;
+// and two fingers panning, a mouse's buttons past the second and the desktop's clipboard
+// image have not run at all.
 #if canImport(UIKit)
     import AVFoundation
     import CoreMedia
