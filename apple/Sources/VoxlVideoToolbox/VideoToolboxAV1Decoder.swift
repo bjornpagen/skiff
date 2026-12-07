@@ -32,6 +32,12 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
         public let version: Version
         /// How long the update was in the daemon's pipe.
         public let pipe: PipeTime
+
+        public init(image: CVImageBuffer, version: Version, pipe: PipeTime) {
+            self.image = image
+            self.version = version
+            self.pipe = pipe
+        }
     }
 
     /// A stream being decoded: its configuration, and the session made for it.
@@ -89,10 +95,12 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
     }
 
     private var decoding = Decoding.nothing
-    private let show: @Sendable (Picture) async -> Void
+    private let show: @Sendable (Picture) async throws(DecoderFault) -> Void
 
     /// A decoder whose pictures go to `show`, each awaited before the next update is taken.
-    public init(show: @escaping @Sendable (Picture) async -> Void) {
+    /// A picture that cannot be shown is a fault of the decoder's, and ends the session as
+    /// one it could not decode does.
+    public init(show: @escaping @Sendable (Picture) async throws(DecoderFault) -> Void) {
         self.show = show
     }
 
@@ -163,7 +171,7 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
         case .nothing:
             throw DecoderFault("VideoToolbox put out no picture for an update")
         case .picture(let image):
-            await show(Picture(image: image, version: update.version, pipe: update.pipe))
+            try await show(Picture(image: image, version: update.version, pipe: update.pipe))
         }
     }
 
