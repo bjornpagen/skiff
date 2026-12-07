@@ -47,26 +47,27 @@
         /// (`VideoToolboxAV1Decoder`): on a device that has none the session ends at its
         /// hello, for that cause.
         public convenience init(
-            transport: any Transport, last: LastPicture = .none,
+            transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             onLive: @escaping @MainActor () -> Void = {},
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.init(
-                transport: transport, last: last, decoder: { VideoToolboxAV1Decoder(show: $0) },
-                onLive: onLive, onEnd: onEnd)
+                transport: transport, last: last, diagnostics: diagnostics,
+                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making, which
         /// hands each picture it decodes to the `Show` it is made with. The decoder is made
         /// as the session begins.
         public init(
-            transport: any Transport, last: LastPicture = .none,
+            transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             decoder: @escaping (@escaping Show) -> any VideoDecoder,
             onLive: @escaping @MainActor () -> Void = {},
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             screen = ScreenView(
-                transport: transport, last: last, decoder: decoder, onLive: onLive, onEnd: onEnd)
+                transport: transport, last: last, diagnostics: diagnostics, decoder: decoder,
+                onLive: onLive, onEnd: onEnd)
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -92,33 +93,37 @@
     public struct VoxlScreen: UIViewControllerRepresentable {
         private let transport: any Transport
         private let last: LastPicture
+        private let diagnostics: Diagnostics
         private let decoder: (@escaping VoxlViewController.Show) -> any VideoDecoder
         private let onLive: @MainActor () -> Void
         private let onEnd: @MainActor (End, LastPicture) -> Void
 
         /// A session over `transport`, decoded by this device's AV1 decoder. `last` is
-        /// shown, dimmed, until the session's first picture comes; `onLive` is told each
+        /// shown, dimmed, until the session's first picture comes; `diagnostics` is what
+        /// the screen measures of itself and draws in a corner, which is nothing unless
+        /// asked; `onLive` is told each
         /// time a picture comes to a screen that had none or a dimmed one; `onEnd` is told
         /// why the session ended, once, with the picture it showed last.
         public init(
-            transport: any Transport, last: LastPicture = .none,
+            transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             onLive: @escaping @MainActor () -> Void = {},
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.init(
-                transport: transport, last: last, decoder: { VideoToolboxAV1Decoder(show: $0) },
-                onLive: onLive, onEnd: onEnd)
+                transport: transport, last: last, diagnostics: diagnostics,
+                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making.
         public init(
-            transport: any Transport, last: LastPicture = .none,
+            transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             decoder: @escaping (@escaping VoxlViewController.Show) -> any VideoDecoder,
             onLive: @escaping @MainActor () -> Void = {},
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.transport = transport
             self.last = last
+            self.diagnostics = diagnostics
             self.decoder = decoder
             self.onLive = onLive
             self.onEnd = onEnd
@@ -126,7 +131,8 @@
 
         public func makeUIViewController(context: Context) -> VoxlViewController {
             VoxlViewController(
-                transport: transport, last: last, decoder: decoder, onLive: onLive, onEnd: onEnd)
+                transport: transport, last: last, diagnostics: diagnostics, decoder: decoder,
+                onLive: onLive, onEnd: onEnd)
         }
 
         public func updateUIViewController(_ controller: VoxlViewController, context: Context) {}

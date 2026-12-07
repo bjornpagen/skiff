@@ -14,6 +14,8 @@ import VoxlVideoToolbox
 struct StandInDesktop: Codable, Equatable, Sendable {
     var width = 1280
     var height = 720
+    /// How often the desktop was asked to be another size than it was.
+    var resizes = 0
     /// Where the desktop was last told the pointer is; nothing before it was told.
     var pointer: [Int] = []
     /// The buttons held, by X's numbers, the one pressed last, and how many presses there
@@ -201,7 +203,10 @@ actor StandInDaemon {
                 let height = numbers[1].flatMap({ Int(exactly: $0) }),
                 (try? Desk(width: width, height: height)) != nil
             else { break }
-            if width != desktop.width || height != desktop.height { keyframe = true }
+            if width != desktop.width || height != desktop.height {
+                keyframe = true
+                desktop.resizes += 1
+            }
             desktop.width = width
             desktop.height = height
         case (.clipboard, _), (.audio, _), (.mic, _), (.move, _), (.button, _), (.scrollPx, _),
@@ -343,6 +348,7 @@ actor StandInDecoder: VideoDecoder {
         let tenths = { (pixels: Double) in String(format: "%.1f", pixels) }
         let lines = [
             "stand-in desktop  \(width) x \(height)",
+            "sizes asked: \(desktop.resizes)   told to lose: \(desktop.loses)",
             "picture \(desktop.picture), \(coding == .key ? "a keyframe" : "a delta")",
             desktop.pointer.count == 2
                 ? "pointer at \(desktop.pointer[0]), \(desktop.pointer[1])" : "pointer: not told yet",

@@ -9,7 +9,7 @@
 //                          the window's size and every input can be tried anywhere.
 //
 // Either can be begun as the app is launched, by its name as an argument (`decoder`,
-// `stand-in`).
+// `stand-in`); with `timings` beside it the stand-in's screen times its inputs.
 import SwiftUI
 import Voxl
 import VoxlVideoToolbox
@@ -255,7 +255,10 @@ private struct StandInScreen: View {
             case .making: EmptyView()
             case .running(let made, let transport, let last):
                 VoxlScreen(
-                    transport: transport, last: last, decoder: { StandInDecoder(show: $0) },
+                    transport: transport, last: last,
+                    // Launched with the word `timings`, the screen times its inputs.
+                    diagnostics: ProcessInfo.processInfo.arguments.contains("timings") ? .timings : .off,
+                    decoder: { StandInDecoder(show: $0) },
                     onEnd: { end, last in session = .ended(made, end, last) }
                 )
                 .id(made)

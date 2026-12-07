@@ -28,7 +28,9 @@
     import AVFoundation
     import CoreMedia
     import CoreVideo
+    import GameController
     import UIKit
+    import UIKit.UIGestureRecognizerSubclass
     import Voxl
     import VoxlVideoToolbox
 
@@ -76,6 +78,23 @@
         public struct Still {
             let sample: CMSampleBuffer
             let desk: Desk
+        }
+    }
+
+    /// A recogniser that recognises nothing: it sees every finger lift, and keeps the
+    /// system's time for the last. A tap is said when its recogniser says so, which has
+    /// no time of its own; the timings want the event's.
+    private final class Witness: UIGestureRecognizer {
+        /// The system's time for the event that last lifted a finger.
+        private(set) var lifted: TimeInterval = 0
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            lifted = event.timestamp
+            state = .failed
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            state = .failed
         }
     }
 
@@ -172,12 +191,43 @@
 
         // MARK: Input
 
+        /// What types into the desktop.
+        private enum Typing {
+            /// A hardware keyboard is attached: its keys are the desktop's as they go down
+            /// and come up, and the system's keyboard is never asked onto the screen.
+            case hardware
+            /// None is: the screen's control brings the system's keyboard and sends it
+            /// away.
+            case onScreen
+        }
+
+        /// What types now, as the system says: it keeps one keyboard that stands for all
+        /// that are attached, and none when none is.
+        private var typing: Typing {
+            GCKeyboard.coalesced == nil ? .onScreen : .hardware
+        }
+
+        /// What an input is to the timings.
+        private enum Stamp {
+            case untimed
+            /// An input the timings follow, and the system's time for its event.
+            case event(Timings.Kind, TimeInterval)
+        }
+
+        private enum Measuring {
+            case off
+            /// The stopwatch, where its report is drawn, and what sees fingers lift.
+            case on(Stopwatch, UIButton, Witness)
+        }
+
+        private let measuring: Measuring
+
         /// Apple's keyboards: Command is the shortcut key, as the page has it on an iPad.
         private var keyboard = HardwareKeyboard(shortcut: .command)
         /// What an on-screen keyboard types into: the first responder while the person
         /// wants that keyboard, in place of this view.
         private lazy var entry = TextEntry(
-            say: { [weak self] says in self?.say(says) },
+            say: { [weak self] says in self?.say(says, .event(.typed, Stopwatch.began())) },
             firstResponder: { [weak self] isIt in self?.entryFocused(isIt) })
         /// The one control the screen draws over the picture: it brings the on-screen
         /// keyboard and sends it away, as the page's toolbar has one that does.
@@ -191,11 +241,22 @@
         private var fingersPanAt = Pointing.away
 
         init(
-            transport: any Transport, last: LastPicture, decoder: @escaping Decoder,
-            onLive: @escaping @MainActor () -> Void,
+            transport: any Transport, last: LastPicture, diagnostics: Diagnostics,
+            decoder: @escaping Decoder, onLive: @escaping @MainActor () -> Void,
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
-            running = .unseen(Unbegun(transport: transport, decoder: decoder))
+            switch diagnostics {
+            case .off:
+                measuring = .off
+                running = .unseen(Unbegun(transport: transport, decoder: decoder))
+            case .timings:
+                let stopwatch = Stopwatch()
+                measuring = .on(stopwatch, UIButton(configuration: .glass()), Witness())
+                running = .unseen(
+                    Unbegun(
+                        transport: TimedTransport(timed: transport, stopwatch: stopwatch),
+                        decoder: decoder))
+            }
             showing = .nothing(.hello)
             self.onLive = onLive
             self.onEnd = onEnd
@@ -294,6 +355,17 @@
             tell(says.map(Input.say))
         }
 
+        /// Says what an input came to, the timings following its first word if they are
+        /// on and it is one they follow.
+        private func say(_ says: [Say], _ stamp: Stamp) {
+            if case .on(let stopwatch, _, _) = measuring, case .event(let kind, let event) = stamp,
+                let first = says.first
+            {
+                stopwatch.said(kind, event: event, as: first.up.framed)
+            }
+            say(says)
+        }
+
         // MARK: What is seen
 
         /// Whether the view's scene is in the foreground: as the scene's state said when
@@ -304,11 +376,16 @@
         private var inForeground = false
 
         /// What can be seen of the screen now: the session begins the first time it is
-        /// seen, and is told each change after that, where it is news.
+        /// seen, and is told each change after that, where it is news. The screen's window
+        /// is the room it has for the picture: all of the view, but for what a keyboard on
+        /// the screen covers, so the desktop is asked to be the size of what is left and
+        /// its picture stays a pixel to a pixel. A layout has the keyboard's frame as it
+        /// will be when it has come or gone, not each step of its way there, so the
+        /// desktop is asked once for each.
         private func see() {
             let next = Sight(
                 inWindow: window != nil, inForeground: inForeground,
-                size: WindowSize(width: bounds.width, height: bounds.height))
+                size: WindowSize(width: room.layoutFrame.width, height: room.layoutFrame.height))
             let was = sight
             sight = next
             switch (running, next) {
@@ -355,6 +432,9 @@
                 (UIScene.willDeactivateNotification, #selector(sceneLostFocus(_:))),
             ] {
                 center.addObserver(self, selector: heard, name: name, object: nil)
+            }
+            for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+                center.addObserver(self, selector: #selector(keyboardsChanged), name: name, object: nil)
             }
             registerForTraitChanges([UITraitDisplayScale.self]) {
                 (screen: ScreenView, _: UITraitCollection) in screen.setNeedsLayout()
@@ -404,6 +484,13 @@
             }
             let sample = try ScreenView.sample(of: image)
             try enqueue(sample)
+            if case .on(let stopwatch, let readout, _) = measuring, stopwatch.showed(pipe: picture.pipe) {
+                readout.configuration?.attributedTitle = AttributedString(
+                    stopwatch.report,
+                    attributes: AttributeContainer([
+                        .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                    ]))
+            }
             let was = showing
             showing = .live(Still(sample: sample, desk: desk), .nowhere)
             lay()
@@ -526,9 +613,9 @@
 
         /// Places the layer for a picture in the room the view has, and says where.
         private func place(_ still: Still) -> Drawn {
-            // The desktop keeps the size it was asked to be while a keyboard is on the
-            // screen (a new size would lay out every window on it again): its picture
-            // is fitted into what the keyboard leaves, so none of it is under the keys.
+            // The picture is fitted into what a keyboard on the screen leaves, so none of
+            // it is under the keys: the desktop is asked to be that size, and until its
+            // picture of that size comes the one before it is drawn smaller.
             let left = room.layoutFrame.size
             let size = WindowSize(width: left.width, height: left.height)
             do throws(NotASize) {
@@ -641,6 +728,18 @@
             if !entry.isFirstResponder { becomeFirstResponder() }
         }
 
+        /// A hardware keyboard was attached or taken away. With one attached the screen
+        /// itself has the keys: nothing on it takes text, so the system brings no
+        /// keyboard and no bar of its own, and the control that would is not drawn.
+        @objc private func keyboardsChanged() {
+            switch typing {
+            case .hardware:
+                keyboardControl.isHidden = true
+                if entry.isFirstResponder { becomeFirstResponder() }
+            case .onScreen: keyboardControl.isHidden = false
+            }
+        }
+
         /// The modifiers of the page's key events, as UIKit's flags.
         private static let modifiers: [(UIKeyModifierFlags, Modifier)] = [
             (.control, .control), (.command, .meta), (.shift, .shift), (.alternate, .alt),
@@ -650,9 +749,12 @@
             Set(modifiers.filter { held.contains($0.0) }.map(\.1))
         }
 
-        /// The presses that are a keyboard's keys, in the order they came.
-        private func keys(_ presses: Set<UIPress>) -> [UIKey] {
-            presses.sorted { $0.timestamp < $1.timestamp }.compactMap(\.key)
+        /// The presses that are a keyboard's keys, in the order they came, each with the
+        /// system's time for it.
+        private func keys(_ presses: Set<UIPress>) -> [(key: UIKey, at: TimeInterval)] {
+            presses.sorted { $0.timestamp < $1.timestamp }.compactMap { press in
+                press.key.map { ($0, press.timestamp) }
+            }
         }
 
         // Every key is the desktop's, and is said as its press comes. The press is then
@@ -660,23 +762,30 @@
         // with nothing passed on it performs no command, and a held key is never said
         // again.
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            for key in keys(presses) {
+            for (key, at) in keys(presses) {
                 say(
                     keyboard.pressed(
                         usage: key.keyCode.rawValue, typed: key.characters,
                         unmodified: key.charactersIgnoringModifiers,
-                        flags: ScreenView.flags(key.modifierFlags)))
+                        flags: ScreenView.flags(key.modifierFlags)),
+                    .event(.key, at))
             }
-            super.pressesBegan(presses, with: event)
+            switch measuring {
+            case .off: super.pressesBegan(presses, with: event)
+            case .on(let stopwatch, _, _):
+                let began = Stopwatch.began()
+                super.pressesBegan(presses, with: event)
+                stopwatch.passedOn(since: began)
+            }
         }
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            for key in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
+            for (key, _) in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
             super.pressesEnded(presses, with: event)
         }
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            for key in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
+            for (key, _) in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
             super.pressesCancelled(presses, with: event)
         }
 
@@ -729,6 +838,32 @@
             keyboardControl.addTarget(self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
             addSubview(keyboardControl)
             control(keyboardUp: false)
+            keyboardsChanged()
+            switch measuring {
+            case .off: break
+            case .on(_, let readout, let witness):
+                // The timings' report, in a top corner, which is nothing to touch; and
+                // what sees fingers lift, which takes no touch from anything.
+                readout.configuration?.titleAlignment = .leading
+                readout.configuration?.cornerStyle = .fixed
+                readout.configuration?.background.cornerRadius = 16
+                readout.configuration?.attributedTitle = AttributedString(
+                    "timings: no key or pointer button answered yet",
+                    attributes: AttributeContainer([
+                        .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                    ]))
+                readout.titleLabel?.numberOfLines = 0
+                readout.isUserInteractionEnabled = false
+                readout.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(readout)
+                NSLayoutConstraint.activate([
+                    readout.topAnchor.constraint(equalTo: layoutMarginsGuide.topAnchor),
+                    readout.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
+                ])
+                witness.cancelsTouchesInView = false
+                witness.delaysTouchesEnded = false
+                addGestureRecognizer(witness)
+            }
             let resting = keyboardControl.bottomAnchor.constraint(
                 equalTo: layoutMarginsGuide.bottomAnchor)
             resting.priority = .defaultHigh
@@ -750,7 +885,10 @@
         }
 
         @objc private func toggleKeyboard() {
-            if entry.isFirstResponder { becomeFirstResponder() } else { entry.becomeFirstResponder() }
+            switch (typing, entry.isFirstResponder) {
+            case (.onScreen, false): entry.becomeFirstResponder()
+            case (.onScreen, true), (.hardware, _): becomeFirstResponder()
+            }
         }
 
         /// The control says which way it takes the keyboard now.
@@ -780,17 +918,18 @@
 
         /// Says what `does` says of the desktop as it is drawn. With no live picture
         /// drawn there is no desktop to point at, and nothing is said.
-        private func desktop(_ does: (Surface, Desk) -> [Command]) {
+        private func desktop(_ stamp: Stamp = .untimed, _ does: (Surface, Desk) -> [Command]) {
             guard case .live(let still, .at(let fit)) = showing else { return }
-            say(does(fit.surface, still.desk).map(Say.command))
+            say(does(fit.surface, still.desk).map(Say.command), stamp)
         }
 
         /// Says what `does` says of a place on the desktop as it is drawn.
         private func point(
-            at point: CGPoint, _ does: (Place, Surface, Desk) -> [Command]
+            at point: CGPoint, _ stamp: Stamp = .untimed,
+            _ does: (Place, Surface, Desk) -> [Command]
         ) {
             guard let place = try? Place(x: point.x, y: point.y) else { return }
-            desktop { surface, desk in does(place, surface, desk) }
+            desktop(stamp) { surface, desk in does(place, surface, desk) }
         }
 
         private func recognisers() {
@@ -845,12 +984,14 @@
             touches.first { $0.type == .indirectPointer }
         }
 
-        private func mouseMoved(_ touches: Set<UITouch>, _ event: UIEvent?) {
+        private func mouseMoved(
+            _ touches: Set<UITouch>, _ event: UIEvent?, _ stamp: Stamp = .untimed
+        ) {
             guard let touch = mouseTouch(in: touches), let event else { return }
             let at = touch.location(in: self)
             pressing = .at(at)
             let held = PointerButton.down(inMask: event.buttonMask.rawValue)
-            point(at: at) { place, surface, desk in
+            point(at: at, stamp) { place, surface, desk in
                 mouse.at(place, holding: held, &pointer, on: surface, of: desk)
             }
             drawCursor()
@@ -858,7 +999,8 @@
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             takeKeys()
-            mouseMoved(touches, event)
+            // A mouse's touch begins as one of its buttons goes down.
+            mouseMoved(touches, event, event.map { .event(.pointer, $0.timestamp) } ?? .untimed)
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -885,7 +1027,13 @@
 
         @objc private func tapped(_ tap: UITapGestureRecognizer) {
             guard tap.state == .ended else { return }
-            point(at: tap.location(in: self)) { place, surface, desk in
+            // A tap is said as the finger lifts: the system's time for that is the tap's.
+            let stamp: Stamp
+            switch measuring {
+            case .off: stamp = .untimed
+            case .on(_, _, let witness): stamp = .event(.pointer, witness.lifted)
+            }
+            point(at: tap.location(in: self), stamp) { place, surface, desk in
                 pointer.tap(.left, at: place, on: surface, of: desk)
             }
         }
