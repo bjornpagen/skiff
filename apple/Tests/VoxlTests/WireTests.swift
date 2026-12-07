@@ -240,7 +240,7 @@ private func check<Message: Equatable>(
         var seen: [String: Int] = [:]
         for vector in try vectors("wire.jsonl", kind: "relayed") {
             let text = try vector["text"].text
-            let (relay, _) = try vector["relay"].arm()
+            let relay = try vector["relay"].string
             let read = Result { () throws(Said.Fault) in try Said(reading: text) }
             switch (relay, read) {
             case ("refused", .failure):
