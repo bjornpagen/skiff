@@ -667,7 +667,8 @@
         }
 
         /// Marks what is shown as what it is. With no picture, the screen says what it
-        /// waits for while a session may still bring one. A picture that is not live is
+        /// waits for while a session may still bring one; over a picture that is not live,
+        /// it says it quietly, with the spinner alone. A picture that is not live is
         /// dimmed, at once; one that comes alive is lit, over the layer's own short
         /// animation, so nothing on the screen jumps.
         private func mark() {
@@ -678,7 +679,10 @@
                 case .picture: waiting.configuration?.title = "Waiting for the picture"
                 }
                 waiting.isHidden = false
-            case (.nothing, .over), (.stale, _), (.live, _): waiting.isHidden = true
+            case (.stale, .unseen), (.stale, .running):
+                waiting.configuration?.title = nil
+                waiting.isHidden = false
+            case (.nothing, .over), (.stale, .over), (.live, _): waiting.isHidden = true
             }
             switch showing {
             case .nothing: break

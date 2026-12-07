@@ -6,10 +6,13 @@
 // what lets it in. With one desktop mounted it opens into it; with several it lists them;
 // with none it says so.
 //
-// It connects once each time it comes to the front, at launch and on each return: there
-// and then with no session on, and in place of a session that turns out to have ended
-// while the app was away (`Front`). It connects once more each time it is asked. Nothing
-// is tried twice by itself.
+// Its hold on the desktop is one state (`Connection`): reconnecting is the session's own
+// way, one path whatever ended it. A session that had shown a picture and dropped, in
+// front or while the app was away, is connected again at once, the last picture held in
+// memory and shown dimmed with the system's spinner until the new one comes. The app
+// becoming active, the network's path changing and the folder's files changing are each a
+// try where one may now succeed; nothing is tried on a clock. A notice is shown only where
+// trying again cannot succeed by itself, with its cause and one thing to do.
 //
 // What the desktop opens (`voxl open`) opens here: a web link in the system's handler of
 // it, a file in a viewer over the desktop that loads it, and what sits beside and below it,
@@ -28,10 +31,10 @@
 // (`Diagnostics`); and leaving the display's rate to the system, where the app otherwise
 // asks for the display's highest while a desktop is shown (`Pace`).
 //
-// What has run: in the simulator, each thing it has in front (`Front`), against a stand-in
-// that listened at a mount's two sockets in the simulator's own folder for the app group
-// and sent nothing, so no picture. On a device it has never run: not the system letting it
-// into the folder, not a connection to a real mount, not a desktop.
+// What has run: an earlier build, on a device, connected to a real mount. The hold as it
+// is here has run in its tests alone (ConnectionTests), against a folder of the tests'
+// making: not in the simulator, not on a device, not against a network that changes.
+import Network
 import SwiftUI
 import Voxl
 import VoxlSockets
@@ -97,7 +100,10 @@ private enum Build {
 private struct Desk: View {
     let folder: String
     let mounter: URL?
-    @State private var front = Front.launched
+    @State private var connection = Connection<SocketTransport>.asleep
+    /// The picture the last session showed, and the mount it is of: in memory, and
+    /// nowhere else.
+    @State private var kept = Kept.nothing
     /// What is over the desktop, if anything is: a file it opened, or its files.
     @State private var over: Over?
     @Environment(\.scenePhase) private var phase
@@ -105,46 +111,37 @@ private struct Desk: View {
 
     var body: some View {
         Group {
-            switch front {
-            case .launched: Color.clear
-            case .unread(let why):
-                Notice(title: "The desktops' folder cannot be read.", cause: why) {
-                    Button("Look again", action: look).buttonStyle(.glassProminent)
-                }
-            case .nothing:
-                Notice(title: "No desktop is mounted.") {
-                    absent(or: "Look again", look)
-                }
+            switch connection {
+            case .asleep: Color.clear
+            case .reaching(let mount):
+                Reaching().background { VoxlStill(kept.last(of: mount)) }
             case .choosing(let mounts):
                 Notice(title: "Desktops") {
                     VStack(spacing: 12) {
                         ForEach(mounts.sorted(by: listed), id: \.self) { mount in
-                            Button { connect(to: mount, showing: .none) } label: {
+                            Button { happen(.chose(mount)) } label: {
                                 Text(mount.name).frame(minWidth: 160)
                             }
                             .buttonStyle(.glass)
                         }
                     }
                 }
-            case .silent(let mount, let fault, let last):
-                Notice(title: "Desktop \(mount.name) does not answer.", cause: fault.why) {
-                    absent(or: "Connect again") { connect(to: mount, showing: last) }
-                }
-                .background { VoxlStill(last) }
-            case .showing(let session):
-                let id = session.transport.id
-                let mount = session.mount
+            case .on(let mount, let transport, _):
+                let id = transport.id
                 VoxlScreen(
-                    transport: session.transport, last: session.last,
+                    transport: transport, last: kept.last(of: mount),
                     diagnostics: Desk.diagnostics, pace: Desk.pace,
-                    onLive: { front.live(id) },
+                    onLive: { happen(.live(id)) },
                     onTold: { told in self.told(told, by: id, of: mount) },
-                    onEnd: { end, last in front.ended(id, end, last, in: folder) }
+                    onEnd: { end, last in
+                        kept = .picture(of: mount, last)
+                        happen(.ended(id, end))
+                    }
                 )
                 // Another connection is another screen.
                 .id(id)
                 .overlay(alignment: .topTrailing) {
-                    if case .files(let shared) = session.files, let files = mount.files(in: folder) {
+                    if let shared = heard[id], let files = mount.files(in: folder) {
                         Button {
                             over = Over(.files(FilesPlace(files: files, shared: shared)))
                         } label: {
@@ -155,13 +152,10 @@ private struct Desk: View {
                         .padding()
                     }
                 }
-            case .ended(let mount, let end, let last):
-                Notice(title: end.headline(of: mount), cause: "\(end)") {
-                    Button("Connect again") { connect(to: mount, showing: last) }
-                        .buttonStyle(.glassProminent)
-                }
-                // The desktop stays where it was, dimmed, under what is said of it.
-                .background { VoxlStill(last) }
+            case .stuck(let stuck):
+                notice(stuck)
+                    // The desktop stays where it was, dimmed, under what is said of it.
+                    .background { VoxlStill(kept.last(of: stuck.mount)) }
             }
         }
         .sheet(item: $over) { over in
@@ -174,12 +168,71 @@ private struct Desk: View {
                 FilesBrowser(place: place) { self.over = nil }
             }
         }
-        // The first word is the launch, where `was` is `now`; after it, coming to the
-        // front is leaving the background. Either way it is said once.
-        .onChange(of: phase, initial: true) { was, now in
-            if now != .background, was == now || was == .background {
-                front.cameToFront(in: folder)
+        // The app's becoming active, at its launch and on each return, is a signal.
+        .onChange(of: phase, initial: true) { _, now in
+            if now == .active { happen(.front) }
+        }
+        // So is the network's path changing, and the folder's files.
+        .task {
+            for await _ in Signals.of(folder: folder) { happen(.changed) }
+        }
+    }
+
+    /// Where each session's hello said the desktop's files are, by its transport.
+    @State private var heard: [SocketTransport.ID: Hello.Files] = [:]
+
+    /// Steps the connection with `event`, and does what each step says, looking at the
+    /// folder and connecting to a mount there, until a step says nothing more.
+    private func happen(_ event: Connection<SocketTransport>.Event) {
+        var effect = connection.step(event)
+        while true {
+            switch effect {
+            case .nothing: return
+            case .look:
+                do {
+                    let listing = try FileManager.default.contentsOfDirectory(atPath: folder)
+                    effect = connection.step(.looked(Mounts(in: listing)))
+                } catch {
+                    effect = connection.step(.unread(error.localizedDescription))
+                }
+            case .connect(let mount):
+                do throws(StreamFault) {
+                    effect = connection.step(.opened(mount, try mount.open(in: folder)))
+                } catch {
+                    effect = connection.step(.refused(mount, error.why))
+                }
             }
+        }
+    }
+
+    /// What is said where connecting again cannot succeed by itself: what happened, its
+    /// cause, and the one thing to do.
+    @ViewBuilder private func notice(_ stuck: Stuck) -> some View {
+        switch stuck {
+        case .nothing:
+            Notice(title: "No desktop is mounted.") { mend("Look again") }
+        case .silent(let mount, let why):
+            Notice(title: "Desktop \(mount.name) does not answer.", cause: why) { mend("Try again") }
+        case .dropped(let mount, let end):
+            Notice(title: end.headline(of: mount), cause: "\(end)") { mend("Try again") }
+        case .unreadable(let why):
+            Notice(title: "The desktops' folder cannot be read.", cause: why) {
+                Button("Look again") { happen(.asked) }.buttonStyle(.glassProminent)
+            }
+        case .broken(let mount, let end):
+            Notice(title: end.headline(of: mount), cause: "\(end)") {
+                Button("Connect again") { happen(.asked) }.buttonStyle(.glassProminent)
+            }
+        }
+    }
+
+    /// The one thing to do where the mount is what is wanting: open what mounts it, if the
+    /// build names it (coming back is a try); with nothing to open, try again.
+    @ViewBuilder private func mend(_ again: String) -> some View {
+        if let mounter {
+            Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+        } else {
+            Button(again) { happen(.asked) }.buttonStyle(.glassProminent)
         }
     }
 
@@ -201,31 +254,9 @@ private struct Desk: View {
     /// and a file in a viewer over the desktop.
     private func told(_ told: Told, by id: SocketTransport.ID, of mount: Mount) {
         switch told {
-        case .files(let files): front.heard(id, files: files)
+        case .files(let files): heard = [id: files]
         case .open(.link(let link)): UIApplication.shared.open(link.url)
         case .open(.file(let file)): over = Over(.file(file, mount.files(in: folder)))
-        }
-    }
-
-    private func look() {
-        front = .look(in: folder, keeping: .nothing)
-    }
-
-    private func connect(to mount: Mount, showing last: LastPicture) {
-        front = .connect(to: mount, in: folder, showing: last)
-    }
-
-    /// What there is to do where no desktop answers: open what mounts one, if the build
-    /// names it, which is the one thing that helps, with trying again said quietly under
-    /// it; and with nothing to open, trying again.
-    @ViewBuilder private func absent(or again: String, _ act: @escaping () -> Void) -> some View {
-        if let mounter {
-            VStack(spacing: 16) {
-                Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
-                Button(again, action: act).buttonStyle(.plain).foregroundStyle(.secondary)
-            }
-        } else {
-            Button(again, action: act).buttonStyle(.glassProminent)
         }
     }
 
@@ -235,6 +266,56 @@ private struct Desk: View {
         case .orderedAscending: true
         case .orderedDescending: false
         case .orderedSame: one.name < other.name
+        }
+    }
+}
+
+/// A picture kept from a session that ended, and the mount it is of.
+private enum Kept {
+    case nothing
+    case picture(of: Mount, LastPicture)
+
+    /// The picture kept of `mount`, if it is that mount's.
+    func last(of mount: Mount?) -> LastPicture {
+        switch self {
+        case .picture(let of, let last) where of == mount: last
+        case .picture, .nothing: .none
+        }
+    }
+}
+
+/// A try under way, said quietly: the system's spinner on its glass, no words.
+private struct Reaching: View {
+    var body: some View {
+        ProgressView()
+            .padding(14)
+            .glassEffect(.regular, in: .circle)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The system's word that a try may now meet something else: the network's path changed,
+/// or the files of the folder the desktops are mounted in did. Each word says only that,
+/// so one waiting says all that wait.
+private enum Signals {
+    static func of(folder: String) -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { words in
+            let path = NWPathMonitor()
+            path.pathUpdateHandler = { _ in words.yield() }
+            path.start(queue: .main)
+            let descriptor = Darwin.open(folder, O_EVTONLY)
+            let files: (any DispatchSourceFileSystemObject)? =
+                descriptor < 0
+                ? nil
+                : DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: descriptor, eventMask: [.write, .delete, .rename], queue: .main)
+            files?.setEventHandler { words.yield() }
+            files?.setCancelHandler { close(descriptor) }
+            files?.resume()
+            words.onTermination = { _ in
+                path.cancel()
+                files?.cancel()
+            }
         }
     }
 }

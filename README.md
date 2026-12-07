@@ -439,10 +439,19 @@ open the folder: that is all it is given, and all the login there is.
 
 - With one desktop mounted it opens straight into it; with several it lists them to pick
   from; with none it says so.
-- It connects once when it comes to the front with no session on, at launch and on each
-  return, and once more each time it is asked. A session that ended shows why, and one
-  control: Connect again. Nothing is tried again by itself, and a session that is on
-  stays on while the app is away.
+- Reconnecting is the session's own way, one path whatever ended it (`Connection` in
+  `VoxlSockets`, one state for the connection's whole life). A session that had shown a
+  picture and dropped, in front or while the app was away, is connected again at once, to
+  the same desktop: its last picture, held in memory only, stays on the screen dimmed
+  with the system's spinner until the new session's comes. The app becoming active, the
+  network's path changing and the mounts' folder changing are each a try where one may
+  now succeed; nothing is tried on a clock.
+- A notice is shown only where trying again cannot succeed by itself: no desktop mounted,
+  a mount that does not answer, a session that ended before it showed a picture, a
+  folder that cannot be read, or a session that ended for a cause another would meet
+  again. Each says what happened and its cause, with one thing to do: open the mounting
+  app where the mount is what is wanting and the build names it, else try again. Those
+  the next signal may mend go away by themselves when it does.
 - The picture is the whole display, black where it does not reach, with the status bar
   and the system's overlays hidden. There is nothing to close: the app is the desktop.
   Whatever else it draws is the system's glass: the screen's own controls, for the
@@ -480,13 +489,10 @@ that URL, beside the one that tries again. To run it on an iPad the first time:
 Without a `Local.xcconfig` the app builds for the simulator, which needs no signing, and
 says that it names no app group.
 
-**What has run.** In the simulator, each thing the app shows: no desktop, several to
-pick from, one that does not answer, a session, its end and Connect again, and the
-button that opens a URL; the launch and each return to the front made one connection, and
-a return with a session on made none. The far side was a stand-in that listened at a
-mount's two sockets in the simulator's own folder for the app group and sent nothing, so
-there was no picture. On a device the app has never run: not the system letting it into
-the folder, not a connection to a real mount, not a desktop.
+**What has run.** An earlier build ran on an iPad against a real mount, and showed the
+desktop. The connection as it is now has run in its tests alone (`swift test`: its steps
+against a folder of the tests' making, the world changed between them): not in the
+simulator, not on a device, not over a network that changes.
 
 ## FAQ
 
