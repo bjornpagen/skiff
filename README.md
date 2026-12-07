@@ -258,6 +258,20 @@ of the stream (a resize) or five minutes ends it. Each command
 takes `--runtime DIR`, as `voxl attach` does, for a daemon whose runtime folder is not
 `/run/voxl`.
 
+## The Swift package
+
+`apple/` is a Swift package, `Voxl`: the protocol side of a native viewer for iOS and
+macOS, and no app. It has the control stream's, the lane's and the page's messages as
+types, the relay's session and the page's as one state machine with no I/O in it, the
+page's keyboard, pointer and resize, and a driver that runs a session over two byte
+streams its host hands in. `swift test` in `apple/` holds it to this repository's own Rust
+and TypeScript: vectors the crate's tests write, a fixture the page's modules write, and
+the relay's tests of its session.
+
+Its VideoToolbox AV1 decoder (`VoxlVideoToolbox`) compiles and has never run, since the
+Mac it was written on has no AV1 decoder. It has no Opus decoder, no file transfer and no
+microphone yet.
+
 ## FAQ
 
 **Why one stream, and no code of its own against loss?** voxl tried datagrams with
