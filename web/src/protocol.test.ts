@@ -5,7 +5,8 @@
 // update (its type byte, flags, version and pipe time, big-endian, then a picture), an
 // Opus packet, a cursor's or a clipboard's image, a hello (with its resize scale, which
 // every hello has, and with fields the page does not use), a clipboard's text, a
-// microphone word, or the relay's close. Then, half the time, it is spoiled in one drawn way: its type
+// microphone word, an open (a link or a file, of which the page reads nothing but its
+// kind), or the relay's close. Then, half the time, it is spoiled in one drawn way: its type
 // byte changed to one the relay never sends (the page's own among them), its flags given
 // another bit, its header cut short, its picture left out, its JSON cut, its kind
 // renamed, or a field it needs removed or given another type.
@@ -44,6 +45,7 @@ const reached = {
 	hello: 0,
 	clip: 0,
 	mic: 0,
+	open: 0,
 	close: 0,
 	noType: 0,
 	empty: 0,
@@ -74,7 +76,7 @@ const BINARY_SPOILS = [
 ] as const;
 
 /** The kinds of text message drawn. */
-const KINDS = ['hello', 'clip', 'mic', 'close'] as const;
+const KINDS = ['hello', 'clip', 'mic', 'open', 'close'] as const;
 
 /** How a text message is spoiled, or not. */
 const TEXT_SPOILS = [
@@ -213,6 +215,14 @@ function text(seed: number, draw: (n: number) => number) {
 			needed = ['on'];
 			reached.mic++;
 			break;
+		case 'open':
+			meant = { t: 'open' };
+			written = draw(2)
+				? { t: 'open', link: `https://h.example/${word()}` }
+				: { t: 'open', file: `/${word()}`, type: 'text/html' };
+			needed = [];
+			reached.open++;
+			break;
 		case 'close':
 			meant = { t: 'close', why: word() };
 			written = { ...meant };
@@ -221,10 +231,15 @@ function text(seed: number, draw: (n: number) => number) {
 			break;
 	}
 	let json = JSON.stringify(written);
-	const field = needed[draw(needed.length)];
+	const field = needed[draw(Math.max(needed.length, 1))];
+	// A message of no field the page reads has no field to spoil.
+	const spoils =
+		field === undefined
+			? TEXT_SPOILS.filter((s) => !s.startsWith('field'))
+			: TEXT_SPOILS;
 	// Spoiled, or not: whether it was.
 	const spoiled = ((): boolean => {
-		switch (TEXT_SPOILS[draw(TEXT_SPOILS.length)]) {
+		switch (spoils[draw(spoils.length)]) {
 			case 'cut':
 				json = json.slice(0, 1 + draw(json.length - 1));
 				reached.notJson++;

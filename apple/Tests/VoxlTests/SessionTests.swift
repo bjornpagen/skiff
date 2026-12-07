@@ -32,13 +32,18 @@ private enum Does {
 private enum Tell {
     case clip(String)
     case mic(Bool)
+    case open(Opened)
     case cursor(Cursor)
     case image([UInt8])
 }
 
 /// A control message for the viewer, with what it is.
 private func tell(_ rng: inout Xorshift, _ i: Int) -> Does {
-    switch rng.below(5) {
+    switch rng.below(6) {
+    case 4:
+        let path = "/home/v/\(rng.pick(["a", "b c", "d"]))/\(i).html"
+        let file = try! DesktopFile(path: path, type: "text/html")
+        return .tell(.text(#"{"t":"open","file":"\#(path)","type":"text/html"}"#), .open(.file(file)))
     case 0:
         let text = rng.pick(["same", "again", "\(i)"])
         return .tell(.text(#"{"t":"clip","d":"\#(text)"}"#), .clip(text))
@@ -225,7 +230,7 @@ private struct Rig {
                 greeted = true
                 heard = true
                 told.append(action)
-            case .cursor, .clipboard, .microphone: told.append(action)
+            case .cursor, .clipboard, .microphone, .open: told.append(action)
             case .end(let cause): ended = cause
             }
         }
@@ -291,6 +296,7 @@ private struct Rig {
             case .clip(let text)?:
                 if echo.remote(text) { expectedTold.append(.clipboard(.text(text))) }
             case .mic(let on)?: expectedTold.append(.microphone(on: on))
+            case .open(let opened)?: expectedTold.append(.open(opened))
             case .cursor(let cursor)?: expectedTold.append(.cursor(cursor))
             case .image(let png)?: expectedTold.append(.clipboard(.image(png)))
             case nil: break

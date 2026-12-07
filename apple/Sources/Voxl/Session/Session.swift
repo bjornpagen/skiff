@@ -75,6 +75,8 @@ public enum Action: Equatable, Sendable {
     case clipboard(Clipboard)
     /// Whether the desktop's microphone is this viewer's.
     case microphone(on: Bool)
+    /// Something on the desktop opens a link or a file: the viewer's to open.
+    case open(Opened)
     /// The session is over, for this: its streams are closed, and nothing follows.
     case end(End)
 }
@@ -530,6 +532,7 @@ public struct Session: Sendable {
             case .clip(let text):
                 if echo.remote(text) { actions.append(.clipboard(.text(text))) }
             case .mic(let on): actions.append(.microphone(on: on))
+            case .open(let opened): actions.append(.open(opened))
             case .close(let why): throw .told(why)
             }
         case (.keyed, .binary(let bytes)):

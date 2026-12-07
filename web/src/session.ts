@@ -226,6 +226,9 @@ export class Session<S, A> {
 			case 'mic':
 				this.#world.tell(m);
 				return open;
+			// The desktop opens a link or a file: the page opens neither.
+			case 'open':
+				return open;
 		}
 	}
 

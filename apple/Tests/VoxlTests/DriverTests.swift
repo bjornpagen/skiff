@@ -211,6 +211,7 @@ private actor Watcher: Viewer {
         case cursor(Cursor)
         case clipboard(Clipboard)
         case microphone(Bool)
+        case open(Opened)
     }
 
     enum Hears {
@@ -241,6 +242,7 @@ private actor Watcher: Viewer {
     func cursor(_ cursor: Cursor) { saw.append(.cursor(cursor)) }
     func clipboard(_ clipboard: Clipboard) { saw.append(.clipboard(clipboard)) }
     func microphone(on: Bool) { saw.append(.microphone(on)) }
+    func open(_ opened: Opened) { saw.append(.open(opened)) }
 }
 
 /// A session being run, with the test at every far end.

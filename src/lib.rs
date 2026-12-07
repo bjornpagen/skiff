@@ -30,10 +30,14 @@ mod hub;
 #[cfg(target_os = "linux")]
 mod input;
 mod logging;
+#[cfg(any(target_os = "linux", test))]
+mod media;
 #[cfg(target_os = "linux")]
 mod mic;
 #[cfg(any(target_os = "linux", test))]
 mod mp4;
+#[cfg(any(target_os = "linux", test))]
+mod open;
 #[cfg(any(target_os = "linux", test))]
 mod record;
 mod relay;
@@ -305,6 +309,8 @@ enum Command {
     Record,
     #[cfg(target_os = "linux")]
     Files,
+    #[cfg(target_os = "linux")]
+    Open,
     Relay,
     /// A build is checked by running it: the version answers on every platform.
     #[cfg(not(target_os = "linux"))]
@@ -313,12 +319,13 @@ enum Command {
 
 /// This platform's commands, each by its word.
 #[cfg(target_os = "linux")]
-const COMMANDS: [(&str, Command); 6] = [
+const COMMANDS: [(&str, Command); 7] = [
     ("attach", Command::Attach),
     ("stats", Command::Stats),
     ("screenshot", Command::Screenshot),
     ("record", Command::Record),
     ("files", Command::Files),
+    ("open", Command::Open),
     ("relay", Command::Relay),
 ];
 
@@ -367,6 +374,16 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             session::query::run(Query::Record(until), &control)
         }
         Some((Command::Files, rest)) => files::run(rest),
+        // `voxl open [--runtime DIR] TARGET`: the target is the last word.
+        Some((Command::Open, rest)) => match rest.split_last() {
+            Some((target, flags)) => {
+                open::run(std::ffi::OsStr::new(target), &control(flags, &[]).0)
+            }
+            None => {
+                eprintln!("voxl open: usage: voxl open [--runtime DIR] LINK-OR-FILE");
+                std::process::exit(2)
+            }
+        },
         Some((Command::Relay, rest)) => relay::run(rest),
         None => daemon(args),
     }

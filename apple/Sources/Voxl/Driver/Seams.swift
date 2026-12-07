@@ -95,6 +95,8 @@ public protocol Viewer: Sendable {
     func clipboard(_ clipboard: Clipboard) async
     /// Whether the desktop's microphone is this viewer's.
     func microphone(on: Bool) async
+    /// Something on the desktop opens a link or a file.
+    func open(_ opened: Opened) async
 }
 
 /// What a viewer does to a session while it runs. The session's close is the end of the

@@ -44,6 +44,14 @@ enum Front {
         /// its own comes.
         let last: LastPicture
         var again: Again
+        /// Where the desktop's files are, once its hello has said.
+        var files: Heard
+    }
+
+    /// What a session's hello has said of where the desktop's files are.
+    enum Heard {
+        case nothing
+        case files(Hello.Files)
     }
 
     /// Whether a session that ends is connected again by the app itself.
@@ -85,7 +93,8 @@ enum Front {
     static func connect(to mount: Mount, in folder: String, showing last: LastPicture) -> Front {
         do throws(StreamFault) {
             let transport = try mount.open(in: folder)
-            return .showing(Session(mount: mount, transport: transport, last: last, again: .spent))
+            return .showing(
+                Session(mount: mount, transport: transport, last: last, again: .spent, files: .nothing))
         } catch {
             return .silent(mount, error, last)
         }
@@ -111,6 +120,14 @@ enum Front {
     mutating func live(_ id: SocketTransport.ID) {
         guard case .showing(var session) = self, session.transport.id == id else { return }
         session.again = .spent
+        self = .showing(session)
+    }
+
+    /// The session over the transport `id` was greeted, and told where the desktop's files
+    /// are.
+    mutating func heard(_ id: SocketTransport.ID, files: Hello.Files) {
+        guard case .showing(var session) = self, session.transport.id == id else { return }
+        session.files = .files(files)
         self = .showing(session)
     }
 

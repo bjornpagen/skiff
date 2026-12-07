@@ -63,6 +63,8 @@ public enum Said: Equatable, Sendable {
     case clip(String)
     /// Whether the desktop's microphone is this viewer's.
     case mic(on: Bool)
+    /// Something on the desktop opens a link or a file, for the viewer to open.
+    case open(Opened)
     case close(why: String)
 
     /// Why a text is none of these.
@@ -76,6 +78,9 @@ public enum Said: Equatable, Sendable {
         case helloWithoutItsResize
         case clipboardWithoutItsText
         case microphoneWithoutItsWord
+        /// An open that is not a web link alone (`link`), nor a file's absolute path and its
+        /// type alone (`file`, `type`).
+        case openWithoutItsTarget
         case closeWithoutItsCause
     }
 
@@ -113,6 +118,26 @@ public enum Said: Equatable, Sendable {
                 throw .microphoneWithoutItsWord
             }
             return .mic(on: on)
+        },
+        "open": { (message: JSON) throws(Fault) in
+            // A link alone, or a file and its type alone, each said once, as text.
+            let (link, file, type) = (
+                message.members(named: "link"), message.members(named: "file"),
+                message.members(named: "type")
+            )
+            switch (link.first, file.first, type.first, link.count + file.count + type.count) {
+            case (.string(let link)?, nil, nil, 1):
+                do throws(WebLink.NotOne) { return .open(.link(try WebLink(link))) } catch {
+                    throw .openWithoutItsTarget
+                }
+            case (nil, .string(let path)?, .string(let type)?, 2):
+                do throws(DesktopFile.NotOne) {
+                    return .open(.file(try DesktopFile(path: path, type: type)))
+                } catch {
+                    throw .openWithoutItsTarget
+                }
+            default: throw .openWithoutItsTarget
+            }
         },
         "close": { (message: JSON) throws(Fault) in
             guard case .string(let why)? = message.members(named: "why").last else {

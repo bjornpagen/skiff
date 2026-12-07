@@ -1,14 +1,17 @@
-//! The page's files panel, served by `voxl files …` on the server over ssh, one ssh
-//! command per request and streamed both ways (src/files.rs has the server's side):
+//! The page's files panel, served by the files service on the server, `voxl files serve
+//! --allow R` over ssh, one ssh command per request and streamed both ways
+//! (src/files/tool.rs has the server's side). Each request is the service's line of JSON on
+//! the command's stdin:
 //!
-//! - `GET /files/list?path=P`: `voxl files list --root R P`.
-//! - `GET /files/download?path=P`: `voxl files get --root R P`.
-//! - `PUT /files/upload?path=D&name=N[&sub=S]`: `voxl files put --root R --bytes L D N
-//!   [S]`, the body's L bytes on its stdin, saved only if all L arrive.
+//! - `GET /files/list?path=P`: `{"op":"list","root":R,"path":P}`.
+//! - `GET /files/download?path=P`: `{"op":"get","root":R,"path":P}`.
+//! - `PUT /files/upload?path=D&name=N[&sub=S]`: `{"op":"put","root":R,"folder":"D/S",
+//!   "name":N,"bytes":L}`, then the body's L bytes, saved only if all L arrive.
 //!
 //! A run writes one line of JSON first: its answer (a listing, what a download is, where an
 //! upload went), or a refusal, `{"error": …, "status": …}`, after which it exits 1. A
-//! download's bytes follow its line. `R` is the shared folder the daemon's hello names.
+//! download's bytes follow its line. `R` is the shared folder the daemon's hello names, the
+//! one folder the relay's runs serve.
 
 use super::ssh;
 use axum::body::Body;
@@ -38,36 +41,50 @@ pub struct Grant {
 
 type Q = Query<HashMap<String, String>>;
 
+/// A request of the files service's, as the page's request asks it, without its root:
+/// written with the shared folder as its root (`line`).
+enum Asked<'a> {
+    List {
+        path: &'a str,
+    },
+    Get {
+        path: &'a str,
+    },
+    Put {
+        folder: &'a str,
+        name: &'a str,
+        bytes: u64,
+    },
+}
+
+impl Asked<'_> {
+    /// The request's line of JSON, its root `root`, without its newline.
+    fn line(&self, root: &str) -> Vec<u8> {
+        let v = match self {
+            Asked::List { path } => serde_json::json!({ "op": "list", "root": root, "path": path }),
+            Asked::Get { path } => serde_json::json!({ "op": "get", "root": root, "path": path }),
+            Asked::Put {
+                folder,
+                name,
+                bytes,
+            } => serde_json::json!({
+                "op": "put", "root": root, "folder": folder, "name": name, "bytes": bytes
+            }),
+        };
+        v.to_string().into_bytes()
+    }
+}
+
 /// Uploads must carry this header. Browsers only send custom headers cross-origin after a
 /// CORS preflight, which the relay never answers, so other sites can't upload.
 const UPLOAD_HEADER: &str = "x-voxl-upload";
-
-/// The longest file name, in bytes: `NAME_MAX` in Linux's `<linux/limits.h>`, and the most
-/// macOS's file systems take. Published.
-const NAME_MAX: usize = 255;
-
-/// The longest path, in bytes: `PATH_MAX` in Linux's `<linux/limits.h>`. Published.
-const PATH_MAX: usize = 4096;
-
-/// The most bytes JSON writes for one byte of a string: a control byte as `\u00XX`
-/// (RFC 8259 §7). Published.
-const JSON_ESCAPED: usize = 6;
-
-/// The digits of the largest `u64`. Derived: counted here.
-const U64_DIGITS: usize = {
-    let (mut n, mut digits) = (u64::MAX, 0);
-    while n > 0 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-};
 
 /// The longest first line read from `voxl files`: a listing, the longest, of at most
 /// `crate::files::ENTRIES_LISTED` entries, each its fields around a name of at most
 /// `NAME_MAX` bytes escaped and two `u64`s, inside the listing's fields around a path of at
 /// most `PATH_MAX` bytes escaped, and the newline. Derived.
 const LINE_MOST: u64 = {
+    use crate::files::{JSON_ESCAPED, NAME_MAX, PATH_MAX, U64_DIGITS};
     let entry = r#"{"dir":false,"mtime":,"name":"","size":},"#.len()
         + NAME_MAX * JSON_ESCAPED
         + 2 * U64_DIGITS;
@@ -125,9 +142,10 @@ struct Refusal {
     status: u16,
 }
 
-/// Runs `voxl files <args>` with `stdin` fed to it as it comes, and reads its first line.
-async fn first(files: &Files, args: &[&str], stdin: Option<Body>) -> First {
-    let mut child = match ssh::files(&files.to, args) {
+/// Runs the files service for the shared folder `root` with `request` on its stdin, and
+/// after it an upload's body as it comes, and reads its first line.
+async fn first(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>) -> First {
+    let mut child = match ssh::files(&files.to, root) {
         Ok(c) => c,
         Err(e) => return First::Refused(failed(StatusCode::BAD_GATEWAY, &format!("ssh: {e}"))),
     };
@@ -137,23 +155,23 @@ async fn first(files: &Files, args: &[&str], stdin: Option<Body>) -> First {
             "ssh gave no stdin or stdout",
         ));
     };
-    match stdin {
-        // The body goes to the server while it answers. One that breaks off, or a server
-        // that stops reading, ends the server's stdin short of the length it was told, which
-        // it refuses, and its refusal is the answer.
-        Some(body) => {
-            tokio::spawn(async move {
-                let mut chunks = body.into_data_stream();
-                while let Some(Ok(chunk)) = chunks.next().await {
-                    if pipe.write_all(&chunk).await.is_err() {
-                        return;
-                    }
-                }
-            });
+    let mut line = request.line(root);
+    line.push(b'\n');
+    // The request, then the body, go to the server while it answers. A body that breaks
+    // off, or a server that stops reading, ends the server's stdin short of the length it
+    // was told, which it refuses, and its refusal is the answer.
+    tokio::spawn(async move {
+        if pipe.write_all(&line).await.is_err() {
+            return;
         }
-        // Nothing to send: the server's stdin ends at once.
-        None => drop(pipe),
-    }
+        let Some(body) = body else { return };
+        let mut chunks = body.into_data_stream();
+        while let Some(Ok(chunk)) = chunks.next().await {
+            if pipe.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
+    });
     let mut out = BufReader::new(stdout);
     let mut line = Vec::new();
     let read = (&mut out)
@@ -189,8 +207,8 @@ async fn first(files: &Files, args: &[&str], stdin: Option<Body>) -> First {
 }
 
 /// The run's whole output once it has ended well: one line of JSON.
-async fn whole(files: &Files, args: &[&str], stdin: Option<Body>) -> Response {
-    let (line, mut child) = match first(files, args, stdin).await {
+async fn whole(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>) -> Response {
+    let (line, mut child) = match first(files, root, request, body).await {
         First::Answer(line, _, child) => (line, child),
         First::Refused(r) => return r,
     };
@@ -227,7 +245,7 @@ pub async fn list(State(files): State<Arc<Files>>, Query(q): Q) -> Response {
     let Some(path) = q.get("path") else {
         return failed(StatusCode::BAD_REQUEST, "a listing names its folder");
     };
-    whole(&files, &["list", "--root", &g.root, path], None).await
+    whole(&files, &g.root, Asked::List { path }, None).await
 }
 
 pub async fn upload(
@@ -260,15 +278,20 @@ pub async fn upload(
             )
         }
     };
-    let length = length.to_string();
     let Some(g) = grant(&files) else {
         return no_grant();
     };
-    let mut args = vec!["put", "--root", &g.root, "--bytes", &length, dir, name];
-    if let Some(sub) = q.get("sub") {
-        args.push(sub);
-    }
-    whole(&files, &args, Some(body)).await
+    // A folder's upload names the subfolder each file goes in, under the folder.
+    let folder = match q.get("sub") {
+        Some(sub) => format!("{dir}/{sub}"),
+        None => dir.clone(),
+    };
+    let put = Asked::Put {
+        folder: &folder,
+        name,
+        bytes: length,
+    };
+    whole(&files, &g.root, put, Some(body)).await
 }
 
 /// What a download's line says it is.
@@ -289,7 +312,7 @@ pub async fn download(State(files): State<Arc<Files>>, Query(q): Q) -> Response 
     let Some(path) = q.get("path") else {
         return failed(StatusCode::BAD_REQUEST, "a download names its file");
     };
-    let (line, out, child) = match first(&files, &["get", "--root", &g.root, path], None).await {
+    let (line, out, child) = match first(&files, &g.root, Asked::Get { path }, None).await {
         First::Answer(line, out, child) => (line, out, child),
         First::Refused(r) => return r,
     };

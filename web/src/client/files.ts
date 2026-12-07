@@ -158,7 +158,7 @@ function readEntry(json: unknown): Entry | null {
 		: null;
 }
 
-/** A folder's listing, as `voxl files list` writes it. */
+/** A folder's listing, as the files service (`voxl files serve`) answers a list. */
 function readListing(json: unknown): Answer<Listing> {
 	if (!isFields(json) || typeof json.path !== 'string')
 		return unreadable('a listing');
@@ -172,7 +172,7 @@ function readListing(json: unknown): Answer<Listing> {
 	return { s: 'ok', value: { path: json.path, entries } };
 }
 
-/** Where an upload was saved, as `voxl files put` writes it. */
+/** Where an upload was saved, as the files service answers a put. */
 interface Saved {
 	path: string;
 }

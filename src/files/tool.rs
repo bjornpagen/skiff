@@ -1,41 +1,77 @@
-//! `voxl files list|get|put`: file transfer, one request a run. The relay runs each over
-//! the ssh master (`ssh <host> voxl files …`) and turns it into the page's HTTP request,
-//! so a transfer never queues behind, or in front of, the stream. Everything is confined
-//! to one root folder: the daemon's `$HOME`, which its hello names, handed back here
-//! as `--root`.
+//! `voxl files serve --allow DIR [--allow DIR …]`: the files service, one request a run,
+//! for every client alike: the relay runs it over ssh for the page's Files panel, and
+//! whatever mounts the desktop for an app runs it on each connection of its files socket.
+//! The folders it serves are its caller's to name (`--allow`); a request names its own root
+//! among them, and nothing it asks reaches outside that root.
 //!
-//! What a run writes on stdout: one line of JSON first, then for `get` the file's bytes.
-//! The line is either the answer (`list`: the folder, `get`: what follows, `put`: what was
-//! saved) or a refusal, `{"error": …, "status": …}`, with the HTTP status the page is to
-//! see, and then the run exits 1. A `get` that fails once its bytes have begun exits 1
-//! with nothing more: the relay ends the download as failed.
+//! **A request** is one line of JSON on stdin, an operation and its fields:
+//!
+//! - `{"op":"list","root":R,"path":P}`: the folder `P` under `R`, its entries.
+//! - `{"op":"get","root":R,"path":P}`: the file `P` under `R`, its bytes; a folder zipped.
+//! - `{"op":"put","root":R,"folder":F,"name":N,"bytes":L}`, then the `L` bytes of the file:
+//!   saved as `N` in the folder `F` under `R`, made as needed, once all `L` have come.
+//!
+//! `R` is a folder whose real path is inside a folder `--allow` names; `P` and `F` are
+//! paths relative to it, and every link on their way is followed only while it stays inside
+//! `R`.
+//!
+//! **What a run writes** on stdout: one line of JSON first, then for `get` the file's bytes.
+//! The line is either the answer (`list`: the folder, `get`: what follows, its name, media
+//! type and size, `put`: what was saved) or a refusal, `{"error": …, "status": …}`, with the
+//! HTTP status a page is to see, and then the run exits 1. A `get` that fails once its bytes
+//! have begun exits 1 with nothing more. A command line that is not the service's exits 2.
 
-use super::ENTRIES_LISTED;
-use std::io::{Read, Write};
+use super::{ENTRIES_LISTED, JSON_ESCAPED, NAME_MAX, PATH_MAX, U64_DIGITS};
+use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// What a run is asked, parsed once from its arguments.
+/// The folders a run may serve, each by its real path, as its command line named them.
 #[derive(Debug, PartialEq)]
-enum Request {
-    /// `list --root R <path>`: a folder's entries.
-    List { root: PathBuf, path: String },
-    /// `get --root R <path>`: a file's bytes, or a folder zipped.
-    Get { root: PathBuf, path: String },
-    /// `put --root R --bytes N <folder> <name> [<sub>]`: the `N` bytes on
-    /// stdin saved as `name` in `folder`, in `sub` under it for a folder's upload.
+struct Allowed(Vec<PathBuf>);
+
+/// A request's root: a folder's real path, inside one of [`Allowed`]. Only
+/// [`Allowed::root`] makes one.
+#[derive(Debug, PartialEq)]
+struct Root(PathBuf);
+
+/// A request as its line says it, before its root is judged.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Asked {
+    List {
+        root: String,
+        path: String,
+    },
+    Get {
+        root: String,
+        path: String,
+    },
     Put {
-        root: PathBuf,
-        /// The upload's length, as the page's request said it: a stdin that ends before it
-        /// or runs past it is no whole file.
-        len: u64,
+        root: String,
         folder: String,
         name: String,
-        sub: String,
+        bytes: u64,
     },
 }
 
-/// Why a request was refused, with the HTTP status the page sees for it.
+/// What a run is asked, its root judged.
+#[derive(Debug, PartialEq)]
+enum Request {
+    /// A folder's entries.
+    List { root: Root, path: String },
+    /// A file's bytes, or a folder zipped.
+    Get { root: Root, path: String },
+    /// The `len` bytes after the request saved as `name` in `folder`.
+    Put {
+        root: Root,
+        folder: String,
+        name: String,
+        len: u64,
+    },
+}
+
+/// Why a request was refused, with the HTTP status a page sees for it.
 #[derive(Debug, PartialEq)]
 struct Refused {
     status: u16,
@@ -51,134 +87,149 @@ impl Refused {
     }
 }
 
+/// The longest request line: a `put`, the longest, its fields around a root and a folder of
+/// at most `PATH_MAX` bytes each and a name of at most `NAME_MAX`, each escaped, and a `u64`,
+/// and the newline. Derived.
+const REQUEST_MOST: u64 = (r#"{"op":"put","root":"","folder":"","name":"","bytes":}"#.len()
+    + (2 * PATH_MAX + NAME_MAX) * JSON_ESCAPED
+    + U64_DIGITS
+    + 1) as u64;
+
 #[cfg(target_os = "linux")]
 /// Runs `voxl files <args>` and exits with its status.
 pub fn run(args: &[String]) -> ! {
+    let allowed = parse(args).unwrap_or_else(|usage| {
+        eprintln!("voxl files: {usage}\n{USAGE}");
+        std::process::exit(2)
+    });
     let mut out = std::io::stdout().lock();
-    let status = match parse(args) {
-        Ok(request) => answer(request, &mut std::io::stdin().lock(), &mut out),
-        Err(usage) => {
-            eprintln!("voxl files: {usage}\n{USAGE}");
-            2
-        }
-    };
+    let status = serve(&allowed, &mut std::io::stdin().lock(), &mut out);
     let _ = out.flush();
     std::process::exit(status)
 }
 
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: voxl files list --root DIR PATH
-       voxl files get --root DIR PATH
-       voxl files put --root DIR --bytes N FOLDER NAME [SUB]";
+const USAGE: &str = "usage: voxl files serve --allow DIR [--allow DIR ...]
+       (one request, a line of JSON, on stdin; the answer on stdout)";
 
-/// What a run is asked to do: the first of its words that is no flag.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Verb {
-    List,
-    Get,
-    Put,
-}
+/// The flag that names a folder served.
+const ALLOW: &str = "--allow";
 
-/// Each verb by its word.
-const VERBS: [(&str, Verb); 3] = [("list", Verb::List), ("get", Verb::Get), ("put", Verb::Put)];
-
-/// A flag a run takes: each is followed by its value.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Flag {
-    /// `--root`: the shared folder.
-    Root,
-    /// `--bytes`: an upload's length.
-    Bytes,
-}
-
-/// Each flag by its word.
-const FLAGS: [(&str, Flag); 2] = [("--root", Flag::Root), ("--bytes", Flag::Bytes)];
-
-/// The request `args` (after `files`) make, or what is wrong with them. A word that is
-/// none of [`FLAGS`] is one of the request's own words, its verb first.
-fn parse(args: &[String]) -> Result<Request, String> {
-    let mut root = None;
-    let mut len = None;
-    let mut words = Vec::new();
-    let mut it = args.iter();
+/// The folders `args` (after `files`) allow: `serve`, then `--allow DIR` or `--allow=DIR`
+/// once or more, and nothing else. Each is taken by its real path: one that is none is the
+/// error.
+fn parse(args: &[String]) -> Result<Allowed, String> {
+    let rest = match args {
+        [verb, rest @ ..] if verb == "serve" => rest,
+        [_, ..] | [] => return Err("not `serve`".into()),
+    };
+    let mut allowed = Vec::new();
+    let mut it = rest.iter();
     while let Some(a) = it.next() {
-        match FLAGS.iter().find(|(word, _)| word == a) {
-            Some((_, Flag::Root)) => root = Some(it.next().ok_or("--root needs a folder")?),
-            Some((_, Flag::Bytes)) => len = Some(it.next().ok_or("--bytes needs a number")?),
-            None => words.push(a.as_str()),
+        let dir = match a.split_once('=') {
+            Some((ALLOW, dir)) => dir,
+            Some(_) | None if a == ALLOW => it.next().ok_or("--allow needs a folder")?.as_str(),
+            Some(_) | None => return Err(format!("{a}: not a flag of voxl files serve")),
+        };
+        let real = std::fs::canonicalize(dir).map_err(|e| format!("--allow {dir}: {e}"))?;
+        if !real.is_dir() {
+            return Err(format!("--allow {dir}: not a folder"));
+        }
+        allowed.push(real);
+    }
+    match allowed[..] {
+        [] => Err("no folder is allowed: --allow names one".into()),
+        [_, ..] => Ok(Allowed(allowed)),
+    }
+}
+
+impl Allowed {
+    /// The root a request names, by its real path, if it is a folder inside one allowed.
+    fn root(&self, said: &str) -> Result<Root, Refused> {
+        let real = std::fs::canonicalize(said).map_err(|_| Refused::new(404, "no such folder"))?;
+        if !real.is_dir() {
+            return Err(Refused::new(400, "the root is not a folder"));
+        }
+        match self.0.iter().any(|a| real.starts_with(a)) {
+            true => Ok(Root(real)),
+            false => Err(Refused::new(403, "outside the folders served")),
         }
     }
-    let root = root.ok_or("--root is required")?;
-    // The root as the daemon canonicalised it; canonical again here, so every path under
-    // it compares with `starts_with`.
-    let root = std::fs::canonicalize(root).map_err(|e| format!("--root {root}: {e}"))?;
-    let (verb, words) = words.split_first().ok_or("not a request")?;
-    let (_, verb) = VERBS
-        .iter()
-        .find(|(word, _)| word == verb)
-        .ok_or_else(|| format!("{verb}: not list, get or put"))?;
-    let bytes = |said: &str| {
-        said.parse()
-            .map_err(|_| format!("--bytes {said}: not a whole number"))
+
+    /// The request `line` says, its root judged.
+    fn request(&self, line: &[u8]) -> Result<Request, Refused> {
+        let asked: Asked = serde_json::from_slice(line)
+            .map_err(|e| Refused::new(400, format!("not a request: {e}")))?;
+        Ok(match asked {
+            Asked::List { root, path } => Request::List {
+                root: self.root(&root)?,
+                path,
+            },
+            Asked::Get { root, path } => Request::Get {
+                root: self.root(&root)?,
+                path,
+            },
+            Asked::Put {
+                root,
+                folder,
+                name,
+                bytes,
+            } => Request::Put {
+                root: self.root(&root)?,
+                folder,
+                name,
+                len: bytes,
+            },
+        })
+    }
+}
+
+/// Reads one request from `input` and answers it on `out`, reading an upload's bytes from
+/// what follows the request: the exit status.
+fn serve(allowed: &Allowed, input: &mut impl BufRead, out: &mut impl Write) -> i32 {
+    let mut line = Vec::new();
+    let read = (&mut *input)
+        .take(REQUEST_MOST)
+        .read_until(b'\n', &mut line);
+    let request = match read {
+        Ok(_) if line.ends_with(b"\n") => allowed.request(&line),
+        Ok(_) | Err(_) => Err(Refused::new(400, "a request is one line of JSON")),
     };
-    match (verb, words, len) {
-        (Verb::List, [path], None) => Ok(Request::List {
-            root,
-            path: path.to_string(),
-        }),
-        (Verb::Get, [path], None) => Ok(Request::Get {
-            root,
-            path: path.to_string(),
-        }),
-        // No `sub` is the folder itself: the empty path under it.
-        (Verb::Put, [folder, name], Some(said)) => Ok(Request::Put {
-            root,
-            len: bytes(said)?,
-            folder: folder.to_string(),
-            name: name.to_string(),
-            sub: String::new(),
-        }),
-        (Verb::Put, [folder, name, sub], Some(said)) => Ok(Request::Put {
-            root,
-            len: bytes(said)?,
-            folder: folder.to_string(),
-            name: name.to_string(),
-            sub: sub.to_string(),
-        }),
-        (Verb::List | Verb::Get, [] | [_, _, ..], None | Some(_))
-        | (Verb::List | Verb::Get, [_], Some(_))
-        | (Verb::Put, [] | [_] | [_, _, _, _, ..], None | Some(_))
-        | (Verb::Put, [_, _] | [_, _, _], None) => Err("not a request".into()),
+    match request {
+        Ok(request) => answer(request, input, out),
+        Err(r) => refuse(out, r),
     }
 }
 
 /// Answers `request` on `out`, reading an upload from `input`: the exit status.
 fn answer(request: Request, input: &mut impl Read, out: &mut impl Write) -> i32 {
     let result = match request {
-        Request::List { root, path } => list(&root, &path).and_then(|v| line(out, &v)),
-        Request::Get { root, path } => get(&root, &path, out),
+        Request::List { root, path } => list(&root.0, &path).and_then(|v| line(out, &v)),
+        Request::Get { root, path } => get(&root.0, &path, out),
         Request::Put {
             root,
-            len,
             folder,
             name,
-            sub,
-        } => put(&root, len, &folder, &name, &sub, input).and_then(|v| line(out, &v)),
+            len,
+        } => put(&root.0, len, &folder, &name, input).and_then(|v| line(out, &v)),
     };
     match result {
         Ok(()) => 0,
-        Err(Fail::Refused(r)) => {
-            let _ = line(
-                out,
-                &serde_json::json!({ "error": r.message, "status": r.status }),
-            );
-            1
-        }
+        Err(Fail::Refused(r)) => refuse(out, r),
         Err(Fail::Broken(e)) => {
             eprintln!("voxl files: {e}");
             1
         }
     }
+}
+
+/// Writes the refusal `r` as the run's line: the exit status.
+fn refuse(out: &mut impl Write, r: Refused) -> i32 {
+    let _ = line(
+        out,
+        &serde_json::json!({ "error": r.message, "status": r.status }),
+    );
+    1
 }
 
 /// How a run fails: refused before its answer began, or broken while it was written.
@@ -209,7 +260,7 @@ impl Inside {
     fn of(root: &Path, full: &Path) -> Result<Inside, Refused> {
         match full.strip_prefix(root) {
             Ok(below) => Ok(Inside(below.to_path_buf())),
-            Err(_) => Err(Refused::new(403, "outside the shared folder")),
+            Err(_) => Err(Refused::new(403, "outside the root")),
         }
     }
 
@@ -274,7 +325,7 @@ fn list(root: &Path, path: &str) -> Result<serde_json::Value, Fail> {
                     continue;
                 }
                 // Followed for type and size, as a file manager would, but links that lead
-                // outside the shared folder are hidden.
+                // outside the root are hidden.
                 let Ok(md) = std::fs::metadata(e.path()) else {
                     continue;
                 };
@@ -318,7 +369,7 @@ fn millis(t: std::time::SystemTime) -> i64 {
 /// A file's bytes after the line that names them, or a folder zipped as it is read.
 fn get(root: &Path, path: &str, out: &mut impl Write) -> Result<(), Fail> {
     let inside = resolve(root, path, Missing::Refused)?;
-    // The root has no name of its own: the page calls it Home.
+    // The root itself is named as the panel names it: Home.
     let name = match inside.0.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
         None => "Home".into(),
@@ -338,9 +389,10 @@ fn get(root: &Path, path: &str, out: &mut impl Write) -> Result<(), Fail> {
     if !md.is_file() {
         return Err(Refused::new(400, "not a file").into());
     }
+    let media = crate::media::of(&path);
     line(
         out,
-        &serde_json::json!({ "name": name, "type": "application/octet-stream", "size": md.len() }),
+        &serde_json::json!({ "name": name, "type": media, "size": md.len() }),
     )?;
     std::io::copy(&mut file, out).map_err(Fail::Broken)?;
     Ok(())
@@ -380,7 +432,7 @@ fn zip_time(t: std::time::SystemTime) -> Option<zip::DateTime> {
 }
 
 /// A folder as a zip, written as it is read: nothing is staged on disk. Symlinks are left
-/// out (they could lead outside the shared folder, or loop); unreadable folders are left
+/// out (they could lead outside the root, or loop); unreadable folders are left
 /// empty rather than failing the whole download.
 fn write_zip(dir: &Path, top: &str, out: &mut impl Write) -> zip::result::ZipResult<()> {
     use zip::write::SimpleFileOptions;
@@ -476,25 +528,23 @@ fn unique(dir: &Path, name: &str) -> String {
     }
 }
 
-/// Saves the `len` bytes of `input` as `name` in `folder`, in `sub` under it for a
-/// folder's upload: written to a hidden file first and renamed only once exactly `len`
-/// bytes came, so nothing on the desktop sees (or opens) a half-uploaded file, and an
-/// upload cut short leaves nothing.
+/// Saves the `len` bytes of `input` as `name` in `folder`: written to a hidden file first
+/// and renamed only once all `len` bytes came, so nothing on the desktop sees (or opens) a
+/// half-uploaded file, and an upload cut short leaves nothing.
 fn put(
     root: &Path,
     len: u64,
     folder: &str,
     name: &str,
-    sub: &str,
     input: &mut impl Read,
 ) -> Result<serde_json::Value, Fail> {
     let name = clean_name(name.as_ref()).ok_or_else(|| Refused::new(400, "invalid file name"))?;
-    // The folder (the upload folder is made by the first upload) and `sub` inside it
-    // ("Photos/2024") are made as needed, one level at a time from the root, each step
-    // checked: a symlink on the way could lead outside the shared folder, and nothing may
-    // be made out there. Each is a relative path, as `resolve` takes one.
+    // The folder ("Downloads/Photos/2024": the upload folder is made by the first upload)
+    // is made as needed, one level at a time from the root, each step checked: a symlink on
+    // the way could lead outside the root, and nothing may be made out there. It is a
+    // relative path, as `resolve` takes one.
     let mut inside = Inside(PathBuf::new());
-    for part in relative(folder)?.join(relative(sub)?).components() {
+    for part in relative(folder)?.components() {
         let p =
             clean_name(part.as_os_str()).ok_or_else(|| Refused::new(400, "invalid folder name"))?;
         let next = inside.full(root).join(p);
@@ -505,7 +555,7 @@ fn put(
         }
         inside = match std::fs::canonicalize(&next) {
             Ok(c) => Inside::of(root, &c)?,
-            Err(_) => return Err(Refused::new(403, "outside the shared folder").into()),
+            Err(_) => return Err(Refused::new(403, "outside the root").into()),
         };
         if !inside.full(root).is_dir() {
             return Err(Refused::new(409, "a file is in the way of the folder").into());
@@ -536,8 +586,8 @@ fn put(
     Ok(serde_json::json!({ "path": saved.page(), "size": written }))
 }
 
-/// Copies exactly `len` bytes of `input` to `file`: an input that ends before them, or
-/// has more after them, is refused.
+/// Copies the `len` bytes of `input` to `file`: an input that ends before them is
+/// refused. What follows them is no part of the request, and is not read.
 fn copy_exactly(input: &mut impl Read, file: &mut impl Write, len: u64) -> Result<(), Refused> {
     let interrupted = || Refused::new(400, "upload interrupted");
     let mut buf = [0u8; 64 << 10];
@@ -558,43 +608,45 @@ fn copy_exactly(input: &mut impl Read, file: &mut impl Write, len: u64) -> Resul
         file.write_all(&buf[..n])
             .map_err(|e| Refused::new(507, format!("cannot write: {e}")))?;
     }
-    // One more byte is a longer upload than the request said.
-    loop {
-        match input.read(&mut buf[..1]) {
-            Ok(0) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(_) | Err(_) => return Err(interrupted()),
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    /// A scratch root of its own under the system's temporary folder, removed at the end.
-    struct Root(PathBuf);
+    /// A scratch folder of its own under the system's temporary folder, removed at the end.
+    struct Scratch(PathBuf);
 
-    impl Root {
-        fn new(tag: &str) -> Root {
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
             let p = std::env::temp_dir().join(format!("voxl-files-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&p).unwrap();
-            Root(std::fs::canonicalize(p).unwrap())
+            Scratch(std::fs::canonicalize(p).unwrap())
+        }
+
+        fn text(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        /// A service that serves this folder alone.
+        fn served(&self) -> Allowed {
+            Allowed(vec![self.0.clone()])
         }
     }
 
-    impl Drop for Root {
+    impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn run(root: &Root, args: &[&str], input: &[u8]) -> (i32, Vec<u8>) {
-        let mut all = vec!["--root".to_string(), root.0.to_string_lossy().into_owned()];
-        all.extend(args.iter().map(|s| s.to_string()));
-        let request = parse(&all).unwrap();
+    /// One run: `request` as its line on stdin, then `body`; its status and its stdout.
+    fn ask(allowed: &Allowed, request: &serde_json::Value, body: &[u8]) -> (i32, Vec<u8>) {
+        let input = [format!("{request}\n").as_bytes(), body].concat();
         let mut out = Vec::new();
-        let status = answer(request, &mut &input[..], &mut out);
+        let status = serve(allowed, &mut &input[..], &mut out);
         (status, out)
     }
 
@@ -603,13 +655,16 @@ mod tests {
         serde_json::from_slice(&out[..end]).unwrap()
     }
 
-    /// What is put is got back byte for byte, listed by its name and size, and a second
-    /// put of the same name lands beside it: over uploads of every size from nothing to
-    /// past a copy buffer. A stdin shorter or longer than `--bytes` says is refused, and leaves no file and no
-    /// part of one.
+    /// What is put is got back byte for byte, with its media type, listed by its name and
+    /// size, and a second put of the same name lands beside it: over uploads of every size
+    /// from nothing to past a copy buffer, into folders made as they are needed. A stdin
+    /// that ends before the bytes the request said is refused, and leaves no file and no part
+    /// of one; what follows them is not read.
     #[test]
     fn what_is_put_is_got_and_listed() {
-        let root = Root::new("put");
+        let root = Scratch::new("put");
+        let served = root.served();
+        let r = root.text();
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut draw = |n: u64| {
             x ^= x << 13;
@@ -620,35 +675,40 @@ mod tests {
         for i in 0..40 {
             let len = draw(200_000) as usize;
             let body: Vec<u8> = (0..len).map(|_| draw(256) as u8).collect();
-            let name = format!("f{i}.bin");
-            let put = |said: usize, body: &[u8]| {
-                let said = said.to_string();
-                run(&root, &["put", "--bytes", &said, "up", &name], body)
-            };
-            // Cut short, or run past what it said: refused, and nothing of it is left.
-            let before = std::fs::read_dir(root.0.join("up")).map_or(0, |d| d.count());
-            for said in [
-                len + 1 + draw(1000) as usize,
-                len.saturating_sub(1 + draw(1000) as usize),
-            ] {
-                if said == len {
-                    continue;
-                }
-                let (status, out) = put(said, &body);
-                let refused = first_line(&out)["status"].as_u64();
-                assert_eq!((status, refused), (1, Some(400)));
-                let after = std::fs::read_dir(root.0.join("up")).map_or(0, |d| d.count());
-                assert_eq!(after, before, "a refused upload left a file");
+            let name = format!("f{i}.{}", ["bin", "html", "PNG"][i % 3]);
+            let folder = ["up", "up/a/b", "up/./c"][i % 3];
+            let put = |said: usize| json!({ "op": "put", "root": r, "folder": folder, "name": name, "bytes": said });
+            let at = root.0.join(folder);
+            let count = || std::fs::read_dir(&at).map_or(0, |d| d.count());
+            // Cut short: refused, and nothing of it is left.
+            let before = count();
+            if len > 0 {
+                let cut = len - 1 - draw(len.min(1000) as u64) as usize;
+                let (status, out) = ask(&served, &put(len), &body[..cut]);
+                assert_eq!(
+                    (status, first_line(&out)["status"].as_u64()),
+                    (1, Some(400))
+                );
+                assert_eq!(count(), before, "a refused upload left a file");
             }
-            let (status, out) = put(len, &body);
+            // With bytes after it, which are no part of it.
+            let (status, out) = ask(&served, &put(len), &[&body[..], b"more"].concat());
             assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
             assert_eq!(first_line(&out)["size"].as_u64(), Some(len as u64));
-            let (status, out) = run(&root, &["get", &format!("up/{name}")], &[]);
+            let path = format!("{}/{name}", relative(folder).unwrap().display());
+            let got = json!({ "op": "get", "root": r, "path": path });
+            let (status, out) = ask(&served, &got, &[]);
             assert_eq!(status, 0);
             let end = out.iter().position(|&b| b == b'\n').unwrap();
-            assert_eq!(first_line(&out)["size"].as_u64(), Some(len as u64));
+            let header = first_line(&out);
+            assert_eq!(header["size"].as_u64(), Some(len as u64));
+            assert_eq!(header["type"], crate::media::of(Path::new(&name)));
             assert_eq!(&out[end + 1..], &body[..]);
-            let (_, out) = run(&root, &["list", "up"], &[]);
+            let (_, out) = ask(
+                &served,
+                &json!({ "op": "list", "root": r, "path": folder }),
+                &[],
+            );
             let listed = first_line(&out);
             let entry = listed["entries"]
                 .as_array()
@@ -659,43 +719,223 @@ mod tests {
                 .unwrap();
             assert_eq!(entry["size"].as_u64(), Some(len as u64));
         }
-        let args = ["put", "--bytes", "1", "up", "f0.bin"];
-        let (status, out) = run(&root, &args, b"x");
+        let again = json!({ "op": "put", "root": r, "folder": "up", "name": "f0.bin", "bytes": 1 });
+        let (status, out) = ask(&served, &again, b"x");
         assert_eq!(status, 0);
         assert_eq!(first_line(&out)["path"], "up/f0 (1).bin");
     }
 
-    /// No path a page sends reaches outside the root: `..`, absolute paths and a symlink
-    /// out are refused, for every request, and as an upload's folder or its subfolder.
+    /// No request reaches outside its root: `..`, absolute paths and a link out are
+    /// refused, for every operation, and as an upload's folder; a root is served only when
+    /// its real path is inside a folder allowed (a link into one is that folder), and one
+    /// outside them, or none, is refused before anything is read or written.
     #[test]
     fn nothing_reaches_outside_the_root() {
-        let root = Root::new("out");
-        let outside = Root::new("outside");
+        let top = Scratch::new("out");
+        let outside = Scratch::new("outside");
         std::fs::write(outside.0.join("secret"), b"s").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside.0, root.0.join("link")).unwrap();
+        let allowed = top.0.join("allowed");
+        std::fs::create_dir_all(allowed.join("in")).unwrap();
+        std::fs::write(allowed.join("in/page.html"), b"<p>").unwrap();
+        std::os::unix::fs::symlink(&outside.0, allowed.join("link")).unwrap();
+        std::os::unix::fs::symlink(&allowed, top.0.join("Documents")).unwrap();
+        let served = Allowed(vec![allowed.clone()]);
+        let root = allowed.to_str().unwrap();
         let tries = [
-            "../voxl-files-outside",
+            "../../voxl-files-outside",
             "/etc",
             "link",
             "link/secret",
             "a/../../x",
         ];
         for path in tries {
-            for args in [vec!["list", path], vec!["get", path]] {
-                let (status, out) = run(&root, &args, &[]);
-                assert_eq!(status, 1, "{args:?}: {}", String::from_utf8_lossy(&out));
+            for op in ["list", "get"] {
+                let (status, out) = ask(
+                    &served,
+                    &json!({ "op": op, "root": root, "path": path }),
+                    &[],
+                );
+                assert_eq!(status, 1, "{op} {path}: {}", String::from_utf8_lossy(&out));
                 let code = first_line(&out)["status"].as_u64().unwrap();
-                assert!([400, 403, 404].contains(&code), "{args:?}: {code}");
+                assert!([400, 403, 404].contains(&code), "{op} {path}: {code}");
             }
-            let args = ["put", "--bytes", "1", path, "n"];
-            let (status, _) = run(&root, &args, b"x");
-            assert_eq!(status, 1, "put into {path}");
-            let args = ["put", "--bytes", "1", ".", "n", path];
-            let (status, _) = run(&root, &args, b"x");
-            assert_eq!(status, 1, "put into the root's {path}");
+            let put = json!({ "op": "put", "root": root, "folder": path, "name": "n", "bytes": 1 });
+            assert_eq!(ask(&served, &put, b"x").0, 1, "put into {path}");
         }
         assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 1);
+        // A root through a link into the folder allowed is that folder.
+        let linked = format!("{}/Documents/in", top.text());
+        let (status, out) = ask(
+            &served,
+            &json!({ "op": "get", "root": linked, "path": "page.html" }),
+            &[],
+        );
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(first_line(&out)["type"], "text/html");
+        // Roots outside every folder allowed, or none.
+        for (root, want) in [
+            (outside.text().to_string(), 403),
+            (top.text().to_string(), 403),
+            (format!("{root}/link"), 403),
+            (format!("{root}/in/page.html"), 400),
+            (format!("{root}/nothing"), 404),
+            ("relative".to_string(), 404),
+        ] {
+            for request in [
+                json!({ "op": "list", "root": root, "path": "" }),
+                json!({ "op": "get", "root": root, "path": "secret" }),
+                json!({ "op": "put", "root": root, "folder": "", "name": "n", "bytes": 1 }),
+            ] {
+                let (status, out) = ask(&served, &request, b"x");
+                assert_eq!(status, 1, "{request}");
+                assert_eq!(first_line(&out)["status"], want, "{request}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 1);
+    }
+
+    /// A request is one line of JSON that is exactly an operation and its fields: `list`
+    /// and `get` a root and a path, `put` a root, a folder, a name and a whole number of
+    /// bytes, each of its type, and nothing else. Over generated requests (an operation of
+    /// four, each field present or not and of its type or another, a field more), against
+    /// that grammar written apart; a request read has the fields as given. A line with no
+    /// end, or that is not JSON, is refused too.
+    #[test]
+    fn a_request_is_exactly_its_fields() {
+        let root = Scratch::new("ask");
+        let served = root.served();
+        let mut rng = crate::xorshift::Xorshift::new(0xbb67_ae85_84ca_a73b);
+        let ops = ["list", "get", "put", "rm"];
+        let names = ["root", "path", "folder", "name", "bytes", "sub"];
+        for _ in 0..20_000 {
+            let op = ops[rng.below(4) as usize];
+            let mut fields = serde_json::Map::new();
+            fields.insert("op".into(), op.into());
+            for name in names {
+                match rng.below(5) {
+                    0 | 1 => {}
+                    2 => {
+                        fields.insert(name.into(), json!(7));
+                    }
+                    3.. => {
+                        let value = match name {
+                            "root" => json!(root.text()),
+                            "bytes" => json!(3),
+                            _ => json!(format!("{name}-value")),
+                        };
+                        fields.insert(name.into(), value);
+                    }
+                }
+            }
+            let has =
+                |name: &str, number: bool| fields.get(name).is_some_and(|v| v.is_u64() == number);
+            let exactly = |wanted: &[&str]| {
+                names
+                    .iter()
+                    .all(|n| fields.contains_key(*n) == wanted.contains(n))
+            };
+            let ok = match op {
+                "list" | "get" => {
+                    exactly(&["root", "path"]) && has("root", false) && has("path", false)
+                }
+                "put" => {
+                    exactly(&["root", "folder", "name", "bytes"])
+                        && has("root", false)
+                        && has("folder", false)
+                        && has("name", false)
+                        && has("bytes", true)
+                }
+                _ => false,
+            };
+            let line = serde_json::Value::Object(fields.clone()).to_string();
+            let got = served.request(line.as_bytes());
+            let text = |name: &str| fields[name].as_str().unwrap().to_string();
+            let want = |r: Root| match op {
+                "list" => Request::List {
+                    root: r,
+                    path: text("path"),
+                },
+                "get" => Request::Get {
+                    root: r,
+                    path: text("path"),
+                },
+                _ => Request::Put {
+                    root: r,
+                    folder: text("folder"),
+                    name: text("name"),
+                    len: fields["bytes"].as_u64().unwrap(),
+                },
+            };
+            match (got, ok) {
+                (Ok(request), true) => assert_eq!(request, want(Root(root.0.clone())), "{line}"),
+                (Err(r), false) => assert_eq!(r.status, 400, "{line}"),
+                (got @ Ok(_), false) | (got @ Err(_), true) => panic!("{line}: {got:?}"),
+            }
+        }
+        let list = json!({ "op": "list", "root": root.text(), "path": "" }).to_string();
+        for line in [list.clone(), "not json\n".into(), "{}\n".into()] {
+            let mut out = Vec::new();
+            assert_eq!(serve(&served, &mut line.as_bytes(), &mut out), 1, "{line}");
+            assert_eq!(first_line(&out)["status"], 400, "{line}");
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            serve(&served, &mut format!("{list}\n").as_bytes(), &mut out),
+            0
+        );
+    }
+
+    /// The command line is `serve` and one `--allow` or more, in either spelling, each a
+    /// folder, and nothing else; each folder is taken by its real path. Over generated
+    /// command lines (the verb or another, flags of each spelling, folders real, through a
+    /// link, missing or a file, unknown flags, a flag at the end without its value), against
+    /// that grammar written apart.
+    #[test]
+    fn the_command_line_names_the_folders_served() {
+        let top = Scratch::new("allow");
+        std::fs::create_dir(top.0.join("a=b")).unwrap();
+        std::fs::create_dir(top.0.join("--c")).unwrap();
+        std::fs::write(top.0.join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(top.0.join("a=b"), top.0.join("link")).unwrap();
+        let dirs: [(String, Option<PathBuf>); 5] = [
+            (format!("{}/a=b", top.text()), Some(top.0.join("a=b"))),
+            (format!("{}/--c", top.text()), Some(top.0.join("--c"))),
+            (format!("{}/link", top.text()), Some(top.0.join("a=b"))),
+            (format!("{}/none", top.text()), None),
+            (format!("{}/file", top.text()), None),
+        ];
+        let mut rng = crate::xorshift::Xorshift::new(0x510e_527f_ade6_82d1);
+        for _ in 0..5_000 {
+            let verb = ["serve", "list", "--allow"][rng.below(3) as usize];
+            let mut args = vec![verb.to_string()];
+            let mut ok = verb == "serve";
+            let mut want = Vec::new();
+            for _ in 0..rng.below(4) {
+                let (dir, real) = &dirs[rng.below(dirs.len() as u64) as usize];
+                match rng.below(5) {
+                    0 => {
+                        args.extend(["--root".to_string(), dir.clone()]);
+                        ok = false;
+                    }
+                    1 | 2 => args.push(format!("--allow={dir}")),
+                    3.. => args.extend(["--allow".to_string(), dir.clone()]),
+                }
+                match real {
+                    Some(real) => want.push(real.clone()),
+                    None => ok = false,
+                }
+            }
+            if rng.below(8) == 0 {
+                args.push("--allow".into());
+                ok = false;
+            }
+            let want = (ok && !want.is_empty()).then_some(want);
+            match (parse(&args), want) {
+                (Ok(Allowed(got)), Some(w)) => assert_eq!(got, w, "{args:?}"),
+                (Err(_), None) => {}
+                (got, w) => panic!("{args:?}: {got:?}, wanted {w:?}"),
+            }
+        }
     }
 
     /// A time is the milliseconds since 1970 began, before it negative, and an entry is
@@ -703,7 +943,7 @@ mod tests {
     /// were made, and a file set to one of them listed with it.
     #[test]
     fn a_time_is_its_milliseconds_since_1970_either_side() {
-        let root = Root::new("time");
+        let root = Scratch::new("time");
         let mut rng = crate::xorshift::Xorshift::new(0x510e_527f_ade6_82d1);
         for i in 0..2_000u32 {
             // Whole milliseconds, up to some 35 years either way.
@@ -733,81 +973,6 @@ mod tests {
         }
     }
 
-    /// The arguments are a request exactly: `--root` and a verb's own fields, `list` and
-    /// `get` a path, `put` a folder, a name and at most one subfolder with `--bytes` a
-    /// whole number, and nothing else. Over generated command lines (the root given or
-    /// not, `--bytes` of any word or none, a verb of four, zero to four words, the flags
-    /// anywhere among them), against that grammar written apart; a request is read with
-    /// the fields as given.
-    #[test]
-    fn a_request_is_exactly_its_fields() {
-        let root = Root::new("args");
-        let r = root.0.to_string_lossy().into_owned();
-        let mut rng = crate::xorshift::Xorshift::new(0xbb67_ae85_84ca_a73b);
-        let lengths = ["3", "0", "x", "-1", "18446744073709551616"];
-        let verbs = ["list", "get", "put", "rm"];
-        let words = ["a", "b c", "..", "--max-bytes", "1"];
-        for _ in 0..20_000 {
-            let verb = verbs[rng.below(4) as usize];
-            let fields: Vec<&str> = (0..rng.below(5))
-                .map(|_| words[rng.below(words.len() as u64) as usize])
-                .collect();
-            let with_root = rng.below(4) > 0;
-            let bytes = (rng.below(2) == 0).then(|| lengths[rng.below(5) as usize]);
-            // Each word one unit, each flag with its value one: a flag goes between units.
-            let mut units: Vec<Vec<String>> = std::iter::once(verb)
-                .chain(fields.iter().copied())
-                .map(|w| vec![w.to_string()])
-                .collect();
-            let mut put_flag = |flag: &str, value: &str| {
-                let at = rng.below(units.len() as u64 + 1) as usize;
-                units.insert(at, vec![flag.to_string(), value.to_string()]);
-            };
-            if with_root {
-                put_flag("--root", &r);
-            }
-            if let Some(n) = bytes {
-                put_flag("--bytes", n);
-            }
-            let args: Vec<String> = units.concat();
-            let len = bytes.map(|n| n.parse::<u64>());
-            let ok = with_root
-                && matches!(
-                    (verb, fields.len(), len),
-                    ("list" | "get", 1, None) | ("put", 2 | 3, Some(Ok(_)))
-                );
-            match (parse(&args), ok) {
-                (Ok(Request::List { path, .. }), true) => {
-                    assert_eq!((verb, path.as_str()), ("list", fields[0]))
-                }
-                (Ok(Request::Get { path, .. }), true) => {
-                    assert_eq!((verb, path.as_str()), ("get", fields[0]))
-                }
-                (
-                    Ok(Request::Put {
-                        len,
-                        folder,
-                        name,
-                        sub,
-                        ..
-                    }),
-                    true,
-                ) => {
-                    assert_eq!(verb, "put");
-                    assert_eq!(Some(Ok(len)), bytes.map(str::parse));
-                    assert_eq!((folder.as_str(), name.as_str()), (fields[0], fields[1]));
-                    let given = match fields[..] {
-                        [_, _, sub] => sub,
-                        [] | [_] | [_, _] | [_, _, _, _, ..] => "",
-                    };
-                    assert_eq!(sub, given);
-                }
-                (Err(_), false) => {}
-                (got @ Ok(_), false) | (got @ Err(_), true) => panic!("{args:?}: {got:?}"),
-            }
-        }
-    }
-
     /// A folder zipped reads back, with the zip crate's own reader, as exactly the same
     /// tree: every folder (empty ones too) and every file under the top name, with its
     /// bytes. Over generated trees (names of ASCII and of other scripts, nesting, empty
@@ -821,7 +986,7 @@ mod tests {
         const EXTS: [&str; 4] = ["", ".txt", ".zip", ".GZ"];
         let mut rng = crate::xorshift::Xorshift::new(0x3c6e_f372_fe94_f82b);
         for case in 0..25 {
-            let root = Root::new(&format!("zip{case}"));
+            let root = Scratch::new(&format!("zip{case}"));
             let top = format!("{}-top", PARTS[rng.below(8) as usize]);
             let base = root.0.join("src");
             std::fs::create_dir_all(&base).unwrap();

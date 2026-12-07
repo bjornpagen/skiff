@@ -45,16 +45,19 @@
 
         /// A session over `transport`, decoded by this device's AV1 decoder
         /// (`VideoToolboxAV1Decoder`): on a device that has none the session ends at its
-        /// hello, for that cause.
+        /// hello, for that cause. `onTold` is told what the session says for the app
+        /// (`Told`).
         public convenience init(
             transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             pace: Pace = .full,
             onLive: @escaping @MainActor () -> Void = {},
+            onTold: @escaping @MainActor (Told) -> Void = { _ in },
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.init(
                 transport: transport, last: last, diagnostics: diagnostics, pace: pace,
-                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onEnd: onEnd)
+                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onTold: onTold,
+                onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making, which
@@ -65,11 +68,12 @@
             pace: Pace = .full,
             decoder: @escaping (@escaping Show) -> any VideoDecoder,
             onLive: @escaping @MainActor () -> Void = {},
+            onTold: @escaping @MainActor (Told) -> Void = { _ in },
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             screen = ScreenView(
                 transport: transport, last: last, diagnostics: diagnostics, pace: pace,
-                decoder: decoder, onLive: onLive, onEnd: onEnd)
+                decoder: decoder, onLive: onLive, onTold: onTold, onEnd: onEnd)
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -99,6 +103,7 @@
         private let pace: Pace
         private let decoder: (@escaping VoxlViewController.Show) -> any VideoDecoder
         private let onLive: @MainActor () -> Void
+        private let onTold: @MainActor (Told) -> Void
         private let onEnd: @MainActor (End, LastPicture) -> Void
 
         /// A session over `transport`, decoded by this device's AV1 decoder. `last` is
@@ -106,17 +111,20 @@
         /// the screen measures of itself and draws in a corner, which is nothing unless
         /// asked; `pace` is whether the screen asks the display for its highest rate
         /// while it is seen (`Pace`); `onLive` is told each
-        /// time a picture comes to a screen that had none or a dimmed one; `onEnd` is told
-        /// why the session ended, once, with the picture it showed last.
+        /// time a picture comes to a screen that had none or a dimmed one; `onTold` what the
+        /// session says for the app (`Told`); `onEnd` is told why the session ended, once,
+        /// with the picture it showed last.
         public init(
             transport: any Transport, last: LastPicture = .none, diagnostics: Diagnostics = .off,
             pace: Pace = .full,
             onLive: @escaping @MainActor () -> Void = {},
+            onTold: @escaping @MainActor (Told) -> Void = { _ in },
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.init(
                 transport: transport, last: last, diagnostics: diagnostics, pace: pace,
-                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onEnd: onEnd)
+                decoder: { VideoToolboxAV1Decoder(show: $0) }, onLive: onLive, onTold: onTold,
+                onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making.
@@ -125,6 +133,7 @@
             pace: Pace = .full,
             decoder: @escaping (@escaping VoxlViewController.Show) -> any VideoDecoder,
             onLive: @escaping @MainActor () -> Void = {},
+            onTold: @escaping @MainActor (Told) -> Void = { _ in },
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.transport = transport
@@ -133,13 +142,14 @@
             self.pace = pace
             self.decoder = decoder
             self.onLive = onLive
+            self.onTold = onTold
             self.onEnd = onEnd
         }
 
         public func makeUIViewController(context: Context) -> VoxlViewController {
             VoxlViewController(
                 transport: transport, last: last, diagnostics: diagnostics, pace: pace,
-                decoder: decoder, onLive: onLive, onEnd: onEnd)
+                decoder: decoder, onLive: onLive, onTold: onTold, onEnd: onEnd)
         }
 
         public func updateUIViewController(_ controller: VoxlViewController, context: Context) {}

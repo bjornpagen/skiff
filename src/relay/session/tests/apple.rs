@@ -389,6 +389,41 @@ fn said(rng: &mut Xorshift) -> Value {
     json!({ "kind": "said", "text": utf8(&message.json()), "is": is })
 }
 
+/// Something the desktop opens, as the daemon writes it (`ServerMessage::Open`): a link of
+/// the web's schemes, its host and path of the characters a URL holds as they are; or a file
+/// by its real path, names of any text, and its media type.
+fn opened(rng: &mut Xorshift) -> Value {
+    const URLISH: &[u8] = b"abcxyzABZ0189-._~!$&'()*+,;=:@/?#%";
+    let urlish = |rng: &mut Xorshift, most: u64| -> String {
+        (0..rng.below(most))
+            .map(|_| char::from(URLISH[rng.below(URLISH.len() as u64) as usize]))
+            .collect()
+    };
+    let (bytes, is) = match rng.below(2) {
+        0 => {
+            let scheme = ["http", "https", "HTTPS"][rng.below(3) as usize];
+            let host = format!("h{}.example", rng.below(100));
+            let link = format!("{scheme}://{host}/{}", urlish(rng, 24));
+            let is = json!({ "open": { "link": utf8(&link) } });
+            ([&[0][..], link.as_bytes()].concat(), is)
+        }
+        1.. => {
+            // A real path: absolute, each part a name (no separator, no NUL, never `.` or
+            // `..`, never empty).
+            let path: String = (0..rng.range(1, 4))
+                .map(|_| format!("/p{}", text(rng, 8).replace(['/', '\0'], "")))
+                .collect();
+            let media = text(rng, 12).replace('\0', "");
+            let is = json!({ "open": { "file": utf8(&path), "type": utf8(&media) } });
+            let bytes = [&[1][..], media.as_bytes(), &[0], path.as_bytes()].concat();
+            (bytes, is)
+        }
+    };
+    let target = crate::open::Target::read(&bytes).expect("a target's bytes");
+    let text = ServerMessage::Open(target).json();
+    json!({ "kind": "said", "text": utf8(&text), "is": is })
+}
+
 /// The relay's word that a session ends, as `run` writes it for the page.
 fn close(rng: &mut Xorshift) -> Value {
     let why = text(rng, 24);
@@ -522,6 +557,15 @@ fn edges() -> Vec<String> {
             "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":true}}",
             "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":7}",
             "{\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":2},\"codec\":\"c\",\"t\":\"hello\",\"more\":[]}",
+            "{\"t\":\"open\"}",
+            "{\"t\":\"open\",\"link\":\"ftp://h/x\"}",
+            "{\"t\":\"open\",\"link\":\"https:x\"}",
+            "{\"t\":\"open\",\"link\":7}",
+            "{\"t\":\"open\",\"link\":\"https://h/x\",\"file\":\"/a\",\"type\":\"t\"}",
+            "{\"t\":\"open\",\"file\":\"relative/a\",\"type\":\"text/html\"}",
+            "{\"t\":\"open\",\"file\":\"/a\"}",
+            "{\"t\":\"open\",\"file\":\"/a\",\"type\":\"text/html\"}",
+            "{\"t\":\"open\",\"link\":\"https://h/x\"}",
         ]
         .map(String::from),
     );
@@ -691,6 +735,9 @@ fn wire_vectors() -> String {
     for _ in 0..400 {
         vectors.push(relayed(&marred(&mut rng)));
     }
+    for _ in 0..60 {
+        vectors.push(opened(&mut rng));
+    }
     vectors.iter().map(|v| format!("{v}\n")).collect()
 }
 
@@ -759,6 +806,7 @@ fn the_apple_vectors_reach_every_message_and_refusal() {
         "said clip",
         "said mic",
         "said close",
+        "said open",
         "shown cursor",
         "shown clipImage",
         "relayed refused",

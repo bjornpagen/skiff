@@ -37,7 +37,7 @@ struct Flags {
     /// goes as the server's proxy is asked for it (when not given, the protocol's); or
     /// `--lane-socket`, the unix socket of this machine it is.
     lane: session::Way,
-    /// `--ssh`: where `voxl attach` and `voxl files` run.
+    /// `--ssh`: where `voxl attach` and `voxl files serve` run.
     ssh: ssh::Destination,
     /// `--port`: the page's port on 127.0.0.1.
     port: u16,

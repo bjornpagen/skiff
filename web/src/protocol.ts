@@ -49,11 +49,14 @@ export interface Resize {
 }
 
 /** JSON text messages from the relay: src/hub.rs's `ServerMessage` as the server sends
- * them, and the session's end with its cause. */
+ * them, and the session's end with its cause. The desktop's `open` (a link or a file it
+ * hands its viewers) is read as its kind alone: the page opens nothing, and reads none of
+ * its fields. */
 export type ServerMessage =
 	| Hello
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
+	| { t: 'open' }
 	| { t: 'close'; why: string };
 
 /** What a key did. */
@@ -130,8 +133,8 @@ export function parseVideoHeader(b: Uint8Array): ReadHeader {
 
 /** A message from the relay, read once, where it arrives. */
 export type FromRelay =
-	/** A text message: the daemon's hello, clipboard or microphone word, or the relay's
-	 * word of why the session ends. */
+	/** A text message: the daemon's hello, clipboard, microphone word or open, or the
+	 * relay's word of why the session ends. */
 	| { readonly k: 'said'; readonly m: ServerMessage }
 	/** A video update: its header, and its AV1 temporal unit. */
 	| {
@@ -187,6 +190,7 @@ const TEXT: {
 		typeof on === 'boolean'
 			? said({ t: 'mic', on })
 			: bad('a microphone word that says neither on nor off'),
+	open: () => said({ t: 'open' }),
 	close: ({ why }) =>
 		typeof why === 'string'
 			? said({ t: 'close', why })
@@ -281,7 +285,7 @@ export type FromWorker =
 	| { t: 'cursor'; buf: ArrayBuffer }
 	| { t: 'clipImage'; buf: ArrayBuffer }
 	| { t: 'log'; s: string }
-	| Exclude<ServerMessage, { t: 'close' }>;
+	| Exclude<ServerMessage, { t: 'close' } | { t: 'open' }>;
 
 /** Page -> worker. */
 export type ToWorker =

@@ -55,7 +55,7 @@
         }
 
         func hello(_ hello: Hello) async {
-            screen?.greeted()
+            screen?.greeted(hello)
         }
 
         func cursor(_ cursor: Voxl.Cursor) async {
@@ -67,6 +67,17 @@
         }
 
         func microphone(on: Bool) async {}
+
+        func open(_ opened: Opened) async {
+            screen?.told(.open(opened))
+        }
+    }
+
+    /// What a session tells the app that shows it, besides its picture: where the desktop's
+    /// files are, as its hello says, and each thing the desktop opens.
+    public enum Told: Sendable {
+        case files(Hello.Files)
+        case open(Opened)
     }
 
     /// The picture a screen showed last, for the screen of the session that follows it to
@@ -193,6 +204,7 @@
         /// What the session was last told can be seen of the screen.
         private var sight = Sight.hidden
         private let onLive: @MainActor () -> Void
+        private let onTold: @MainActor (Told) -> Void
         private let onEnd: @MainActor (End, LastPicture) -> Void
 
         // MARK: The picture
@@ -330,6 +342,7 @@
         init(
             transport: any Transport, last: LastPicture, diagnostics: Diagnostics, pace: Pace,
             decoder: @escaping Decoder, onLive: @escaping @MainActor () -> Void,
+            onTold: @escaping @MainActor (Told) -> Void,
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             switch pace {
@@ -354,6 +367,7 @@
             }
             showing = .nothing(.hello)
             self.onLive = onLive
+            self.onTold = onTold
             self.onEnd = onEnd
             super.init(frame: .zero)
 
@@ -631,12 +645,19 @@
             }
         }
 
-        /// The session's hello came: what the screen waits for now is its first picture.
-        fileprivate func greeted() {
+        /// The session's hello came: what the screen waits for now is its first picture,
+        /// and the app is told where the desktop's files are.
+        fileprivate func greeted(_ hello: Hello) {
             if case .nothing(.hello) = showing {
                 showing = .nothing(.picture)
                 mark()
             }
+            onTold(.files(hello.files))
+        }
+
+        /// The app is told what the session says for it.
+        fileprivate func told(_ told: Told) {
+            onTold(told)
         }
 
         /// A live picture comes to rest: it is the last the screen was handed, and no

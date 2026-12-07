@@ -133,6 +133,7 @@ public enum Driver {
                     case .cursor(let cursor): await viewer.cursor(cursor)
                     case .clipboard(let clipboard): await viewer.clipboard(clipboard)
                     case .microphone(let on): await viewer.microphone(on: on)
+                    case .open(let opened): await viewer.open(opened)
                     case .end(let cause):
                         if case .open(let stream) = lane { await stream.close() }
                         await control.close()

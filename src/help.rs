@@ -8,7 +8,10 @@ Usage: voxl [--flag=value]...
        voxl record [--seconds N] [--runtime DIR]
                                             an MP4 on stdout, of N seconds or until
                                             stdin ends
-       voxl files list|get|put ...
+       voxl open [--runtime DIR] LINK-OR-FILE
+                                            the attached viewers open a web link or a
+                                            file of the desktop's
+       voxl files serve --allow DIR...      the files service: one request on stdin
        voxl relay ...
 
 Runs the daemon: streams the X display in $DISPLAY to the sessions that attach to it. A

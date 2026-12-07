@@ -221,6 +221,14 @@ private func check<Message: Equatable>(
                         resize: Hello.Resize(scale: Double(bitPattern: scale))))
             case "clip": stated = .clip(try of.text)
             case "mic": stated = .mic(on: try of.bool)
+            case "open":
+                // A link alone, or a file and its type.
+                if let link = try of.field("link") {
+                    stated = .open(.link(try WebLink(try link.text)))
+                } else {
+                    let path = try of["file"].text
+                    stated = .open(.file(try DesktopFile(path: path, type: try of["type"].text)))
+                }
             case "close": stated = .close(why: try of.text)
             default: throw Vector.Missing(description: "\(vector): no such message")
             }
@@ -232,7 +240,7 @@ private func check<Message: Equatable>(
             #expect(read == stated, "\(vector)")
             seen[kind, default: 0] += 1
         }
-        #expect(seen.count == 4 && seen.values.allSatisfy { $0 > 20 }, "\(seen)")
+        #expect(seen.count == 5 && seen.values.allSatisfy { $0 > 20 }, "\(seen)")
     }
 
     /// A text the relay refuses (`Greeting` in src/relay/session.rs) is refused; one it
@@ -257,7 +265,8 @@ private func check<Message: Equatable>(
                 ]
                 #expect(pages.contains(fault), "\(vector): \(fault)")
                 seen["hello the page refuses", default: 0] += 1
-            case ("other", .success(.clip)), ("other", .success(.mic)), ("other", .success(.close)):
+            case ("other", .success(.clip)), ("other", .success(.mic)), ("other", .success(.open)),
+                ("other", .success(.close)):
                 seen["other read", default: 0] += 1
             case ("other", .failure(let fault)):
                 #expect(fault != .notAMessage, "\(vector)")

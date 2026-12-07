@@ -1,12 +1,13 @@
 //! What a control connection is: its first message says, before the daemon says anything.
-//! `voxl attach` opens a session; `voxl stats`, `voxl screenshot` and `voxl record` ask a
-//! query, which is answered once, on the same connection, and closed. A query never gets a
-//! capability and never reaches a lane: it is not a session.
+//! `voxl attach` opens a session; `voxl stats`, `voxl screenshot`, `voxl record` and `voxl
+//! open` ask a query, which is answered once, on the same connection, and closed. A query
+//! never gets a capability and never reaches a lane: it is not a session.
 //!
-//! An opening is one tag byte, and for a recording what ends it: `0` its asker's stream
-//! closing, or `1` and a big-endian u32 of seconds over 0. An answer is one byte, `0` and
-//! what was asked (JSON, a PNG, an MP4), or `1` and the reason it was refused, in UTF-8;
-//! then the connection closes.
+//! An opening is one tag byte; for a recording what ends it: `0` its asker's stream
+//! closing, or `1` and a big-endian u32 of seconds over 0; and for an open, its target
+//! (`Target::bytes`), to the end of its asker's stream. An answer is one byte, `0` and what
+//! was asked (JSON, a PNG, an MP4, nothing for an open), or `1` and the reason it was
+//! refused, in UTF-8; then the connection closes.
 
 use super::control::Daemon;
 use crate::wire::Byte;
@@ -20,7 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// What a control connection is.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Opening {
     /// A session: `voxl attach`.
     Session,
@@ -28,7 +29,7 @@ pub enum Opening {
 }
 
 /// A query: asked once, answered once.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Query {
     /// The pipeline's counts and each client's state, as JSON: `voxl stats`.
     Stats,
@@ -36,6 +37,8 @@ pub enum Query {
     Screenshot,
     /// An MP4 of what the stream sends until this ends it: `voxl record`.
     Record(Recording),
+    /// The target handed to every viewer attached: `voxl open`. It is refused when none is.
+    Open(crate::open::Target),
 }
 
 /// What ends a recording asked for, before `--max-record-seconds` does.
@@ -54,10 +57,17 @@ enum Kind {
     Stats,
     Screenshot,
     Record,
+    Open,
 }
 
 impl Byte for Kind {
-    const ALL: &'static [Kind] = &[Kind::Session, Kind::Stats, Kind::Screenshot, Kind::Record];
+    const ALL: &'static [Kind] = &[
+        Kind::Session,
+        Kind::Stats,
+        Kind::Screenshot,
+        Kind::Record,
+        Kind::Open,
+    ];
 
     fn byte(self) -> u8 {
         match self {
@@ -65,6 +75,7 @@ impl Byte for Kind {
             Kind::Stats => 2,
             Kind::Screenshot => 3,
             Kind::Record => 4,
+            Kind::Open => 5,
         }
     }
 }
@@ -98,11 +109,13 @@ pub enum NoOpening {
     Recording(u8),
     /// A recording of 0 seconds.
     NoSeconds,
+    /// An open whose target is none.
+    Target(crate::open::NoTarget),
 }
 
 impl Opening {
     /// Its bytes, as its asker writes them.
-    pub fn bytes(self) -> Vec<u8> {
+    pub fn bytes(&self) -> Vec<u8> {
         match self {
             Opening::Session => vec![Kind::Session.byte()],
             Opening::Query(Query::Stats) => vec![Kind::Stats.byte()],
@@ -114,6 +127,9 @@ impl Opening {
                 let mut b = vec![Kind::Record.byte(), Ends::Seconds.byte()];
                 b.extend_from_slice(&s.get().to_be_bytes());
                 b
+            }
+            Opening::Query(Query::Open(target)) => {
+                [vec![Kind::Open.byte()], target.bytes()].concat()
             }
         }
     }
@@ -130,6 +146,15 @@ impl Opening {
             Kind::Session => Ok(Opening::Session),
             Kind::Stats => Ok(Opening::Query(Query::Stats)),
             Kind::Screenshot => Ok(Opening::Query(Query::Screenshot)),
+            Kind::Open => {
+                let mut target = Vec::new();
+                r.read_to_end(&mut target)
+                    .await
+                    .map_err(|_| NoOpening::Ended)?;
+                crate::open::Target::read(&target)
+                    .map(|t| Opening::Query(Query::Open(t)))
+                    .map_err(NoOpening::Target)
+            }
             Kind::Record => {
                 let ends = byte().await?;
                 match Ends::of(ends).ok_or(NoOpening::Recording(ends))? {
@@ -194,6 +219,13 @@ pub async fn answer(
             let until = crate::record::Until::Stopped(stopped);
             crate::record::record(&d.hub, until, d.max_record).await
         }
+        Query::Open(target) => match d.hub.open(&target) {
+            0 => Err(format!("no viewer is attached to open {target}")),
+            told => {
+                log::info!("{target} handed to {told} viewer(s)");
+                Ok(Vec::new())
+            }
+        },
     };
     let (tag, body) = match answer {
         Ok(body) => (Answer::Answered.byte(), body),
@@ -277,7 +309,7 @@ pub async fn ask(
     mut output: impl AsyncWrite + Unpin,
 ) -> std::io::Result<Asked> {
     let (mut from, mut to) = socket.into_split();
-    to.write_all(&Opening::Query(query).bytes()).await?;
+    to.write_all(&Opening::Query(query.clone()).bytes()).await?;
     let ends = match query {
         Query::Record(Recording::UntilClosed) => Some(tokio::spawn(async move {
             drained(&mut input).await;
@@ -286,6 +318,11 @@ pub async fn ask(
                 eprintln!("voxl: the end of the recording not told: {e}");
             }
         })),
+        // Its target ends with the stream.
+        Query::Open(_) => {
+            to.shutdown().await?;
+            None
+        }
         Query::Stats | Query::Screenshot | Query::Record(Recording::Seconds(_)) => None,
     };
     let mut tag = [0u8; 1];

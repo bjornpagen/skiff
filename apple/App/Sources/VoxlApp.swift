@@ -1,7 +1,7 @@
 // Voxl: tap the icon, see the desktop.
 //
 // The app holds no key, no host and no network. Whatever mounts a desktop on this device
-// serves it as two Unix sockets in an app group's folder (`Mounts`), and the app is signed
+// serves it as Unix sockets in an app group's folder (`Mounts`), and the app is signed
 // to open that folder: that is all it knows of where the desktop is, and the system is
 // what lets it in. With one desktop mounted it opens into it; with several it lists them;
 // with none it says so.
@@ -10,6 +10,12 @@
 // and then with no session on, and in place of a session that turns out to have ended
 // while the app was away (`Front`). It connects once more each time it is asked. Nothing
 // is tried twice by itself.
+//
+// What the desktop opens (`voxl open`) opens here: a web link in the system's handler of
+// it, a file in a viewer over the desktop that loads it, and what sits beside and below it,
+// from the desktop's files service (`FileViewer`). Where the mount serves that service, a
+// control in the picture's top corner browses the desktop's files, downloads them and
+// uploads into them (`FilesBrowser`).
 //
 // A URL of the scheme `voxl` opens the app (Info.plist), and that is all it does: nothing
 // of the URL is read, and coming to the front is what looks for the desktop.
@@ -92,6 +98,8 @@ private struct Desk: View {
     let folder: String
     let mounter: URL?
     @State private var front = Front.launched
+    /// What is over the desktop, if anything is: a file it opened, or its files.
+    @State private var over: Over?
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
 
@@ -125,14 +133,28 @@ private struct Desk: View {
                 .background { VoxlStill(last) }
             case .showing(let session):
                 let id = session.transport.id
+                let mount = session.mount
                 VoxlScreen(
                     transport: session.transport, last: session.last,
                     diagnostics: Desk.diagnostics, pace: Desk.pace,
                     onLive: { front.live(id) },
+                    onTold: { told in self.told(told, by: id, of: mount) },
                     onEnd: { end, last in front.ended(id, end, last, in: folder) }
                 )
                 // Another connection is another screen.
                 .id(id)
+                .overlay(alignment: .topTrailing) {
+                    if case .files(let shared) = session.files, let files = mount.files(in: folder) {
+                        Button {
+                            over = Over(.files(FilesPlace(files: files, shared: shared)))
+                        } label: {
+                            Label("Files", systemImage: "folder").labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.large)
+                        .padding()
+                    }
+                }
             case .ended(let mount, let end, let last):
                 Notice(title: end.headline(of: mount), cause: "\(end)") {
                     Button("Connect again") { connect(to: mount, showing: last) }
@@ -140,6 +162,16 @@ private struct Desk: View {
                 }
                 // The desktop stays where it was, dimmed, under what is said of it.
                 .background { VoxlStill(last) }
+            }
+        }
+        .sheet(item: $over) { over in
+            switch over.what {
+            case .file(let file, .some(let files)):
+                FileViewer(file: file, files: files) { self.over = nil }
+            case .file(let file, .none):
+                FilesUnreachable(file: file) { self.over = nil }
+            case .files(let place):
+                FilesBrowser(place: place) { self.over = nil }
             }
         }
         // The first word is the launch, where `was` is `now`; after it, coming to the
@@ -162,6 +194,17 @@ private struct Desk: View {
     /// unless the other switch on that page is on: the two are there to be compared.
     private static var pace: Pace {
         UserDefaults.standard.bool(forKey: "VoxlSystemPace") ? .systems : .full
+    }
+
+    /// What a session said for the app: where the desktop's files are, kept with the
+    /// session; or something the desktop opens, a link in the system's own handler of it
+    /// and a file in a viewer over the desktop.
+    private func told(_ told: Told, by id: SocketTransport.ID, of mount: Mount) {
+        switch told {
+        case .files(let files): front.heard(id, files: files)
+        case .open(.link(let link)): UIApplication.shared.open(link.url)
+        case .open(.file(let file)): over = Over(.file(file, mount.files(in: folder)))
+        }
     }
 
     private func look() {
@@ -193,6 +236,23 @@ private struct Desk: View {
         case .orderedDescending: false
         case .orderedSame: one.name < other.name
         }
+    }
+}
+
+/// What is over the desktop, each time anew.
+private struct Over: Identifiable {
+    enum What {
+        /// A file the desktop opened, and its mount's files service, if it serves one.
+        case file(DesktopFile, FilesSocket?)
+        /// The desktop's files, browsed.
+        case files(FilesPlace)
+    }
+
+    let id = UUID()
+    let what: What
+
+    init(_ what: What) {
+        self.what = what
     }
 }
 

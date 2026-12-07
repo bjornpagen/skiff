@@ -531,7 +531,7 @@ async fn a_query_never_mints_a_capability_or_reaches_a_lane() {
         Query::Record(Recording::UntilClosed),
         Query::Record(Recording::Seconds(one)),
     ] {
-        let answer = query(&d, q).await;
+        let answer = query(&d, q.clone()).await;
         assert!(
             matches!(answer.first(), Some(0 | 1)),
             "{q:?}: {:?}",
@@ -556,6 +556,48 @@ async fn a_query_never_mints_a_capability_or_reaches_a_lane() {
     let stats = query(&d, Query::Stats).await;
     let stats: serde_json::Value = serde_json::from_slice(&stats[1..]).unwrap();
     assert_eq!(stats["clients"][0]["way"]["way"], "lane", "{stats}");
+}
+
+/// `voxl open` hands its target to every session's viewer, as the `open` message on its
+/// control stream, and is answered with nothing; with no session it is refused, saying so,
+/// and a recording is no viewer. Over links and files, to no session, a recording alone,
+/// and one and two sessions.
+#[tokio::test]
+async fn an_open_reaches_every_viewer_and_needs_one() {
+    use super::query::Query;
+    use crate::hub::ServerMessage;
+    use crate::open::Target;
+    let hub = Hub::new(crate::hub::tests::hello()).unwrap();
+    let d = daemon(&hub);
+    let targets = [
+        Target::read(b"\0https://example.com/a?b=\"c\"").unwrap(),
+        Target::read(b"\x01text/html\0/home/v/report \xc3\xa9.html").unwrap(),
+    ];
+    for target in &targets {
+        let answer = query(&d, Query::Open(target.clone())).await;
+        assert_eq!(answer[0], 1);
+        let why = String::from_utf8(answer[1..].to_vec()).unwrap();
+        assert!(why.starts_with("no viewer is attached"), "{why}");
+    }
+    let (to, _recorded) = tokio::sync::mpsc::unbounded_channel();
+    let (starts, _started) = tokio::sync::mpsc::unbounded_channel();
+    let recording = hub.add_recorder(to, starts);
+    let answer = query(&d, Query::Open(targets[0].clone())).await;
+    assert_eq!(answer[0], 1, "a recording is no viewer");
+    hub.remove_client(recording.id);
+    let mut relays = vec![];
+    for _ in 0..2 {
+        let mut relay = Relay::open(&d).await;
+        relay.greeted().await;
+        relays.push(relay);
+        for target in &targets {
+            assert_eq!(query(&d, Query::Open(target.clone())).await, [0]);
+            let json = ServerMessage::Open(target.clone()).json();
+            for relay in &mut relays {
+                assert_eq!(relay.next().await.0, Said::Text(json.clone()));
+            }
+        }
+    }
 }
 
 /// A screenshot is a PNG of the screen as captured: its header, its size, and every
