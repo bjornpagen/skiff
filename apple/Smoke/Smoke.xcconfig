@@ -1,0 +1,12 @@
+// The smoke app's signing, which the repository holds none of: no team, and a bundle
+// identifier that is nobody's. The simulator needs neither. A device needs both: choose
+// the team in Xcode (the Smoke target, Signing & Capabilities), which writes it into
+// Smoke.xcodeproj, a file the repository does not hold; or say both in Local.xcconfig
+// beside this file, which the repository does not hold either and xcodegen leaves alone:
+//
+//   DEVELOPMENT_TEAM = <your team's ten characters>
+//   PRODUCT_BUNDLE_IDENTIFIER = <an identifier of your own>
+PRODUCT_BUNDLE_IDENTIFIER = com.example.voxl-smoke
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM =
+#include? "Local.xcconfig"

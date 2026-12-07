@@ -1,0 +1,42 @@
+# The smoke app's Xcode project, as xcodegen makes it: `xcodegen` here writes
+# Smoke.xcodeproj, which is not in the repository. Signing is no part of it either
+# (Smoke.xcconfig).
+name: Smoke
+options:
+  deploymentTarget:
+    iOS: "26.0"
+configFiles:
+  Debug: Smoke.xcconfig
+  Release: Smoke.xcconfig
+packages:
+  Voxl:
+    path: ..
+targets:
+  Smoke:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      # The recording the decoder is tried on: the package's own fixture.
+      - path: ../Fixtures/av1.jsonl
+        buildPhase: resources
+    dependencies:
+      - package: Voxl
+        product: Voxl
+      - package: Voxl
+        product: VoxlVideoToolbox
+      - package: Voxl
+        product: VoxlView
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: voxl smoke
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        # A mouse's or trackpad's buttons arrive as the mouse's, not as a finger's.
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

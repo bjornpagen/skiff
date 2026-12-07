@@ -1,0 +1,258 @@
+// The smoke app: the package's screen (`VoxlScreen`) with no network behind it, to see on a
+// device what cannot be seen where the package is written. It does two things, and says in
+// words what each came to:
+//
+//   Decode the recording   plays the package's recorded AV1 streams through the device's
+//                          own decoder (`VideoToolboxAV1Decoder`) onto the screen.
+//   Stand-in desktop       runs a session whose pictures are drawn, not decoded, so the
+//                          screen, the window's size and every input can be tried anywhere.
+//
+// Either can be begun as the app is launched, by its name as an argument (`decoder`,
+// `stand-in`).
+import SwiftUI
+import Voxl
+import VoxlVideoToolbox
+import VoxlView
+
+@main
+struct SmokeApp: App {
+    var body: some Scene {
+        WindowGroup {
+            Root()
+        }
+    }
+}
+
+private enum Doing {
+    case choosing
+    case decoding
+    case standingIn
+
+    /// What the app was launched to do.
+    init(arguments: [String]) {
+        if arguments.contains("decoder") {
+            self = .decoding
+        } else if arguments.contains("stand-in") {
+            self = .standingIn
+        } else {
+            self = .choosing
+        }
+    }
+}
+
+private struct Root: View {
+    @State private var doing = Doing(arguments: ProcessInfo.processInfo.arguments)
+
+    var body: some View {
+        switch doing {
+        case .choosing:
+            VStack(alignment: .leading, spacing: 24) {
+                Text("voxl smoke").font(.largeTitle.bold())
+                choice(
+                    "Decode the recording",
+                    "Plays six recorded AV1 streams, from 64 x 64 to 3840 x 2160, through this device's own decoder, and says what each came to.",
+                    .decoding)
+                choice(
+                    "Stand-in desktop",
+                    "Runs a session whose pictures are drawn, not decoded: the screen, the window's size, the keyboard, the mouse and fingers can be tried. Needs no AV1 decoder.",
+                    .standingIn)
+            }
+            .padding(40)
+            .frame(maxWidth: 640)
+        case .decoding: DecodingScreen { doing = .choosing }
+        case .standingIn: StandInScreen { doing = .choosing }
+        }
+    }
+
+    private func choice(_ name: String, _ what: String, _ does: Doing) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(name) { doing = does }.buttonStyle(.borderedProminent)
+            Text(what).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Words over the screen, where they cover the least of it.
+private struct Words: View {
+    let lines: [String]
+    let back: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(lines.indices, id: \.self) { Text(lines[$0]) }
+            Button("Back", action: back).padding(.top, 4)
+        }
+        .font(.system(.footnote, design: .monospaced))
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+        .padding(12)
+    }
+}
+
+// MARK: Decode the recording
+
+/// What became of one recorded stream.
+private enum Outcome {
+    case waiting
+    /// Its session runs, and has shown this many pictures.
+    case playing(shown: Int)
+    case ended(shown: Int, End)
+}
+
+@MainActor @Observable
+private final class Decoding {
+    private(set) var streams: [(recording: Recording, outcome: Outcome)] = []
+
+    enum Playing {
+        /// Nothing is played yet.
+        case reading
+        /// The app has no recording to play, and why.
+        case nothing(String)
+        /// The session of the stream at this place runs over this transport.
+        case stream(Int, ReplayTransport)
+        /// Every stream was played: the last one's screen, which shows its last picture.
+        case done(Int, ReplayTransport)
+    }
+
+    private(set) var playing = Playing.reading
+
+    func begin() async {
+        do throws(Recording.Unreadable) {
+            streams = try Recording.bundled().map { ($0, .waiting) }
+            try await play(0)
+        } catch {
+            playing = .nothing(error.description)
+        }
+    }
+
+    private func play(_ at: Int) async throws(Recording.Unreadable) {
+        guard streams.indices.contains(at) else {
+            if case .stream(let last, let transport) = playing { playing = .done(last, transport) }
+            return
+        }
+        let recording = streams[at].recording
+        let player = await RecordingPlayer(recording, updates: try recording.updates())
+        streams[at].outcome = .playing(shown: 0)
+        playing = .stream(at, player.transport)
+    }
+
+    func shown(_ at: Int) {
+        if case .playing(let shown) = streams[at].outcome {
+            streams[at].outcome = .playing(shown: shown + 1)
+        }
+    }
+
+    func ended(_ at: Int, _ end: End) async {
+        if case .playing(let shown) = streams[at].outcome {
+            streams[at].outcome = .ended(shown: shown, end)
+        }
+        do throws(Recording.Unreadable) { try await play(at + 1) } catch {
+            playing = .nothing(error.description)
+        }
+    }
+
+    /// What the run has come to, in words.
+    var words: [String] {
+        var lines: [String] = []
+        switch playing {
+        case .reading: return ["Reading the recording."]
+        case .nothing(let why): return ["Nothing was played: \(why)."]
+        case .stream: lines.append("Playing the recording through this device's AV1 decoder.")
+        case .done:
+            let whole = streams.filter {
+                if case .ended(shown: 2, .told(RecordingPlayer.ended)) = $0.outcome { true } else { false }
+            }
+            lines.append(
+                whole.count == streams.count
+                    ? "This device's AV1 decoder decoded every stream. The last picture is shown."
+                    : "\(whole.count) of \(streams.count) streams were decoded and shown.")
+        }
+        for (recording, outcome) in streams {
+            let name = "\(recording.width) x \(recording.height) (\(recording.codec))"
+            switch outcome {
+            case .waiting: lines.append("\(name): not played yet")
+            case .playing(let shown): lines.append("\(name): playing, \(shown) of 2 pictures shown")
+            case .ended(shown: 2, .told(RecordingPlayer.ended)):
+                lines.append("\(name): both pictures decoded and shown")
+            case .ended(let shown, let end):
+                lines.append("\(name): \(shown) of 2 pictures shown. Ended: \(end)")
+            }
+        }
+        return lines
+    }
+}
+
+private struct DecodingScreen: View {
+    let back: () -> Void
+    @State private var decoding = Decoding()
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.black.ignoresSafeArea()
+            switch decoding.playing {
+            case .reading, .nothing: EmptyView()
+            case .stream(let at, let transport), .done(let at, let transport):
+                VoxlScreen(
+                    transport: transport,
+                    decoder: { show in
+                        VideoToolboxAV1Decoder { [decoding] picture async throws(DecoderFault) in
+                            try await show(picture)
+                            await decoding.shown(at)
+                        }
+                    },
+                    onEnd: { end in Task { await decoding.ended(at, end) } }
+                )
+                .id(at)
+                .ignoresSafeArea()
+            }
+            Words(lines: decoding.words, back: back)
+        }
+        .task { await decoding.begin() }
+    }
+}
+
+// MARK: Stand-in desktop
+
+private struct StandInScreen: View {
+    let back: () -> Void
+    @Environment(\.displayScale) private var displayScale
+
+    private enum Session {
+        case making
+        case running(ReplayTransport)
+        /// The session ended: its screen stays, with its last picture.
+        case ended(ReplayTransport, End)
+    }
+
+    @State private var session = Session.making
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.black.ignoresSafeArea()
+            switch session {
+            case .making: EmptyView()
+            case .running(let transport), .ended(let transport, _):
+                VoxlScreen(
+                    transport: transport, decoder: { StandInDecoder(show: $0) },
+                    onEnd: { session = .ended(transport, $0) }
+                )
+                .ignoresSafeArea()
+            }
+            Words(lines: words, back: back)
+        }
+        .task {
+            // The stand-in desktop is asked for at the display's own scale, so its picture
+            // is drawn a pixel to a pixel.
+            session = .running(await StandInDaemon(scale: displayScale).transport)
+        }
+    }
+
+    private var words: [String] {
+        switch session {
+        case .making: ["Making the stand-in desktop."]
+        case .running: ["Stand-in desktop: its pictures are drawn, not decoded."]
+        case .ended(_, let end): ["The stand-in's session ended: \(end)."]
+        }
+    }
+}

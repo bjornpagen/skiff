@@ -5,3 +5,5 @@ result
 node_modules
 apple/.build
 apple/.swiftpm
+apple/Smoke/Smoke.xcodeproj
+apple/Smoke/Local.xcconfig
