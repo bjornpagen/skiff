@@ -268,7 +268,8 @@ control stream's, the lane's and the page's messages as types, the relay's sessi
 page's as one state machine with no I/O in it, the page's keyboard, pointer and resize, a
 driver that runs a session over two byte streams its host hands in, and what a screen
 decides apart from any window (where the picture is drawn, whether anybody sees it, how
-the cursor is drawn, what a hardware keyboard, a mouse and fingers say). `swift test` in
+the cursor is drawn, what an on-screen keyboard's text, a hardware keyboard, a mouse and
+fingers say). `swift test` in
 `apple/` holds it to this repository's own Rust and TypeScript: vectors the crate's tests
 write, a fixture the page's modules write, the relay's tests of its session, and, for the
 screen's decisions, what each must keep over generated cases.
@@ -294,8 +295,26 @@ finger's. What the screen does is what the page does, as far as iOS has it:
 - The desktop is asked to be the view's size, at the hello's scale, when the view is laid
   out and when its size changes; the picture is wanted only while the view is in a window
   of a scene in the foreground.
+- Any keyboard that types text types into it: the system's on-screen keyboard, one the
+  person installed (a dictation keyboard), an input method. Its text is typed as the page
+  types a soft keyboard's, a tap for each code point and a newline as Return, a deletion as
+  BackSpace, and nothing is corrected, capitalised or replaced on the way. One button in
+  the system's glass, floating over the picture's corner, brings that keyboard and sends it
+  away; nothing else does, and a hardware keyboard never brings it. While it is up the
+  picture is fitted into what the keyboard leaves, so none of the desktop is under the
+  keys, and the desktop keeps its size.
 - A hardware keyboard's keys go through the page's own keyboard logic, Command as the
-  shortcut key; everything held is let go when the view loses the keyboard.
+  shortcut key; everything held is let go when the view loses the keyboard. A held key
+  repeats when iPadOS says so, at the delay and the rate of the person's Settings
+  (Accessibility, Keyboards, Key Repeat), and the screen keeps no time of its own: it has a
+  key command for each key held, which the system performs again for each repeat. That
+  command also takes the key before the system types it, so a hardware key reaches the
+  desktop once, from its press, and never as text. The keys the system repeats are those
+  that type something with no modifier or that it names (letters, digits, punctuation,
+  Return, Tab, the deletes, Escape, the arrows, Home to Page Down, F1 to F16, the keypad),
+  with any modifiers held; it repeats no modifier, and not Caps Lock, Print Screen, Scroll
+  Lock, Pause, Insert or F17 to F24, which it knows by nothing. A key stops repeating when
+  any other key goes down or comes up.
 - A mouse or trackpad moves the pointer, presses the desktop's buttons and scrolls; the
   desktop's cursor is drawn where the pointer is, and the system's pointer hidden.
 - A finger taps to click and slides to drag with the left button; two fingers scroll, and
@@ -303,20 +322,26 @@ finger's. What the screen does is what the page does, as far as iOS has it:
 - The desktop's clipboard, text or image, becomes the device's.
 
 What it leaves out: the sound (the package has no Opus decoder, so the screen asks for
-none), the microphone and file transfer; the on-screen keyboard, and text that is composed
-(dead keys, input methods); a held key's repeats, which UIKit does not report; the device's
-clipboard on its way to the desktop, since reading it asks the person each time, so the
-paste shortcut pastes what the desktop's clipboard holds; and the page's other gestures (a
-hold, the trackpad mode, the pinch that zooms the view).
+none), the microphone and file transfer; any word to a keyboard of what the desktop holds
+where it types (the keyboard is told of an empty document, as the page's is), and any
+moving of the insertion point by a keyboard; text being composed, which is typed only once
+it is settled; the device's clipboard on its way to the desktop, since reading it asks the
+person each time, so the paste shortcut pastes what the desktop's clipboard holds; and the
+page's other gestures (a hold, the trackpad mode, the pinch that zooms the view).
 
 **What has run on a device, and what has not.** On 2026-12-07 the smoke app's decode mode
 ran on an iPad Pro 13-inch (M5): the VideoToolbox decoder decoded all six recorded streams
 (64 x 64 to 3840 x 2160, a keyframe and a delta each), and the screen drew the twelve
 pictures. Nothing else has run on a device: no live session, no real transport, no input
-(fingers, a hardware keyboard, a mouse, a trackpad, a pencil), no desktop whose size
-changes on the way; and two fingers panning has run nowhere. The Mac it was written on has no AV1 decoder, and neither has the
-simulator on it; there the screen has run on a stand-in for the decoder, with the fingers,
-the mouse and the keys a UI test makes.
+(fingers, an on-screen keyboard, a hardware keyboard, a mouse, a trackpad, a pencil), no
+desktop whose size changes on the way; and two fingers panning has run nowhere. The Mac it
+was written on has no AV1 decoder, and neither has the simulator on it; there the screen
+has run on a stand-in for the decoder, with the fingers, the mouse and the keys a UI test
+makes. In the simulator the system's on-screen keyboard and a keyboard extension made for
+the trial have typed into it, and hardware keys held by key events made inside the app
+have repeated, at the simulator's delay and rate; no key a person held has repeated, the
+on-screen delete key held has not been seen to repeat (a UI test's press does not make it
+repeat in any view), and no dictation, input method or keyboard a person uses has typed.
 
 ### The smoke app
 
@@ -328,9 +353,10 @@ the package's screen and does two things, saying in words what each came to:
   each) through the device's own decoder onto the screen, each as a session of its own, and
   says for each whether both pictures were decoded and shown or the exact fault.
 - **Stand-in desktop** runs a session whose pictures are drawn, not decoded: its far end
-  keeps what a desktop would (its size, the pointer, what is held down) and each picture
-  shows that state. It needs no AV1 decoder, so the screen, the window's size and every
-  input can be tried in the simulator.
+  keeps what a desktop would (its size, the pointer, what is held down, what was typed and
+  how often a held key repeated) and each picture shows that state. It needs no AV1
+  decoder, so the screen, the window's size and every input can be tried in the simulator,
+  and on an iPad with the keyboard its owner uses.
 
 Its Xcode project is written by [xcodegen](https://github.com/yonaskolb/XcodeGen) and is
 not in the repository; neither is any signing. To run it on an iPad:
