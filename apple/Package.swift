@@ -7,10 +7,12 @@ let package = Package(
     products: [
         .library(name: "Voxl", targets: ["Voxl"]),
         .library(name: "VoxlVideoToolbox", targets: ["VoxlVideoToolbox"]),
+        .library(name: "VoxlView", targets: ["VoxlView"]),
     ],
     targets: [
         .target(name: "Voxl"),
         .target(name: "VoxlVideoToolbox", dependencies: ["Voxl"]),
+        .target(name: "VoxlView", dependencies: ["Voxl", "VoxlVideoToolbox"]),
         .testTarget(name: "VoxlTests", dependencies: ["Voxl"]),
     ],
     swiftLanguageModes: [.v6]

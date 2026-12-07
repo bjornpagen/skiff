@@ -35,6 +35,12 @@ public enum Sight: Equatable, Sendable {
     /// It is on screen, in a window of this size.
     case shown(WindowSize)
 
+    /// What can be seen of a screen of `size`: it is shown while it is in a window, and its
+    /// app is in the foreground.
+    public init(inWindow: Bool, inForeground: Bool, size: WindowSize) {
+        self = inWindow && inForeground ? .shown(size) : .hidden
+    }
+
     /// The window, as a session is told it.
     public var window: WindowSize {
         switch self {
