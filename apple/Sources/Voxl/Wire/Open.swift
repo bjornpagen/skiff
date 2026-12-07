@@ -1,7 +1,8 @@
 // What the desktop opens (`voxl open`, `ServerMessage::Open` in src/hub.rs): a link, which the
-// device's own browser opens, or a file of the desktop's, which a viewer shows from the
-// files service. Each is read once, where the message arrives, into what it is: a link of
-// the web's schemes with a host, a file by its absolute path.
+// device's own browser opens, or a file of the desktop's, which is fetched from the files
+// service and handed to the device's own apps. Each is read once, where the message
+// arrives, into what it is: a link of the web's schemes with a host, a file by its absolute
+// path.
 import Foundation
 
 /// Something the desktop opens.
@@ -34,9 +35,9 @@ public struct WebLink: Equatable, Sendable {
 public struct DesktopFile: Equatable, Sendable {
     /// Its path, as the desktop said it.
     public let path: String
-    /// The folder it is in, by its absolute path: what a viewer of it may reach.
+    /// The folder it is in, by its absolute path: the root it is fetched under.
     public let folder: String
-    /// Its name in that folder.
+    /// Its name in that folder: one part of a path, never `.` or `..`.
     public let name: String
     public let type: String
 

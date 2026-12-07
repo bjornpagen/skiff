@@ -393,3 +393,84 @@ private func write(
         #expect(gone > 1000, "\(gone)")
     }
 }
+
+@Suite struct TheHandOff {
+    /// A file the desktop opens is asked of the mount's files service under its own folder,
+    /// saved whole in the folder given under its own name, replacing one saved there by that
+    /// name, and opened by the Files app's URL of what was saved; what the service refuses,
+    /// or ends short of, is said and nothing is saved of it; and a mount that serves no
+    /// files socket is said to. Over generated names and contents.
+    @Test func aFileIsFetchedWholeSavedUnderItsNameAndOpenedInTheFilesApp() async throws {
+        var rng = Xorshift(0x1F83_D9AB_5BE0_CD19)
+        let folder = try Folder()
+        let documents = try Folder()
+        let into = URL(filePath: documents.path, directoryHint: .isDirectory)
+        _ = try Listening(at: "\(folder.path)/desk.voxl")
+        _ = try Listening(at: "\(folder.path)/desk.voxl-lane")
+        let service = try Listening(at: "\(folder.path)/desk.voxl-files")
+        guard case .one(let mount) = Mounts(in: try folder.listing) else {
+            Issue.record("\(try folder.listing) is not one mount")
+            return
+        }
+        /// The stand-in: the next connection's request line, and `answer` written back.
+        func serve(_ answer: [UInt8]) async throws -> [UInt8] {
+            let far = try service.accept()
+            var cut = AnswerLine()
+            var line: [UInt8] = []
+            while line.isEmpty, case .bytes(let bytes) = await far.read() {
+                if let (first, _) = cut.take(bytes) { line = first + [UInt8(ascii: "\n")] }
+            }
+            try await far.write(answer)
+            await far.close()
+            return line
+        }
+        func receive(_ file: DesktopFile) async -> Result<URL, Unhanded> {
+            do throws(Unhanded) {
+                return .success(try await mount.receive(file, in: folder.path, into: into))
+            } catch {
+                return .failure(error)
+            }
+        }
+        var refused = 0
+        for _ in 0..<30 {
+            let name = (0..<rng.range(1, 10)).map { _ in rng.pick(["a", "b c", "é", "%", "#", "?", ".x"]) }.joined()
+            let file = try DesktopFile(path: "/home/v/\(rng.pick(["site", "a b"]))/\(name)", type: "text/html")
+            let saved = into.appending(path: name, directoryHint: .notDirectory)
+            let before = try? Data(contentsOf: saved)
+            let bytes = rng.bytes(rng.range(1, 70_000))
+            let line = Array(#"{"name":"n","type":"text/html","size":\#(bytes.count)}"#.utf8) + [10]
+            async let received = receive(file)
+            switch rng.below(3) {
+            case 0:
+                #expect(try await serve(line + bytes) == FilesRequest.get(root: file.folder, path: name).line)
+                let url = try (await received).get()
+                #expect(url.scheme == "shareddocuments")
+                #expect(url.path(percentEncoded: false) == saved.path(percentEncoded: false))
+                #expect(try Data(contentsOf: saved) == Data(bytes))
+            case 1:
+                _ = try await serve(Array(#"{"error":"not found","status":404}"#.utf8) + [10])
+                #expect(await received == .failure(.unfetched(.refused(status: 404, why: "not found"))))
+                let after = try? Data(contentsOf: saved)
+                #expect(after == before)
+                refused += 1
+            default:
+                _ = try await serve(line + bytes.dropLast(1))
+                switch await received {
+                case .failure(.unfetched(.stream)): break
+                case let other: Issue.record("a download cut short was \(other)")
+                }
+                let after = try? Data(contentsOf: saved)
+                #expect(after == before)
+            }
+        }
+        #expect(refused > 3)
+        let unserved = Mount(name: mount.name, services: Service.session)
+        let file = try DesktopFile(path: "/a/b", type: "t")
+        do throws(Unhanded) {
+            _ = try await unserved.receive(file, in: folder.path, into: into)
+            Issue.record("a mount serving no files handed a file on")
+        } catch {
+            #expect(error == .unserved)
+        }
+    }
+}

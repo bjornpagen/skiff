@@ -247,30 +247,3 @@ extension FilesSaved {
         }
     }
 }
-
-/// The folder a viewer of a desktop's file may reach: the file's own folder and what is
-/// below it. A page the viewer shows names what it loads by paths under a root that is that
-/// folder; one that would climb out of it is refused here, and the service refuses it too,
-/// since the folder is every request's root.
-public struct FileFolder: Equatable, Sendable {
-    /// The folder, by its absolute path on the desktop.
-    public let root: String
-    /// The file opened, by its name in it.
-    public let opened: String
-
-    public init(of file: DesktopFile) {
-        root = file.folder
-        opened = file.name
-    }
-
-    /// A path the viewer climbs out of the folder by: one with a `..` part.
-    public struct Outside: Error, Equatable, Sendable {}
-
-    /// The request for the path `path` of a viewer's own URL (its path, decoded: `/` is the
-    /// folder), as a path under the folder: its empty and `.` parts are nothing.
-    public func request(for path: String) throws(Outside) -> FilesRequest {
-        let parts = path.split(separator: "/").filter { $0 != "." }
-        guard !parts.contains("..") else { throw Outside() }
-        return .get(root: root, path: parts.joined(separator: "/"))
-    }
-}

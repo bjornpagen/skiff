@@ -1,7 +1,6 @@
 // What the desktop opens, read on the device's side, and the files service's protocol: a
-// link is opened only of the web's schemes, a file is its folder and its name, a viewer of a
-// file reaches nothing outside its folder, and a request and an answer are each one line
-// that reads as it was written.
+// link is opened only of the web's schemes, a file is its folder and its name, and a
+// request and an answer are each one line that reads as it was written.
 import Testing
 
 @testable import Voxl
@@ -48,31 +47,6 @@ import Testing
         for path in ["", "/", "relative/a", "/a/", "/a/../b", "/a/./b", "/a//b", "//a"] {
             #expect(throws: DesktopFile.NotOne.self, "\(path)") { try DesktopFile(path: path, type: "t") }
         }
-    }
-
-    /// A viewer of a file asks for each path it loads under the file's folder, as a path
-    /// relative to it, its empty and `.` parts nothing; one with a `..` part is refused.
-    /// Over generated paths of names, empty parts, `.` and `..`.
-    @Test func aViewerReachesNothingOutsideItsFolder() throws {
-        let file = try DesktopFile(path: "/home/v/site/index.html", type: "text/html")
-        let folder = FileFolder(of: file)
-        #expect((folder.root, folder.opened) == ("/home/v/site", "index.html"))
-        var rng = Xorshift(0x510E_527F_ADE6_82D1)
-        var outside = 0
-        for _ in 0..<5000 {
-            let parts = (0..<rng.range(0, 6)).map { _ in rng.pick(["a", "b c", "é", ".", "..", "", "x.css"]) }
-            let path = "/" + parts.joined(separator: "/")
-            let names = parts.filter { !$0.isEmpty && $0 != "." }
-            switch Result(catching: { () throws(FileFolder.Outside) in try folder.request(for: path) }) {
-            case .success(let request):
-                #expect(!parts.contains(".."), "\(path)")
-                #expect(request == .get(root: "/home/v/site", path: names.joined(separator: "/")))
-            case .failure:
-                #expect(parts.contains(".."), "\(path)")
-                outside += 1
-            }
-        }
-        #expect(outside > 500)
     }
 }
 

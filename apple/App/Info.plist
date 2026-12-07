@@ -17,6 +17,12 @@
 			</array>
 		</dict>
 	</array>
+	<!-- The app's Documents are shown in the Files app: a file the desktop opens is saved
+	     there and opened in the Files app (Mount.receive). -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UILaunchScreen</key>

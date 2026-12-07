@@ -267,9 +267,10 @@ target is refused (another scheme, no such file, a folder), or no target was giv
 
 Each attached session is sent `{"t":"open","link":"https://..."}` or
 `{"t":"open","file":"/real/path","type":"text/html"}` on its control stream. The page
-opens neither. The iOS app opens a link in the system's handler of it, and shows a file
-in a web view that loads it, and what sits beside and below it, from the files service
-(`voxl-file` requests rooted at the file's own folder); a recording is sent nothing.
+opens neither. The iOS app shows neither itself: it opens a link in the system's handler
+of it, and fetches a file whole from the files service (a get rooted at the file's own
+folder), saves it in its Documents, which the Files app shows, and opens it in the Files
+app; a recording is sent nothing.
 
 ### For agents and scripts
 
@@ -456,9 +457,13 @@ open the folder: that is all it is given, and all the login there is.
   and the system's overlays hidden. There is nothing to close: the app is the desktop.
   Whatever else it draws is the system's glass: the screen's own controls, for the
   keyboard and the key bar, and where the mount serves files, one that browses them.
-- What the desktop opens (`voxl open`) opens here: a link in its handler on the device, a
-  file in a viewer over the desktop. Where the mount serves no files socket, the viewer
-  says the desktop's files aren't reachable from this device yet.
+- What the desktop opens (`voxl open`) opens in another app on the device, never in this
+  one: a link in its handler, and a file in the Files app, fetched whole from the files
+  service and saved under its own name in the app's Documents (On My iPad, Voxl),
+  replacing what was saved there by that name. Only the file comes, not what sits beside
+  it on the desktop. While it is fetched its name is said in a line at the top; if it
+  cannot be handed on (no files socket, the service refused it, the connection failed),
+  why is said there for a moment.
 - The desktop's files are browsed from the folder the hello names; a file, or a folder
   zipped, is downloaded and handed to the share sheet (Save to Files is there), and files
   picked on the device are uploaded into the folder in front.
