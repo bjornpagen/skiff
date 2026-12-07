@@ -23,25 +23,22 @@ public final class UnixStream: ByteStream {
     /// A connection to whatever listens at `path`. It is made at once or not at all: a
     /// connection to a Unix socket waits for nobody, and where nothing listens, or what
     /// listens has all the connections waiting that it lets wait, the system refuses it.
+    /// The fault is the system's words for why, and leaves the path to whoever asked.
     public convenience init(connectedTo path: String) throws(StreamFault) {
         let name = Array(path.utf8)
         // A Unix socket's address: its length in one byte, its family, its path, and a
         // zero. A path the one byte cannot count is no socket's.
         guard let length = UInt8(exactly: 2 + name.count + 1) else {
-            throw StreamFault("\(path): longer than the path of a socket can be")
+            throw StreamFault("the path is longer than a socket's can be")
         }
         let address = [length, UInt8(AF_UNIX)] + name + [0]
-        do throws(StreamFault) {
-            try self.init(owning: Int32(try said(Int(socket(AF_UNIX, SOCK_STREAM, 0)))))
-            _ = try said {
-                address.withUnsafeBytes {
-                    Int(connect(
-                        descriptor, $0.bindMemory(to: sockaddr.self).baseAddress,
-                        socklen_t(address.count)))
-                }
+        try self.init(owning: Int32(try said(Int(socket(AF_UNIX, SOCK_STREAM, 0)))))
+        _ = try said {
+            address.withUnsafeBytes {
+                Int(connect(
+                    descriptor, $0.bindMemory(to: sockaddr.self).baseAddress,
+                    socklen_t(address.count)))
             }
-        } catch {
-            throw StreamFault("\(path): \(error.why)")
         }
     }
 
