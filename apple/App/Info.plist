@@ -6,6 +6,17 @@
 	<string>$(VOXL_APP_GROUP)</string>
 	<key>VoxlMounterURL</key>
 	<string>$(VOXL_MOUNTER_URL)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>voxl</string>
+			</array>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

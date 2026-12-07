@@ -9,6 +9,9 @@
 // It connects once when it comes to the front with no session on, at launch and on each
 // return, and once more each time it is asked. Nothing is tried again by itself.
 //
+// A URL of the scheme `voxl` opens the app (Info.plist), and that is all it does: nothing
+// of the URL is read, and coming to the front is what looks for the desktop.
+//
 // The picture is the whole display, black where it does not reach, and the app is the
 // desktop: there is nothing to close. Whatever else it draws is the system's glass.
 //
