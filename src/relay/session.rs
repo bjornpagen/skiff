@@ -895,6 +895,8 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
     use tokio::task::JoinHandle;
 
+    mod apple;
+
     /// What the daemon sends the page reads, as the relay reads it: every hello, as the
     /// daemon writes it, names the shared folder it was given; a clipboard or a microphone
     /// message is the page's alone.
