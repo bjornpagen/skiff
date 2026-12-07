@@ -17,7 +17,6 @@
 //! ends the session.
 
 mod access;
-mod files;
 mod proxy;
 mod session;
 mod ssh;
@@ -37,7 +36,7 @@ struct Flags {
     /// goes as the server's proxy is asked for it (when not given, the protocol's); or
     /// `--lane-socket`, the unix socket of this machine it is.
     lane: session::Way,
-    /// `--ssh`: where `voxl attach` and `voxl files serve` run.
+    /// `--ssh`: where `voxl attach` runs.
     ssh: ssh::Destination,
     /// `--port`: the page's port on 127.0.0.1.
     port: u16,
@@ -153,17 +152,12 @@ async fn serve(flags: Flags) -> std::io::Result<()> {
         flags.port,
         flags.ssh
     );
-    let files = Arc::new(files::Files {
-        to: flags.ssh.clone(),
-        grant: parking_lot::Mutex::new(None),
-    });
     let sessions = Arc::new(session::Config {
         lane: flags.lane,
         ssh: flags.ssh,
         daemon: flags.daemon,
-        files: files.clone(),
     });
-    let app = router(sessions, files);
+    let app = router(sessions);
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {
         if let Err(e) = tcp.set_nodelay(true) {
@@ -216,16 +210,11 @@ async fn isolated(mut r: axum::response::Response) -> axum::response::Response {
     r
 }
 
-fn router(sessions: Arc<session::Config>, files: Arc<files::Files>) -> Router {
+fn router(sessions: Arc<session::Config>) -> Router {
     let index = asset(
         "text/html; charset=utf-8",
         include_bytes!("../../web/index.html"),
     );
-    let file_routes = Router::new()
-        .route("/files/list", get(files::list))
-        .route("/files/download", get(files::download))
-        .route("/files/upload", axum::routing::put(files::upload))
-        .with_state(files);
     Router::new()
         .route("/", index.clone())
         .route("/index.html", index)
@@ -243,7 +232,6 @@ fn router(sessions: Arc<session::Config>, files: Arc<files::Files>) -> Router {
         )
         .route("/ws", get(session::upgrade))
         .with_state(sessions)
-        .merge(file_routes)
         .layer(axum::middleware::map_response(isolated))
         // Last, so it runs first: a request for the wrong host or from another site's
         // page is turned away before anything else.

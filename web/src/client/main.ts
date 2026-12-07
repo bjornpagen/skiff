@@ -1,4 +1,4 @@
-// Main thread: layout, input capture, cursor, clipboard, files, microphone and audio.
+// Main thread: layout, input capture, cursor, clipboard, microphone and audio.
 // Video decode/paint and the socket live in the worker (worker.ts).
 import { cmd } from '../protocol';
 import type { FromWorker, ToWorker } from '../protocol';
@@ -8,7 +8,6 @@ import { el, textarea } from './app';
 import { createAudio } from './audio';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
-import { createFiles } from './files';
 import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
 import { setupPointer } from './pointer';
@@ -91,7 +90,6 @@ function main() {
 	setupPointer(app, cursor, zoom, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
 	setupToolbar(app, video.layout);
-	const files = createFiles(app);
 	const mic = createMic(app);
 	const resize = createResize(app);
 
@@ -167,7 +165,6 @@ function main() {
 				video.layout();
 				return 'heard';
 			case 'hello':
-				files.setup(m.files);
 				mic.setup();
 				resize.setup(m.resize);
 				statusEl.style.display = 'none';

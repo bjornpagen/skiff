@@ -1,7 +1,7 @@
 //! The relay's one way into the server: `ssh <host> voxl …`, over whatever ssh's own
 //! configuration makes of `<host>` (its master connection, its keys). ssh carries the
 //! control stream (`voxl attach`, to the daemon whose runtime folder the relay names, or
-//! to the daemon's default one) and each file transfer (`voxl files serve`).
+//! to the daemon's default one).
 
 use std::fmt;
 use std::process::Stdio;
@@ -132,24 +132,6 @@ pub fn attach(to: &Destination, daemon: &Daemon) -> std::io::Result<Child> {
     voxl(to, &args).stderr(Stdio::inherit()).spawn()
 }
 
-/// The files service on the server, serving the one folder `root`: `voxl files serve
-/// --allow=<root>`, in the one spelling that takes any folder whole.
-pub fn files(to: &Destination, root: &str) -> std::io::Result<Child> {
-    voxl(
-        to,
-        &files_args(root)
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-    )
-    .spawn()
-}
-
-/// The files service's arguments, serving `root`.
-fn files_args(root: &str) -> [String; 3] {
-    ["files".into(), "serve".into(), format!("--allow={root}")]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,27 +231,6 @@ mod tests {
             Runtime::parse(""),
             Err("--runtime \"\": not a folder's path".into())
         );
-    }
-
-    /// The server's login shell reads the files service's line as `voxl files serve` and
-    /// the shared folder whole, in the spelling the service reads whatever the folder holds
-    /// (a leading `--`, an `=`, blanks, quotes): over drawn folders.
-    #[test]
-    fn the_shell_reads_the_files_service_the_relay_means() {
-        let mut rng = Xorshift::new(0x9E3779B97F4A7C15);
-        let pieces = ["/home/v", "--", "=", " ", "'", "\"", "$x", "é", "a"];
-        for _ in 0..2_000 {
-            let root: String = (0..rng.below(6))
-                .map(|_| pieces[rng.below(pieces.len() as u64) as usize])
-                .collect();
-            let args = files_args(&root);
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let words = shell_words(&line(&args));
-            assert_eq!(words[..3], ["voxl", "files", "serve"], "{root:?}");
-            assert_eq!(words[3..], [format!("--allow={root}")], "{root:?}");
-            let (flag, folder) = words[3].split_once('=').unwrap();
-            assert_eq!((flag, folder), ("--allow", root.as_str()));
-        }
     }
 
     /// An exit before the capability is NoDoor exactly when its status is ssh's own failure

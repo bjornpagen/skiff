@@ -13,7 +13,7 @@
 use super::super::{Connected, End, Greeting, Open, Standing};
 use crate::av1;
 use crate::event::Bin;
-use crate::hub::{FilesConfig, Hello, Resize, ServerMessage, Startup};
+use crate::hub::{Hello, Resize, ServerMessage, Startup};
 use crate::session::control::Audio;
 use crate::wire::{
     self, Byte, Capability, Coding, Down, Frame, Framer, Header, Holds, Malformed, Pipe, Sequence,
@@ -338,7 +338,6 @@ fn prefixed(length: usize) -> Value {
 fn said(rng: &mut Xorshift) -> Value {
     let (message, is) = match rng.below(3) {
         0 => {
-            let (root, dir) = (text(rng, 16), text(rng, 16));
             let scale = match rng.below(3) {
                 0 => 0.5 + rng.below(8) as f64 / 4.0,
                 1 => rng.below(1 << 20) as f64 / 1024.0,
@@ -358,18 +357,12 @@ fn said(rng: &mut Xorshift) -> Value {
                         true => Audio::Sent,
                         false => Audio::Off,
                     },
-                    files: FilesConfig {
-                        root: root.clone(),
-                        dir: dir.clone(),
-                    },
                     resize: Resize { scale },
                 },
             });
             let is = json!({ "hello": {
                 "codec": utf8(&codec),
                 "audio": sent,
-                "root": utf8(&root),
-                "dir": utf8(&dir),
                 "scale": format!("{:016x}", scale.to_bits()),
             } });
             (hello, is)
@@ -389,38 +382,19 @@ fn said(rng: &mut Xorshift) -> Value {
     json!({ "kind": "said", "text": utf8(&message.json()), "is": is })
 }
 
-/// Something the desktop opens, as the daemon writes it (`ServerMessage::Open`): a link of
-/// the web's schemes, its host and path of the characters a URL holds as they are; or a file
-/// by its real path, names of any text, and its media type.
+/// A link the desktop opens, as the daemon writes it (`ServerMessage::Open`): of the web's
+/// schemes, its host and path of the characters a URL holds as they are.
 fn opened(rng: &mut Xorshift) -> Value {
     const URLISH: &[u8] = b"abcxyzABZ0189-._~!$&'()*+,;=:@/?#%";
-    let urlish = |rng: &mut Xorshift, most: u64| -> String {
-        (0..rng.below(most))
-            .map(|_| char::from(URLISH[rng.below(URLISH.len() as u64) as usize]))
-            .collect()
-    };
-    let (bytes, is) = match rng.below(2) {
-        0 => {
-            let scheme = ["http", "https", "HTTPS"][rng.below(3) as usize];
-            let host = format!("h{}.example", rng.below(100));
-            let link = format!("{scheme}://{host}/{}", urlish(rng, 24));
-            let is = json!({ "open": { "link": utf8(&link) } });
-            ([&[0][..], link.as_bytes()].concat(), is)
-        }
-        1.. => {
-            // A real path: absolute, each part a name (no separator, no NUL, never `.` or
-            // `..`, never empty).
-            let path: String = (0..rng.range(1, 4))
-                .map(|_| format!("/p{}", text(rng, 8).replace(['/', '\0'], "")))
-                .collect();
-            let media = text(rng, 12).replace('\0', "");
-            let is = json!({ "open": { "file": utf8(&path), "type": utf8(&media) } });
-            let bytes = [&[1][..], media.as_bytes(), &[0], path.as_bytes()].concat();
-            (bytes, is)
-        }
-    };
-    let target = crate::open::Target::read(&bytes).expect("a target's bytes");
-    let text = ServerMessage::Open(target).json();
+    let path: String = (0..rng.below(24))
+        .map(|_| char::from(URLISH[rng.below(URLISH.len() as u64) as usize]))
+        .collect();
+    let scheme = ["http", "https", "HTTPS"][rng.below(3) as usize];
+    let host = format!("h{}.example", rng.below(100));
+    let link = format!("{scheme}://{host}/{path}");
+    let is = json!({ "open": { "link": utf8(&link) } });
+    let link = crate::open::Link::parse(link.as_bytes()).expect("a web link");
+    let text = ServerMessage::Open(link).json();
     json!({ "kind": "said", "text": utf8(&text), "is": is })
 }
 
@@ -431,11 +405,11 @@ fn close(rng: &mut Xorshift) -> Value {
     json!({ "kind": "said", "text": utf8(&text), "is": { "close": utf8(&why) } })
 }
 
-/// What the relay makes of a text for the page (`Greeting`): refused, a hello and the
-/// shared folder it names, or another's, which is the page's alone to read.
+/// What the relay makes of a text for the page (`Greeting`): refused, the hello, or
+/// another's, which is the page's alone to read.
 fn relayed(text: &str) -> Value {
     let relay = match serde_json::from_str::<Greeting>(text) {
-        Ok(Greeting::Hello { files }) => json!({ "hello": utf8(&files.root) }),
+        Ok(Greeting::Hello) => json!("hello"),
         Ok(Greeting::Other) => json!("other"),
         Err(_) => json!("refused"),
     };
@@ -540,31 +514,18 @@ fn edges() -> Vec<String> {
             "{\"t\":\"other\",\"x\":[1,{\"y\":null}]}",
             "{\"t\":\"hello\"}",
             "{\"t\":\"hello\",\"codec\":\"c\"}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":7,\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":[\"/r\"],\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":[\"/r\",\"d\"],\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":null,\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"files\":{\"root\":\"/s\",\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"root\":\"/s\",\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\",\"dir\":\"e\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"codec\":\"d\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":7,\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":1.5}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":null}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":\"1.5\"}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":true}}",
-            "{\"t\":\"hello\",\"codec\":\"c\",\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":7}",
-            "{\"files\":{\"root\":\"/r\",\"dir\":\"d\"},\"resize\":{\"scale\":2},\"codec\":\"c\",\"t\":\"hello\",\"more\":[]}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"resize\":{\"scale\":1.5}}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"codec\":\"d\",\"resize\":{\"scale\":1.5}}",
+            "{\"t\":\"hello\",\"codec\":7,\"resize\":{\"scale\":1.5}}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"resize\":{\"scale\":null}}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"resize\":{\"scale\":\"1.5\"}}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"resize\":{\"scale\":true}}",
+            "{\"t\":\"hello\",\"codec\":\"c\",\"resize\":7}",
+            "{\"resize\":{\"scale\":2},\"codec\":\"c\",\"t\":\"hello\",\"more\":[]}",
             "{\"t\":\"open\"}",
             "{\"t\":\"open\",\"link\":\"ftp://h/x\"}",
             "{\"t\":\"open\",\"link\":\"https:x\"}",
             "{\"t\":\"open\",\"link\":7}",
-            "{\"t\":\"open\",\"link\":\"https://h/x\",\"file\":\"/a\",\"type\":\"t\"}",
-            "{\"t\":\"open\",\"file\":\"relative/a\",\"type\":\"text/html\"}",
-            "{\"t\":\"open\",\"file\":\"/a\"}",
-            "{\"t\":\"open\",\"file\":\"/a\",\"type\":\"text/html\"}",
             "{\"t\":\"open\",\"link\":\"https://h/x\"}",
         ]
         .map(String::from),

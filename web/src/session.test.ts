@@ -208,7 +208,6 @@ function run(seed: number) {
 			const hello = {
 				t: 'hello',
 				codec: `av01.0.${String(draw(20)).padStart(2, '0')}M.08`,
-				files: { dir: text(), root: text() },
 				resize: { scale: (1 + draw(300)) / 100 },
 			} as const;
 			session.message(at, JSON.stringify(hello));

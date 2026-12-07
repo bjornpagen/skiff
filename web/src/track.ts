@@ -2,7 +2,7 @@
 // page's thread. The page makes the track (a MediaStreamTrackGenerator, whose <video> the
 // compositor scans YUV out of) and hands its writable stream to the worker in `init`: the
 // stream is transferable, so a picture goes from the decoder to the track without a hop
-// through the page's thread, which input, layout and the files panel keep busy.
+// through the page's thread, which input and layout keep busy.
 //
 // At most one write is in flight; a newer picture replaces one waiting behind it, which is
 // let go. So the presenter holds at most two pictures whatever the track does, and the

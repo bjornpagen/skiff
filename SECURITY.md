@@ -14,7 +14,7 @@ Fixes go into the latest release, so upgrade to get them.
 ## What voxl protects, and what it leaves to you
 
 Whoever gets a session gets the desktop voxl streams: they see the screen, type, click,
-use the clipboard and move files. voxl's one door is ssh, and it adds no login or
+use the clipboard. voxl's one door is ssh, and it adds no login or
 encryption of its own: ssh already decides who gets in and encrypts the control stream,
 the tunnel the lane crosses encrypts it, and every other hop is on one machine. So:
 
@@ -30,7 +30,7 @@ the tunnel the lane crosses encrypts it, and every other hop is on one machine. 
   A lane's first bytes must present it; a wrong or stale one gets the lane closed without
   a reply, and the daemon reads nothing else a lane sends. A lane that presents it replaces
   the session's lane before. The lane carries video and audio one way, from the daemon to
-  the relay: input, clipboard, files, the microphone and the relay's word of each update
+  the relay: input, clipboard, the microphone and the relay's word of each update
   the page took go only over ssh. The capability is never in
   argv, the environment, a file or a log line, is compared in constant time and zeroed
   when it drops, and both ends turn core dumps off. When the control stream closes, the
@@ -46,4 +46,3 @@ the tunnel the lane crosses encrypts it, and every other hop is on one machine. 
   pages (and DNS rebinding) that browsers would let connect to it. Anyone who can reach
   127.0.0.1 on the viewer's machine can use its session, so run the relay on a machine
   only you use.
-- **Files:** the Files panel only reaches `$HOME`; nothing outside it is reachable.

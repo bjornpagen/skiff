@@ -65,18 +65,6 @@ futures-util = { version = "0.3", default-features = false, features = [
 ] }
 base64 = "0.22"
 getrandom = "0.3"
-zip = { version = "9", default-features = false, features = [
-	"deflate-flate2-zlib-rs",
-] }
-hyper-util = { version = "0.1", features = [
-	"server-auto",
-	"service",
-	"tokio",
-	"http1",
-	"http2",
-] }
-
-[target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = [
 	"fs",
 	"poll",

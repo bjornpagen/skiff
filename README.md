@@ -4,8 +4,7 @@ A fork of [tembo/voxl](https://github.com/tembo/voxl) that went its own way: it 
 
 Low-latency desktop streaming for the browser, written in Rust. voxl streams an X11
 display as AV1 to a small web client that decodes
-with WebCodecs, with input, clipboard, audio, microphone, file and folder transfer and
-dynamic resolution. When the link slows, it skips screens rather than queue them, and ssh
+with WebCodecs, with input, clipboard, audio, microphone and dynamic resolution. When the link slows, it skips screens rather than queue them, and ssh
 is the only way in.
 
 ## Quick start
@@ -161,8 +160,7 @@ cargo install --git https://github.com/bjornpagen/voxl
 ```
 
 One binary does it all: `voxl` runs the daemon and `voxl relay` the relay; `voxl attach`
-and `voxl files serve` are what the relay runs over ssh, `voxl open` is what the desktop
-opens links and files with, and `voxl screenshot`, `voxl record` and `voxl stats` are for
+is what the relay runs over ssh, `voxl open` is what the desktop opens links with, and `voxl screenshot`, `voxl record` and `voxl stats` are for
 agents and scripts.
 
 ### The daemon
@@ -193,9 +191,9 @@ flag with its default, and `voxl --version` prints the version.
 | `--resize-scale`  | `1.5`       | desktop pixels per CSS pixel of the viewer's window |
 | `--audio-enabled` | `true`      | desktop audio                                       |
 
-It needs `DISPLAY` (the X display it streams) and `HOME` (the folder the Files panel
-reaches, opening and uploading into `Downloads`), and starts nothing without them. The clipboard, the Files panel, the microphone and dynamic resolution (the
-desktop follows the viewer's window) are always on.
+It needs `DISPLAY` (the X display it streams), and starts nothing without it. The
+clipboard, the microphone and dynamic resolution (the desktop follows the viewer's window)
+are always on.
 
 ### The relay
 
@@ -207,7 +205,7 @@ voxl relay --lane-socket PATH --ssh DESTINATION --port PORT [--runtime DIR]
 | Flag            |                                                                                                                                      |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `--proxy`       | the HTTP proxy the lane goes through (`host:port`; an IPv6 address in brackets)                                                      |
-| `--ssh`         | where `voxl attach` and `voxl files serve` run: anything `ssh` takes as its destination                                              |
+| `--ssh`         | where `voxl attach` runs: anything `ssh` takes as its destination                                                                    |
 | `--port`        | the page's port on `127.0.0.1`                                                                                                       |
 | `--runtime`     | the runtime folder of the daemon `voxl attach` reaches, on the server; else the daemon's default                                     |
 | `--place`       | where the lane goes, as the server's proxy is asked for it; else the protocol's `localhost:6901`                                     |
@@ -229,48 +227,23 @@ shows why a session ended, and clicking it starts a new one. Nothing reconnects 
 itself, but a lane the transport closes is opened again, and its viewer goes on from the
 frame its page holds: a keyframe only if frames went on without it.
 
-### `voxl attach` and `voxl files serve`
+### `voxl attach`
 
-The relay runs these over ssh; you don't run them yourself. `voxl attach [--runtime
-DIR]` joins its stdin and stdout to the daemon's control socket for one session.
-
-`voxl files serve --allow DIR [--allow DIR]...` is the files service, and serves one
-request, so a transfer never queues behind the stream or in front of it. The relay runs
-it with the folder the daemon's hello names; a native viewer's mount runs it behind its
-`<name>.voxl-files` socket. The request is one line of JSON on stdin, under a `root`
-that is an absolute path on the desktop, every other path relative to it:
-
-```
-{"op":"list","root":R,"path":P}
-{"op":"get","root":R,"path":P}
-{"op":"put","root":R,"folder":F,"name":N,"bytes":L}   then L bytes
-```
-
-The answer is one line of JSON on stdout: a list's `{"path","entries":[{"name","dir",
-"size","mtime"}]}`; a get's `{"name","type","size"}` and then the file's bytes (a folder
-comes as a zip made as it is sent, with no `size`); a put's `{"path","size"}`, its own
-name if the one asked was taken. A request is served only if its root, its symlinks
-resolved, is inside a folder `--allow` names, and nothing it names may leave its root, by
-`..` or by a symlink. A refusal is `{"error","status"}` with exit status 1, its status
-the HTTP one a page would see (400, 403, 404, ...); a command line it cannot read exits 2.
+The relay runs it over ssh; you don't run it yourself. `voxl attach [--runtime DIR]` joins
+its stdin and stdout to the daemon's control socket for one session.
 
 ### `voxl open`
 
-`voxl open [--runtime DIR] LINK-OR-FILE` hands a target to every viewer attached, over the
+`voxl open [--runtime DIR] LINK` hands a web link to every viewer attached, over the
 daemon's control socket: set it as the desktop's browser (`BROWSER`, or an xdg handler)
-and what the desktop opens opens where you are. The target is classified once, here: an
-`http` or `https` link with a host is a link; a path (relative to the working folder) or a
-`file:` URL of no host or `localhost` is a file, sent as its real path, symlinks resolved,
-with its media type by its extension; anything else is refused. Exit status 0: at least
-one viewer was told; 1: no viewer is attached, or the daemon cannot be reached; 2: the
-target is refused (another scheme, no such file, a folder), or no target was given.
+and what the desktop opens opens where you are. The link is parsed once, here: `http` or
+`https`, a host, and no blank or control character; anything else is refused. Exit status
+0: at least one viewer was told; 1: no viewer is attached, or the daemon cannot be
+reached; 2: the link is refused, or none was given.
 
-Each attached session is sent `{"t":"open","link":"https://..."}` or
-`{"t":"open","file":"/real/path","type":"text/html"}` on its control stream. The page
-opens neither. The iOS app shows neither itself: it opens a link in the system's handler
-of it, and fetches a file whole from the files service (a get rooted at the file's own
-folder), saves it in its Documents, which the Files app shows, and opens it in the Files
-app; a recording is sent nothing.
+Each attached session is sent `{"t":"open","link":"https://..."}` on its control stream,
+and that is all `open` carries. The page opens nothing. The iOS app opens the link in the
+system's handler of it, never in itself; a recording is sent nothing.
 
 ### For agents and scripts
 
@@ -338,15 +311,9 @@ VoxlScreen(transport: transport) { end in /* the session ended, and why */ }
 `VoxlSockets` is a transport for that screen, for where the connection to the host is
 held by another program on the same device, which serves each desktop it mounts as Unix
 sockets in one folder, one for each service (`Service`): `<name>.voxl` takes a session's
-control stream, one connection a session; `<name>.voxl-lane` takes a lane with each
-connection; and `<name>.voxl-files`, if the mount serves it, takes one request of the
-files service with each connection, which is how it reaches the desktop's files
-(`Mount.files`: the app asks them only through `DesktopFiles`, in `Voxl`, which says
-nothing of how they are reached, so another way of carrying them is another
-implementation of it and nothing else). It has the transport over the first
-two (`SocketTransport`), the stream over one connection (`UnixStream`), and what a folder
-serves, read from its listing (`Mounts`: a mount is a name that has a session's sockets,
-and serves whatever else its sockets are there for). A connection to a Unix socket is made at once or refused
+control stream, one connection a session; and `<name>.voxl-lane` takes a lane with each
+connection. It has the transport over the two (`SocketTransport`), the stream over one connection (`UnixStream`), and what a folder
+serves, read from its listing (`Mounts`: a mount is a name that has a session's sockets). A connection to a Unix socket is made at once or refused
 at once, so nothing in it waits to connect, and a stream keeps nothing beside the
 connection: what arrived, what waits and whether it is closed are the system's. `swift
 test` holds it against sockets the tests listen at, on a Mac.
@@ -396,7 +363,7 @@ finger's. What the screen does is what the page does, as far as iOS has it:
   copy, unless the app's "Paste from Other Apps" is set to Allow in Settings.
 
 What it leaves out: the sound (the package has no Opus decoder, so the screen asks for
-none), the microphone and file transfer; any word to a keyboard of what the desktop holds
+none) and the microphone; any word to a keyboard of what the desktop holds
 where it types (the screen's document is empty, as the page's is, and a keyboard knows
 only what the system remembers it inserted), and any moving of the insertion point by a
 keyboard; text being composed, which is typed only once
@@ -472,17 +439,9 @@ open the folder: that is all it is given, and all the login there is.
 - The picture is the whole display, black where it does not reach, with the status bar
   and the system's overlays hidden. There is nothing to close: the app is the desktop.
   Whatever else it draws is the system's glass: the screen's own controls, for the
-  keyboard and the key bar, and where the mount serves files, one that browses them.
+  keyboard and the key bar.
 - What the desktop opens (`voxl open`) opens in another app on the device, never in this
-  one: a link in its handler, and a file in the Files app, fetched whole from the files
-  service and saved under its own name in the app's Documents (On My iPad, Voxl),
-  replacing what was saved there by that name. Only the file comes, not what sits beside
-  it on the desktop. While it is fetched its name is said in a line at the top; if it
-  cannot be handed on (no files socket, the service refused it, the connection failed),
-  why is said there for a moment.
-- The desktop's files are browsed from the folder the hello names; a file, or a folder
-  zipped, is downloaded and handed to the share sheet (Save to Files is there), and files
-  picked on the device are uploaded into the folder in front.
+  one: a link in its handler.
 
 Its Xcode project is written by xcodegen and is not in the repository, and neither is
 whose app it is or where its desktops are: `apple/App/Local.xcconfig`, which the

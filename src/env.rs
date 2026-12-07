@@ -19,8 +19,6 @@ pub struct Desktop {
     pub debug: Debugging,
     /// `DISPLAY`: the X display.
     pub display: String,
-    /// `HOME`: the shared folder of file transfers.
-    pub home: std::path::PathBuf,
 }
 /// env_logger's two variables, as `env_logger::Builder::from_env` would read them.
 pub struct Log {
@@ -136,7 +134,6 @@ impl Desktop {
         Ok(Desktop {
             debug: Debugging::read(&var)?,
             display: text("DISPLAY")?,
-            home: needed("HOME")?.into(),
         })
     }
 }
@@ -264,44 +261,24 @@ mod tests {
         assert!(marker(Some(at)).is_err());
     }
 
-    /// The daemon's environment is read as it was set, and one it needs that is unset or
-    /// empty, or a display that is not text, is the error naming it: over both, each
-    /// unset, empty or set.
+    /// The daemon's environment is read as it was set, and a display that is unset, empty
+    /// or not text is the error naming it.
     #[test]
-    fn the_desktop_needs_its_display_and_home() {
+    fn the_desktop_needs_its_display() {
         use std::os::unix::ffi::OsStringExt;
-        const NEEDED: [&str; 2] = ["DISPLAY", "HOME"];
-        for set in 0..3u32.pow(2) {
-            // Each variable unset (0), empty (1) or set (2).
-            let state = |i: usize| set / 3u32.pow(i as u32) % 3;
-            let value = |name: &str| {
-                let i = NEEDED.iter().position(|n| *n == name)?;
-                match state(i) {
-                    0 => None,
-                    1 => Some(OsString::new()),
-                    2.. => Some(OsString::from(format!("/{name}"))),
-                }
-            };
-            match Desktop::read(value) {
-                Ok(d) => {
-                    assert!((0..2).all(|i| state(i) == 2));
-                    assert_eq!(d.debug, Debugging::read(|_| None).unwrap());
-                    assert_eq!(d.display, "/DISPLAY");
-                    assert_eq!(d.home, std::path::Path::new("/HOME"));
-                }
-                Err(e) => {
-                    let first = (0..2).find(|&i| state(i) != 2).expect("one is missing");
-                    assert!(e.contains(NEEDED[first]), "{e}");
-                }
-            }
+        let set = |v: Option<OsString>| {
+            move |name: &str| (name == "DISPLAY").then(|| v.clone()).flatten()
+        };
+        let d = Desktop::read(set(Some(":1".into()))).expect("a display is all it needs");
+        assert_eq!(d.debug, Debugging::read(|_| None).unwrap());
+        assert_eq!(d.display, ":1");
+        for missing in [
+            None,
+            Some(OsString::new()),
+            Some(OsString::from_vec(b":1\xff".to_vec())),
+        ] {
+            assert!(Desktop::read(set(missing)).is_err_and(|e| e.contains("DISPLAY")));
         }
-        let bytes = OsString::from_vec(b":1\xff".to_vec());
-        let set = [("DISPLAY", bytes), ("HOME", "/x".into())];
-        let not_text = Desktop::read(|name| {
-            let (_, value) = set.iter().find(|(set, _)| *set == name)?;
-            Some(value.clone())
-        });
-        assert!(not_text.is_err_and(|e| e.contains("DISPLAY")));
     }
 
     /// The log's variables are read as they were set, and one set to what it cannot take is

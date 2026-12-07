@@ -90,6 +90,6 @@ and `keytest.mjs` drive its page in Chromium, `keyhold.py` and `smoke.py`
 talk to its socket as the page does. The other clients (`kclient.py`, `nkclient.py`,
 `mlclient.py`, `daytona_bench.py`) and `env/` scripts are the compared servers'. The
 Playwright feature tests and the macOS tests that drove voxl's old built-in server are
-gone. What they drove end to end (files, clipboard, the microphone, resizing) has no
+gone. What they drove end to end (clipboard, the microphone, resizing) has no
 end-to-end test against the relay yet; `smoke.py` covers the hello, video, the cursor,
 input and the clipboard.

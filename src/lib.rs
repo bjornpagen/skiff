@@ -20,7 +20,6 @@ mod desktop;
 mod env;
 #[cfg(any(target_os = "linux", test))]
 mod event;
-mod files;
 #[cfg(any(target_os = "linux", test))]
 mod help;
 #[cfg(any(target_os = "linux", test))]
@@ -30,8 +29,6 @@ mod hub;
 #[cfg(target_os = "linux")]
 mod input;
 mod logging;
-#[cfg(any(target_os = "linux", test))]
-mod media;
 #[cfg(target_os = "linux")]
 mod mic;
 #[cfg(any(target_os = "linux", test))]
@@ -308,8 +305,6 @@ enum Command {
     #[cfg(target_os = "linux")]
     Record,
     #[cfg(target_os = "linux")]
-    Files,
-    #[cfg(target_os = "linux")]
     Open,
     Relay,
     /// A build is checked by running it: the version answers on every platform.
@@ -319,12 +314,11 @@ enum Command {
 
 /// This platform's commands, each by its word.
 #[cfg(target_os = "linux")]
-const COMMANDS: [(&str, Command); 7] = [
+const COMMANDS: [(&str, Command); 6] = [
     ("attach", Command::Attach),
     ("stats", Command::Stats),
     ("screenshot", Command::Screenshot),
     ("record", Command::Record),
-    ("files", Command::Files),
     ("open", Command::Open),
     ("relay", Command::Relay),
 ];
@@ -373,14 +367,13 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             };
             session::query::run(Query::Record(until), &control)
         }
-        Some((Command::Files, rest)) => files::run(rest),
-        // `voxl open [--runtime DIR] TARGET`: the target is the last word.
+        // `voxl open [--runtime DIR] LINK`: the link is the last word.
         Some((Command::Open, rest)) => match rest.split_last() {
             Some((target, flags)) => {
                 open::run(std::ffi::OsStr::new(target), &control(flags, &[]).0)
             }
             None => {
-                eprintln!("voxl open: usage: voxl open [--runtime DIR] LINK-OR-FILE");
+                eprintln!("voxl open: usage: voxl open [--runtime DIR] LINK");
                 std::process::exit(2)
             }
         },
@@ -486,11 +479,6 @@ fn daemon(args: Vec<String>) {
     rt.block_on(serve(flags, runtime, desktop));
 }
 
-/// Where the shared folder's panel opens and uploads go, under the root: made on the
-/// first upload.
-#[cfg(target_os = "linux")]
-const UPLOAD_DIR: &str = "Downloads";
-
 /// The longest recording `voxl record` makes. Provisional: five minutes of a screen's
 /// video, upstream's bound since recordings came, unmeasured; what would measure it is
 /// the memory a recording of the busiest screen holds at its end.
@@ -521,28 +509,10 @@ async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
         }
     };
     let audio = flags.audio;
-    // Canonical, and text: the hello names it to the page, and the relay hands it back.
-    let root = std::fs::canonicalize(&env.home)
-        .map_err(|e| e.to_string())
-        .and_then(|p| {
-            p.into_os_string()
-                .into_string()
-                .map_err(|p| format!("{p:?} is not text"))
-        });
-    let root = root.unwrap_or_else(|e| {
-        log::error!("the shared folder, $HOME {}: {e}", env.home.display());
-        logging::exit(1);
-    });
-    let files = hub::FilesConfig {
-        root,
-        dir: UPLOAD_DIR.into(),
-    };
-    log::info!("file transfer under {}", files.root);
     let hello = hub::Hello {
         codec,
         startup: hub::Startup {
             audio,
-            files,
             resize: flags.resize,
         },
     };

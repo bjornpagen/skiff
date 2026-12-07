@@ -558,20 +558,20 @@ async fn a_query_never_mints_a_capability_or_reaches_a_lane() {
     assert_eq!(stats["clients"][0]["way"]["way"], "lane", "{stats}");
 }
 
-/// `voxl open` hands its target to every session's viewer, as the `open` message on its
+/// `voxl open` hands its link to every session's viewer, as the `open` message on its
 /// control stream, and is answered with nothing; with no session it is refused, saying so,
-/// and a recording is no viewer. Over links and files, to no session, a recording alone,
-/// and one and two sessions.
+/// and a recording is no viewer. Over links, to no session, a recording alone, and one and
+/// two sessions.
 #[tokio::test]
 async fn an_open_reaches_every_viewer_and_needs_one() {
     use super::query::Query;
     use crate::hub::ServerMessage;
-    use crate::open::Target;
+    use crate::open::Link;
     let hub = Hub::new(crate::hub::tests::hello()).unwrap();
     let d = daemon(&hub);
     let targets = [
-        Target::read(b"\0https://example.com/a?b=\"c\"").unwrap(),
-        Target::read(b"\x01text/html\0/home/v/report \xc3\xa9.html").unwrap(),
+        Link::parse(b"https://example.com/a?b=\"c\"").unwrap(),
+        Link::parse("http://127.0.0.1:5173/r\u{e9}port".as_bytes()).unwrap(),
     ];
     for target in &targets {
         let answer = query(&d, Query::Open(target.clone())).await;

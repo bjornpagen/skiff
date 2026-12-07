@@ -32,7 +32,7 @@
 //! waits to be taken.
 
 use super::proxy::{self, ProxyError};
-use super::{files, ssh};
+use super::ssh;
 use crate::wire::{self, Capability, Down, Frame, Framer, Header, Holds, Sequence, Track, Up};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -91,8 +91,6 @@ pub struct Config {
     pub ssh: ssh::Destination,
     /// Which daemon on the server `voxl attach` reaches.
     pub daemon: ssh::Daemon,
-    /// Where the files routes learn the shared folder from a session's hello.
-    pub files: Arc<files::Files>,
 }
 
 /// The longest message the page may send: one that fits a control message with its tag.
@@ -688,15 +686,14 @@ async fn session(
         from_daemon,
         child,
     };
-    let files = &cfg.files;
     match &cfg.lane {
         Way::Proxy { proxy, place } => {
             let door = Proxied { proxy, place };
-            converse(files, door, control, to_daemon, from_page, page).await
+            converse(door, control, to_daemon, from_page, page).await
         }
         Way::Socket(socket) => {
             let door = Socketed(socket);
-            converse(files, door, control, to_daemon, from_page, page).await
+            converse(door, control, to_daemon, from_page, page).await
         }
     }
 }
@@ -707,7 +704,6 @@ async fn session(
 /// neither can end but by returning its cause. Neither waits for the other but for the
 /// page's turn, and the first to end is the session's end.
 async fn converse(
-    files: &files::Files,
     door: impl Door,
     control: impl Control,
     to_daemon: impl AsyncWrite + Unpin,
@@ -717,7 +713,7 @@ async fn converse(
     let hand = Hand::new();
     tokio::select! {
         end = upward(from_page, to_daemon, &hand) => end,
-        Err(end) = serve(files, door, control, &hand, page) => end,
+        Err(end) = serve(door, control, &hand, page) => end,
     }
 }
 
@@ -741,7 +737,6 @@ async fn converse(
 /// capability is written as soon as both it and the stream are there; and the page's words
 /// go up beside all of it ([`upward`]).
 async fn serve<D: Door>(
-    files: &files::Files,
     door: D,
     mut control: impl Control,
     hand: &Hand,
@@ -790,10 +785,7 @@ async fn serve<D: Door>(
                 Down::Capability(_) => return Err(End::Capability),
                 Down::Attached => lane.attached()?,
                 Down::Text(text) => match serde_json::from_str(text).map_err(End::Text)? {
-                    Greeting::Hello { files: shared } => {
-                        *files.grant.lock() = Some(files::Grant { root: shared.root });
-                        lane.hello(page, text).await?
-                    }
+                    Greeting::Hello => lane.hello(page, text).await?,
                     Greeting::Other => {
                         page.send(Message::Text(text.into())).await?;
                         lane
@@ -864,30 +856,21 @@ async fn serve<D: Door>(
     }
 }
 
-/// What the relay reads of the daemon's text for the page: a hello names the shared folder
-/// the files routes reach; any other kind of message is the page's alone. Every text, the
-/// hello too, goes to the page as it is.
+/// What the relay reads of the daemon's text for the page: whether it is the hello, before
+/// which the lane is not read; any other kind of message is the page's alone. Every text,
+/// the hello too, goes to the page as it is.
 #[derive(serde::Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Greeting {
-    Hello {
-        files: Shared,
-    },
+    Hello,
     #[serde(other)]
     Other,
-}
-
-/// The hello's `files`, as far as the files routes need it.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Shared {
-    root: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::{FilesConfig, Hello, Resize, ServerMessage, Startup};
+    use crate::hub::{Hello, Resize, ServerMessage, Startup};
     use crate::session::control::Audio;
     use crate::wire::Byte;
     use crate::xorshift::Xorshift;
@@ -898,37 +881,33 @@ mod tests {
     mod apple;
 
     /// What the daemon sends the page reads, as the relay reads it: every hello, as the
-    /// daemon writes it, names the shared folder it was given; a clipboard or a microphone
-    /// message is the page's alone.
+    /// daemon writes it, is read as the hello; a clipboard or a microphone message is the
+    /// page's alone.
     #[test]
     fn the_relay_reads_the_hello_and_passes_the_rest() {
         let mut rng = Xorshift::new(0xE7037ED1A0B428DB);
         for _ in 0..1_000 {
-            let root: String = (0..rng.range(1, 30))
+            let text: String = (0..rng.range(1, 30))
                 .map(|_| ['/', 'a', 'é', '"', '\\', ' ', '7'][rng.below(7) as usize])
                 .collect();
             let hello = ServerMessage::Hello(Hello {
                 codec: format!("av01.0.{:02}M.08", rng.below(20)),
                 startup: Startup {
                     audio: [Audio::Sent, Audio::Off][rng.below(2) as usize],
-                    files: FilesConfig {
-                        root: root.clone(),
-                        dir: "Downloads".into(),
-                    },
                     resize: Resize {
                         scale: 0.5 + rng.below(8) as f64 / 4.0,
                     },
                 },
             });
-            match serde_json::from_str::<Greeting>(&hello.json()) {
-                Ok(Greeting::Hello { files }) => {
-                    assert_eq!(files.root, root)
-                }
-                Ok(Greeting::Other) | Err(_) => {
-                    panic!("a hello not read as one: {}", hello.json())
-                }
-            }
-            let clip = ServerMessage::Clip { d: root.clone() };
+            assert!(
+                matches!(
+                    serde_json::from_str::<Greeting>(&hello.json()),
+                    Ok(Greeting::Hello)
+                ),
+                "a hello not read as one: {}",
+                hello.json()
+            );
+            let clip = ServerMessage::Clip { d: text };
             let mic = ServerMessage::Mic {
                 on: rng.below(2) == 0,
             };
@@ -1040,13 +1019,8 @@ mod tests {
             said.recv().await.map(|m| (m, said))
         }));
         let session = tokio::spawn(async move {
-            let files = files::Files {
-                to: ssh::Destination::parse("desktop").unwrap(),
-                grant: parking_lot::Mutex::new(None),
-            };
             let mut page = Slow(to_page);
             converse(
-                &files,
                 Fake(door),
                 Pipe(from_daemon),
                 to_daemon,
@@ -1159,7 +1133,7 @@ mod tests {
     /// A session's hello, as the daemon writes it.
     fn hello(rng: &mut Xorshift) -> String {
         format!(
-            "{{\"t\":\"hello\",\"codec\":\"av01.0.{:02}M.08\",\"audio\":true,\"files\":{{\"root\":\"/r\",\"dir\":\"d\"}}}}",
+            "{{\"t\":\"hello\",\"codec\":\"av01.0.{:02}M.08\",\"audio\":true,\"resize\":{{\"scale\":1.5}}}}",
             rng.below(20)
         )
     }
@@ -1878,11 +1852,8 @@ mod tests {
                         }
                         Fault::NoTag => control.write_all(&framed(&[99, 1])).await.unwrap(),
                         Fault::NotAMessage => {
-                            let text = [
-                                "not JSON",
-                                "{\"d\":\"no kind\"}",
-                                "{\"t\":\"hello\",\"codec\":\"no files\"}",
-                            ][rng.below(3) as usize];
+                            let text = ["not JSON", "{\"d\":\"no kind\"}", "{\"t\":[\"hello\"]}"]
+                                [rng.below(3) as usize];
                             control.write_all(&down(Down::Text(text))).await.unwrap()
                         }
                         Fault::ControlEnded => drop(kept.1.take()),

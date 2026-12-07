@@ -63,9 +63,9 @@ pub enum ServerMessage {
     Mic {
         on: bool,
     },
-    /// Something on the desktop opens a link or a file (`voxl open`): the viewer opens it
-    /// as its own, a link with its browser and a file from the files service.
-    Open(crate::open::Target),
+    /// Something on the desktop opens a web link (`voxl open`): the viewer opens it with its
+    /// own browser.
+    Open(crate::open::Link),
 }
 
 impl ServerMessage {
@@ -87,22 +87,13 @@ impl ServerMessage {
                     Audio::Off => "false",
                 };
                 o.raw("audio", audio);
-                let mut files = Object::empty();
-                files.text("root", &s.files.root);
-                files.text("dir", &s.files.dir);
-                o.raw("files", &files.end());
                 let mut resize = Object::empty();
                 resize.raw("scale", &float(s.resize.scale));
                 o.raw("resize", &resize.end());
             }
             ServerMessage::Clip { d } => o.text("d", d),
             ServerMessage::Mic { on } => o.raw("on", &on.to_string()),
-            // A link as `link`; a file as `file`, its real path, and `type`, its media type.
-            ServerMessage::Open(crate::open::Target::Link(link)) => o.text("link", link.text()),
-            ServerMessage::Open(crate::open::Target::File(file)) => {
-                o.text("file", file.path());
-                o.text("type", file.media());
-            }
+            ServerMessage::Open(link) => o.text("link", link.text()),
         }
         o.end()
     }
@@ -188,19 +179,8 @@ pub struct Hello {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Startup {
     pub audio: Audio,
-    pub files: FilesConfig,
     /// Dynamic resolution, the one way a desktop is sized: its scale.
     pub resize: Resize,
-}
-
-/// Where a viewer's files are (`FilesConfig` in web/src/protocol.ts), and the root a viewer
-/// names in each request of the files service (`voxl files serve`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FilesConfig {
-    /// The shared folder (`$HOME`), canonical, as text: a request's `root`.
-    pub root: String,
-    /// The folder, relative to the shared root, the panel opens and uploads into.
-    pub dir: String,
 }
 
 /// Dynamic resolution: desktop pixels per CSS pixel of the viewer's window, finite and
@@ -962,14 +942,14 @@ impl Hub {
         }
     }
 
-    /// Hands `target` to every session's viewer, as the `open` message: how many it was
+    /// Hands `link` to every session's viewer, as the `open` message: how many it was
     /// handed to. A recording is no viewer, and is handed nothing.
-    pub fn open(&self, target: &crate::open::Target) -> usize {
+    pub fn open(&self, link: &crate::open::Link) -> usize {
         let mut told = 0;
         for c in self.clients.lock().iter() {
             match c.watcher {
                 Watcher::Page => {
-                    c.send(Out::Text(ServerMessage::Open(target.clone())));
+                    c.send(Out::Text(ServerMessage::Open(link.clone())));
                     told += 1;
                 }
                 Watcher::Recording(_) => {}
@@ -1716,28 +1696,22 @@ pub(crate) mod tests {
         fn startup(&mut self) -> Startup {
             Startup {
                 audio: [Audio::Sent, Audio::Off][self.below(2) as usize],
-                files: FilesConfig {
-                    root: self.text(),
-                    dir: self.text(),
-                },
                 resize: Resize {
                     scale: self.float(),
                 },
             }
         }
-        /// A target to open, as `voxl open` writes one: a link's text, or a file's path and
-        /// type, each any text.
-        fn target(&mut self) -> crate::open::Target {
-            let bytes = match self.below(2) {
-                0 => [vec![0], self.text().into_bytes()].concat(),
-                // No path and no type holds a NUL.
-                1.. => {
-                    let (media, path) =
-                        (self.text().replace('\0', ""), self.text().replace('\0', ""));
-                    [vec![1], media.into_bytes(), vec![0], path.into_bytes()].concat()
-                }
-            };
-            crate::open::Target::read(&bytes).expect("a target's bytes")
+        /// A link to open, as `voxl open` parses one: a web scheme and a host, then any text
+        /// with no blank and no control character.
+        fn link(&mut self) -> crate::open::Link {
+            let scheme = ["http", "https", "HTTPS"][self.below(3) as usize];
+            let path: String = self
+                .text()
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control())
+                .collect();
+            let link = format!("{scheme}://h{}/{path}", self.below(100));
+            crate::open::Link::parse(link.as_bytes()).expect("a web link")
         }
         fn message(&mut self) -> ServerMessage {
             match self.below(4) {
@@ -1749,7 +1723,7 @@ pub(crate) mod tests {
                 2 => ServerMessage::Mic {
                     on: self.next() & 1 == 1,
                 },
-                3.. => ServerMessage::Open(self.target()),
+                3.. => ServerMessage::Open(self.link()),
             }
         }
     }
@@ -1766,10 +1740,6 @@ pub(crate) mod tests {
             codec: stream.codec(),
             startup: Startup {
                 audio: Audio::Sent,
-                files: FilesConfig {
-                    root: "/home/v".into(),
-                    dir: "Downloads".into(),
-                },
                 resize: Resize { scale: 1.5 },
             },
         }
@@ -1793,24 +1763,13 @@ pub(crate) mod tests {
                     let mut f = serde_json::Map::new();
                     f.insert("codec".into(), codec.clone().into());
                     f.insert("audio".into(), (s.audio == Audio::Sent).into());
-                    let files = &s.files;
-                    f.insert(
-                        "files".into(),
-                        serde_json::json!({ "root": files.root, "dir": files.dir }),
-                    );
                     let scale = s.resize.scale;
                     f.insert("resize".into(), serde_json::json!({ "scale": scale }));
                     ("hello", serde_json::Value::Object(f))
                 }
                 ServerMessage::Clip { d } => ("clip", serde_json::json!({ "d": d })),
                 ServerMessage::Mic { on } => ("mic", serde_json::json!({ "on": on })),
-                ServerMessage::Open(crate::open::Target::Link(link)) => {
-                    ("open", serde_json::json!({ "link": link.text() }))
-                }
-                ServerMessage::Open(crate::open::Target::File(file)) => (
-                    "open",
-                    serde_json::json!({ "file": file.path(), "type": file.media() }),
-                ),
+                ServerMessage::Open(link) => ("open", serde_json::json!({ "link": link.text() })),
             };
             let json = m.json();
             assert!(json.starts_with(&format!("{{\"t\":\"{kind}\"")), "{json}");

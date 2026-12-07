@@ -24,13 +24,6 @@ export const MICROPHONE = wire.microphone;
 export const frameMicros = (samples: number, rate: number) =>
 	(samples * 1_000_000) / rate;
 
-export interface FilesConfig {
-	/** Folder (relative to the shared root) the panel opens and uploads into. */
-	dir: string;
-	/** The shared root on the server, which the relay hands `voxl files`. */
-	root: string;
-}
-
 /** The session's hello: its codec and settings. The desktop's size is the keyframe's: the
  * page lays out from the pictures it decodes. */
 export interface Hello {
@@ -38,7 +31,6 @@ export interface Hello {
 	/** The stream's codec as WebCodecs names it (`av01.P.LLT.DD`: AV1's profile, level, tier
 	 * and bit depth, as the daemon configured its encoder). */
 	codec: string;
-	files: FilesConfig;
 	resize: Resize;
 }
 
@@ -49,8 +41,8 @@ export interface Resize {
 }
 
 /** JSON text messages from the relay: src/hub.rs's `ServerMessage` as the server sends
- * them, and the session's end with its cause. The desktop's `open` (a link or a file it
- * hands its viewers) is read as its kind alone: the page opens nothing, and reads none of
+ * them, and the session's end with its cause. The desktop's `open` (a link it hands its
+ * viewers) is read as its kind alone: the page opens nothing, and reads none of
  * its fields. */
 export type ServerMessage =
 	| Hello
@@ -165,20 +157,13 @@ const isFields = (v: unknown): v is Fields =>
 const TEXT: {
 	readonly [K in ServerMessage['t']]: (v: Fields) => FromRelay;
 } = {
-	hello({ codec, files, resize }) {
+	hello({ codec, resize }) {
 		if (typeof codec !== 'string') return bad('a hello without its codec');
-		if (
-			!isFields(files) ||
-			typeof files.dir !== 'string' ||
-			typeof files.root !== 'string'
-		)
-			return bad('a hello without its files');
 		if (!isFields(resize) || typeof resize.scale !== 'number')
 			return bad('a hello without its resize');
 		return said({
 			t: 'hello',
 			codec,
-			files: { dir: files.dir, root: files.root },
 			resize: { scale: resize.scale },
 		});
 	},

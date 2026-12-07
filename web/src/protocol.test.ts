@@ -183,23 +183,20 @@ function text(seed: number, draw: (n: number) => number) {
 	let meant: ServerMessage;
 	switch (KINDS[draw(KINDS.length)]) {
 		case 'hello': {
-			const files = { root: word(), dir: word() };
 			const codec = `av01.0.${String(draw(20)).padStart(2, '0')}M.08`;
 			const scale = (1 + draw(300)) / 100;
 			meant = {
 				t: 'hello',
 				codec,
-				files: { dir: files.dir, root: files.root },
 				resize: { scale },
 			};
 			written = {
 				t: 'hello',
 				codec,
 				audio: draw(2) === 1,
-				files,
 				resize: { scale },
 			};
-			needed = ['codec', 'files', 'resize'];
+			needed = ['codec', 'resize'];
 			reached.hello++;
 			break;
 		}
@@ -217,9 +214,7 @@ function text(seed: number, draw: (n: number) => number) {
 			break;
 		case 'open':
 			meant = { t: 'open' };
-			written = draw(2)
-				? { t: 'open', link: `https://h.example/${word()}` }
-				: { t: 'open', file: `/${word()}`, type: 'text/html' };
+			written = { t: 'open', link: `https://h.example/${word()}` };
 			needed = [];
 			reached.open++;
 			break;

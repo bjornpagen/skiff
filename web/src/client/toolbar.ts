@@ -1,5 +1,5 @@
 // Toolbar (top right, on hover; bottom right and always visible when a touchscreen is the
-// main pointer): on-screen keyboard, trackpad mode, files, microphone and fullscreen buttons.
+// main pointer): on-screen keyboard, trackpad mode, microphone and fullscreen buttons.
 import type { App } from './app';
 import { button } from './app';
 

@@ -4,8 +4,8 @@
 //! never gets a capability and never reaches a lane: it is not a session.
 //!
 //! An opening is one tag byte; for a recording what ends it: `0` its asker's stream
-//! closing, or `1` and a big-endian u32 of seconds over 0; and for an open, its target
-//! (`Target::bytes`), to the end of its asker's stream. An answer is one byte, `0` and what
+//! closing, or `1` and a big-endian u32 of seconds over 0; and for an open, its link's
+//! text, to the end of its asker's stream. An answer is one byte, `0` and what
 //! was asked (JSON, a PNG, an MP4, nothing for an open), or `1` and the reason it was
 //! refused, in UTF-8; then the connection closes.
 
@@ -37,8 +37,8 @@ pub enum Query {
     Screenshot,
     /// An MP4 of what the stream sends until this ends it: `voxl record`.
     Record(Recording),
-    /// The target handed to every viewer attached: `voxl open`. It is refused when none is.
-    Open(crate::open::Target),
+    /// The link handed to every viewer attached: `voxl open`. It is refused when none is.
+    Open(crate::open::Link),
 }
 
 /// What ends a recording asked for, before `--max-record-seconds` does.
@@ -109,8 +109,8 @@ pub enum NoOpening {
     Recording(u8),
     /// A recording of 0 seconds.
     NoSeconds,
-    /// An open whose target is none.
-    Target(crate::open::NoTarget),
+    /// An open whose link is none.
+    Link(crate::open::Refused),
 }
 
 impl Opening {
@@ -128,8 +128,8 @@ impl Opening {
                 b.extend_from_slice(&s.get().to_be_bytes());
                 b
             }
-            Opening::Query(Query::Open(target)) => {
-                [vec![Kind::Open.byte()], target.bytes()].concat()
+            Opening::Query(Query::Open(link)) => {
+                [&[Kind::Open.byte()][..], link.text().as_bytes()].concat()
             }
         }
     }
@@ -147,13 +147,13 @@ impl Opening {
             Kind::Stats => Ok(Opening::Query(Query::Stats)),
             Kind::Screenshot => Ok(Opening::Query(Query::Screenshot)),
             Kind::Open => {
-                let mut target = Vec::new();
-                r.read_to_end(&mut target)
+                let mut link = Vec::new();
+                r.read_to_end(&mut link)
                     .await
                     .map_err(|_| NoOpening::Ended)?;
-                crate::open::Target::read(&target)
-                    .map(|t| Opening::Query(Query::Open(t)))
-                    .map_err(NoOpening::Target)
+                crate::open::Link::parse(&link)
+                    .map(|l| Opening::Query(Query::Open(l)))
+                    .map_err(NoOpening::Link)
             }
             Kind::Record => {
                 let ends = byte().await?;
@@ -219,10 +219,10 @@ pub async fn answer(
             let until = crate::record::Until::Stopped(stopped);
             crate::record::record(&d.hub, until, d.max_record).await
         }
-        Query::Open(target) => match d.hub.open(&target) {
-            0 => Err(format!("no viewer is attached to open {target}")),
+        Query::Open(link) => match d.hub.open(&link) {
+            0 => Err(format!("no viewer is attached to open {link}")),
             told => {
-                log::info!("{target} handed to {told} viewer(s)");
+                log::info!("{link} handed to {told} viewer(s)");
                 Ok(Vec::new())
             }
         },
@@ -318,7 +318,7 @@ pub async fn ask(
                 eprintln!("voxl: the end of the recording not told: {e}");
             }
         })),
-        // Its target ends with the stream.
+        // Its link ends with the stream.
         Query::Open(_) => {
             to.shutdown().await?;
             None
