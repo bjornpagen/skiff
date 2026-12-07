@@ -10,7 +10,7 @@
 			<key>Title</key>
 			<string>Diagnostics</string>
 			<key>FooterText</key>
-			<string>Draws, in a corner of the desktop, how long each key and each pointer button takes to be answered by a picture, and logs each. It applies from the next connection.</string>
+			<string>Draws, in a corner of the desktop, how long each key, each pointer button and each scroll takes to be answered by a picture, and logs each, and how long the decoder takes over an update. It applies from the next connection.</string>
 		</dict>
 		<dict>
 			<key>Type</key>

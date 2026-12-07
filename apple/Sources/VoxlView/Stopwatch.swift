@@ -18,9 +18,10 @@
     /// What a screen measures of itself, for whoever debugs it.
     public enum Diagnostics: Sendable {
         case off
-        /// How long each key, each pointer button and each text from a keyboard on the
-        /// screen takes, from the system's time for its event to the next picture shown, in the stretches a viewer can tell apart: the
-        /// spread of each is drawn in a corner of the screen, and each input is logged.
+        /// How long each key, each pointer button, each text from a keyboard on the screen
+        /// and each scroll takes, from the system's time for its event to the next picture shown, in the stretches a viewer can tell apart: the
+        /// spread of each is drawn in a corner of the screen, and each input is logged. Beside
+        /// them, how long the decoder takes over an update, a keyframe apart from the rest.
         case timings
     }
 
@@ -63,6 +64,13 @@
             state.withLock { $0.timings.arrived(at: now) }
         }
 
+        /// The decoder, handed an update coded as `coding` at `handed`, has handed its picture
+        /// on, now.
+        func decoded(_ coding: Coding, handed: Double) {
+            let now = Stopwatch.now
+            state.withLock { $0.timings.decoded(coding, handed: handed, at: now) }
+        }
+
         /// A picture was shown, now. Whether any input was answered by it.
         func showed(pipe: PipeTime) -> Bool {
             let now = Stopwatch.now
@@ -85,6 +93,7 @@
             case .key: "keys"
             case .pointer: "pointer"
             case .typed: "on-screen keys"
+            case .scroll: "scroll"
             }
         }
 
@@ -92,10 +101,12 @@
             String(format: "%6.1f", seconds * 1000)
         }
 
-        /// The spread of every stretch so far, for keys and for the pointer, in
-        /// milliseconds: the least, the middle and the most of each.
+        /// The spread of every stretch so far, for each kind of input, in milliseconds: the
+        /// least, the middle and the most of each; and the decoder's time over an update,
+        /// a keyframe's and the rest's, with the time 99 in 100 are within (the middle and
+        /// that each the least of its bucket, under the true one by less than a sixteenth).
         var report: String {
-            let (samples, passing) = state.withLock { ($0.samples, $0.passing) }
+            let (samples, passing, timings) = state.withLock { ($0.samples, $0.passing, $0.timings) }
             func row(_ name: String, _ durations: [Double]) -> String? {
                 Timings.Spread(of: durations).map {
                     name + Stopwatch.ms($0.least) + Stopwatch.ms($0.median) + Stopwatch.ms($0.most)
@@ -115,7 +126,50 @@
                 ].compactMap { $0 }
             }
             lines += [row("system, a press", passing)].compactMap { $0 }
+            lines.append("decode ms       least   mid   p99  most")
+            for coding in Coding.allCases {
+                let decodes = timings.decodes(coding)
+                let label = "\(Stopwatch.name(of: coding)) \(decodes.count)"
+                    .padding(toLength: 15, withPad: " ", startingAt: 0)
+                guard let least = decodes.least, let mid = decodes.within(1, in: 2),
+                    let tail = decodes.within(99, in: 100), let most = decodes.most
+                else {
+                    lines.append(label)
+                    continue
+                }
+                let ms = [least, mid, tail, most].map { Stopwatch.ms(Double($0) / 1_000_000) }
+                lines.append(label + ms.joined())
+            }
             return lines.joined(separator: "\n")
+        }
+
+        private static func name(of coding: Coding) -> String {
+            switch coding {
+            case .key: "keys"
+            case .delta: "deltas"
+            }
+        }
+    }
+
+    /// A video decoder that tells a stopwatch how long it took over each update it showed:
+    /// from its being handed the update to its picture handed on, which is when the session
+    /// is told the update was decoded. An update lost was not decoded, and is not counted.
+    struct TimedDecoder: VideoDecoder {
+        let timed: any VideoDecoder
+        let stopwatch: Stopwatch
+
+        func begin(codec: String) async throws(DecoderFault) {
+            try await timed.begin(codec: codec)
+        }
+
+        func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded {
+            let handed = Stopwatch.began()
+            let decoded = try await timed.decode(update)
+            switch decoded {
+            case .shown: stopwatch.decoded(update.coding, handed: handed)
+            case .lost: break
+            }
+            return decoded
         }
     }
 

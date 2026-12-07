@@ -30,8 +30,8 @@
 // desktop: there is nothing to close. Whatever else it draws is the system's glass.
 //
 // Two things are hidden in the system's Settings, each off unless switched on: the
-// timings, which draw how long keys and pointer buttons take to be answered
-// (`Diagnostics`); and leaving the display's rate to the system, where the app otherwise
+// timings, which draw how long keys, pointer buttons and scrolls take to be answered, and
+// how long the decoder takes over an update (`Diagnostics`); and leaving the display's rate to the system, where the app otherwise
 // asks for the display's highest while a desktop is shown (`Pace`).
 //
 // What has run: an earlier build, on a device, connected to a real mount. The hold as it

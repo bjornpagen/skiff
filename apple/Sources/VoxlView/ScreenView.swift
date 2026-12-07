@@ -411,9 +411,14 @@
         private func begin(_ unbegun: Unbegun, in window: WindowSize) {
             let (inputs, continuation) = AsyncStream.makeStream(of: Input.self)
             running = .running(continuation)
-            let video = unbegun.decoder { [weak self] (picture: Picture) async throws(DecoderFault) in
+            let decoder = unbegun.decoder { [weak self] (picture: Picture) async throws(DecoderFault) in
                 try await self?.show(picture)
             }
+            let video: any VideoDecoder =
+                switch measuring {
+                case .off: decoder
+                case .on(let stopwatch, _, _): TimedDecoder(timed: decoder, stopwatch: stopwatch)
+                }
             let viewer = Onlooker(self)
             let (transport, onEnd) = (unbegun.transport, onEnd)
             Task { [weak self] in
@@ -1345,7 +1350,7 @@
         private func panned(_ pan: UIPanGestureRecognizer) {
             if pan.state == .began { fingersPanAt = .at(pan.location(in: self)) }
             guard let moved = moved(by: pan), case .at(let began) = fingersPanAt else { return }
-            point(at: began) { place, surface, desk in
+            point(at: began, .event(.scroll, Stopwatch.began())) { place, surface, desk in
                 pointer.pan(dx: moved.x, dy: moved.y, at: place, on: surface, of: desk)
             }
         }
@@ -1354,7 +1359,7 @@
         /// where the mouse's pointer is.
         @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
             guard let moved = moved(by: pan) else { return }
-            desktop { surface, desk in
+            desktop(.event(.scroll, Stopwatch.began())) { surface, desk in
                 pointer.scroll(dx: moved.x, dy: moved.y, on: surface, of: desk)
             }
         }
