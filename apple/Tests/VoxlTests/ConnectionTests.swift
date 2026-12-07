@@ -209,6 +209,64 @@ private struct World {
         #expect(needed.allSatisfy { seen[$0, default: 0] > 20 }, "\(seen)")
     }
 
+    /// The app coming back to the front is a try wherever the hold is stuck, on anything:
+    /// over generated holds stuck on each cause and a world changed while the app was
+    /// away, the front looks at the folder again at once, and where the folder serves the
+    /// mount it was stuck on, connects to that mount (among several too), and is on with
+    /// it if it listens; stuck on a mount that does not answer, it is stuck so again, on
+    /// what this try met. So a desktop that went silent while the app was away is dialled
+    /// again as the app comes back, and no state but asleep waits for anything else.
+    @Test func comingToTheFrontDialsAgainWhateverItWasStuckOn() {
+        var rng = Xorshift(0x5DEE_CE66_D1CE_4E5B)
+        var seen: [String: Int] = [:]
+        for _ in 0..<2000 {
+            var world = World()
+            for mount in Self.mounts where rng.below(2) == 0 {
+                world.served.insert(mount)
+                if rng.below(2) == 0 { world.listening.insert(mount) }
+            }
+            world.readable = rng.below(6) != 0
+            _ = world.happen(.front)
+            if case .choosing(let mounts) = world.hold { _ = world.happen(.chose(rng.pick(Array(mounts)))) }
+            if case .on(_, let session, _) = world.hold {
+                if rng.below(2) == 0 { _ = world.happen(.live(session.id)) }
+                // It drops while the app is away, and the try that follows it may not answer.
+                if rng.below(2) == 0 { world.listening = [] }
+                _ = world.happen(.ended(session.id, rng.pick(Self.mends + Self.breaks)))
+            }
+            guard case .stuck(let stuck) = world.hold else { continue }
+
+            // The world as the app finds it on its return.
+            for mount in Self.mounts where rng.below(3) == 0 {
+                if world.served.remove(mount) == nil { world.served.insert(mount) }
+            }
+            for mount in Self.mounts where rng.below(2) == 0 {
+                if world.listening.remove(mount) == nil { world.listening.insert(mount) }
+            }
+            world.readable = rng.below(6) != 0
+
+            let done = world.happen(.front)
+            #expect(done.first == .look, "\(stuck): \(done)")
+            guard world.readable, let mount = stuck.mount, world.served.contains(mount) else { continue }
+            #expect(done == [.look, .connect(mount)], "\(stuck): \(done)")
+            let kind = String(describing: stuck).prefix(while: { $0 != "(" })
+            if world.listening.contains(mount) {
+                #expect(world.hold == .on(mount, Fake(id: world.sessions), .notYet))
+                seen["\(kind) dialled again", default: 0] += 1
+            } else {
+                guard case .stuck(.silent(mount, _)) = world.hold else {
+                    Issue.record("\(stuck): \(world.hold) after a try at a mount that does not answer")
+                    continue
+                }
+                seen["\(kind) silent again", default: 0] += 1
+            }
+        }
+        let needed = [
+            "silent dialled again", "silent silent again", "dropped dialled again", "broken dialled again",
+        ]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 20 }, "\(seen)")
+    }
+
     /// Among several mounts, the one the last session was with is connected to again; with
     /// none, one is to be chosen, and the one chosen is connected to.
     @Test func amongSeveralTheLastSessionsMountIsConnectedToAgain() {

@@ -610,11 +610,15 @@
         }
 
         /// The scene is active in the foreground: what the device's clipboard came to hold
-        /// while it was not is the desktop's.
+        /// while it was not is the desktop's. The picture is put back on the layer again if
+        /// the system took it after the scene said it entered (`restore`): a scene that
+        /// enters may not yet be one that can show video, and one that is active can. This
+        /// second try has compiled and has not run on a device.
         @objc private func sceneActive(_ notification: Notification) {
             guard isOurs(notification) else { return }
             inForeground = true
             see()
+            if case .shown = sight { restore() }
             offerClipboard()
         }
 
@@ -754,9 +758,12 @@
             return DecoderFault("the display took no picture: \(why)")
         }
 
-        /// The screen is seen again: the picture last shown is shown again, if the system
-        /// took it from the layer while nobody saw it. A layer that fails at that has
-        /// nobody to tell here: it stays failed, and the next picture's showing says so.
+        /// The screen is seen again, or its scene became active: the picture last shown is
+        /// shown again, if the system took it from the layer while nobody saw it (it then
+        /// says the layer needs a flush). So a screen that comes back shows the desktop as
+        /// it was, dimmed with the spinner, until the keyframe its session asked for comes;
+        /// never a black layer. A layer that fails at that has nobody to tell here: it stays
+        /// failed, and the next picture's showing says so.
         private func restore() {
             guard pictureLayer.sampleBufferRenderer.requiresFlushToResumeDecoding else { return }
             switch showing {
