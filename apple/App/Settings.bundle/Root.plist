@@ -22,6 +22,22 @@
 			<key>DefaultValue</key>
 			<false/>
 		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>FooterText</key>
+			<string>While a desktop is shown the app asks the display to run at its highest rate, so a picture is on the glass as soon as it comes. Switched on, the system chooses the rate, as for any app: the two are here to be compared. It applies from the next connection.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Let the display slow down</string>
+			<key>Key</key>
+			<string>VoxlSystemPace</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
 	</array>
 </dict>
 </plist>

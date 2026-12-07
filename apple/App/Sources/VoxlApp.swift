@@ -17,8 +17,10 @@
 // The picture is the whole display, black where it does not reach, and the app is the
 // desktop: there is nothing to close. Whatever else it draws is the system's glass.
 //
-// One thing is hidden in the system's Settings, off unless switched on: the timings, which
-// draw how long keys and pointer buttons take to be answered (`Diagnostics`).
+// Two things are hidden in the system's Settings, each off unless switched on: the
+// timings, which draw how long keys and pointer buttons take to be answered
+// (`Diagnostics`); and leaving the display's rate to the system, where the app otherwise
+// asks for the display's highest while a desktop is shown (`Pace`).
 //
 // What has run: in the simulator, each thing it has in front (`Front`), against a stand-in
 // that listened at a mount's two sockets in the simulator's own folder for the app group
@@ -125,7 +127,7 @@ private struct Desk: View {
                 let id = session.transport.id
                 VoxlScreen(
                     transport: session.transport, last: session.last,
-                    diagnostics: Desk.diagnostics,
+                    diagnostics: Desk.diagnostics, pace: Desk.pace,
                     onLive: { front.live(id) },
                     onEnd: { end, last in front.ended(id, end, last, in: folder) }
                 )
@@ -154,6 +156,12 @@ private struct Desk: View {
     /// launch argument `-VoxlTimings YES` says the same). It is read as a screen is made.
     private static var diagnostics: Diagnostics {
         UserDefaults.standard.bool(forKey: "VoxlTimings") ? .timings : .off
+    }
+
+    /// Whether a session's screen asks the display for its highest rate, which it does
+    /// unless the other switch on that page is on: the two are there to be compared.
+    private static var pace: Pace {
+        UserDefaults.standard.bool(forKey: "VoxlSystemPace") ? .systems : .full
     }
 
     private func look() {

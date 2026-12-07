@@ -81,6 +81,27 @@
         }
     }
 
+    /// How the display is paced while a session's screen is seen.
+    ///
+    /// A display that varies its rate slows down while little on it moves, and a picture
+    /// handed to a layer is then on the glass only at the next refresh of the slow rate:
+    /// a touch on the screen speeds the display up by itself, and a key on a hardware
+    /// keyboard does not. This is the reason given for `full`, and it has not been
+    /// measured: nothing a screen can read says when a picture reached the glass, so it
+    /// is to be judged on a device by switching between the two.
+    public enum Pace: Sendable {
+        /// The screen asks the display for its highest rate while it is seen with a
+        /// session on, with a display link that does nothing else.
+        case full
+        /// The system chooses the display's rate, as for any app.
+        case systems
+    }
+
+    /// What a display link that only asks for a rate calls: nothing.
+    private final class Beat: NSObject {
+        @objc func beat(_ link: CADisplayLink) {}
+    }
+
     /// A recogniser that recognises nothing: it sees every finger lift, and keeps the
     /// system's time for the last. A tap is said when its recogniser says so, which has
     /// no time of its own; the timings want the event's.
@@ -222,6 +243,15 @@
 
         private let measuring: Measuring
 
+        private enum Pacing {
+            case systems
+            /// The link that asks the display for its highest rate, paused while the
+            /// screen is not seen or has no session.
+            case full(CADisplayLink)
+        }
+
+        private let pacing: Pacing
+
         /// Apple's keyboards: Command is the shortcut key, as the page has it on an iPad.
         private var keyboard = HardwareKeyboard(shortcut: .command)
         /// What an on-screen keyboard types into: the first responder while the person
@@ -241,10 +271,18 @@
         private var fingersPanAt = Pointing.away
 
         init(
-            transport: any Transport, last: LastPicture, diagnostics: Diagnostics,
+            transport: any Transport, last: LastPicture, diagnostics: Diagnostics, pace: Pace,
             decoder: @escaping Decoder, onLive: @escaping @MainActor () -> Void,
             onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
+            switch pace {
+            case .systems: pacing = .systems
+            case .full:
+                let link = CADisplayLink(target: Beat(), selector: #selector(Beat.beat(_:)))
+                link.isPaused = true
+                link.add(to: .main, forMode: .common)
+                pacing = .full(link)
+            }
             switch diagnostics {
             case .off:
                 measuring = .off
@@ -312,6 +350,7 @@
             running = .over
             rest()
             mark()
+            pace()
             switch showing {
             case .nothing: return .none
             case .stale(let still, _), .live(let still, _): return .picture(still)
@@ -324,6 +363,10 @@
         }
 
         isolated deinit {
+            switch pacing {
+            case .systems: break
+            case .full(let link): link.invalidate()
+            }
             // A screen let go closes its session.
             switch running {
             case .running(let inputs): inputs.finish()
@@ -401,6 +444,22 @@
                 rest()
                 mark()
             case (.shown, .shown), (.hidden, .hidden): break
+            }
+            pace()
+        }
+
+        /// Asks the display for its highest rate while the screen is seen with a session
+        /// on, and stops asking otherwise. The rate is the display's own word.
+        private func pace() {
+            guard case .full(let link) = pacing else { return }
+            switch (running, sight, window?.windowScene?.screen) {
+            case (.running, .shown, let screen?):
+                let most = Float(screen.maximumFramesPerSecond)
+                link.preferredFrameRateRange = CAFrameRateRange(
+                    minimum: most, maximum: most, preferred: most)
+                link.isPaused = false
+            case (.running, .shown, nil), (.running, .hidden, _), (.unseen, _, _), (.over, _, _):
+                link.isPaused = true
             }
         }
 
