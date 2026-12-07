@@ -7,16 +7,21 @@
 // `UIKeyInput` says a responder that adopts only it is offered "only a small subset of the
 // available keyboards and languages". Its document is what is being composed and nothing
 // else, as the page's hidden textarea is emptied after every edit: the viewer does not know
-// what the desktop holds where the keyboard types, so a keyboard that asks what is before
-// the insertion point is told nothing is. The insertion point is the document's end, and
-// stays there whatever it is set to.
+// what the desktop holds where the keyboard types, and says nothing of it. (The system
+// keeps its own account of what a keyboard inserted: a keyboard extension that asked for
+// the text before the insertion point was given what it had inserted itself.) The insertion
+// point is the document's end, and stays there whatever it is set to.
 //
 // A hardware key never arrives here as text: the screen's key command for a held key takes
 // the key before the system types it (`ScreenView.keyCommands`), and its presses pass
 // through this view to the screen.
 //
-// **It has run in the simulator only**, with the system's on-screen keyboard. No keyboard a
-// person installs, no dictation and no input method has typed into it.
+// **It has run in the simulator only.** The system's on-screen keyboard typed into it, and
+// so did a keyboard extension made for the trial, through its text document proxy: a
+// phrase with characters past ASCII and a newline, and deletions, all of which reached the
+// desktop, and it was told the traits below. No dictation, no input method and no keyboard
+// a person uses has typed into it; the on-screen delete key held was not seen to repeat,
+// which a UI test's press does not make it do in any view.
 #if canImport(UIKit)
     import UIKit
     import Voxl

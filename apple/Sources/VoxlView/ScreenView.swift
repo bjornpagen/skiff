@@ -14,9 +14,9 @@
 //
 // **What has run, and what has not.** In the simulator it has drawn the pictures of a
 // stand-in for the decoder; taken the fingers, the mouse and the keys a UI test makes;
-// been typed into from the system's on-screen keyboard, its picture fitted above the keys;
-// and repeated hardware keys held by key events made inside the app, at the simulator's
-// own delay and rate. On a device it has done one thing: on 2026-12-07, on an iPad Pro
+// been typed into from the system's on-screen keyboard and a keyboard extension made for
+// the trial, its picture fitted above the keys; and repeated hardware keys held by key
+// events made inside the app, at the delay and rate of the simulator's Key Repeat setting. On a device it has done one thing: on 2026-12-07, on an iPad Pro
 // 13-inch (M5), it drew the twelve pictures the device's AV1 decoder put out of the
 // package's recording (the smoke app's decode mode). It has not run a live session or over
 // a real transport; no input has been tried on a device (no finger, on-screen or hardware

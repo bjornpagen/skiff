@@ -323,8 +323,9 @@ finger's. What the screen does is what the page does, as far as iOS has it:
 
 What it leaves out: the sound (the package has no Opus decoder, so the screen asks for
 none), the microphone and file transfer; any word to a keyboard of what the desktop holds
-where it types (the keyboard is told of an empty document, as the page's is), and any
-moving of the insertion point by a keyboard; text being composed, which is typed only once
+where it types (the screen's document is empty, as the page's is, and a keyboard knows
+only what the system remembers it inserted), and any moving of the insertion point by a
+keyboard; text being composed, which is typed only once
 it is settled; the device's clipboard on its way to the desktop, since reading it asks the
 person each time, so the paste shortcut pastes what the desktop's clipboard holds; and the
 page's other gestures (a hold, the trackpad mode, the pinch that zooms the view).
@@ -339,7 +340,8 @@ was written on has no AV1 decoder, and neither has the simulator on it; there th
 has run on a stand-in for the decoder, with the fingers, the mouse and the keys a UI test
 makes. In the simulator the system's on-screen keyboard and a keyboard extension made for
 the trial have typed into it, and hardware keys held by key events made inside the app
-have repeated, at the simulator's delay and rate; no key a person held has repeated, the
+have repeated, at the delay and rate of the simulator's Key Repeat setting, and at others
+once that was changed; no key a person held has repeated, the
 on-screen delete key held has not been seen to repeat (a UI test's press does not make it
 repeat in any view), and no dictation, input method or keyboard a person uses has typed.
 
