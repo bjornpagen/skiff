@@ -267,8 +267,8 @@ public struct DeviceKeyboard: Sendable {
 }
 
 /// The key bar's keys, in its order: the keys a terminal needs that an on-screen keyboard
-/// has none of. Each is a hardware keyboard's key by its usage, but Control, which the bar
-/// latches (`Latch`) and never holds.
+/// has none of, and Return, at hand while no keyboard is up. Each is a hardware keyboard's
+/// key by its usage, but Control, which the bar latches (`Latch`) and never holds.
 public enum BarKey: CaseIterable, Sendable {
     case escape
     case tab
@@ -277,6 +277,7 @@ public enum BarKey: CaseIterable, Sendable {
     case up
     case down
     case right
+    case enter
 
     /// What a press of it does.
     public enum Press: Equatable, Sendable {
@@ -298,6 +299,7 @@ public enum BarKey: CaseIterable, Sendable {
         case .left: .held(usage: 0x50)
         case .down: .held(usage: 0x51)
         case .up: .held(usage: 0x52)
+        case .enter: .key(usage: 0x28)
         }
     }
 }

@@ -615,8 +615,9 @@ private struct Desktop {
         #expect(Latch.locked.tapped(count: 1) == .off)
     }
 
-    /// The bar's keys are Escape, Tab and the four arrows, each a key of a hardware
-    /// keyboard's by its usage, and Control, which it latches; and only the arrows repeat.
+    /// The bar's keys are Escape, Tab, the four arrows and Return, each a key of a
+    /// hardware keyboard's by its usage, and Control, which it latches; and only the
+    /// arrows repeat.
     @Test func theBarsKeysAreAKeyboardsKeys() throws {
         var named: [String] = []
         for key in BarKey.allCases {
@@ -630,7 +631,8 @@ private struct Desktop {
             case .latch: named.append("latch")
             }
         }
-        #expect(named == ["Escape", "Tab", "latch", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight"])
+        #expect(
+            named == ["Escape", "Tab", "latch", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight", "Enter"])
     }
 
     /// What the desktop hears of a step: each key it is pressed, in order, and whether
@@ -714,7 +716,7 @@ private struct Desktop {
             }
         }
         let needed = [
-            "tapped 1", "tapped 2", "typed", "edited", "bar escape", "bar left",
+            "tapped 1", "tapped 2", "typed", "edited", "bar escape", "bar left", "bar enter",
             "held for a key under next", "held for a key under locked",
         ]
         #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")

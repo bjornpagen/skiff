@@ -1,9 +1,9 @@
-// The key bar: the keys a terminal needs that an on-screen keyboard has none of (`BarKey`),
-// each a key in the system's glass as tall as the screen's controls (`Control.side`), an
-// arrow as square as one, together on a glass of their own that floats over the picture,
-// whether or not a keyboard is up. It decides nothing: a key's touch is a press of
-// the key it is, and what that says is the screen's keyboard's (`DeviceKeyboard`); Control
-// is the keyboard's latch, which the bar draws as it is.
+// The key bar: the keys a terminal needs that an on-screen keyboard has none of, and Return
+// (`BarKey`), each a key in the system's glass as tall as the screen's controls
+// (`Control.side`), an arrow or Return as square as one, together on a glass of their own
+// that floats over the picture, whether or not a keyboard is up. It decides nothing: a
+// key's touch is a press of the key it is, and what that says is the screen's keyboard's
+// (`DeviceKeyboard`); Control is the keyboard's latch, which the bar draws as it is.
 //
 // An arrow held repeats by the bar's own clock, for the system repeats a touch for no one,
 // and the desktop's own autorepeat is off while voxl holds its keys (src/input.rs).
@@ -94,14 +94,16 @@
                 case .up: (nil, "arrow.up", "Up arrow")
                 case .down: (nil, "arrow.down", "Down arrow")
                 case .right: (nil, "arrow.right", "Right arrow")
+                case .enter: (nil, "return", "Return")
                 }
             button.configuration?.title = title
             button.configuration?.image = symbol.flatMap { UIImage(systemName: $0) }
             button.accessibilityLabel = says
         }
 
-        /// A key is as tall as a control, and an arrow, whose symbol is all it shows, as
-        /// wide: a key of a word is as wide as its word, and no narrower than an arrow. Where
+        /// A key is as tall as a control, and an arrow or Return, whose symbol is all it
+        /// shows, as wide: a key of a word is as wide as its word, and no narrower than an
+        /// arrow. Where
         /// the bar has less room than that beside its control (a phone held upright), its
         /// keys give up width, never height.
         private static func size(_ button: UIButton, _ key: BarKey) {
@@ -110,7 +112,7 @@
             switch key {
             case .escape, .tab, .control:
                 width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: Control.side)
-            case .left, .up, .down, .right:
+            case .left, .up, .down, .right, .enter:
                 button.configuration?.contentInsets = .zero
                 width = button.widthAnchor.constraint(equalToConstant: Control.side)
             }

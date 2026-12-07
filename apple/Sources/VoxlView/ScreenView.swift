@@ -324,12 +324,13 @@
         /// The control that brings the on-screen keyboard and sends it away, as the page's
         /// toolbar has one that does.
         private let keyboardControl = Control(ScreenView.keyboardDown)
-        /// The control above it that shows the key bar and hides it.
+        /// The control below it, in the corner, that shows the key bar and hides it.
         private let keyBarControl = Control(ScreenView.keyBarHidden)
-        /// The two controls, one over the other: all of the screen's controls, drawn or
-        /// not as one.
+        /// The two controls, one over the other, the key bar's in the corner so that the
+        /// bar on its row sits right on a keyboard that is up: all of the screen's
+        /// controls, drawn or not as one.
         private lazy var controlStack = UIStackView(
-            arrangedSubviews: [keyBarControl, keyboardControl])
+            arrangedSubviews: [keyboardControl, keyBarControl])
         /// The keys a terminal needs that an on-screen keyboard has none of, hidden until
         /// they are asked for.
         private lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
@@ -1011,8 +1012,8 @@
         private static let keyBarHidden = Control.Face(
             symbol: "arrowkeys", says: "Show keys", lit: false)
 
-        /// The room the picture has, and the controls floating over it: the key bar's
-        /// control stacked on the keyboard's in the corner at the system's margins and
+        /// The room the picture has, and the controls floating over it: the keyboard's
+        /// control stacked on the key bar's in the corner at the system's margins and
         /// above a keyboard that is up, and the key bar beside its control, on its row.
         private func controls() {
             // The picture goes to the view's bottom edge while no keyboard is up.
