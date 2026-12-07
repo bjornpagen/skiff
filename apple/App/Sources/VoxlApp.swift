@@ -6,8 +6,10 @@
 // what lets it in. With one desktop mounted it opens into it; with several it lists them;
 // with none it says so.
 //
-// It connects once when it comes to the front with no session on, at launch and on each
-// return, and once more each time it is asked. Nothing is tried again by itself.
+// It connects once each time it comes to the front, at launch and on each return: there
+// and then with no session on, and in place of a session that turns out to have ended
+// while the app was away (`Front`). It connects once more each time it is asked. Nothing
+// is tried twice by itself.
 //
 // A URL of the scheme `voxl` opens the app (Info.plist), and that is all it does: nothing
 // of the URL is read, and coming to the front is what looks for the desktop.
@@ -33,7 +35,7 @@ struct VoxlApp: App {
             Group {
                 switch build {
                 case .has(let folder, let mounter): Desk(folder: folder, mounter: mounter)
-                case .lacks(let what): Notice(title: "This build cannot find a desktop.", detail: what)
+                case .lacks(let what): Notice(title: "This build cannot find a desktop.", cause: what)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -93,7 +95,7 @@ private struct Desk: View {
             switch front {
             case .launched: Color.clear
             case .unread(let why):
-                Notice(title: "The desktops' folder cannot be read.", detail: why) {
+                Notice(title: "The desktops' folder cannot be read.", cause: why) {
                     Button("Look again", action: look).buttonStyle(.glassProminent)
                 }
             case .nothing:
@@ -104,7 +106,7 @@ private struct Desk: View {
                 Notice(title: "Desktops") {
                     VStack(spacing: 12) {
                         ForEach(mounts.sorted(by: listed), id: \.self) { mount in
-                            Button { connect(to: mount) } label: {
+                            Button { connect(to: mount, showing: .none) } label: {
                                 Text(mount.name).frame(minWidth: 160)
                             }
                             .buttonStyle(.glass)
@@ -112,14 +114,22 @@ private struct Desk: View {
                     }
                 }
             case .silent(let mount, let fault):
-                Notice(title: "Desktop \(mount.name) does not answer.", detail: fault.why) {
-                    absent(or: "Connect again") { connect(to: mount) }
+                Notice(title: "Desktop \(mount.name) does not answer.", cause: fault.why) {
+                    absent(or: "Connect again") { connect(to: mount, showing: .none) }
                 }
-            case .showing(let mount, let transport):
-                VoxlScreen(transport: transport) { front = .ended(mount, $0) }
-            case .ended(let mount, let end):
-                Notice(title: "Desktop \(mount.name) ended.", detail: "\(end)") {
-                    Button("Connect again") { connect(to: mount) }.buttonStyle(.glassProminent)
+            case .showing(let session):
+                let id = session.transport.id
+                VoxlScreen(
+                    transport: session.transport, last: session.last,
+                    onLive: { front.live(id) },
+                    onEnd: { end, last in front.ended(id, end, last, in: folder) }
+                )
+                // Another connection is another screen.
+                .id(id)
+            case .ended(let mount, let end, let last):
+                Notice(title: end.headline(of: mount), cause: "\(end)") {
+                    Button("Connect again") { connect(to: mount, showing: last) }
+                        .buttonStyle(.glassProminent)
                 }
             }
         }
@@ -133,19 +143,22 @@ private struct Desk: View {
     }
 
     private func look() {
-        front = .look(in: folder)
+        front = .look(in: folder, keeping: .nothing)
     }
 
-    private func connect(to mount: Mount) {
-        front = .connect(to: mount, in: folder)
+    private func connect(to mount: Mount, showing last: LastPicture) {
+        front = .connect(to: mount, in: folder, showing: last)
     }
 
     /// What there is to do where no desktop answers: open what mounts one, if the build
-    /// names it, and try again.
+    /// names it, which is the one thing that helps, with trying again said quietly under
+    /// it; and with nothing to open, trying again.
     @ViewBuilder private func absent(or again: String, _ act: @escaping () -> Void) -> some View {
         if let mounter {
-            Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
-            Button(again, action: act).buttonStyle(.glass)
+            VStack(spacing: 16) {
+                Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+                Button(again, action: act).buttonStyle(.plain).foregroundStyle(.secondary)
+            }
         } else {
             Button(again, action: act).buttonStyle(.glassProminent)
         }
@@ -161,32 +174,54 @@ private struct Desk: View {
     }
 }
 
-/// What the app says where there is no picture: a few words on the system's glass, and
-/// under them what can be done about it.
+extension End {
+    /// Why a session with `mount` ended, in plain words: what happened, as whoever holds
+    /// the device met it. What the session itself says of its end goes small beneath.
+    fileprivate func headline(of mount: Mount) -> String {
+        switch self {
+        case .closed: "The session with desktop \(mount.name) was closed."
+        case .controlEnded, .laneUnopened, .laneEnded:
+            "The connection to desktop \(mount.name) was lost."
+        case .told: "Desktop \(mount.name) ended the session."
+        case .screen(.decoder): "The picture of desktop \(mount.name) could not be shown."
+        case .control, .text, .binary, .capability, .lane, .screen(.secondHello),
+            .screen(.deltaBeforeItsKeyframe):
+            "Desktop \(mount.name) sent something this app does not understand."
+        }
+    }
+}
+
+/// What the app says where there is no session: what happened, in plain words on the
+/// system's glass; what the system or the session said of it, small beneath; and under
+/// them what can be done about it.
 private struct Notice<Controls: View>: View {
     let title: String
-    var detail: String?
+    var cause: String?
     @ViewBuilder var controls: Controls
 
     var body: some View {
-        GlassEffectContainer(spacing: 20) {
-            VStack(spacing: 20) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(title).font(.title2.bold())
-                    if let detail { Text(detail).foregroundStyle(.secondary) }
+        GlassEffectContainer(spacing: 24) {
+            VStack(spacing: 24) {
+                VStack(spacing: 10) {
+                    Text(title).font(.title3.weight(.semibold))
+                    if let cause {
+                        Text(cause).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                    }
                 }
-                .padding(24)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
                 .glassEffect(.regular, in: .rect(cornerRadius: 26))
-                .frame(maxWidth: 480)
-                HStack(spacing: 12) { controls }.controlSize(.large)
+                .frame(maxWidth: 440)
+                controls.controlSize(.large)
             }
-            .padding(40)
+            .padding(32)
         }
     }
 }
 
 extension Notice where Controls == EmptyView {
-    init(title: String, detail: String? = nil) {
-        self.init(title: title, detail: detail) {}
+    init(title: String, cause: String? = nil) {
+        self.init(title: title, cause: cause) {}
     }
 }
