@@ -134,7 +134,7 @@ private func check<Message: Equatable>(
             case "video":
                 let update = try VideoUpdate(
                     coding: try coding(try of["coding"]), version: Version(try of["version"].uint32),
-                    pipe: Pipe(tenthsOfAMillisecond: try of["pipe"].uint32),
+                    pipe: PipeTime(tenthsOfAMillisecond: try of["pipe"].uint32),
                     picture: try of["picture"].bytes)
                 #expect(update.holds == (try holds(try of["holds"])), "\(said)")
                 taken.append(update.holds)
@@ -366,7 +366,7 @@ private func check<Message: Equatable>(
             let update = try VideoUpdate(decoding: header.dropFirst() + picture)
             #expect(update.coding == (try coding(try stated["coding"])))
             #expect(update.version == Version(try stated["version"].uint32))
-            #expect(update.pipe == Pipe(tenthsOfAMillisecond: try stated["pipe"].uint32))
+            #expect(update.pipe == PipeTime(tenthsOfAMillisecond: try stated["pipe"].uint32))
             #expect(update.picture == picture && update.encoded == header.dropFirst() + picture)
         }
     }

@@ -5,7 +5,7 @@
 
 /// A button the viewer's pointer has, by X's number for it (`Button` in src/event.rs):
 /// 4 to 7 are X's wheel, which a scroll turns.
-public enum Button: UInt8, CaseIterable, Sendable {
+public enum PointerButton: UInt8, CaseIterable, Sendable {
     case left = 1
     case middle = 2
     case right = 3
@@ -103,7 +103,7 @@ public struct ClipboardText: Equatable, Sendable {
 public enum Command: Equatable, Sendable {
     /// The pointer is at this desktop pixel, from the top left: X's coordinates are 16-bit.
     case move(x: Int16, y: Int16)
-    case button(Button, Press)
+    case button(PointerButton, Press)
     /// A scroll in desktop pixels, which the daemon turns into smooth scrolling or wheel
     /// clicks.
     case scroll(dx: Pixels, dy: Pixels)

@@ -61,12 +61,12 @@ public struct Place: Equatable, Sendable {
     }
 }
 
-extension Button {
+extension PointerButton {
     /// The desktop's button for a pointer event's button as the page numbers them (a DOM
     /// `PointerEvent.button`: left, middle, right, back, forward), which a test holds to
     /// `BUTTONS` in web/src/client/pointer.ts; a button the desktop has no number for (a
     /// pen's eraser) is none.
-    public static let byPageNumber: [Int: Button] = [
+    public static let byPageNumber: [Int: PointerButton] = [
         0: .left, 1: .middle, 2: .right, 3: .back, 4: .forward,
     ]
 }
@@ -116,7 +116,7 @@ public struct Pointer: Sendable {
 
     /// A button went down or came up at `place`: the desktop is told where, then which.
     public mutating func button(
-        _ button: Button, _ press: Press, at place: Place, on surface: Surface, of desk: Desk
+        _ button: PointerButton, _ press: Press, at place: Place, on surface: Surface, of desk: Desk
     ) -> [Command] {
         move(to: place, on: surface, of: desk) + [.button(button, press)]
     }
@@ -152,7 +152,7 @@ public struct Pointer: Sendable {
 }
 
 /// The viewer's window, in points. One that is hidden has no size.
-public struct Window: Equatable, Sendable {
+public struct WindowSize: Equatable, Sendable {
     public var width: Double
     public var height: Double
 
@@ -183,7 +183,7 @@ public struct DesktopSize: Sendable {
     /// What the daemon is told for `window`: the size it wants, rounded, if both sides are
     /// above zero and it is not what was asked last. A side the daemon reads no size of
     /// (past a `u32`) asks nothing.
-    public mutating func ask(for window: Window) -> [Command] {
+    public mutating func ask(for window: WindowSize) -> [Command] {
         let width = roundHalfUp(window.width * scale)
         let height = roundHalfUp(window.height * scale)
         guard width > 0, height > 0, let width = UInt32(exactly: width),

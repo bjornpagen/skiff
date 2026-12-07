@@ -174,7 +174,7 @@ public enum Coding: UInt8, CaseIterable, Sendable {
 
 /// The daemon's time for a video frame, as the frame carries it: from when what it shows
 /// could first be captured to its send, in tenths of a millisecond (`Pipe` in src/wire.rs).
-public struct Pipe: Hashable, Sendable {
+public struct PipeTime: Hashable, Sendable {
     public var tenthsOfAMillisecond: UInt32
 
     public init(tenthsOfAMillisecond: UInt32) {
@@ -188,7 +188,7 @@ public struct VideoUpdate: Equatable, Sendable {
     public let coding: Coding
     /// The capture the picture was coded from.
     public let version: Version
-    public let pipe: Pipe
+    public let pipe: PipeTime
     /// One AV1 temporal unit, as raw OBUs: at least a byte.
     public let picture: [UInt8]
 
@@ -198,7 +198,7 @@ public struct VideoUpdate: Equatable, Sendable {
     /// Why a picture is none an update carries.
     public struct NoPicture: Error, Equatable, Sendable {}
 
-    public init(coding: Coding, version: Version, pipe: Pipe, picture: [UInt8]) throws(NoPicture) {
+    public init(coding: Coding, version: Version, pipe: PipeTime, picture: [UInt8]) throws(NoPicture) {
         guard !picture.isEmpty else { throw NoPicture() }
         self.coding = coding
         self.version = version
@@ -228,7 +228,7 @@ public struct VideoUpdate: Equatable, Sendable {
         guard let coding = Coding(rawValue: flags) else { throw .flags(flags) }
         self.coding = coding
         version = Version(try header.u32())
-        pipe = Pipe(tenthsOfAMillisecond: try header.u32())
+        pipe = PipeTime(tenthsOfAMillisecond: try header.u32())
         picture = reader.remainder()
         guard !picture.isEmpty else { throw .noPicture }
     }

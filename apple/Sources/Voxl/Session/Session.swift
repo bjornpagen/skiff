@@ -89,7 +89,7 @@ public enum Event: Equatable, Sendable {
     /// The viewer wants the desktop's sound, or does not.
     case wantsSound(Bool)
     /// The viewer's window is this size now.
-    case window(Window)
+    case window(WindowSize)
     /// The viewer closes the session.
     case close
 }
@@ -168,7 +168,7 @@ public struct Session: Sendable {
     /// What has come of the control stream's messages.
     private var control = Framer()
     private var wants: Wants
-    private var window: Window
+    private var window: WindowSize
     private var echo = ClipboardEcho()
 
     /// Whether the daemon has confirmed an open lane (`Standing` in src/relay/session.rs).
@@ -224,7 +224,7 @@ public struct Session: Sendable {
         case ended
     }
 
-    private init(window: Window, wants: Wants) {
+    private init(window: WindowSize, wants: Wants) {
         state = .unkeyed(.asking)
         self.window = window
         self.wants = wants
@@ -232,7 +232,7 @@ public struct Session: Sendable {
 
     /// A session begins: the lane's stream is asked for at once, and the daemon is told
     /// what the viewer wants.
-    public static func begin(window: Window, wants: Wants) -> (Session, [Action]) {
+    public static func begin(window: WindowSize, wants: Wants) -> (Session, [Action]) {
         (
             Session(window: window, wants: wants),
             [

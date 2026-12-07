@@ -58,7 +58,7 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                 command = .move(
                     x: Int16(try of["x"].int), y: Int16(try of["y"].int))
             case "button":
-                let button = try #require(Button(rawValue: try of["button"].uint8))
+                let button = try #require(PointerButton(rawValue: try of["button"].uint8))
                 command = .button(button, try of["down"].bool ? .down : .up)
             case "key":
                 let acts: [String: KeyAct] = ["down": .down, "repeat": .repeat, "up": .up]
@@ -213,7 +213,8 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
         }
         var edits: [String: UInt32] = [:]
         for match in keyboard.matches(of: /\['(\w+)', \(\) => keys\.tap\((XK_[A-Z]+)\)\]/) {
-            edits[String(match.1)] = try #require(taps[String(match.2)])
+            let tap: UInt32 = try #require(taps[String(match.2)])
+            edits[String(match.1)] = tap
         }
         #expect(
             edits == Dictionary(uniqueKeysWithValues: Edit.allCases.map { ($0.rawValue, $0.taps.value) }))
@@ -247,7 +248,7 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                 case "move": says = pointer.move(to: try place(of), on: surface, of: desk)
                 case "down", "up":
                     let press: Press = name == "down" ? .down : .up
-                    if let button = Button.byPageNumber[try of["button"].int] {
+                    if let button = PointerButton.byPageNumber[try of["button"].int] {
                         says = pointer.button(button, press, at: try place(of), on: surface, of: desk)
                     } else {
                         says = pointer.move(to: try place(of), on: surface, of: desk)
@@ -303,10 +304,11 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
         let to = try #require(pointer.range(of: "]);", range: from.upperBound..<pointer.endIndex))
         var buttons: [Int: UInt8] = [:]
         for match in pointer[from.upperBound..<to.lowerBound].matches(of: /\[(\d+), (\d+)\]/) {
-            buttons[try #require(Int(match.1))] = try #require(UInt8(match.2))
+            let number: UInt8 = try #require(UInt8(match.2))
+            buttons[try #require(Int(match.1))] = number
         }
-        #expect(buttons.count == Button.allCases.count)
-        #expect(Button.byPageNumber.mapValues(\.rawValue) == buttons)
+        #expect(buttons.count == PointerButton.allCases.count)
+        #expect(PointerButton.byPageNumber.mapValues(\.rawValue) == buttons)
     }
 
     /// The desktop's size a window asks for is the page's: the window's size at the
@@ -318,7 +320,7 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
         for vector in try vectors("page.jsonl", kind: "resize") {
             /// The session's ask, once its hello came.
             var size: DesktopSize?
-            var window = Window(width: 0, height: 0)
+            var window = WindowSize(width: 0, height: 0)
             // The page looks at its window once a frame, after it changed.
             var changed = false
             for step in try vector["steps"].list {
@@ -326,7 +328,7 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                 var says: [Command] = []
                 switch name {
                 case "window":
-                    window = Window(width: try of["w"].float, height: try of["h"].float)
+                    window = WindowSize(width: try of["w"].float, height: try of["h"].float)
                     changed = true
                 case "frame":
                     if changed { says = size?.ask(for: window) ?? [] }

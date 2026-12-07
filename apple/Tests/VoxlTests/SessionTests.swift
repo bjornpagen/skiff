@@ -70,16 +70,16 @@ private enum Start: CaseIterable {
     case helloBeforeTheAnswer
 }
 
-private func update(_ rng: inout Xorshift, _ coding: Coding, most: Int) -> VideoUpdate {
+func update(_ rng: inout Xorshift, _ coding: Coding, most: Int) -> VideoUpdate {
     try! VideoUpdate(
         coding: coding, version: Version(UInt32(truncatingIfNeeded: rng.next())),
-        pipe: Pipe(tenthsOfAMillisecond: UInt32(truncatingIfNeeded: rng.next() >> 40)),
+        pipe: PipeTime(tenthsOfAMillisecond: UInt32(truncatingIfNeeded: rng.next() >> 40)),
         picture: rng.bytes(rng.range(1, most)))
 }
 
-private let helloText =
+let helloText =
     #"{"t":"hello","codec":"av01.0.08M.08","audio":true,"files":{"root":"/r","dir":"d"},"resize":{"scale":1.5}}"#
-private let greeting = Hello(
+let greeting = Hello(
     codec: "av01.0.08M.08", files: Hello.Files(root: "/r", dir: "d"),
     resize: Hello.Resize(scale: 1.5))
 
@@ -124,7 +124,7 @@ private struct Rig {
 
     // What the viewer wants, as the test said it: what the session is held to.
     var wants: Wants
-    var window: Window
+    var window: WindowSize
     var size: DesktopSize?
     var echo = ClipboardEcho()
     var expectedSaid: [Up] = []
@@ -133,7 +133,7 @@ private struct Rig {
     init(_ rng: inout Xorshift) {
         key = try! Capability(bytes: rng.bytes(Capability.length))
         wants = Wants(video: rng.once(in: 2), sound: rng.once(in: 2))
-        window = Window(width: Double(rng.below(3000)), height: Double(rng.below(2000)))
+        window = WindowSize(width: Double(rng.below(3000)), height: Double(rng.below(2000)))
         let begun: [Action]
         (session, begun) = Session.begin(window: window, wants: wants)
         // The lane's stream is asked for at once, before anything has come from the daemon,
@@ -229,7 +229,7 @@ private struct Rig {
             wants.sound = on
             handle(.wantsSound(on))
         default:
-            window = Window(width: Double(rng.below(3000)), height: Double(rng.below(2000)))
+            window = WindowSize(width: Double(rng.below(3000)), height: Double(rng.below(2000)))
             expectedSaid += (size?.ask(for: window) ?? []).map { Say.command($0).up }
             handle(.window(window))
         }
@@ -557,7 +557,7 @@ private struct Rig {
             #expect(rig.said == rig.expectedSaid, "run \(run): what the daemon was told the viewer said")
             let after: [Event] = [
                 .control([1, 2, 3]), .laneConnected, .decoded, .close, .say(.command(.releaseAll)),
-                .window(Window(width: 1, height: 1)),
+                .window(WindowSize(width: 1, height: 1)),
             ]
             for event in after {
                 #expect(rig.session.handle(event) == [], "run \(run): \(event) after the end")
@@ -716,7 +716,7 @@ private struct Rig {
             let after: [Event] = [
                 .control(Down.attached.framed), .controlEnded("again"), .laneConnected, .lane([0]),
                 .laneEnded("again"), .decoded, .decoderFailed("again"), .close, .wantsVideo(true),
-                .wantsVideo(false), .say(.command(.releaseAll)), .window(Window(width: 9, height: 9)),
+                .wantsVideo(false), .say(.command(.releaseAll)), .window(WindowSize(width: 9, height: 9)),
             ]
             for event in after {
                 #expect(rig.session.handle(event) == [], "run \(run) (\(fault)): \(event) after the end")
