@@ -28,8 +28,9 @@ enum Front {
     case nothing
     /// The folder serves several: one is to be chosen.
     case choosing(Set<Mount>)
-    /// Nothing took a connection to a mount, and what the system said.
-    case silent(Mount, StreamFault)
+    /// Nothing took a connection to a mount, and what the system said; with the picture
+    /// the session before showed last, if it was the mount's.
+    case silent(Mount, StreamFault, LastPicture)
     /// A session with a mount.
     case showing(Session)
     /// A mount's session ended, and why, with the picture it showed last.
@@ -86,7 +87,7 @@ enum Front {
             let transport = try mount.open(in: folder)
             return .showing(Session(mount: mount, transport: transport, last: last, again: .spent))
         } catch {
-            return .silent(mount, error)
+            return .silent(mount, error, last)
         }
     }
 
@@ -98,9 +99,9 @@ enum Front {
         case .showing(var session):
             session.again = .owed
             self = .showing(session)
-        case .ended(let mount, _, let last):
+        case .ended(let mount, _, let last), .silent(let mount, _, let last):
             self = .look(in: folder, keeping: .picture(of: mount, last))
-        case .launched, .unread, .nothing, .choosing, .silent:
+        case .launched, .unread, .nothing, .choosing:
             self = .look(in: folder, keeping: .nothing)
         }
     }

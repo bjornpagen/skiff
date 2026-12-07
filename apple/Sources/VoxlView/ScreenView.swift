@@ -144,9 +144,6 @@
         private let pictureLayer = AVSampleBufferDisplayLayer()
         /// What the screen says while it has no picture.
         private let waiting = UIButton(configuration: .glass())
-        /// How much of a picture that is not live shows through: it is plainly the
-        /// desktop, and plainly not lit.
-        private static let dimmed: Float = 0.45
 
         // MARK: The cursor
 
@@ -451,7 +448,7 @@
             case .stale:
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                pictureLayer.opacity = ScreenView.dimmed
+                pictureLayer.opacity = LastPicture.dimmed
                 CATransaction.commit()
             case .live: pictureLayer.opacity = 1
             }

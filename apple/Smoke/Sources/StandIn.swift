@@ -37,6 +37,9 @@ struct StandInDesktop: Codable, Equatable, Sendable {
     var copies = 0
     /// How many pictures the desktop has sent before this one.
     var picture = 0
+    /// How often the line `lose` was entered: the stand-in for the decoder then says it
+    /// lost the stream, as a decoder does whose session the system took.
+    var loses = 0
 
     /// A key went down or repeated with no Control held: what it types is typed.
     mutating func type(_ keysym: UInt32) {
@@ -169,6 +172,17 @@ actor StandInDaemon {
                 if !chord { desktop.type(keysym) }
             default: break
             }
+            // Two lines are the stand-in's own to obey, so what cannot be made to happen
+            // here can be seen: `lose`, at which the stand-in for the decoder loses the
+            // stream, and `end`, at which the session is ended from the far side.
+            if numbers[1] == 1, keysym == KeyTable.enter.value, !chord {
+                switch desktop.lineBefore {
+                case "lose": desktop.loses += 1
+                case "end":
+                    await self.control.feed(Daemon.close(why: "the stand-in was told to end").framed)
+                default: break
+                }
+            }
             // Control and C copy the desktop's text: the viewer is sent the clipboard.
             if numbers[1] == 1, keysym == 0x63, chord {
                 desktop.copies += 1
@@ -233,6 +247,8 @@ actor StandInDaemon {
 /// its picture is drawn from them, in a buffer of the kind a decoder puts out.
 actor StandInDecoder: VideoDecoder {
     private let show: @Sendable (VideoToolboxAV1Decoder.Picture) async throws(DecoderFault) -> Void
+    /// How often the stream was lost, as the desktop counted when it last was.
+    private var lost = 0
 
     init(show: @escaping @Sendable (VideoToolboxAV1Decoder.Picture) async throws(DecoderFault) -> Void) {
         self.show = show
@@ -249,6 +265,11 @@ actor StandInDecoder: VideoDecoder {
         do { desktop = try JSONDecoder().decode(StandInDesktop.self, from: Data(update.picture)) } catch {
             throw DecoderFault("an update that is no stand-in desktop: \(error)")
         }
+        // The desktop was told to make the decoder lose the stream: a delta is lost, once
+        // for each telling, and a keyframe is decoded as ever.
+        let told = desktop.loses > lost
+        lost = desktop.loses
+        if told, update.coding == .delta { return .lost }
         let image = try StandInDecoder.picture(of: desktop, update.coding)
         try await show(.init(image: image, version: update.version, pipe: update.pipe))
         return .shown

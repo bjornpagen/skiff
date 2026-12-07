@@ -84,6 +84,8 @@ private let ground = Color(
 /// glass, and the way back beside it.
 private struct Words: View {
     let lines: [String]
+    /// A second thing to do, beside the way back: its name and what it does.
+    var also: [(name: String, does: () -> Void)] = []
     let back: () -> Void
 
     var body: some View {
@@ -95,7 +97,12 @@ private struct Words: View {
                 .font(.system(.footnote, design: .monospaced))
                 .padding(16)
                 .glassEffect(.regular, in: .rect(cornerRadius: 26))
-                Button("Back", action: back).buttonStyle(.glass)
+                HStack(spacing: 12) {
+                    Button("Back", action: back).buttonStyle(.glass)
+                    ForEach(also.indices, id: \.self) {
+                        Button(also[$0].name, action: also[$0].does).buttonStyle(.glass)
+                    }
+                }
             }
         }
         .padding(12)
@@ -232,9 +239,11 @@ private struct StandInScreen: View {
 
     private enum Session {
         case making
-        case running(ReplayTransport)
-        /// The session ended: its screen stays, with its last picture.
-        case ended(ReplayTransport, End)
+        /// A session runs: the count of sessions made before it, which tells its screen
+        /// from theirs, and the picture the one before it showed last.
+        case running(Int, ReplayTransport, LastPicture)
+        /// The session ended: its last picture stays, as a host keeps it.
+        case ended(Int, End, LastPicture)
     }
 
     @State private var session = Session.making
@@ -244,27 +253,40 @@ private struct StandInScreen: View {
             Color.black.ignoresSafeArea()
             switch session {
             case .making: EmptyView()
-            case .running(let transport), .ended(let transport, _):
+            case .running(let made, let transport, let last):
                 VoxlScreen(
-                    transport: transport, decoder: { StandInDecoder(show: $0) },
-                    onEnd: { end, _ in session = .ended(transport, end) }
+                    transport: transport, last: last, decoder: { StandInDecoder(show: $0) },
+                    onEnd: { end, last in session = .ended(made, end, last) }
                 )
+                .id(made)
                 .ignoresSafeArea()
+            case .ended(_, _, let last): VoxlStill(last).ignoresSafeArea()
             }
-            Words(lines: words, back: back)
+            switch session {
+            case .making, .running: Words(lines: words, back: back)
+            case .ended(let made, _, let last):
+                Words(lines: words, also: [("Again", { begin(made + 1, showing: last) })], back: back)
+            }
         }
-        .task {
-            // The stand-in desktop is asked for at the display's own scale, so its picture
-            // is drawn a pixel to a pixel.
-            session = .running(await StandInDaemon(scale: displayScale).transport)
-        }
+        .task { begin(0, showing: .none) }
+    }
+
+    /// Another session with another stand-in desktop, its screen showing `last` until its
+    /// own first picture comes. The stand-in desktop is asked for at the display's own
+    /// scale, so its picture is drawn a pixel to a pixel.
+    private func begin(_ made: Int, showing last: LastPicture) {
+        Task { session = .running(made, await StandInDaemon(scale: displayScale).transport, last) }
     }
 
     private var words: [String] {
         switch session {
         case .making: ["Making the stand-in desktop."]
-        case .running: ["Stand-in desktop: its pictures are drawn, not decoded."]
-        case .ended(_, let end): ["The stand-in's session ended: \(end)."]
+        case .running:
+            [
+                "Stand-in desktop: its pictures are drawn, not decoded.",
+                "Enter the line lose and its decoder loses the stream; end, and the session ends.",
+            ]
+        case .ended(_, let end, _): ["The stand-in's session ended: \(end)."]
         }
     }
 }

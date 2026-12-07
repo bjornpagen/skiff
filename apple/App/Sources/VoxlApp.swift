@@ -113,10 +113,11 @@ private struct Desk: View {
                         }
                     }
                 }
-            case .silent(let mount, let fault):
+            case .silent(let mount, let fault, let last):
                 Notice(title: "Desktop \(mount.name) does not answer.", cause: fault.why) {
-                    absent(or: "Connect again") { connect(to: mount, showing: .none) }
+                    absent(or: "Connect again") { connect(to: mount, showing: last) }
                 }
+                .background { VoxlStill(last) }
             case .showing(let session):
                 let id = session.transport.id
                 VoxlScreen(
@@ -131,6 +132,8 @@ private struct Desk: View {
                     Button("Connect again") { connect(to: mount, showing: last) }
                         .buttonStyle(.glassProminent)
                 }
+                // The desktop stays where it was, dimmed, under what is said of it.
+                .background { VoxlStill(last) }
             }
         }
         // The first word is the launch, where `was` is `now`; after it, coming to the
@@ -198,6 +201,8 @@ private struct Notice<Controls: View>: View {
     let title: String
     var cause: String?
     @ViewBuilder var controls: Controls
+    /// Whether the notice has come in: it fades in over what is behind it.
+    @State private var come = false
 
     var body: some View {
         GlassEffectContainer(spacing: 24) {
@@ -217,6 +222,9 @@ private struct Notice<Controls: View>: View {
             }
             .padding(32)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .opacity(come ? 1 : 0)
+        .onAppear { withAnimation(.easeOut) { come = true } }
     }
 }
 
