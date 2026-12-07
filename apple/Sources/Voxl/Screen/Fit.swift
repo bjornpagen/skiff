@@ -29,49 +29,31 @@ public struct Fit: Equatable, Sendable {
 
 /// What can be seen of the viewer's screen.
 public enum Sight: Equatable, Sendable {
-    /// Nobody can see it: it is in no window, or its app is in the background. One that is
-    /// hidden has no size.
+    /// Nobody can see it: it is in no window, its app is in the background, or its window
+    /// is no size. One that is hidden has no window.
     case hidden
-    /// It is on screen, in a window of this size.
+    /// It is on screen, in a window of this size, both sides above zero: its picture is
+    /// wanted (`tellVideo`).
     case shown(WindowSize)
 
-    /// What can be seen of a screen of `size`: it is shown while it is in a window, and its
-    /// app is in the foreground.
+    /// What can be seen of a screen of `size`: it is shown while it is in a window, its
+    /// app is in the foreground, and both its sides are above zero.
     public init(inWindow: Bool, inForeground: Bool, size: WindowSize) {
-        self = inWindow && inForeground ? .shown(size) : .hidden
+        self = inWindow && inForeground && size.width > 0 && size.height > 0 ? .shown(size) : .hidden
     }
 
-    /// The window, as a session is told it.
-    public var window: WindowSize {
-        switch self {
-        case .hidden: WindowSize(width: 0, height: 0)
-        case .shown(let window): window
-        }
-    }
-
-    /// Whether the picture is wanted (`tellVideo`): somebody can see it, in a window with
-    /// both sides above zero.
-    public var wantsVideo: Bool {
-        switch self {
-        case .hidden: false
-        case .shown(let window): window.width > 0 && window.height > 0
-        }
-    }
-
-    /// What a session is told when what can be seen of its screen becomes `next`: the
-    /// window, if it is a new one; whether the picture is wanted, if that changed; and,
-    /// once the screen is hidden, that everything held is let go, as the page says when its
-    /// document is hidden.
+    /// What a session is told when what can be seen of its screen becomes `next`: once
+    /// it is shown, its window, that the picture is wanted, and that the stream is to
+    /// start over (a system may have taken a hidden screen's decoder, and the picture it
+    /// was left with is no longer known to be the desktop's); a new window, while it
+    /// stays shown; and, once it is hidden, that everything held is let go, as the page
+    /// says when its document is hidden, and that the picture is not wanted.
     public func inputs(becoming next: Sight) -> [Input] {
-        var inputs: [Input] = []
         switch (self, next) {
-        case (.hidden, .shown(let window)): inputs.append(.window(window))
-        case (.shown(let old), .shown(let window)):
-            if old != window { inputs.append(.window(window)) }
-        case (.shown, .hidden): inputs.append(.say(.command(.releaseAll)))
-        case (.hidden, .hidden): break
+        case (.hidden, .shown(let window)): [.window(window), .wantsVideo(true), .startOver]
+        case (.shown(let old), .shown(let window)): old == window ? [] : [.window(window)]
+        case (.shown, .hidden): [.say(.command(.releaseAll)), .wantsVideo(false)]
+        case (.hidden, .hidden): []
         }
-        if wantsVideo != next.wantsVideo { inputs.append(.wantsVideo(next.wantsVideo)) }
-        return inputs
     }
 }

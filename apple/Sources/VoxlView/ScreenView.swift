@@ -48,7 +48,9 @@
             self.screen = screen
         }
 
-        func hello(_ hello: Hello) async {}
+        func hello(_ hello: Hello) async {
+            screen?.greeted()
+        }
 
         func cursor(_ cursor: Voxl.Cursor) async {
             screen?.cursor(cursor)
@@ -61,13 +63,42 @@
         func microphone(on: Bool) async {}
     }
 
+    /// The picture a screen showed last, for the screen of the session that follows it to
+    /// show until its own first picture comes. It is the decoder's buffer, held in memory
+    /// and nowhere else: nothing here writes a picture of the desktop anywhere.
+    public enum LastPicture {
+        /// The screen showed no picture.
+        case none
+        case picture(Still)
+
+        /// A picture as the screen holds one: the sample the layer was handed, and the
+        /// desktop it is of.
+        public struct Still {
+            let sample: CMSampleBuffer
+            let desk: Desk
+        }
+    }
+
     @MainActor
     final class ScreenView: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
         typealias Picture = VideoToolboxAV1Decoder.Picture
+        typealias Decoder =
+            (@escaping @Sendable (Picture) async throws(DecoderFault) -> Void) -> any VideoDecoder
+        private typealias Still = LastPicture.Still
 
         // MARK: The session
 
+        /// What a session is made of, before it begins.
+        private struct Unbegun {
+            let transport: any Transport
+            let decoder: Decoder
+        }
+
         private enum Running {
+            /// Nobody has seen the screen yet: no session runs. A session begins with the
+            /// window it is seen in, so that the desktop's size is asked as its hello
+            /// comes and never waits for a layout.
+            case unseen(Unbegun)
             /// The session runs, and hears what is put here.
             case running(AsyncStream<Input>.Continuation)
             /// The session was closed, or ended.
@@ -77,8 +108,8 @@
         private var running: Running
         /// What the session was last told can be seen of the screen.
         private var sight = Sight.hidden
-        /// Whether the view's scene is in the foreground, as the scene last said.
-        private var inForeground = false
+        private let onLive: @MainActor () -> Void
+        private let onEnd: @MainActor (End, LastPicture) -> Void
 
         // MARK: The picture
 
@@ -88,15 +119,34 @@
             case at(Fit)
         }
 
-        private enum Showing {
-            /// No picture has come: there is no desktop to point at.
-            case nothing
-            /// The picture last shown, the desktop it is of, and where it is drawn.
-            case picture(CMSampleBuffer, Desk, Drawn)
+        /// What a screen with no picture waits for.
+        private enum Awaits {
+            /// The session's hello: the desktop has not answered.
+            case hello
+            /// The stream's first picture.
+            case picture
         }
 
-        private var showing = Showing.nothing
+        private enum Showing {
+            /// No picture to draw: what the session waits for is said in words, on the
+            /// system's glass, and there is no desktop to point at.
+            case nothing(Awaits)
+            /// A picture that is not known to be the desktop's now: the last one of the
+            /// session before this, or this session's as the screen was last hidden or the
+            /// session ended. It is drawn dimmed until a picture comes, and is nothing to
+            /// point at.
+            case stale(Still, Drawn)
+            /// The picture last decoded, where it is drawn.
+            case live(Still, Drawn)
+        }
+
+        private var showing: Showing
         private let pictureLayer = AVSampleBufferDisplayLayer()
+        /// What the screen says while it has no picture.
+        private let waiting = UIButton(configuration: .glass())
+        /// How much of a picture that is not live shows through: it is plainly the
+        /// desktop, and plainly not lit.
+        private static let dimmed: Float = 0.45
 
         // MARK: The cursor
 
@@ -144,13 +194,14 @@
         private var fingersPanAt = Pointing.away
 
         init(
-            transport: any Transport,
-            decoder: (@escaping @Sendable (Picture) async throws(DecoderFault) -> Void)
-                -> any VideoDecoder,
-            onEnd: @escaping @MainActor (End) -> Void
+            transport: any Transport, last: LastPicture, decoder: @escaping Decoder,
+            onLive: @escaping @MainActor () -> Void,
+            onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
-            let (inputs, continuation) = AsyncStream.makeStream(of: Input.self)
-            running = .running(continuation)
+            running = .unseen(Unbegun(transport: transport, decoder: decoder))
+            showing = .nothing(.hello)
+            self.onLive = onLive
+            self.onEnd = onEnd
             super.init(frame: .zero)
 
             backgroundColor = .black
@@ -166,17 +217,46 @@
             addSubview(entry)
             controls()
 
-            let video = decoder { [weak self] (picture: Picture) async throws(DecoderFault) in
+            // The picture of the session before this one is shown until this one's comes.
+            // A layer that does not take it leaves the screen with none.
+            switch last {
+            case .none: break
+            case .picture(let still):
+                do throws(DecoderFault) {
+                    try enqueue(still.sample)
+                    showing = .stale(still, .nowhere)
+                } catch {}
+            }
+            mark()
+        }
+
+        /// The session begins, in the window the screen is first seen in: its picture is
+        /// wanted from the first.
+        private func begin(_ unbegun: Unbegun, in window: WindowSize) {
+            let (inputs, continuation) = AsyncStream.makeStream(of: Input.self)
+            running = .running(continuation)
+            let video = unbegun.decoder { [weak self] (picture: Picture) async throws(DecoderFault) in
                 try await self?.show(picture)
             }
             let viewer = Onlooker(self)
-            let (window, wants) = (sight.window, Wants(video: sight.wantsVideo, sound: false))
+            let (transport, onEnd) = (unbegun.transport, onEnd)
             Task { [weak self] in
                 let end = await Driver.run(
                     over: transport, video: video, audio: NoSound(), viewer: viewer,
-                    window: window, wants: wants, inputs: inputs)
-                self?.running = .over
-                onEnd(end)
+                    window: window, wants: Wants(video: true, sound: false), inputs: inputs)
+                onEnd(end, self?.ended() ?? .none)
+            }
+        }
+
+        /// The session is over: the picture it leaves is no longer live, and is what the
+        /// host is handed.
+        private func ended() -> LastPicture {
+            running = .over
+            rest()
+            mark()
+            switch showing {
+            case .nothing: return .none
+            case .stale(let still, _), .live(let still, _): return .picture(still)
             }
         }
 
@@ -185,17 +265,20 @@
             fatalError("a screen is made with its transport")
         }
 
-        deinit {
+        isolated deinit {
             // A screen let go closes its session.
             switch running {
             case .running(let inputs): inputs.finish()
-            case .over: break
+            case .unseen, .over: break
             }
         }
 
-        /// Closes the session: its end is the viewer's close.
+        /// Closes the session: its end is the viewer's close. A screen nobody ever saw
+        /// has no session to close, and is told so at once.
         func close() {
             switch running {
+            case .unseen:
+                onEnd(.closed, ended())
             case .running(let inputs):
                 inputs.finish()
                 running = .over
@@ -206,7 +289,7 @@
         private func tell(_ inputs: [Input]) {
             switch running {
             case .running(let session): for input in inputs { session.yield(input) }
-            case .over: break
+            case .unseen, .over: break
             }
         }
 
@@ -216,15 +299,35 @@
 
         // MARK: What is seen
 
-        /// Tells the session what can be seen of the screen now, where that is news.
+        /// Whether the view's scene is in the foreground: as the scene's state said when
+        /// the view came to its window, and as the scene's own words have said since. A
+        /// scene that is entering the foreground still says it is in the background, and
+        /// one that then stays inactive (under a system alert) says nothing more: its
+        /// word that it enters is the one to go by.
+        private var inForeground = false
+
+        /// What can be seen of the screen now: the session begins the first time it is
+        /// seen, and is told each change after that, where it is news.
         private func see() {
             let next = Sight(
                 inWindow: window != nil, inForeground: inForeground,
                 size: WindowSize(width: bounds.width, height: bounds.height))
-            tell(sight.inputs(becoming: next))
-            let (was, now) = (sight.wantsVideo, next.wantsVideo)
+            let was = sight
             sight = next
-            if !was, now { restore() }
+            switch (running, next) {
+            case (.unseen(let unbegun), .shown(let window)): begin(unbegun, in: window)
+            case (.running, _): tell(was.inputs(becoming: next))
+            case (.unseen, .hidden), (.over, _): break
+            }
+            switch (was, next) {
+            case (.hidden, .shown): restore()
+            case (.shown, .hidden):
+                // Nobody sees it, and what the desktop shows from now on is not shown
+                // here: the picture is at rest before the system takes its own of the app.
+                rest()
+                mark()
+            case (.shown, .shown), (.hidden, .hidden): break
+            }
         }
 
         override func didMoveToWindow() {
@@ -251,6 +354,7 @@
             for (name, heard) in [
                 (UIScene.didEnterBackgroundNotification, #selector(sceneLeft(_:))),
                 (UIScene.willEnterForegroundNotification, #selector(sceneCame(_:))),
+                (UIScene.didActivateNotification, #selector(sceneCame(_:))),
                 (UIScene.willDeactivateNotification, #selector(sceneLostFocus(_:))),
             ] {
                 center.addObserver(self, selector: heard, name: name, object: nil)
@@ -273,6 +377,7 @@
             see()
         }
 
+        /// The scene enters the foreground, or is active in it.
         @objc private func sceneCame(_ notification: Notification) {
             guard isOurs(notification) else { return }
             inForeground = true
@@ -302,8 +407,54 @@
             }
             let sample = try ScreenView.sample(of: image)
             try enqueue(sample)
-            showing = .picture(sample, desk, .nowhere)
+            let was = showing
+            showing = .live(Still(sample: sample, desk: desk), .nowhere)
             lay()
+            switch was {
+            case .nothing, .stale:
+                mark()
+                onLive()
+            case .live: break
+            }
+        }
+
+        /// The session's hello came: what the screen waits for now is its first picture.
+        fileprivate func greeted() {
+            if case .nothing(.hello) = showing {
+                showing = .nothing(.picture)
+                mark()
+            }
+        }
+
+        /// A live picture comes to rest: it is the last the screen was handed, and no
+        /// longer known to be what the desktop shows.
+        private func rest() {
+            if case .live(let still, let drawn) = showing { showing = .stale(still, drawn) }
+        }
+
+        /// Marks what is shown as what it is. With no picture, the screen says what it
+        /// waits for while a session may still bring one. A picture that is not live is
+        /// dimmed, at once; one that comes alive is lit, over the layer's own short
+        /// animation, so nothing on the screen jumps.
+        private func mark() {
+            switch (showing, running) {
+            case (.nothing(let awaits), .unseen), (.nothing(let awaits), .running):
+                switch awaits {
+                case .hello: waiting.configuration?.title = "Connecting to the desktop"
+                case .picture: waiting.configuration?.title = "Waiting for the picture"
+                }
+                waiting.isHidden = false
+            case (.nothing, .over), (.stale, _), (.live, _): waiting.isHidden = true
+            }
+            switch showing {
+            case .nothing: break
+            case .stale:
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                pictureLayer.opacity = ScreenView.dimmed
+                CATransaction.commit()
+            case .live: pictureLayer.opacity = 1
+            }
         }
 
         /// A picture as the layer takes one: its buffer, with no time to be shown at.
@@ -355,10 +506,12 @@
         /// took it from the layer while nobody saw it. A layer that fails at that has
         /// nobody to tell here: it stays failed, and the next picture's showing says so.
         private func restore() {
-            guard case .picture(let sample, _, _) = showing,
-                pictureLayer.sampleBufferRenderer.requiresFlushToResumeDecoding
-            else { return }
-            do throws(DecoderFault) { try enqueue(sample) } catch {}
+            guard pictureLayer.sampleBufferRenderer.requiresFlushToResumeDecoding else { return }
+            switch showing {
+            case .nothing: break
+            case .stale(let still, _), .live(let still, _):
+                do throws(DecoderFault) { try enqueue(still.sample) } catch {}
+            }
         }
 
         /// Lays the picture out in the view as it is now, and the cursor over it.
@@ -367,27 +520,31 @@
             CATransaction.setDisableActions(true)
             switch showing {
             case .nothing: break
-            case .picture(let sample, let desk, _):
-                // The desktop keeps the size it was asked to be while a keyboard is on the
-                // screen (a new size would lay out every window on it again): its picture
-                // is fitted into what the keyboard leaves, so none of it is under the keys.
-                let left = room.layoutFrame.size
-                let size = WindowSize(width: left.width, height: left.height)
-                do throws(NotASize) {
-                    let fit = try Fit(desk, in: size, pixelsPerPoint: traitCollection.displayScale)
-                    let surface = fit.surface
-                    pictureLayer.frame = CGRect(
-                        x: surface.left, y: surface.top, width: surface.width,
-                        height: surface.height)
-                    pictureLayer.isHidden = false
-                    showing = .picture(sample, desk, .at(fit))
-                } catch {
-                    pictureLayer.isHidden = true
-                    showing = .picture(sample, desk, .nowhere)
-                }
+            case .stale(let still, _): showing = .stale(still, place(still))
+            case .live(let still, _): showing = .live(still, place(still))
             }
             CATransaction.commit()
             drawCursor()
+        }
+
+        /// Places the layer for a picture in the room the view has, and says where.
+        private func place(_ still: Still) -> Drawn {
+            // The desktop keeps the size it was asked to be while a keyboard is on the
+            // screen (a new size would lay out every window on it again): its picture
+            // is fitted into what the keyboard leaves, so none of it is under the keys.
+            let left = room.layoutFrame.size
+            let size = WindowSize(width: left.width, height: left.height)
+            do throws(NotASize) {
+                let fit = try Fit(still.desk, in: size, pixelsPerPoint: traitCollection.displayScale)
+                let surface = fit.surface
+                pictureLayer.frame = CGRect(
+                    x: surface.left, y: surface.top, width: surface.width, height: surface.height)
+                pictureLayer.isHidden = false
+                return .at(fit)
+            } catch {
+                pictureLayer.isHidden = true
+                return .nowhere
+            }
         }
 
         // MARK: The viewer
@@ -425,7 +582,7 @@
             CATransaction.setDisableActions(true)
             let hides: Bool
             switch (look, showing) {
-            case (.image(_, let image), .picture(_, _, .at(let fit))):
+            case (.image(_, let image), .live(_, .at(let fit))):
                 hides = true
                 let place: Pointing
                 switch pressing {
@@ -444,7 +601,7 @@
             case (.hidden, _):
                 hides = true
                 cursorLayer.isHidden = true
-            case (.system, _), (.image, .nothing), (.image, .picture(_, _, .nowhere)):
+            case (.system, _), (.image, .nothing), (.image, .stale), (.image, .live(_, .nowhere)):
                 hides = false
                 cursorLayer.isHidden = true
             }
@@ -564,6 +721,13 @@
             // The picture goes to the view's bottom edge while no keyboard is up.
             keyboardLayoutGuide.usesBottomSafeArea = false
             addLayoutGuide(room)
+            // What the screen waits for, in the middle of it: words and the system's
+            // spinner on glass, which is nothing to touch.
+            waiting.configuration?.showsActivityIndicator = true
+            waiting.configuration?.imagePadding = 10
+            waiting.isUserInteractionEnabled = false
+            waiting.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(waiting)
             keyboardControl.translatesAutoresizingMaskIntoConstraints = false
             keyboardControl.addTarget(self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
             addSubview(keyboardControl)
@@ -572,6 +736,8 @@
                 equalTo: layoutMarginsGuide.bottomAnchor)
             resting.priority = .defaultHigh
             NSLayoutConstraint.activate([
+                waiting.centerXAnchor.constraint(equalTo: room.centerXAnchor),
+                waiting.centerYAnchor.constraint(equalTo: room.centerYAnchor),
                 room.topAnchor.constraint(equalTo: topAnchor),
                 room.leadingAnchor.constraint(equalTo: leadingAnchor),
                 room.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -615,11 +781,11 @@
 
         // MARK: The mouse, and fingers
 
-        /// Says what `does` says of the desktop as it is drawn. With no desktop drawn
-        /// there is none to point at, and nothing is said.
+        /// Says what `does` says of the desktop as it is drawn. With no live picture
+        /// drawn there is no desktop to point at, and nothing is said.
         private func desktop(_ does: (Surface, Desk) -> [Command]) {
-            guard case .picture(_, let desk, .at(let fit)) = showing else { return }
-            say(does(fit.surface, desk).map(Say.command))
+            guard case .live(let still, .at(let fit)) = showing else { return }
+            say(does(fit.surface, still.desk).map(Say.command))
         }
 
         /// Says what `does` says of a place on the desktop as it is drawn.

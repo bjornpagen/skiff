@@ -68,7 +68,6 @@ actor RecordingPlayer {
     static let ended = "the recording ended"
 
     private let control = Played()
-    private let lane = Played()
     private let frames: [Frame]
     /// What the viewer has said on the control stream, cut into its messages.
     private var said = Framer()
@@ -82,14 +81,15 @@ actor RecordingPlayer {
     }
 
     nonisolated var transport: ReplayTransport {
-        ReplayTransport(
-            control: ReplayedStream(played: control) { await self.hear($0) },
-            lane: ReplayedStream(played: lane) { _ in await self.attached() })
+        ReplayTransport(control: ReplayedStream(played: control) { await self.hear($0) }) {
+            let lane = Played()
+            return ReplayedStream(played: lane) { _ in await self.attached(lane) }
+        }
     }
 
-    /// The viewer wrote the lane's first bytes: the lane is confirmed, and carries the
-    /// stream.
-    private func attached() async {
+    /// The viewer wrote a lane's first bytes: the lane is confirmed, and carries the
+    /// stream, from its keyframe.
+    private func attached(_ lane: Played) async {
         await control.feed(Down.attached.framed)
         for frame in frames { await lane.feed(frame.framed) }
     }

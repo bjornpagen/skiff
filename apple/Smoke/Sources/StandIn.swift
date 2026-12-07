@@ -63,7 +63,6 @@ actor StandInDaemon {
     static let codec = "stand-in"
 
     private let control = Played()
-    private let lane = Played()
     private var said = Framer()
     private var desktop = StandInDesktop()
 
@@ -74,7 +73,14 @@ actor StandInDaemon {
         case untaken(FrameSequence)
     }
 
-    private var attached = false
+    private enum Lane {
+        /// No lane has said its first bytes.
+        case none
+        case attached(Played)
+    }
+
+    /// The lane the viewer attached last, in place of any before.
+    private var lane = Lane.none
     private var wanted = false
     /// Whether the desktop changed since a picture of it was sent, and whether the next
     /// begins the stream again (the first, and one of another size).
@@ -90,13 +96,21 @@ actor StandInDaemon {
     }
 
     nonisolated var transport: ReplayTransport {
-        ReplayTransport(
-            control: ReplayedStream(played: control) { await self.hear($0) },
-            lane: ReplayedStream(played: lane) { _ in await self.attach() })
+        ReplayTransport(control: ReplayedStream(played: control) { await self.hear($0) }) {
+            let lane = Played()
+            return ReplayedStream(played: lane) { await self.attach(lane, saying: $0) }
+        }
     }
 
-    private func attach() async {
-        attached = true
+    /// A lane said its first bytes: it is the viewer's lane now, in place of any before.
+    /// A viewer that holds anything holds the last picture sent, and goes on from it; one
+    /// that says it holds nothing is sent the desktop from a keyframe.
+    private func attach(_ lane: Played, saying opening: [UInt8]) async {
+        self.lane = .attached(lane)
+        if (try? Holds(decoding: opening.dropFirst(Capability.length))) == .nothing {
+            keyframe = true
+        }
+        (changed, sent) = (true, .taken)
         await control.feed(Down.attached.framed)
         await send()
     }
@@ -185,7 +199,7 @@ actor StandInDaemon {
 
     /// Sends a picture of the desktop, if there is one to send and a viewer to take it.
     private func send() async {
-        guard attached, wanted, changed, case .taken = sent,
+        guard case .attached(let lane) = lane, wanted, changed, case .taken = sent,
             let state = try? JSONEncoder().encode(desktop),
             let update = try? VideoUpdate(
                 coding: keyframe ? .key : .delta, version: Version(UInt32(desktop.picture)),
@@ -230,13 +244,14 @@ actor StandInDecoder: VideoDecoder {
         }
     }
 
-    func decode(_ update: VideoUpdate) async throws(DecoderFault) {
+    func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded {
         let desktop: StandInDesktop
         do { desktop = try JSONDecoder().decode(StandInDesktop.self, from: Data(update.picture)) } catch {
             throw DecoderFault("an update that is no stand-in desktop: \(error)")
         }
         let image = try StandInDecoder.picture(of: desktop, update.coding)
         try await show(.init(image: image, version: update.version, pipe: update.pipe))
+        return .shown
     }
 
     /// The desktop's picture: its edge and its corners marked, so a picture cut short or

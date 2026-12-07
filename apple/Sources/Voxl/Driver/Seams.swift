@@ -48,15 +48,28 @@ public struct DecoderFault: Error, Equatable, Sendable {
     }
 }
 
+/// What came of handing the decoder an update.
+public enum Decoded: Equatable, Sendable {
+    /// Its picture is out and handed on.
+    case shown
+    /// The decoder no longer holds what the update is coded against (a system may take a
+    /// decoder's session from an app nobody sees), so no picture came of it: the stream is
+    /// to come again from a keyframe, with the decoder begun again. A keyframe is coded
+    /// against nothing, so this is never said of one.
+    case lost
+}
+
 /// The session's video decoder, and where its pictures go: what is done with a picture is
 /// the decoder's.
 public protocol VideoDecoder: Sendable {
-    /// The session's hello named `codec`: one this decoder cannot decode ends the session.
+    /// A stream of `codec`, the one the session's hello named, starts: the decoder holds
+    /// nothing of any stream before it. It is asked with the stream's first update in hand,
+    /// which `decode` is handed next: a codec this decoder cannot decode ends the session.
     func begin(codec: String) async throws(DecoderFault)
     /// Decodes one update and hands its picture on, returning once that is done: the daemon
     /// is then told the update was taken, and the next is read. Updates come one at a time,
-    /// in the stream's order, the first a keyframe.
-    func decode(_ update: VideoUpdate) async throws(DecoderFault)
+    /// in the stream's order, the first after each `begin` a keyframe.
+    func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded
 }
 
 /// The session's audio decoder, and where the desktop's sound goes. A packet it cannot
@@ -95,6 +108,9 @@ public enum Input: Equatable, Sendable {
     case wantsSound(Bool)
     /// The viewer's window is this size now.
     case window(WindowSize)
+    /// The viewer no longer trusts what it holds of the stream (its screen was hidden): the
+    /// stream is to come again from a keyframe.
+    case startOver
 
     var event: Event {
         switch self {
@@ -102,6 +118,7 @@ public enum Input: Equatable, Sendable {
         case .wantsVideo(let on): .wantsVideo(on)
         case .wantsSound(let on): .wantsSound(on)
         case .window(let window): .window(window)
+        case .startOver: .startOver
         }
     }
 }

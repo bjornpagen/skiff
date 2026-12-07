@@ -115,6 +115,12 @@ private struct Rig {
     // What the session did.
     var openings: [LaneOpening] = []
     var decoded: [VideoUpdate] = []
+    /// The updates the decoder was begun with.
+    var begun: [VideoUpdate] = []
+    /// Whether the lane's first bytes said the viewer holds nothing: the stream starts.
+    var starts = false
+    /// The lanes closed with their read out, to start the stream over.
+    var drops = 0
     var played: [OpusPacket] = []
     var tooks: [FrameSequence] = []
     /// What went up the control stream, the tooks apart.
@@ -154,6 +160,8 @@ private struct Rig {
     }
 
     mutating func apply(_ actions: [Action]) {
+        /// The host was handed the hello earlier in this step.
+        var heard = false
         for action in actions {
             guard ended == nil else {
                 Issue.record("\(action) after the session ended")
@@ -170,6 +178,7 @@ private struct Rig {
                 // The lane's first bytes are the session's capability, on every lane.
                 #expect(opening.capability == key)
                 (connected, attached) = (false, true)
+                starts = opening.holds == .nothing
                 openings.append(opening)
             case .read:
                 #expect(attached, "a read of no lane")
@@ -178,12 +187,32 @@ private struct Rig {
                 #expect(!reading, "a second read beside the first")
                 reading = true
                 reads += 1
+            case .drop:
+                #expect(attached && reading, "a lane closed that has no read out")
+                #expect(decoding == nil, "a lane closed while the decoder holds its update")
+                drops += 1
             case .send(.took(let sequence)):
                 #expect(decoding == nil, "a frame taken while the decoder holds an update")
                 tooks.append(sequence)
-            case .send(let up): said.append(up)
-            case .decode(let update):
+            case .send(let up):
+                // What a hello makes the session say is said before the host is handed
+                // the hello: the desktop's size waits for no host.
+                #expect(!heard, "\(up) said only after the host was handed the hello")
+                said.append(up)
+            case .begin(let codec, let update):
                 #expect(greeted, "an update before the hello")
+                #expect(codec == greeting.codec)
+                // The decoder is begun with the first update of a lane that said its
+                // viewer holds nothing, a keyframe, and with no other.
+                #expect(starts, "the decoder begun again in a stream that goes on")
+                #expect(update.coding == .key, "the decoder begun with a delta")
+                starts = false
+                #expect(decoding == nil, "an update while the decoder holds one")
+                decoding = update
+                decoded.append(update)
+                begun.append(update)
+            case .decode(let update):
+                #expect(!starts, "an update before the decoder was begun")
                 #expect(decoding == nil, "an update while the decoder holds one")
                 decoding = update
                 decoded.append(update)
@@ -194,6 +223,7 @@ private struct Rig {
             case .hello:
                 #expect(!greeted)
                 greeted = true
+                heard = true
                 told.append(action)
             case .cursor, .clipboard, .microphone: told.append(action)
             case .end(let cause): ended = cause
@@ -566,6 +596,135 @@ private struct Rig {
         #expect(reopened > 100 && heldThrough > 50 && laneFirst > 20 && toldInHand > 50 && tooks > 2000, "\(reopened) \(heldThrough) \(laneFirst) \(toldInHand) \(tooks)")
         #expect(unread > 50 && readsHeldBack > 500 && unwantedPackets > 100 && cut > 50, "\(unread) \(readsHeldBack) \(unwantedPackets) \(cut)")
         #expect(confirmedWhile.allSatisfy { $0 > 20 }, "the standing and the turn: \(confirmedWhile)")
+    }
+
+    /// What a stream is when it starts over.
+    private enum Over: CaseIterable {
+        /// The viewer no longer trusts what it holds.
+        case viewer
+        /// The decoder lost what it held, at the update it holds.
+        case decoder
+    }
+
+    /// A stream that starts over comes again from a keyframe on a lane that says its
+    /// viewer holds nothing, which is the wire's only way to ask for one: over generated
+    /// sessions that go well for a drawn number of updates, with the daemon's confirmation
+    /// of the lane come or still to come, the decoder free or holding an update, and then
+    /// the viewer's word that it no longer trusts what it holds, or the decoder's that it
+    /// lost the stream.
+    /// - A viewer that holds nothing has nothing to start over, and nothing is done.
+    /// - The lane is closed and asked for again only once the daemon confirmed it, and
+    ///   only when nothing waits on it: with its read out it is closed first, and asked
+    ///   for when that read is over, whatever it brought; with the decoder holding an
+    ///   update, when that update's picture is out (which the daemon is told) or lost
+    ///   (which it is not).
+    /// - The lane that comes says the viewer holds nothing; the decoder is begun again
+    ///   with its first update, and what the lane before carried and was not handed over
+    ///   never is.
+    /// - A decoder that loses the stream on a lane the daemon has not confirmed ends the
+    ///   session: its confirmation could not be told from the next lane's.
+    @Test func aStreamThatStartsOverComesAgainFromAKeyframe() {
+        var rng = Xorshift(0xA54F_F53A_5F1D_36F1)
+        var (nothingHeld, closedReading, afterItsPicture, lost, awaited, refused) = (0, 0, 0, 0, 0, 0)
+        for run in 0..<600 {
+            var rig = Rig(&rng)
+            var confirmed = rng.once(in: 2)
+            let frames = rng.below(4)
+            rig.goWell(&rng, confirmed: confirmed, frames: frames)
+            var sequence = FrameSequence(UInt32(frames))
+            func frame(_ rng: inout Xorshift, _ coding: Coding) -> Frame {
+                defer { sequence = sequence.next }
+                return Frame(sequence: sequence, message: .video(update(&rng, coding, most: 400)))
+            }
+
+            // The decoder is free, the lane being read; or it holds one more update.
+            let holding = rng.once(in: 2)
+            if holding {
+                rig.laneOut += frame(&rng, frames == 0 ? .key : .delta).framed
+                rig.deliverLane(&rng, all: true)
+                #expect(rig.decoding != nil, "run \(run)")
+            }
+            let handed = rig.decoded.count
+            let cause = holding ? rng.pick(Over.allCases) : .viewer
+            let (tooks, lanes) = (rig.tooks.count, rig.openings.count)
+
+            // The cause comes. Until the lane may be asked for again, nothing is.
+            switch cause {
+            case .viewer: #expect(rig.handle(.startOver) == (holding || frames == 0 || !confirmed ? [] : [.drop]), "run \(run)")
+            case .decoder:
+                rig.decoding = nil
+                let did = rig.handle(.decoderLost)
+                guard confirmed else {
+                    #expect(did.count == 1, "run \(run)")
+                    guard case .screen(.decoder)? = rig.ended else {
+                        Issue.record("run \(run): it ended for \(String(describing: rig.ended))")
+                        continue
+                    }
+                    refused += 1
+                    continue
+                }
+                #expect(did == [.connect], "run \(run)")
+                lost += 1
+            }
+            if !holding, frames == 0 {
+                // It holds nothing: its lane goes on, and its first update begins it.
+                nothingHeld += 1
+                rig.laneOut += frame(&rng, .key).framed
+                rig.deliverLane(&rng, all: true)
+                #expect(rig.begun.count == 1 && rig.openings.count == lanes, "run \(run)")
+                continue
+            }
+            if rng.once(in: 2) { rig.unawaited(&rng) }
+            if holding, cause == .viewer {
+                // The update it holds is decoded first, and the daemon told.
+                rig.decoding = nil
+                let did = rig.handle(.decoded)
+                #expect(rig.tooks.count == tooks + 1, "run \(run)")
+                #expect(did.contains(.connect) == confirmed, "run \(run)")
+                if confirmed { afterItsPicture += 1 }
+            }
+            if !confirmed {
+                // The lane goes on until the daemon confirms it: then it is closed.
+                awaited += 1
+                #expect(!rig.asked && rig.reading && rig.drops == 0, "run \(run)")
+                rig.write(.attached)
+                #expect(rig.deliverControl(&rng, all: true) == [.drop], "run \(run)")
+                confirmed = true
+            }
+            if rig.drops == 1 {
+                // Its read is over, with bytes of the old stream or with its end: only
+                // then is the lane asked for again.
+                closedReading += 1
+                #expect(!rig.asked, "run \(run)")
+                if rng.once(in: 2) { rig.unawaited(&rng) }
+                rig.reading = false
+                let old = frame(&rng, .delta).framed
+                let over: Event = rng.once(in: 2) ? .lane(Array(old.prefix(rng.range(1, old.count + 1)))) : .laneEnded("closed")
+                #expect(rig.handle(over) == [.connect], "run \(run)")
+            }
+            #expect(rig.asked && rig.drops <= 1, "run \(run)")
+            #expect(rig.tooks.count == tooks + (holding && cause == .viewer ? 1 : 0), "run \(run)")
+
+            // The lane that comes says the viewer holds nothing, and the decoder is begun
+            // again with its keyframe; the stream then goes on.
+            rig.answer()
+            #expect(rig.openings.count == lanes + 1 && rig.openings.last?.holds == .nothing, "run \(run)")
+            rig.write(.attached)
+            rig.deliverControl(&rng, all: true)
+            let (keyframe, delta) = (frame(&rng, .key), frame(&rng, .delta))
+            rig.laneOut += keyframe.framed + delta.framed
+            while rig.reading, !rig.laneOut.isEmpty { rig.deliverLane(&rng) }
+            #expect(rig.decoded.count == handed + 1 && rig.begun.last == rig.decoded.last, "run \(run)")
+            rig.decoding = nil
+            rig.handle(.decoded)
+            while rig.reading, !rig.laneOut.isEmpty { rig.deliverLane(&rng) }
+            #expect(rig.decoded.count == handed + 2 && rig.begun.count == (frames > 0 || holding ? 2 : 1), "run \(run)")
+            #expect(rig.tooks.last == keyframe.sequence, "run \(run)")
+            #expect(rig.ended == nil, "run \(run): it ended for \(String(describing: rig.ended))")
+        }
+        #expect(
+            nothingHeld > 20 && closedReading > 100 && afterItsPicture > 20 && lost > 20 && awaited > 50 && refused > 20,
+            "\(nothingHeld) \(closedReading) \(afterItsPicture) \(lost) \(awaited) \(refused)")
     }
 
     /// What ends a session, each for its cause (the relay's test of the same name's

@@ -63,13 +63,14 @@ struct ReplayedStream: ByteStream {
     }
 }
 
-/// A replayed session's transport: its control stream, and the one lane the replay has.
+/// A replayed session's transport: its control stream, and a lane each time one is asked
+/// for, as a session asks again when its stream starts over.
 struct ReplayTransport: Transport {
     let control: any ByteStream
-    let lane: any ByteStream
+    let lane: @Sendable () async -> ReplayedStream
 
     func openLane() async throws(StreamFault) -> any ByteStream {
-        lane
+        await lane()
     }
 }
 

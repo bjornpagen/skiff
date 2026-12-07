@@ -13,17 +13,23 @@
     /// A voxl session's screen: the desktop's picture, drawn as it is decoded, and the
     /// keyboard, mouse or trackpad and fingers of whoever looks at it.
     ///
-    /// The session begins as the controller is made and runs over `transport` until it
-    /// ends: the daemon's side ended it, something of it broke, or the host closed it
-    /// (`close`, or letting the controller go). `onEnd` is then called, once, on the main
-    /// actor, with why (`End`; `End.closed` is the host's own close). A session is not
-    /// begun again: another session is another controller.
+    /// The session begins the first time the controller's view is seen (in a window of a
+    /// scene in the foreground, with a size), since that window is what the desktop's size
+    /// is asked from, and runs over `transport` until it ends: the daemon's side ended it,
+    /// something of it broke, or the host closed it (`close`, or letting the controller
+    /// go). `onEnd` is then called, once, on the main actor, with why (`End`; `End.closed`
+    /// is the host's own close) and the picture the screen showed last. A session is not
+    /// begun again: another session is another controller, which may be handed that
+    /// picture (`last`) to show, dimmed, until its own first one comes.
     ///
-    /// The picture is wanted while the controller's view is in a window of a scene in the
-    /// foreground, and the desktop is asked to be the size of the view, at the scale the
-    /// session's hello says. The screen draws no status of its own: before the first
-    /// picture, and where the picture does not cover the view, it is black; after the
-    /// session's end it shows the last picture. It asks for no sound and plays none.
+    /// The picture is wanted while the view is seen, and the desktop is asked to be the
+    /// size of the view, at the scale the session's hello says. A screen that was hidden
+    /// and is seen again asks for the stream from a keyframe, and its picture is dimmed
+    /// from the moment it is hidden until that keyframe is shown: a picture drawn at full
+    /// light is the desktop's now. `onLive` is called each time a picture comes to a
+    /// screen that had none or a dimmed one. With no picture at all the screen says what
+    /// it waits for, in words on the system's glass; where the picture does not cover the
+    /// view it is black. It asks for no sound and plays none.
     ///
     /// The host app's Info.plist needs `UIApplicationSupportsIndirectInputEvents` set to
     /// `YES`: without it a mouse's or trackpad's clicks arrive as a finger's, and its
@@ -41,19 +47,26 @@
         /// (`VideoToolboxAV1Decoder`): on a device that has none the session ends at its
         /// hello, for that cause.
         public convenience init(
-            transport: any Transport, onEnd: @escaping @MainActor (End) -> Void
+            transport: any Transport, last: LastPicture = .none,
+            onLive: @escaping @MainActor () -> Void = {},
+            onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.init(
-                transport: transport, decoder: { VideoToolboxAV1Decoder(show: $0) }, onEnd: onEnd)
+                transport: transport, last: last, decoder: { VideoToolboxAV1Decoder(show: $0) },
+                onLive: onLive, onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making, which
-        /// hands each picture it decodes to the `Show` it is made with.
+        /// hands each picture it decodes to the `Show` it is made with. The decoder is made
+        /// as the session begins.
         public init(
-            transport: any Transport, decoder: (@escaping Show) -> any VideoDecoder,
-            onEnd: @escaping @MainActor (End) -> Void
+            transport: any Transport, last: LastPicture = .none,
+            decoder: @escaping (@escaping Show) -> any VideoDecoder,
+            onLive: @escaping @MainActor () -> Void = {},
+            onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
-            screen = ScreenView(transport: transport, decoder: decoder, onEnd: onEnd)
+            screen = ScreenView(
+                transport: transport, last: last, decoder: decoder, onLive: onLive, onEnd: onEnd)
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -78,29 +91,42 @@
     /// begins none.
     public struct VoxlScreen: UIViewControllerRepresentable {
         private let transport: any Transport
+        private let last: LastPicture
         private let decoder: (@escaping VoxlViewController.Show) -> any VideoDecoder
-        private let onEnd: @MainActor (End) -> Void
+        private let onLive: @MainActor () -> Void
+        private let onEnd: @MainActor (End, LastPicture) -> Void
 
-        /// A session over `transport`, decoded by this device's AV1 decoder; `onEnd` is
-        /// told why it ended, once.
-        public init(transport: any Transport, onEnd: @escaping @MainActor (End) -> Void) {
+        /// A session over `transport`, decoded by this device's AV1 decoder. `last` is
+        /// shown, dimmed, until the session's first picture comes; `onLive` is told each
+        /// time a picture comes to a screen that had none or a dimmed one; `onEnd` is told
+        /// why the session ended, once, with the picture it showed last.
+        public init(
+            transport: any Transport, last: LastPicture = .none,
+            onLive: @escaping @MainActor () -> Void = {},
+            onEnd: @escaping @MainActor (End, LastPicture) -> Void
+        ) {
             self.init(
-                transport: transport, decoder: { VideoToolboxAV1Decoder(show: $0) }, onEnd: onEnd)
+                transport: transport, last: last, decoder: { VideoToolboxAV1Decoder(show: $0) },
+                onLive: onLive, onEnd: onEnd)
         }
 
         /// A session over `transport`, decoded by a decoder of the host's making.
         public init(
-            transport: any Transport,
+            transport: any Transport, last: LastPicture = .none,
             decoder: @escaping (@escaping VoxlViewController.Show) -> any VideoDecoder,
-            onEnd: @escaping @MainActor (End) -> Void
+            onLive: @escaping @MainActor () -> Void = {},
+            onEnd: @escaping @MainActor (End, LastPicture) -> Void
         ) {
             self.transport = transport
+            self.last = last
             self.decoder = decoder
+            self.onLive = onLive
             self.onEnd = onEnd
         }
 
         public func makeUIViewController(context: Context) -> VoxlViewController {
-            VoxlViewController(transport: transport, decoder: decoder, onEnd: onEnd)
+            VoxlViewController(
+                transport: transport, last: last, decoder: decoder, onLive: onLive, onEnd: onEnd)
         }
 
         public func updateUIViewController(_ controller: VoxlViewController, context: Context) {}

@@ -23,12 +23,21 @@ import Voxl
 /// recorder wrote.
 ///
 /// There is no other decoder behind it and no software one: a device that cannot decode the
-/// session's codec ends the session at its hello, for that cause, as the page does.
+/// session's codec ends the session at the stream's first update, for that cause.
 ///
 /// A stream is its keyframe's sequence header: the session is made at the first keyframe and
 /// kept while the keyframes that follow say the same, and made again when one says otherwise
 /// (the desktop changed size). Decoding is asked synchronously, so an update's picture is
 /// out when `decode` returns, which is when the daemon is told the update was taken.
+///
+/// **A session the system took.** The system invalidates an app's decompression sessions
+/// when the app leaves the front, and a session so taken answers `kVTInvalidSessionErr`
+/// (-12903) from then on: on 2026-12-07 that ended a live session on an iPad as its app
+/// came back. It is no fault of the stream's. A keyframe is decoded again in a session made
+/// anew; a delta has nothing to be decoded against there, and is said to be lost
+/// (`Decoded.lost`), which makes the session ask for the stream again from a keyframe. Only
+/// a session invalid as soon as it is made is a fault. This path has compiled and never
+/// run: no Mac this was written on has the decoder, and neither has its simulator.
 public actor VideoToolboxAV1Decoder: VideoDecoder {
     /// A decoded picture, with the update it is of.
     public struct Picture: @unchecked Sendable {
@@ -94,6 +103,13 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
         case failed(OSStatus)
     }
 
+    /// What a session made of one update.
+    private enum Made {
+        case picture(CVImageBuffer)
+        /// The system took the session: it decodes nothing more.
+        case invalid
+    }
+
     private enum Decoding {
         /// No keyframe has come.
         case nothing
@@ -117,14 +133,43 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
         guard VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) else {
             throw DecoderFault("this device cannot decode \(codec): it has no AV1 decoder")
         }
+        // A stream that starts is decoded in a session of its own.
+        decoding = .nothing
     }
 
-    public func decode(_ update: VideoUpdate) async throws(DecoderFault) {
+    public func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded {
         let stream = try self.stream(for: update)
         let sample: ArraySlice<UInt8>
         do throws(AV1.Fault) { sample = try AV1.sample(of: update.picture) } catch {
             throw DecoderFault("an update that is no temporal unit: \(error)")
         }
+        let image: CVImageBuffer
+        switch try VideoToolboxAV1Decoder.picture(of: sample, in: stream) {
+        case .picture(let made): image = made
+        case .invalid:
+            decoding = .nothing
+            switch update.coding {
+            case .delta: return .lost
+            case .key:
+                let fresh = try Stream(stream.configuration)
+                decoding = .stream(fresh)
+                switch try VideoToolboxAV1Decoder.picture(of: sample, in: fresh) {
+                case .picture(let made): image = made
+                case .invalid:
+                    throw DecoderFault(
+                        "VideoToolbox took a session it had only just made (\(kVTInvalidSessionErr))")
+                }
+            }
+        }
+        try await show(Picture(image: image, version: update.version, pipe: update.pipe))
+        return .shown
+    }
+
+    /// One update's sample decoded in a stream's session: its picture, or that the system
+    /// took the session.
+    private static func picture(
+        of sample: ArraySlice<UInt8>, in stream: Stream
+    ) throws(DecoderFault) -> Made {
 
         var block: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
@@ -168,16 +213,15 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
                 }
             }
         }
-        guard status == noErr else {
-            throw DecoderFault("VideoToolbox could not decode an update (\(status))")
-        }
-        switch out.withLock({ $0 }) {
+        // The session says it was taken as the call returns, or as its one output.
+        let came: Out = status == noErr ? out.withLock { $0 } : .failed(status)
+        switch came {
+        case .failed(kVTInvalidSessionErr): return .invalid
         case .failed(let status):
             throw DecoderFault("VideoToolbox could not decode an update (\(status))")
         case .nothing:
             throw DecoderFault("VideoToolbox put out no picture for an update")
-        case .picture(let image):
-            try await show(Picture(image: image, version: update.version, pipe: update.pipe))
+        case .picture(let image): return .picture(image)
         }
     }
 

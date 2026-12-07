@@ -213,7 +213,7 @@ private struct DecodingScreen: View {
                             await decoding.shown(at)
                         }
                     },
-                    onEnd: { end in Task { await decoding.ended(at, end) } }
+                    onEnd: { end, _ in Task { await decoding.ended(at, end) } }
                 )
                 .id(at)
                 .ignoresSafeArea()
@@ -247,7 +247,7 @@ private struct StandInScreen: View {
             case .running(let transport), .ended(let transport, _):
                 VoxlScreen(
                     transport: transport, decoder: { StandInDecoder(show: $0) },
-                    onEnd: { session = .ended(transport, $0) }
+                    onEnd: { end, _ in session = .ended(transport, end) }
                 )
                 .ignoresSafeArea()
             }

@@ -137,41 +137,52 @@ private struct Desktop {
 }
 
 @Suite struct ScreenSight {
-    /// A screen is shown while it is in a window and its app in the foreground. Whatever
-    /// its sight becomes, in any order, a session that heard what each change says knows
-    /// what the screen is now: whether its picture is wanted, the window it was last shown
-    /// in, and, each time it was hidden, that everything held is let go.
+    /// A screen is shown while it is in a window, its app in the foreground, and it has a
+    /// size. Whatever its sight becomes, in any order, a session that heard what each
+    /// change says knows what the screen is now: whether its picture is wanted, the window
+    /// it is shown in, and, each time it was hidden, that everything held is let go; and
+    /// each time it is shown again, once the picture is wanted, that the stream is to start
+    /// over. A session is never told a window that is no size, nor that the picture is
+    /// wanted before it was told the window.
     @Test func aSessionToldEachChangeKnowsWhatIsSeen() throws {
         var rng = Xorshift(0xA076_1D64_78BD_642F)
-        let sizes: [Double] = [0, 0, 320, 768, 1024.5]
+        let sizes: [Double] = [0, 320, 768, 1024.5]
         var seen: [String: Int] = [:]
         for _ in 0..<300 {
             var sight = Sight.hidden
-            var wants = sight.wantsVideo
-            var window = sight.window
+            var wants = false
+            var window: WindowSize?
             for _ in 0..<40 {
                 let (inWindow, inForeground) = (rng.below(5) != 0, rng.below(5) != 0)
-                let size = WindowSize(width: sizes[rng.below(5)], height: sizes[rng.below(5)])
+                let size = WindowSize(width: sizes[rng.below(4)], height: sizes[rng.below(4)])
+                let sized = size.width > 0 && size.height > 0
                 let next = Sight(inWindow: inWindow, inForeground: inForeground, size: size)
-                #expect(next == (inWindow && inForeground ? .shown(size) : .hidden))
+                #expect(next == (inWindow && inForeground && sized ? .shown(size) : .hidden))
                 let inputs = sight.inputs(becoming: next)
-                var released = 0
+                var (released, over) = (0, 0)
                 for input in inputs {
                     switch input {
                     case .wantsVideo(let on):
                         #expect(on != wants, "said only when it changed")
                         wants = on
-                    case .window(let size): window = size
+                        if on { #expect(window == size, "wanted before its window was told") }
+                    case .window(let told):
+                        #expect(told.width > 0 && told.height > 0)
+                        window = told
                     case .say(.command(.releaseAll)): released += 1
+                    case .startOver:
+                        #expect(wants, "the stream started over for a screen nobody sees")
+                        over += 1
                     case .say, .wantsSound: Issue.record("\(input) is not a sight's to say")
                     }
                 }
-                #expect(wants == next.wantsVideo)
+                #expect(wants == (next != .hidden))
                 let hid = sight != .hidden && next == .hidden
                 #expect(released == (hid ? 1 : 0))
+                #expect(over == (sight == .hidden && next != .hidden ? 1 : 0))
                 if case .shown(let size) = next { #expect(window == size) }
                 if sight == next { #expect(inputs.isEmpty) }
-                seen[next.wantsVideo ? "seen" : next == .hidden ? "hidden" : "no size", default: 0] += 1
+                seen[next != .hidden ? "seen" : sized ? "hidden" : "no size", default: 0] += 1
                 sight = next
             }
         }

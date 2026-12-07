@@ -4,7 +4,7 @@
 //
 // One task runs the session. Beside it run only the waits the session asked for: one read of
 // the control stream, one of the lane, the lane's stream being opened, the decoder with its
-// one update, and the viewer's input. Each puts what came of it in the session's mailbox, and
+// one update (and its beginning, with a stream's first), and the viewer's input. Each puts what came of it in the session's mailbox, and
 // none is asked again before the session acted on the last: a host that is slow backs up its
 // streams, and nothing gathers here.
 //
@@ -86,26 +86,50 @@ public enum Driver {
                         case .asked:
                             mail.put(.event(.laneEnded("no lane is open")), from: .elsewhere)
                         }
+                    case .drop:
+                        switch lane {
+                        case .open(let stream): await stream.close()
+                        case .asked: break
+                        }
                     case .send(let up):
                         do throws(StreamFault) { try await control.write(up.framed) } catch {
                             mail.put(
                                 .event(.controlEnded("writing: \(error.why)")), from: .control)
                         }
+                    case .begin(let codec, let update):
+                        // The decoder is begun where its first update waits, beside the
+                        // session and not in its way.
+                        group.addTask {
+                            do throws(DecoderFault) {
+                                try await video.begin(codec: codec)
+                                switch try await video.decode(update) {
+                                case .shown: mail.put(.event(.decoded), from: .elsewhere)
+                                case .lost:
+                                    // A keyframe is coded against nothing: a decoder just
+                                    // begun that says otherwise cannot go on.
+                                    mail.put(
+                                        .event(
+                                            .decoderFailed(
+                                                "the decoder held nothing to lose at a keyframe")),
+                                        from: .elsewhere)
+                                }
+                            } catch {
+                                mail.put(.event(.decoderFailed(error.why)), from: .elsewhere)
+                            }
+                        }
                     case .decode(let update):
                         group.addTask {
                             do throws(DecoderFault) {
-                                try await video.decode(update)
-                                mail.put(.event(.decoded), from: .elsewhere)
+                                switch try await video.decode(update) {
+                                case .shown: mail.put(.event(.decoded), from: .elsewhere)
+                                case .lost: mail.put(.event(.decoderLost), from: .elsewhere)
+                                }
                             } catch {
                                 mail.put(.event(.decoderFailed(error.why)), from: .elsewhere)
                             }
                         }
                     case .play(let packet): await audio.play(packet)
-                    case .hello(let hello):
-                        await viewer.hello(hello)
-                        do throws(DecoderFault) { try await video.begin(codec: hello.codec) } catch {
-                            mail.put(.event(.decoderFailed(error.why)), from: .elsewhere)
-                        }
+                    case .hello(let hello): await viewer.hello(hello)
                     case .cursor(let cursor): await viewer.cursor(cursor)
                     case .clipboard(let clipboard): await viewer.clipboard(clipboard)
                     case .microphone(let on): await viewer.microphone(on: on)

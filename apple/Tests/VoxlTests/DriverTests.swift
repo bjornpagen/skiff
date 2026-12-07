@@ -152,11 +152,15 @@ private final class FarTransport: Transport {
 private actor Screen: VideoDecoder {
     enum Verdict {
         case out
+        /// The decoder no longer holds the stream.
+        case lost
         case fails(String)
     }
     enum Codecs {
         case decoded
         case refused(String)
+        /// The decoder begins once the test lets it (`begins`).
+        case slow
     }
 
     let codecs: Codecs
@@ -164,6 +168,9 @@ private actor Screen: VideoDecoder {
     let handed = Line<VideoUpdate>()
     let verdicts = Line<Verdict>()
     private(set) var begun: [String] = []
+    /// A slow decoder's beginnings, each waiting for the test's word.
+    let beginning = Line<String>()
+    let begins = Line<Void>()
 
     init(codecs: Codecs = .decoded) {
         self.codecs = codecs
@@ -171,13 +178,20 @@ private actor Screen: VideoDecoder {
 
     func begin(codec: String) async throws(DecoderFault) {
         begun.append(codec)
-        if case .refused(let why) = codecs { throw DecoderFault(why) }
+        switch codecs {
+        case .decoded: break
+        case .refused(let why): throw DecoderFault(why)
+        case .slow:
+            await beginning.put(codec)
+            await begins.next()
+        }
     }
 
-    func decode(_ update: VideoUpdate) async throws(DecoderFault) {
+    func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded {
         await handed.put(update)
         switch await verdicts.next() {
-        case .out: return
+        case .out: return .shown
+        case .lost: return .lost
         case .fails(let why): throw DecoderFault(why)
         }
     }
@@ -199,9 +213,31 @@ private actor Watcher: Viewer {
         case microphone(Bool)
     }
 
-    private(set) var saw: [Saw] = []
+    enum Hears {
+        case atOnce
+        /// The viewer is handed the hello and keeps the session waiting until the test
+        /// lets it go (`heard`).
+        case slowly
+    }
 
-    func hello(_ hello: Hello) { saw.append(.hello(hello)) }
+    let hears: Hears
+    private(set) var saw: [Saw] = []
+    let hearing = Line<Void>()
+    let heard = Line<Void>()
+
+    init(hears: Hears = .atOnce) {
+        self.hears = hears
+    }
+
+    func hello(_ hello: Hello) async {
+        saw.append(.hello(hello))
+        switch hears {
+        case .atOnce: break
+        case .slowly:
+            await hearing.put(())
+            await heard.next()
+        }
+    }
     func cursor(_ cursor: Cursor) { saw.append(.cursor(cursor)) }
     func clipboard(_ clipboard: Clipboard) { saw.append(.clipboard(clipboard)) }
     func microphone(on: Bool) { saw.append(.microphone(on)) }
@@ -212,16 +248,18 @@ private struct Run {
     let transport: FarTransport
     let screen: Screen
     let speaker = Speaker()
-    let watcher = Watcher()
+    let watcher: Watcher
     let inputs: AsyncStream<Input>.Continuation
     let ending: Task<End, Never>
 
     init(
         _ transport: FarTransport = FarTransport(), screen: Screen = Screen(),
+        watcher: Watcher = Watcher(),
         window: WindowSize = WindowSize(width: 0, height: 0), wants: Wants = Wants(video: true, sound: true)
     ) {
         self.transport = transport
         self.screen = screen
+        self.watcher = watcher
         let (stream, inputs) = AsyncStream<Input>.makeStream()
         self.inputs = inputs
         ending = Task { [speaker, watcher] in
@@ -366,7 +404,8 @@ private struct Run {
             #expect(await session.ending.value == .closed)
             #expect(await session.watcher.saw == saw, "run \(run)")
             #expect(await session.speaker.packets == played, "run \(run)")
-            #expect(await session.screen.begun == [greeting.codec])
+            // The decoder is begun with the stream's first update, once, and never without one.
+            #expect(await session.screen.begun == (keyed ? [greeting.codec] : []), "run \(run)")
             #expect(await control.closed)
             #expect(await lane.closed)
             #expect(await control.untaken.isEmpty, "run \(run)")
@@ -406,8 +445,11 @@ private struct Run {
                 await session.down([.capability(key)], &rng)
                 cause = .laneEnded("writing its first bytes: reset")
             case .codecRefused:
+                // A decoder is begun with its first update, and refuses there.
                 session = Run(screen: Screen(codecs: .refused("no decoder for it")))
                 await session.down([.capability(key), .text(helloText)], &rng)
+                lanes.append(await session.transport.opened.next())
+                await session.cut(first.framed, onto: lanes[0], &rng)
                 cause = .screen(.decoder("no decoder for it"))
             case .decoderFails:
                 session = Run()
@@ -446,12 +488,124 @@ private struct Run {
             #expect(await session.control.closed, "\(stopped)")
             switch stopped {
             // No lane came, or the one that did was taken above.
-            case .laneRefused, .decoderFails, .laneBroken: break
-            case .controlUnwritable, .laneUnwritable, .codecRefused, .cancelled, .daemonCloses,
+            case .laneRefused, .codecRefused, .decoderFails, .laneBroken: break
+            case .controlUnwritable, .laneUnwritable, .cancelled, .daemonCloses,
                 .controlEnds, .controlBroken:
                 lanes.append(await session.transport.opened.next())
             }
             for lane in lanes { #expect(await lane.closed, "\(stopped)") }
+        }
+    }
+
+    /// The desktop's size is asked as the hello comes, whatever the host does with the
+    /// hello; and a decoder that is slow to begin holds back its own picture and nothing
+    /// else: what the viewer says, a new window among it, goes up while it begins.
+    @Test func aSlowHostOrDecoderHoldsBackNeitherTheSizeNorWhatTheViewerSays() async throws {
+        var rng = Xorshift(0x6C62_272E_07BB_0142)
+        for _ in 0..<30 {
+            var window = WindowSize(
+                width: Double(rng.range(1, 3000)), height: Double(rng.range(1, 3000)))
+            let session = Run(
+                screen: Screen(codecs: .slow), watcher: Watcher(hears: .slowly), window: window)
+            try await session.begun()
+            let key = try Capability(bytes: rng.bytes(Capability.length))
+            let lane = await session.transport.opened.next()
+            await session.down([.capability(key), .text(helloText)], &rng)
+
+            // The host is handed the hello and keeps it. The size is asked all the same.
+            await session.watcher.hearing.next()
+            var size = DesktopSize(scale: greeting.resize.scale)
+            for ask in size.ask(for: window) { #expect(try await session.up() == Say.command(ask).up) }
+            await session.watcher.heard.put(())
+
+            // The stream's first update: the decoder is begun with it, and takes its time.
+            let opening = LaneOpening(capability: key, holds: .nothing).encoded
+            #expect(await lane.take(opening.count) == opening)
+            let keyframe = update(&rng, .key, most: 50)
+            let first = Frame(
+                sequence: FrameSequence(UInt32(truncatingIfNeeded: rng.next())),
+                message: .video(keyframe))
+            await session.cut(first.framed, onto: lane, &rng)
+            #expect(await session.screen.beginning.next() == greeting.codec)
+            for _ in 0..<rng.range(1, 8) {
+                if rng.once(in: 2) {
+                    let say = Say.command(.key(Keysym(UInt32(rng.below(1000))), .down))
+                    session.inputs.yield(.say(say))
+                    #expect(try await session.up() == say.up)
+                } else {
+                    window = WindowSize(
+                        width: Double(rng.range(1, 3000)), height: Double(rng.range(1, 3000)))
+                    session.inputs.yield(.window(window))
+                    for ask in size.ask(for: window) {
+                        #expect(try await session.up() == Say.command(ask).up)
+                    }
+                }
+            }
+
+            // Its picture is out once it has begun, and is then taken.
+            await session.screen.begins.put(())
+            #expect(await session.screen.handed.next() == keyframe)
+            await session.screen.verdicts.put(.out)
+            #expect(try await session.up() == .took(first.sequence))
+            session.inputs.finish()
+            #expect(await session.ending.value == .closed)
+        }
+    }
+
+    /// A stream starts over on another lane, over streams: the decoder says it lost the
+    /// stream at a delta, or the viewer says it no longer trusts what it holds while the
+    /// lane is being read. Either way the lane the daemon confirmed is closed, the next
+    /// one's only bytes are the capability and that the viewer holds nothing, and the
+    /// decoder is begun again with the keyframe it brings; an update the decoder lost is
+    /// not said to be taken.
+    @Test func aStreamThatStartsOverIsAnotherLaneHoldingNothing() async throws {
+        var rng = Xorshift(0x510E_527F_ADE6_82D1)
+        for run in 0..<40 {
+            let session = Run()
+            try await session.begun()
+            let key = try Capability(bytes: rng.bytes(Capability.length))
+            var lane = await session.transport.opened.next()
+            await session.down([.capability(key), .text(helloText)], &rng)
+            let opening = LaneOpening(capability: key, holds: .nothing).encoded
+            #expect(await lane.take(opening.count) == opening, "run \(run)")
+            // The daemon confirms a lane once it has its first bytes, and the session has
+            // that before anything else here: a decoder that loses the stream on a lane
+            // not yet confirmed ends the session.
+            await session.down([.attached], &rng)
+            await session.control.idle()
+            var sequence = FrameSequence(UInt32(truncatingIfNeeded: rng.next()))
+            func show(_ coding: Coding, _ verdict: Screen.Verdict) async throws {
+                let update = update(&rng, coding, most: 80)
+                await session.cut(Frame(sequence: sequence, message: .video(update)).framed, onto: lane, &rng)
+                #expect(await session.screen.handed.next() == update, "run \(run)")
+                await session.screen.verdicts.put(verdict)
+                if case .out = verdict { #expect(try await session.up() == .took(sequence), "run \(run)") }
+                sequence = sequence.next
+            }
+            try await show(.key, .out)
+            for _ in 0..<rng.range(1, 4) {
+                for _ in 0..<rng.below(3) { try await show(.delta, .out) }
+                if rng.once(in: 2) {
+                    try await show(.delta, .lost)
+                } else {
+                    await lane.idle()
+                    session.inputs.yield(.startOver)
+                }
+                let next = await session.transport.opened.next()
+                #expect(await next.take(opening.count) == opening, "run \(run)")
+                #expect(await lane.closed, "run \(run)")
+                #expect(await lane.untaken.isEmpty, "run \(run)")
+                lane = next
+                await session.down([.attached], &rng)
+                await session.control.idle()
+                try await show(.key, .out)
+                let begun = await session.screen.begun
+                #expect(begun.allSatisfy { $0 == greeting.codec }, "run \(run)")
+            }
+            let begun = await session.screen.begun.count
+            session.inputs.finish()
+            #expect(await session.ending.value == .closed, "run \(run)")
+            #expect(begun >= 2, "run \(run)")
         }
     }
 

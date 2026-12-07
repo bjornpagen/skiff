@@ -11,6 +11,12 @@
 // both are there, and the hello is the host's as soon as it comes, whether the lane is open
 // yet or not. What the viewer says goes up the control stream from the first.
 //
+// **The desktop's size waits for the hello and for nothing else.** It is asked at the scale
+// the hello says, so not before it; and it is the first thing the hello brings, before the
+// host is handed the hello and before the decoder is handed anything. The decoder is begun
+// with its first update, in the same wait: a host or a decoder that is slow to start holds
+// back its own picture, and neither the size nor anything the viewer says.
+//
 // **The hand-off.** The decoder is given one update at a time, and the lane is not read while
 // it holds one: a viewer that falls behind backs up the lane, which is how the daemon sees it.
 // Each lane message taken, an update decoded and its picture handed on, or an Opus packet
@@ -25,6 +31,16 @@
 // handed to the decoder, which was taken before any lane is opened again. One that ends
 // unconfirmed is the daemon or the transport refusing it, and ends the session.
 //
+// **A stream that starts over.** The wire has no message that asks for a keyframe: a lane
+// that attaches saying its viewer holds nothing is one (the daemon then starts the viewer on
+// a keyframe: `reattached` in src/hub.rs). So when the decoder lost what it held of the
+// stream (`Event.decoderLost`), or the viewer no longer trusts what it holds
+// (`Event.startOver`: its screen was hidden, and a system may take a hidden app's decoder),
+// the lane is closed and opened again holding nothing, and the decoder is begun again with
+// the keyframe that brings. That is done only to a lane the daemon confirmed, and only when
+// nothing waits on it: a lane's first bytes still on their way could reach the daemon after
+// the next lane's, and an answer of the lane before must not be taken for the next one's.
+//
 // A session ends once, for one cause (`End`), and after that nothing is done: an event that
 // arrives then, or an answer nothing waits for, changes nothing.
 
@@ -38,9 +54,17 @@ public enum Action: Equatable, Sendable {
     case read
     /// Write a message on the control stream.
     case send(Up)
+    /// Begin the video decoder, for the codec the hello named, holding nothing, and hand it
+    /// the first update of a stream that starts, a keyframe: `Event.decoded` when its
+    /// picture is out and handed on, `Event.decoderFailed` if it cannot be.
+    case begin(codec: String, VideoUpdate)
     /// Hand the video decoder an update: `Event.decoded` when its picture is out and handed
-    /// on, `Event.decoderFailed` if it cannot be.
+    /// on, `Event.decoderLost` if the decoder no longer holds what the update is coded
+    /// against, `Event.decoderFailed` if it cannot go on.
     case decode(VideoUpdate)
+    /// Close the lane's stream, which has one read out: that read's end is what the
+    /// session waits for before it asks for the lane again.
+    case drop
     /// Hand the audio decoder a packet of the desktop's sound.
     case play(OpusPacket)
     /// The session's hello came: its codec, its files, its scale.
@@ -80,6 +104,9 @@ public enum Event: Equatable, Sendable {
     case laneEnded(String)
     /// The video decoder took the update it was handed: its picture is out and handed on.
     case decoded
+    /// The video decoder no longer holds the stream, and could not decode the update it was
+    /// handed against nothing: its picture is not out.
+    case decoderLost
     /// The video decoder cannot go on, and why.
     case decoderFailed(String)
     /// The viewer says something to the daemon (input, a clipboard, the microphone).
@@ -90,6 +117,9 @@ public enum Event: Equatable, Sendable {
     case wantsSound(Bool)
     /// The viewer's window is this size now.
     case window(WindowSize)
+    /// The viewer no longer trusts what it holds of the stream: it is to come again from a
+    /// keyframe.
+    case startOver
     /// The viewer closes the session.
     case close
 }
@@ -177,18 +207,44 @@ public struct Session: Sendable {
         case attached
     }
 
+    /// What becomes of an open lane once the daemon confirmed it and nothing waits on it.
+    private enum Then: Sendable {
+        case goesOn
+        /// It is closed, and the lane opened again holding nothing.
+        case startsOver
+    }
+
     /// The lane's stream, open: its first bytes were handed over to be written.
     private struct Open: Sendable {
         /// What has come of its frames.
         var framer = Framer()
         var standing = Standing.unconfirmed
+        var then = Then.goesOn
     }
 
-    /// What a session has once its hello came: whether its stream has begun (a keyframe
-    /// was handed to the decoder), and the desktop its window asks for.
+    /// The stream of pictures, as the decoder has it.
+    private enum Stream: Sendable {
+        /// Nothing of it was handed to the decoder, which is to be begun for this codec.
+        case named(codec: String)
+        /// Its first keyframe was handed to the decoder.
+        case begun(codec: String)
+
+        /// The stream when it starts over: nothing of it is the decoder's.
+        var over: Stream {
+            switch self {
+            case .named(let codec), .begun(let codec): .named(codec: codec)
+            }
+        }
+    }
+
+    /// What a session has once its hello came: its stream, and the desktop its window
+    /// asks for.
     private struct Met: Sendable {
-        var begun = false
+        var stream: Stream
         var size: DesktopSize
+
+        /// The same, its stream starting over.
+        var over: Met { Met(stream: stream.over, size: size) }
     }
 
     /// The lane before the session's capability came: nothing can be written on it.
@@ -214,6 +270,9 @@ public struct Session: Sendable {
         /// The decoder holds the update of this name, and the lane is not read until its
         /// picture is out.
         case held(Open, FrameSequence, Met)
+        /// The stream starts over: the lane was closed with its one read out, and is asked
+        /// for again when that read is over.
+        case leaving(Met)
     }
 
     private enum State: Sendable {
@@ -281,33 +340,73 @@ public struct Session: Sendable {
             case .unkeyed(.asking), .keyed(_, _, .attaching), .keyed(_, _, .opening):
                 throw .laneUnopened(why)
             case .unkeyed(.connected), .keyed(_, _, .unmet), .keyed(_, _, .free),
-                .keyed(_, _, .held), .ended:
+                .keyed(_, _, .held), .keyed(_, _, .leaving), .ended:
                 break
             }
         case .laneUnattached(let why):
             switch state {
             case .keyed(_, _, .unmet), .keyed(_, _, .free), .keyed(_, _, .held):
                 throw .laneEnded("writing its first bytes: \(why)")
-            case .unkeyed, .keyed(_, _, .attaching), .keyed(_, _, .opening), .ended: break
+            case .unkeyed, .keyed(_, _, .attaching), .keyed(_, _, .opening),
+                .keyed(_, _, .leaving), .ended:
+                break
             }
         case .lane(let bytes):
-            guard case .keyed(let key, let holds, .free(var open, let met)) = state else { return }
-            open.framer.push(bytes)
-            try resume(key, holds, open, met, &actions)
-        case .laneEnded(let how):
-            guard case .keyed(let key, let holds, .free(let open, let met)) = state else { return }
-            switch open.standing {
-            case .unconfirmed: throw .laneEnded(how)
-            case .attached:
-                // Its transport closed it: it opens again, saying what the viewer holds.
+            switch state {
+            case .keyed(let key, let holds, .free(var open, let met)):
+                open.framer.push(bytes)
+                try resume(key, holds, open, met, &actions)
+            case .keyed(let key, let holds, .leaving(let met)):
+                // The closed lane's read is over: what it brought is the old stream's.
                 state = .keyed(key, holds: holds, .opening(met))
                 actions.append(.connect)
+            case .unkeyed, .keyed(_, _, .attaching), .keyed(_, _, .unmet),
+                .keyed(_, _, .opening), .keyed(_, _, .held), .ended:
+                break
+            }
+        case .laneEnded(let how):
+            switch state {
+            case .keyed(let key, let holds, .free(let open, let met)):
+                switch open.standing {
+                case .unconfirmed: throw .laneEnded(how)
+                case .attached:
+                    // Its transport closed it: it opens again, saying what the viewer
+                    // holds, which is nothing if the stream was to start over.
+                    switch open.then {
+                    case .goesOn: state = .keyed(key, holds: holds, .opening(met))
+                    case .startsOver: state = .keyed(key, holds: .nothing, .opening(met.over))
+                    }
+                    actions.append(.connect)
+                }
+            case .keyed(let key, let holds, .leaving(let met)):
+                state = .keyed(key, holds: holds, .opening(met))
+                actions.append(.connect)
+            case .unkeyed, .keyed(_, _, .attaching), .keyed(_, _, .unmet),
+                .keyed(_, _, .opening), .keyed(_, _, .held), .ended:
+                break
             }
         case .decoded:
             guard case .keyed(let key, let holds, .held(let open, let sequence, let met)) = state
             else { return }
             actions.append(.send(.took(sequence)))
-            try resume(key, holds, open, met, &actions)
+            switch (open.then, open.standing) {
+            case (.startsOver, .attached):
+                // Nothing waits on the lane now: the driver closes it as it asks again.
+                state = .keyed(key, holds: .nothing, .opening(met.over))
+                actions.append(.connect)
+            case (.goesOn, _), (.startsOver, .unconfirmed):
+                try resume(key, holds, open, met, &actions)
+            }
+        case .decoderLost:
+            guard case .keyed(let key, _, .held(let open, _, let met)) = state else { return }
+            switch open.standing {
+            case .attached:
+                state = .keyed(key, holds: .nothing, .opening(met.over))
+                actions.append(.connect)
+            case .unconfirmed:
+                throw .screen(
+                    .decoder("it lost the stream on a lane the daemon had not confirmed"))
+            }
         case .decoderFailed(let why): throw .screen(.decoder(why))
         case .say(let say):
             if case .command(.clipboard(let pasted)) = say { echo.local(pasted.text) }
@@ -323,6 +422,7 @@ public struct Session: Sendable {
         case .window(let window):
             self.window = window
             ask(&actions)
+        case .startOver: startOver(&actions)
         case .close: throw .closed
         }
     }
@@ -350,9 +450,43 @@ public struct Session: Sendable {
         case .held(let open, let sequence, var met):
             says = met.size.ask(for: window)
             lane = .held(open, sequence, met)
+        case .leaving(var met):
+            says = met.size.ask(for: window)
+            lane = .leaving(met)
         }
         state = .keyed(key, holds: holds, lane)
         actions += says.map { .send(Say.command($0).up) }
+    }
+
+    /// The viewer no longer trusts what it holds. One that holds nothing has nothing to
+    /// start over: its first update is a keyframe as it is.
+    private mutating func startOver(_ actions: inout [Action]) {
+        guard case .keyed(let key, let holds, let lane) = state else { return }
+        switch (lane, holds) {
+        case (.attaching, _), (.unmet, _), (.leaving, _), (.free, .nothing): break
+        case (.opening(let met), _):
+            // The lane that is on its way says the viewer holds nothing.
+            state = .keyed(key, holds: .nothing, .opening(met.over))
+        case (.free(var open, let met), .through):
+            open.then = .startsOver
+            state = .keyed(key, holds: holds, .free(open, met))
+            leave(&actions)
+        case (.held(var open, let sequence, let met), _):
+            open.then = .startsOver
+            state = .keyed(key, holds: holds, .held(open, sequence, met))
+        }
+    }
+
+    /// A lane that is to start over, which the daemon confirmed and only its read waits on,
+    /// is closed: the read's end is awaited (`Lane.leaving`).
+    private mutating func leave(_ actions: inout [Action]) {
+        guard case .keyed(let key, _, .free(let open, let met)) = state else { return }
+        switch (open.then, open.standing) {
+        case (.startsOver, .attached):
+            state = .keyed(key, holds: .nothing, .leaving(met.over))
+            actions.append(.drop)
+        case (.goesOn, _), (.startsOver, .unconfirmed): break
+        }
     }
 
     /// The lane's stream came: the capability is written on it as soon as both are there.
@@ -367,7 +501,7 @@ public struct Session: Sendable {
             actions.append(.attach(LaneOpening(capability: key, holds: holds)))
             try resume(key, holds, Open(), met, &actions)
         case .unkeyed(.connected), .keyed(_, _, .unmet), .keyed(_, _, .free), .keyed(_, _, .held),
-            .ended:
+            .keyed(_, _, .leaving), .ended:
             break
         }
     }
@@ -387,6 +521,7 @@ public struct Session: Sendable {
             throw .capability
         case (.keyed(let key, let holds, let lane), .attached):
             state = .keyed(key, holds: holds, try confirmed(lane))
+            leave(&actions)
         case (.keyed, .text(let text)):
             let said: Said
             do throws(Said.Fault) { said = try Said(reading: text) } catch { throw .text(error) }
@@ -413,12 +548,14 @@ public struct Session: Sendable {
     private func confirmed(_ lane: Lane) throws(End) -> Lane {
         func confirm(_ open: Open) throws(End) -> Open {
             switch open.standing {
-            case .unconfirmed: return Open(framer: open.framer, standing: .attached)
+            case .unconfirmed:
+                return Open(framer: open.framer, standing: .attached, then: open.then)
             case .attached: throw .capability
             }
         }
         switch lane {
-        case .attaching, .opening: throw .capability
+        // A lane that was closed to start over was confirmed before it was.
+        case .attaching, .opening, .leaving: throw .capability
         case .unmet(let open): return .unmet(try confirm(open))
         case .free(let open, let met): return .free(try confirm(open), met)
         case .held(let open, let sequence, let met):
@@ -426,20 +563,21 @@ public struct Session: Sendable {
         }
     }
 
-    /// The session's hello: the host's, then the window's ask, then the lane's frames, which
-    /// were not read before it. A second ends the session.
+    /// The session's hello: the window's ask, then the host's hello, then the lane's frames,
+    /// which were not read before it. A second ends the session.
     private mutating func greeted(_ hello: Hello, _ actions: inout [Action]) throws(End) {
         guard case .keyed(let key, let holds, let lane) = state else { return }
-        var met = Met(size: DesktopSize(scale: hello.resize.scale))
+        var met = Met(
+            stream: .named(codec: hello.codec), size: DesktopSize(scale: hello.resize.scale))
         switch lane {
-        case .opening, .free, .held: throw .screen(.secondHello)
+        case .opening, .free, .held, .leaving: throw .screen(.secondHello)
         case .attaching:
-            actions.append(.hello(hello))
             actions += met.size.ask(for: window).map { .send(Say.command($0).up) }
+            actions.append(.hello(hello))
             state = .keyed(key, holds: holds, .opening(met))
         case .unmet(let open):
-            actions.append(.hello(hello))
             actions += met.size.ask(for: window).map { .send(Say.command($0).up) }
+            actions.append(.hello(hello))
             try resume(key, holds, open, met, &actions)
         }
     }
@@ -459,12 +597,14 @@ public struct Session: Sendable {
                 if wants.sound { actions.append(.play(packet)) }
                 actions.append(.send(.took(frame.sequence)))
             case .video(let update):
-                guard met.begun || update.coding == .key else {
-                    throw .screen(.deltaBeforeItsKeyframe)
+                switch met.stream {
+                case .named(let codec):
+                    guard update.coding == .key else { throw .screen(.deltaBeforeItsKeyframe) }
+                    met.stream = .begun(codec: codec)
+                    actions.append(.begin(codec: codec, update))
+                case .begun: actions.append(.decode(update))
                 }
-                met.begun = true
                 state = .keyed(key, holds: update.holds, .held(open, frame.sequence, met))
-                actions.append(.decode(update))
                 return
             }
         }
