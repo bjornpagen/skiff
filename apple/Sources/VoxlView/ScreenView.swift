@@ -10,10 +10,13 @@
 // `Pointer`, `ClipboardRegister`), which tests hold; this file hands them UIKit's events
 // and does what they say.
 //
-// It draws its own controls over the picture's corner, in the system's glass: a button that
-// brings the on-screen keyboard and sends it away, which types into `TextEntry`; and beside
-// it one that shows the key bar (`KeyBar`) and hides it, which every screen begins with
-// hidden.
+// The picture has all of the view but for what a keyboard on the screen covers, edge to
+// edge: nothing the screen draws takes room from it. Its own controls float over the
+// picture in the system's glass (`Control`), stacked in the bottom corner at the system's
+// margins and riding above a keyboard that is up: the one that shows the key bar (`KeyBar`)
+// and hides it, which every screen begins with hidden, over the one that brings the
+// on-screen keyboard and sends it away, which types into `TextEntry`. The key bar comes
+// out of its control's side, on the control's row.
 //
 // **What has run, and what has not.** In the simulator it has drawn the pictures of a
 // stand-in for the decoder; taken the fingers, the mouse and the keys a UI test makes;
@@ -320,14 +323,19 @@
             firstResponder: { [weak self] isIt in self?.entryFocused(isIt) })
         /// The control that brings the on-screen keyboard and sends it away, as the page's
         /// toolbar has one that does.
-        private let keyboardControl = UIButton(configuration: .glass())
-        /// The control beside it that shows the key bar and hides it.
-        private let keyBarControl = UIButton(configuration: .glass())
+        private let keyboardControl = Control(ScreenView.keyboardDown)
+        /// The control above it that shows the key bar and hides it.
+        private let keyBarControl = Control(ScreenView.keyBarHidden)
+        /// The two controls, one over the other: all of the screen's controls, drawn or
+        /// not as one.
+        private lazy var controlStack = UIStackView(
+            arrangedSubviews: [keyBarControl, keyboardControl])
         /// The keys a terminal needs that an on-screen keyboard has none of, hidden until
         /// they are asked for.
         private lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
-        /// The part of the view the picture is drawn in: all of it, but for what a
-        /// keyboard on the screen covers.
+        /// The part of the view the picture is drawn in: all of it, edge to edge, but for
+        /// what a keyboard on the screen covers. Nothing else is taken from it: not the
+        /// safe area, not the controls, which float over it.
         private let room = UILayoutGuide()
         private var pointer = Pointer()
         private var mouse = Mouse()
@@ -909,13 +917,11 @@
         @objc private func keyboardsChanged() {
             switch typing {
             case .hardware:
-                keyboardControl.isHidden = true
-                keyBarControl.isHidden = true
+                controlStack.isHidden = true
                 showKeyBar(false)
                 if entry.isFirstResponder { becomeFirstResponder() }
             case .onScreen:
-                keyboardControl.isHidden = false
-                keyBarControl.isHidden = false
+                controlStack.isHidden = false
             }
         }
 
@@ -996,12 +1002,18 @@
 
         // MARK: The on-screen keyboard
 
-        private static let keyboardShown = (symbol: "keyboard.chevron.compact.down", says: "Hide keyboard")
-        private static let keyboardHidden = (symbol: "keyboard", says: "Show keyboard")
+        private static let keyboardUp = Control.Face(
+            symbol: "keyboard.chevron.compact.down", says: "Hide keyboard", lit: false)
+        private static let keyboardDown = Control.Face(
+            symbol: "keyboard", says: "Show keyboard", lit: false)
+        private static let keyBarShown = Control.Face(
+            symbol: "arrowkeys", says: "Hide keys", lit: true)
+        private static let keyBarHidden = Control.Face(
+            symbol: "arrowkeys", says: "Show keys", lit: false)
 
-        /// The keyboard's control, in the system's glass, floating over the picture's
-        /// corner at the system's margins and over a keyboard that is up, the key bar's
-        /// control beside it and the key bar beside that; and the room the picture has.
+        /// The room the picture has, and the controls floating over it: the key bar's
+        /// control stacked on the keyboard's in the corner at the system's margins and
+        /// above a keyboard that is up, and the key bar beside its control, on its row.
         private func controls() {
             // The picture goes to the view's bottom edge while no keyboard is up.
             keyboardLayoutGuide.usesBottomSafeArea = false
@@ -1013,14 +1025,13 @@
             waiting.isUserInteractionEnabled = false
             waiting.translatesAutoresizingMaskIntoConstraints = false
             addSubview(waiting)
-            keyboardControl.translatesAutoresizingMaskIntoConstraints = false
             keyboardControl.addTarget(self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
-            addSubview(keyboardControl)
-            control(keyboardUp: false)
-            keyBarControl.translatesAutoresizingMaskIntoConstraints = false
-            keyBarControl.configuration?.image = UIImage(systemName: "arrowkeys")
-            keyBarControl.addTarget(self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
-            addSubview(keyBarControl)
+            keyBarControl.addTarget(
+                self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
+            controlStack.axis = .vertical
+            controlStack.spacing = UIStackView.spacingUseSystem
+            controlStack.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(controlStack)
             keyBar.translatesAutoresizingMaskIntoConstraints = false
             addSubview(keyBar)
             showKeyBar(false)
@@ -1050,7 +1061,9 @@
                 witness.delaysTouchesEnded = false
                 addGestureRecognizer(witness)
             }
-            let resting = keyboardControl.bottomAnchor.constraint(
+            // The stack rests at the bottom margin, and rides above a keyboard that comes
+            // up over it.
+            let resting = controlStack.bottomAnchor.constraint(
                 equalTo: layoutMarginsGuide.bottomAnchor)
             resting.priority = .defaultHigh
             NSLayoutConstraint.activate([
@@ -1060,19 +1073,16 @@
                 room.leadingAnchor.constraint(equalTo: leadingAnchor),
                 room.trailingAnchor.constraint(equalTo: trailingAnchor),
                 room.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
-                keyboardControl.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
-                keyboardControl.bottomAnchor.constraint(
+                controlStack.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
+                controlStack.bottomAnchor.constraint(
                     lessThanOrEqualTo: layoutMarginsGuide.bottomAnchor),
                 keyboardLayoutGuide.topAnchor.constraint(
-                    greaterThanOrEqualToSystemSpacingBelow: keyboardControl.bottomAnchor,
+                    greaterThanOrEqualToSystemSpacingBelow: controlStack.bottomAnchor,
                     multiplier: 1),
                 resting,
-                keyBarControl.leadingAnchor.constraint(
+                controlStack.leadingAnchor.constraint(
                     equalToSystemSpacingAfter: keyBar.trailingAnchor, multiplier: 1),
-                keyboardControl.leadingAnchor.constraint(
-                    equalToSystemSpacingAfter: keyBarControl.trailingAnchor, multiplier: 1),
-                keyBarControl.centerYAnchor.constraint(equalTo: keyboardControl.centerYAnchor),
-                keyBar.centerYAnchor.constraint(equalTo: keyboardControl.centerYAnchor),
+                keyBar.centerYAnchor.constraint(equalTo: keyBarControl.centerYAnchor),
                 keyBar.leadingAnchor.constraint(
                     greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
             ])
@@ -1094,9 +1104,7 @@
         private func showKeyBar(_ shown: Bool) {
             keyBar.isHidden = !shown
             if !shown { keyboard.control = .off }
-            keyBarControl.configuration = shown ? .prominentGlass() : .glass()
-            keyBarControl.configuration?.image = UIImage(systemName: "arrowkeys")
-            keyBarControl.accessibilityLabel = shown ? "Hide keys" : "Show keys"
+            keyBarControl.face = shown ? ScreenView.keyBarShown : ScreenView.keyBarHidden
         }
 
         /// A key of the key bar's was touched: its key pressed, held or let go, as a
@@ -1116,18 +1124,11 @@
             say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
         }
 
-        /// The control says which way it takes the keyboard now.
-        private func control(keyboardUp: Bool) {
-            let state = keyboardUp ? ScreenView.keyboardShown : ScreenView.keyboardHidden
-            keyboardControl.configuration?.image = UIImage(systemName: state.symbol)
-            keyboardControl.accessibilityLabel = state.says
-        }
-
         /// The text entry became the first responder, or no longer is. As it leaves, the
         /// hardware keys held are let go, as when this view loses them: their releases
         /// may go unheard.
         private func entryFocused(_ isIt: Bool) {
-            control(keyboardUp: isIt)
+            keyboardControl.face = isIt ? ScreenView.keyboardUp : ScreenView.keyboardDown
             if !isIt { say(keyboard.lost()) }
         }
 

@@ -1,6 +1,7 @@
 // The key bar: the keys a terminal needs that an on-screen keyboard has none of (`BarKey`),
-// each a key in the system's glass, together on a glass of their own that floats over the
-// picture, whether or not a keyboard is up. It decides nothing: a key's touch is a press of
+// each a key in the system's glass as tall as the screen's controls (`Control.side`), an
+// arrow as square as one, together on a glass of their own that floats over the picture,
+// whether or not a keyboard is up. It decides nothing: a key's touch is a press of
 // the key it is, and what that says is the screen's keyboard's (`DeviceKeyboard`); Control
 // is the keyboard's latch, which the bar draws as it is.
 //
@@ -71,6 +72,7 @@
                     button.addTarget(self, action: #selector(tapped(_:event:)), for: .touchUpInside)
                 }
                 KeyBar.label(button, key)
+                KeyBar.size(button, key)
                 row.addArrangedSubview(button)
             }
             show(control: .off)
@@ -96,6 +98,26 @@
             button.configuration?.title = title
             button.configuration?.image = symbol.flatMap { UIImage(systemName: $0) }
             button.accessibilityLabel = says
+        }
+
+        /// A key is as tall as a control, and an arrow, whose symbol is all it shows, as
+        /// wide: a key of a word is as wide as its word, and no narrower than an arrow. Where
+        /// the bar has less room than that beside its control (a phone held upright), its
+        /// keys give up width, never height.
+        private static func size(_ button: UIButton, _ key: BarKey) {
+            button.configuration?.preferredSymbolConfigurationForImage = Control.symbol
+            let width: NSLayoutConstraint
+            switch key {
+            case .escape, .tab, .control:
+                width = button.widthAnchor.constraint(greaterThanOrEqualToConstant: Control.side)
+            case .left, .up, .down, .right:
+                button.configuration?.contentInsets = .zero
+                width = button.widthAnchor.constraint(equalToConstant: Control.side)
+            }
+            width.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                button.heightAnchor.constraint(equalToConstant: Control.side), width,
+            ])
         }
 
         /// Every way a touch of a key ends: lifted on it or off it, or taken by the system.
