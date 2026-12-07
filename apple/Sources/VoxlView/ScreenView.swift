@@ -119,6 +119,8 @@
         private var keyboard = HardwareKeyboard(shortcut: .command)
         private var pointer = Pointer()
         private var mouse = Mouse()
+        /// Where the two fingers that pan were as their pan began.
+        private var fingersPanAt = Pointing.away
 
         init(
             transport: any Transport,
@@ -493,15 +495,19 @@
 
         // MARK: The mouse, and fingers
 
-        /// Says what `does` says of a place on the desktop as it is drawn. With no desktop
-        /// drawn there is no place on it, and nothing is said.
+        /// Says what `does` says of the desktop as it is drawn. With no desktop drawn
+        /// there is none to point at, and nothing is said.
+        private func desktop(_ does: (Surface, Desk) -> [Command]) {
+            guard case .picture(_, let desk, .at(let fit)) = showing else { return }
+            say(does(fit.surface, desk).map(Say.command))
+        }
+
+        /// Says what `does` says of a place on the desktop as it is drawn.
         private func point(
             at point: CGPoint, _ does: (Place, Surface, Desk) -> [Command]
         ) {
-            guard case .picture(_, let desk, .at(let fit)) = showing,
-                let place = try? Place(x: point.x, y: point.y)
-            else { return }
-            say(does(place, fit.surface, desk).map(Say.command))
+            guard let place = try? Place(x: point.x, y: point.y) else { return }
+            desktop { surface, desk in does(place, surface, desk) }
         }
 
         private func recognisers() {
@@ -509,7 +515,7 @@
             let mouseOnly = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
             hover.allowedTouchTypes = mouseOnly
             // A scroll alone: two fingers on a trackpad, or a mouse's wheel.
-            let scroll = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
             scroll.allowedScrollTypesMask = .all
             scroll.allowedTouchTypes = []
 
@@ -522,7 +528,8 @@
             slide.maximumNumberOfTouches = 1
             let twoTap = UITapGestureRecognizer(target: self, action: #selector(tappedWithTwo(_:)))
             twoTap.numberOfTouchesRequired = 2
-            let twoPan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            let twoPan = UIPanGestureRecognizer(
+                target: self, action: #selector(pannedWithTwo(_:)))
             twoPan.minimumNumberOfTouches = 2
             twoPan.maximumNumberOfTouches = 2
             for recogniser in [tap, slide, twoTap, twoPan] {
@@ -631,18 +638,36 @@
             }
         }
 
-        /// Two fingers on the screen, two on a trackpad, or a mouse's wheel: the desktop's
-        /// content follows what moved since the gesture last said.
-        @objc private func panned(_ pan: UIPanGestureRecognizer) {
+        /// How far a pan has moved the desktop's content since it last said; none for a
+        /// pan that says nothing more.
+        private func moved(by pan: UIPanGestureRecognizer) -> CGPoint? {
             switch pan.state {
-            case .began, .changed:
+            case .began, .changed, .ended:
                 let moved = pan.translation(in: self)
                 pan.setTranslation(.zero, in: self)
-                point(at: pan.location(in: self)) { place, surface, desk in
-                    pointer.pan(dx: moved.x, dy: moved.y, at: place, on: surface, of: desk)
-                }
-            case .ended, .cancelled, .failed, .possible: break
-            @unknown default: break
+                return moved
+            case .cancelled, .failed, .possible: return nil
+            @unknown default: return nil
+            }
+        }
+
+        /// Two fingers on the screen pan: the desktop's content follows them, under the
+        /// place the fingers were as the pan began (the system's place for a pan moves
+        /// with it).
+        @objc private func pannedWithTwo(_ pan: UIPanGestureRecognizer) {
+            if pan.state == .began { fingersPanAt = .at(pan.location(in: self)) }
+            guard let moved = moved(by: pan), case .at(let began) = fingersPanAt else { return }
+            point(at: began) { place, surface, desk in
+                pointer.pan(dx: moved.x, dy: moved.y, at: place, on: surface, of: desk)
+            }
+        }
+
+        /// Two fingers on a trackpad, or a mouse's wheel: the desktop's content follows,
+        /// where the mouse's pointer is.
+        @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
+            guard let moved = moved(by: pan) else { return }
+            desktop { surface, desk in
+                pointer.scroll(dx: moved.x, dy: moved.y, on: surface, of: desk)
             }
         }
     }

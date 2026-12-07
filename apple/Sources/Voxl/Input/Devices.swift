@@ -84,14 +84,24 @@ extension Pointer {
             + move(to: place, on: surface, of: desk)
     }
 
-    /// What is on the desktop under `place` is moved by `dx` and `dy` (two fingers on the
-    /// screen, or on a trackpad; a mouse's wheel): the desktop scrolls the other way, so
-    /// its content follows the fingers (`pan` in web/src/client/touch.ts). The scroll is
-    /// sent as the page sends one at a frame's end, once it is half a pixel either way:
-    /// the system reports a gesture once a frame of the display.
+    /// Two fingers on the screen move what is on the desktop under `place` by `dx` and
+    /// `dy`: the desktop is told the pointer is there, and scrolls the other way, so its
+    /// content follows the fingers (`pan` in web/src/client/touch.ts). The scroll is sent
+    /// as the page sends one at a frame's end, once it is half a pixel either way: the
+    /// system reports a gesture once a frame of the display.
     public mutating func pan(
         dx: Double, dy: Double, at place: Place, on surface: Surface, of desk: Desk
     ) -> [Command] {
         wheel(dx: -dx, dy: -dy, .pixel, at: place, on: surface, of: desk) + frame()
+    }
+
+    /// Two fingers on a trackpad, or a mouse's wheel, move what is on the desktop by `dx`
+    /// and `dy`, where the pointer is: the desktop scrolls the other way, as for `pan`,
+    /// and is told of no place, since the mouse's moves told it where the pointer is.
+    public mutating func scroll(
+        dx: Double, dy: Double, on surface: Surface, of desk: Desk
+    ) -> [Command] {
+        gather(dx: -dx, dy: -dy, .pixel, on: surface, of: desk)
+        return frame()
     }
 }

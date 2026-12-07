@@ -133,10 +133,18 @@ public struct Pointer: Sendable {
         of desk: Desk
     ) -> [Command] {
         let moved = move(to: place, on: surface, of: desk)
+        gather(dx: dx, dy: dy, unit, on: surface, of: desk)
+        return moved
+    }
+
+    /// The wheel turned where the pointer is, by `dx` and `dy` of `unit`: the scroll is
+    /// gathered, in desktop pixels, for the frame's end (`frame`).
+    mutating func gather(
+        dx: Double, dy: Double, _ unit: WheelUnit, on surface: Surface, of desk: Desk
+    ) {
         let perPoint = unit.rawValue * (Double(desk.width) / surface.width)
         scroll.dx += dx * perPoint
         scroll.dy += dy * perPoint
-        return moved
     }
 
     /// A frame of the viewer's display ends: the scroll gathered is sent, once it is half

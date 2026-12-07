@@ -459,7 +459,9 @@ private struct Desktop {
 
     /// The desktop's content follows the fingers that pan it: what was scrolled is what
     /// they moved it by, the other way, in desktop pixels, to within the half pixel a
-    /// scroll waits for and the tenth each message is written to.
+    /// scroll waits for and the tenth each message is written to. Fingers on the screen
+    /// say where they are, and the pointer is there; fingers on a trackpad, and a mouse's
+    /// wheel, scroll where the pointer is, and move it nowhere.
     @Test func aPanScrollsTheDesktopsContentWithTheFingers() throws {
         var rng = Xorshift(0x27D4_EB2F_1656_67C5)
         var sent = 0
@@ -474,11 +476,17 @@ private struct Desktop {
             for _ in 0..<rng.range(1, 40) {
                 let (dx, dy) = (rng.double(-40, 40), rng.double(-40, 40))
                 moved = (moved.dx + dx, moved.dy + dy)
-                let place = try rng.place(in: fit.surface)
-                for command in pointer.pan(dx: dx, dy: dy, at: place, on: fit.surface, of: desk) {
-                    desktop.hear(command)
+                if rng.below(2) == 0 {
+                    let place = try rng.place(in: fit.surface)
+                    for command in pointer.pan(dx: dx, dy: dy, at: place, on: fit.surface, of: desk) {
+                        desktop.hear(command)
+                    }
+                    #expect(try #require(desktop.pointer) == Pointer.desk(place, on: fit.surface, of: desk))
+                } else {
+                    let says = pointer.scroll(dx: dx, dy: dy, on: fit.surface, of: desk)
+                    #expect(says.allSatisfy { if case .scroll = $0 { true } else { false } })
+                    for command in says { desktop.hear(command) }
                 }
-                #expect(try #require(desktop.pointer) == Pointer.desk(place, on: fit.surface, of: desk))
                 let slack = 0.5 + 0.05 * Double(desktop.scrolled.messages) + 1e-6
                 #expect(abs(desktop.scrolled.dx + moved.dx * perPoint) <= slack)
                 #expect(abs(desktop.scrolled.dy + moved.dy * perPoint) <= slack)
