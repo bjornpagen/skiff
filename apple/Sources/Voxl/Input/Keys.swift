@@ -288,13 +288,6 @@ public struct Keys: Sendable {
         return says
     }
 
-    /// Presses a key that is not a modifier (a paste held back until the clipboard is on
-    /// the desktop).
-    public mutating func hold(code: String, keysym: Keysym) -> [Command] {
-        set(code: code, keysym: keysym, modifier: nil)
-        return [.key(keysym, .down)]
-    }
-
     /// A key pressed again keeps its place among those held.
     private mutating func set(code: String, keysym: Keysym, modifier: Modifier?) {
         if let at = down.firstIndex(where: { $0.code == code }) {
@@ -320,15 +313,11 @@ public struct Keys: Sendable {
         case pressed
         /// The event presses no key (it composes, or has no keysym).
         case nothing
-        /// The key is held back: `deferring` took it, and will press it with `hold`.
-        case deferred
     }
 
-    /// A keydown. `deferring` may take over pressing the key (it will call `hold`) once its
-    /// modifiers are in place.
-    public mutating func keyDown(
-        _ event: KeyEvent, deferring: (KeyEvent, Keysym) -> Bool = { _, _ in false }
-    ) -> (says: [Command], struck: Struck) {
+    /// A keydown. The page's `keyDown` may hold a key back for its paste; a native viewer's
+    /// clipboard is the desktop's already (`ClipboardRegister`), so no key is held back.
+    public mutating func keyDown(_ event: KeyEvent) -> (says: [Command], struck: Struck) {
         // A composing event presses no key; the flags still say which modifiers are up.
         guard !event.isComposing, let keysym = keysym(event) else {
             return (apply(event, infer: false), .nothing)
@@ -338,7 +327,6 @@ public struct Keys: Sendable {
             return ([.key(held.keysym, .repeat)], .pressed)
         }
         var says = apply(event, infer: true)
-        if deferring(event, keysym) { return (says, .deferred) }
         set(code: event.code, keysym: keysym, modifier: modifier(of: event))
         says.append(.key(keysym, .down))
         return (says, .pressed)

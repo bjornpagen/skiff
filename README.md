@@ -329,18 +329,24 @@ finger's. What the screen does is what the page does, as far as iOS has it:
   any other key goes down or comes up.
 - A mouse or trackpad moves the pointer, presses the desktop's buttons and scrolls; the
   desktop's cursor is drawn where the pointer is, and the system's pointer hidden.
-- A finger taps to click and slides to drag with the left button; two fingers scroll, and
-  two tapping click the right button.
-- The desktop's clipboard, text or image, becomes the device's.
+- A finger taps to click and slides to drag with the left button, and held still (the
+  system's long press) clicks the right button where it is, as two fingers tapping do; two
+  fingers scroll. Which gesture does what is one table (`FingerGesture`), and what is a
+  tap, a hold or a slide is the system's to say, by its own times and distances.
+- The two clipboards are one value: the desktop's, text or image, becomes the device's,
+  and the device's, once it changed, becomes the desktop's as the app becomes active or
+  while it is (what a password manager marks as concealed is not sent). A paste is the
+  desktop's own, from its menu, Control-V or Command-V alike: it pastes what the device
+  copied. Reading what another app copied has iPadOS ask the person first, once for each
+  copy, unless the app's "Paste from Other Apps" is set to Allow in Settings.
 
 What it leaves out: the sound (the package has no Opus decoder, so the screen asks for
 none), the microphone and file transfer; any word to a keyboard of what the desktop holds
 where it types (the screen's document is empty, as the page's is, and a keyboard knows
 only what the system remembers it inserted), and any moving of the insertion point by a
 keyboard; text being composed, which is typed only once
-it is settled; the device's clipboard on its way to the desktop, since reading it asks the
-person each time, so the paste shortcut pastes what the desktop's clipboard holds; and the
-page's other gestures (a hold, the trackpad mode, the pinch that zooms the view).
+it is settled; and the page's other gestures (the trackpad mode, the pinch that zooms the
+view).
 
 **What has run on a device, and what has not.** On 2026-12-07 the smoke app's decode mode
 ran on an iPad Pro 13-inch (M5): the VideoToolbox decoder decoded all six recorded streams

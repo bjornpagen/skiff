@@ -4,11 +4,13 @@
 // recognised (a tap, a slide, two fingers moving). What each says to the daemon is the
 // page's pointer's (`Pointer`), step for step.
 //
-// Fingers are direct touch at its least: the pointer is under the finger, a tap clicks, a
-// slide drags with the left button, two fingers scroll, and two fingers tapping click the
-// right button. The page's gestures (web/src/touch.ts) do more (a hold, a trackpad mode, a
+// Fingers are direct touch at its least: the pointer is under the finger, and what each
+// gesture does is one table (`FingerGesture`): a tap clicks, a hold (the system's long
+// press) and two fingers tapping click the right button, a slide drags with the left button,
+// and two fingers scroll. The page's gestures (web/src/touch.ts) do more (a trackpad mode, a
 // pinch that zooms the view, taps that land together), each by a time or a distance of its
-// own; none of that is here, and what is a tap or a slide is the system's to say.
+// own; none of that is here, and what is a tap, a hold or a slide is the system's to say,
+// by its own times and distances.
 
 extension PointerButton {
     /// The desktop's button for a mouse's button by its number, as a mask of buttons has
@@ -58,6 +60,47 @@ public struct Mouse: Sendable {
     }
 }
 
+/// A gesture of fingers on the screen, as the system recognises it, with what it does: the
+/// one place that says what fingers mean to the desktop. A gesture that clicks is one the
+/// system recognises where the fingers came down; one that drags or pans, one in which they
+/// move.
+public enum FingerGesture: Equatable, Sendable {
+    /// Fingers recognised where they came down: `clicks` is clicked there.
+    case press(fingers: Int, Press, clicks: PointerButton)
+    /// Fingers that move before they are recognised as anything else.
+    case slide(fingers: Int, Slide)
+
+    /// How the system recognises fingers that stay where they came down.
+    public enum Press: Sendable {
+        /// They lift: a tap.
+        case tap
+        /// They are held, for as long as the system's long press: it is recognised while
+        /// they are still down.
+        case hold
+    }
+
+    /// What fingers that move do.
+    public enum Slide: Equatable, Sendable {
+        /// The button is pressed where the finger came down, the pointer follows it, and
+        /// the button is let go where it lifts (`Pointer.slideBegan`).
+        case drag(PointerButton)
+        /// The desktop's content follows the fingers (`Pointer.pan`).
+        case pan
+    }
+
+    /// Every gesture of fingers the screen hears, and what it does. A hold clicks what two
+    /// fingers tapping click: the button a desktop opens its context menu with, under one
+    /// finger. A finger that moves before its hold is recognised is a slide, and a hold
+    /// recognised is no slide: the system recognises one gesture of a touch.
+    public static let all: [FingerGesture] = [
+        .press(fingers: 1, .tap, clicks: .left),
+        .press(fingers: 1, .hold, clicks: .right),
+        .slide(fingers: 1, .drag(.left)),
+        .press(fingers: 2, .tap, clicks: .right),
+        .slide(fingers: 2, .pan),
+    ]
+}
+
 extension Place {
     /// Where a finger that is here came down, having moved by `dx` and `dy` since.
     public func before(dx: Double, dy: Double) throws(NotASize) -> Place {
@@ -73,14 +116,15 @@ extension Pointer {
         self.button(button, .down, at: place, on: surface, of: desk) + [.button(button, .up)]
     }
 
-    /// A finger that came down at `start` slides, and is at `place`: the left button is
-    /// pressed where it came down, and the pointer follows it. Its slide from then on is
-    /// the pointer's moves (`move`), its lift the button's release there (`button`), and
-    /// its gesture taken away a `cancel`.
+    /// A finger that came down at `start` slides, and is at `place`: `button` is pressed
+    /// where it came down, and the pointer follows it. Its slide from then on is the
+    /// pointer's moves (`move`), its lift the button's release there (`button`), and its
+    /// gesture taken away a `cancel`.
     public mutating func slideBegan(
-        from start: Place, to place: Place, on surface: Surface, of desk: Desk
+        _ button: PointerButton, from start: Place, to place: Place, on surface: Surface,
+        of desk: Desk
     ) -> [Command] {
-        button(.left, .down, at: start, on: surface, of: desk)
+        self.button(button, .down, at: start, on: surface, of: desk)
             + move(to: place, on: surface, of: desk)
     }
 

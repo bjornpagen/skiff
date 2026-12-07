@@ -102,8 +102,8 @@ public enum HIDKey {
 /// what the system says of the modifiers at a release has not been seen, and a release
 /// that named a modifier let go that is still held would let it go on the desktop.
 ///
-/// The viewer has no clipboard it pastes from, so the paste shortcut is held back for
-/// nothing: it is pressed as it comes, and pastes what the desktop's clipboard holds.
+/// The paste shortcut is a key like any other: it is pressed as it comes, and pastes what
+/// the desktop's clipboard holds, which is what the device's holds (`ClipboardRegister`).
 ///
 /// A held key repeats when the system says so and not otherwise: nothing here counts time.
 /// UIKit says nothing of a repeat in a press, so the screen asks it another way: it has a
@@ -165,17 +165,9 @@ public struct HardwareKeyboard: Sendable {
             flags: held)
     }
 
-    /// A keydown goes through the page's keyboard. The paste shortcut is held back, as the
-    /// page holds it: the viewer's `paste` puts its clipboard on the desktop's and then
-    /// presses it, and its release presses it if no paste came.
+    /// A keydown goes through the page's keyboard.
     private mutating func strike(_ event: KeyEvent) -> [Say] {
         keyboard.keyDown(event).says
-    }
-
-    /// The viewer pasted, which the paste shortcut asks of it: what its clipboard carries
-    /// goes to the desktop's, and then the shortcut held back for it is pressed.
-    public mutating func paste(_ pasted: Pasted) -> [Say] {
-        keyboard.paste(pasted)
     }
 
     /// The key of this usage went down, typing `typed` (`unmodified` with no modifier),
@@ -208,12 +200,9 @@ public struct HardwareKeyboard: Sendable {
         modifier(of: key.event) == nil && !key.unmodified.isEmpty
     }
 
-    /// The keys held that the system may repeat, in the order pressed. A paste shortcut
-    /// held back is none: the system's own command for it is the viewer's paste, which
-    /// alone may read the viewer's clipboard without asking.
+    /// The keys held that the system may repeat, in the order pressed.
     public var repeatable: [Repeatable] {
-        let paste = keyboard.pasteHeld
-        return down.filter { repeats($0) && $0.event.code != paste }.map {
+        down.filter(repeats).map {
             Repeatable(usage: $0.usage, input: $0.unmodified, flags: $0.event.flags)
         }
     }

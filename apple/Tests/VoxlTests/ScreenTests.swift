@@ -374,48 +374,6 @@ private struct Desktop {
         #expect(seen["held nothing"] == 400)
     }
 
-    /// The paste shortcut on a hardware keyboard, with either shortcut key: its press
-    /// presses no key on the desktop, and it is no key the system repeats, so the
-    /// system's paste reaches the screen. A paste puts the device's clipboard on the
-    /// desktop's first and then presses the shortcut's key; with no paste, its release
-    /// presses it all the same. Either way the desktop holds nothing once the keyboard
-    /// holds nothing, and a paste's text is the clipboard's word before any key.
-    @Test func thePasteShortcutWaitsForTheDevicesClipboard() throws {
-        var rng = Xorshift(0xD1B5_4A32_D192_ED03)
-        var seen: [String: Int] = [:]
-        for run in 0..<200 {
-            let shortcut: ShortcutKey = run % 2 == 0 ? .command : .control
-            let (usage, accelerator): (Int, Modifier) = shortcut == .command ? (0xE3, .meta) : (0xE0, .control)
-            var keyboard = HardwareKeyboard(shortcut: shortcut)
-            var desktop = Desktop()
-            try desktop.hear(keyboard.pressed(usage: usage, typed: "", unmodified: "", flags: [accelerator]))
-            let pressed = keyboard.pressed(
-                usage: 0x19, typed: accelerator == .control ? "\u{16}" : "v", unmodified: "v",
-                flags: [accelerator])
-            #expect(!pressed.contains { if case .command(.key(_, .down)) = $0 { true } else { false } })
-            try desktop.hear(pressed)
-            #expect(!keyboard.repeatable.contains { $0.usage == 0x19 }, "run \(run)")
-            let pastes = rng.below(2) == 0
-            if pastes {
-                let text = String((0..<rng.range(1, 40)).map { _ in Character(Unicode.Scalar(UInt8(rng.range(32, 127)))) })
-                let pasted = keyboard.paste(.text(try ClipboardText(text)))
-                #expect(pasted.first == .command(.clipboard(try ClipboardText(text))), "run \(run)")
-                #expect(pasted.last == .command(.key(KeyTable.character("v"), .down)), "run \(run)")
-                try desktop.hear(pasted)
-                seen["pasted", default: 0] += 1
-            } else {
-                seen["released unpasted", default: 0] += 1
-            }
-            let released = keyboard.released(usage: 0x19)
-            // With no paste, the shortcut lands only now.
-            #expect(pastes != released.contains(.command(.key(KeyTable.character("v"), .down))), "run \(run)")
-            try desktop.hear(released)
-            try desktop.hear(keyboard.released(usage: usage))
-            #expect(desktop.keys.isEmpty, "run \(run): \(desktop.keys)")
-        }
-        #expect(seen["pasted", default: 0] > 50 && seen["released unpasted", default: 0] > 50, "\(seen)")
-    }
-
     /// The system says a held key is down once for its press and once more for each
     /// repeat. Over generated presses, releases, lost focus and words of the system's, of
     /// keys held and not: a key's first word since its press says nothing; each word after
@@ -452,9 +410,6 @@ private struct Desktop {
                 case 0..<12:
                     if down[key.usage] != nil { continue }
                     let flags = Set(down.keys.compactMap { modifierOf[$0] })
-                    // The paste shortcut is held back for the device's clipboard: its own test.
-                    let accelerator: Modifier = run % 2 == 0 ? .meta : .control
-                    if key.usage == 0x19, flags.contains(accelerator), !flags.contains(.alt) { continue }
                     let says = keyboard.pressed(
                         usage: key.usage, typed: flags.contains(.control) ? "\u{1}" : key.unmodified,
                         unmodified: key.unmodified, flags: flags)
@@ -694,46 +649,101 @@ private struct Desktop {
         #expect(["cancelled", "0 changed", "1 changed", "2 changed"].allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
     }
 
-    /// A tap clicks its button on the pixel under it, and a slide holds the left button
-    /// from the pixel its finger came down on to the one it lifts from: either way nothing
-    /// is held once the finger is gone.
-    @Test func aTapClicksAndASlideDragsWhereTheFingerIs() throws {
+    /// No two of the screen's gestures of fingers are one to the system: each is told apart
+    /// by how many fingers there are and whether they lift, are held or move. And one
+    /// finger held clicks what two fingers tapping click, the right button, which no other
+    /// gesture of one finger presses.
+    @Test func eachGestureOfFingersIsOneTheSystemTellsApart() {
+        let told = FingerGesture.all.map { gesture in
+            switch gesture {
+            case .press(let fingers, let press, _): "\(fingers) \(press)"
+            case .slide(let fingers, _): "\(fingers) slide"
+            }
+        }
+        #expect(Set(told).count == FingerGesture.all.count, "\(told)")
+        var oneFinger: [PointerButton] = []
+        var held: [PointerButton] = []
+        var twoTapped: [PointerButton] = []
+        for gesture in FingerGesture.all {
+            switch gesture {
+            case .press(1, .hold, let button): held.append(button)
+            case .press(2, .tap, let button): twoTapped.append(button)
+            case .press(1, .tap, let button), .slide(1, .drag(let button)): oneFinger.append(button)
+            case .press, .slide: break
+            }
+        }
+        #expect(held == [.right] && twoTapped == held, "\(held) \(twoTapped)")
+        #expect(!oneFinger.contains(.right), "\(oneFinger)")
+    }
+
+    /// Each gesture of fingers, as the screen tells the pointer of it: one that clicks
+    /// clicks its button on the pixel under it, and no other; one that drags holds its
+    /// button, and no other, from the pixel its finger came down on to the one it lifts
+    /// from; one that pans presses nothing. Whatever gestures follow one another, nothing
+    /// is held once the fingers are gone.
+    @Test func eachGestureOfFingersDoesWhatItsTableSaysAndLeavesNothingHeld() throws {
         var rng = Xorshift(0x1656_67B1_9E37_79F9)
-        for _ in 0..<500 {
+        var seen: [String: Int] = [:]
+        for _ in 0..<300 {
             let desk = try rng.desk()
             let fit = try Fit(
                 desk, in: WindowSize(width: rng.double(50, 2000), height: rng.double(50, 2000)),
                 pixelsPerPoint: 2)
             let on = { (place: Place) in Pointer.desk(place, on: fit.surface, of: desk) }
-            var pointer = Pointer()
-
-            let (button, tapped) = (PointerButton.allCases[rng.below(5)], try rng.place(in: fit.surface))
-            var says = pointer.tap(button, at: tapped, on: fit.surface, of: desk)
-            #expect(says.suffix(2) == [.button(button, .down), .button(button, .up)])
-            var desktop = Desktop()
-            for command in says { desktop.hear(command) }
-            #expect(desktop.pointer.map { $0 == on(tapped) } ?? (says.count == 2))
-
-            let place = try rng.place(in: fit.surface)
-            let (dx, dy) = (rng.double(-30, 30), rng.double(-30, 30))
-            let start = try place.before(dx: dx, dy: dy)
-            #expect(abs(start.x + dx - place.x) < 1e-9 && abs(start.y + dy - place.y) < 1e-9)
-            says = pointer.slideBegan(from: start, to: place, on: fit.surface, of: desk)
-            let pressed = try #require(says.firstIndex(of: .button(.left, .down)))
-            for command in says[..<pressed] { desktop.hear(command) }
-            #expect(try #require(desktop.pointer) == on(start))
-            for command in says[pressed...] { desktop.hear(command) }
-            #expect(try #require(desktop.pointer) == on(place))
-            #expect(desktop.buttons == [.left])
-            let lifted = try rng.place(in: fit.surface)
-            for command in pointer.move(to: lifted, on: fit.surface, of: desk)
-                + pointer.button(.left, .up, at: lifted, on: fit.surface, of: desk)
-            {
-                desktop.hear(command)
+            var (pointer, desktop) = (Pointer(), Desktop())
+            for _ in 0..<rng.range(1, 12) {
+                let gesture = FingerGesture.all[rng.below(FingerGesture.all.count)]
+                let place = try rng.place(in: fit.surface)
+                switch gesture {
+                case .press(_, let press, let button):
+                    let says = pointer.tap(button, at: place, on: fit.surface, of: desk)
+                    #expect(says.suffix(2) == [.button(button, .down), .button(button, .up)])
+                    #expect(says.dropLast(2).allSatisfy { if case .move = $0 { true } else { false } })
+                    for command in says { desktop.hear(command) }
+                    #expect(try #require(desktop.pointer) == on(place))
+                    seen["\(press) \(button)", default: 0] += 1
+                case .slide(_, .drag(let button)):
+                    let (dx, dy) = (rng.double(-30, 30), rng.double(-30, 30))
+                    let start = try place.before(dx: dx, dy: dy)
+                    #expect(abs(start.x + dx - place.x) < 1e-9 && abs(start.y + dy - place.y) < 1e-9)
+                    let says = pointer.slideBegan(button, from: start, to: place, on: fit.surface, of: desk)
+                    let pressed = try #require(says.firstIndex(of: .button(button, .down)))
+                    for command in says[..<pressed] { desktop.hear(command) }
+                    #expect(try #require(desktop.pointer) == on(start))
+                    for command in says[pressed...] { desktop.hear(command) }
+                    #expect(try #require(desktop.pointer) == on(place))
+                    #expect(desktop.buttons == [button])
+                    for _ in 0..<rng.below(4) {
+                        for command in pointer.move(to: try rng.place(in: fit.surface), on: fit.surface, of: desk) {
+                            desktop.hear(command)
+                        }
+                        #expect(desktop.buttons == [button])
+                    }
+                    let lifted = try rng.place(in: fit.surface)
+                    if rng.below(5) == 0 {
+                        // The system took the gesture away.
+                        for command in pointer.cancel() { desktop.hear(command) }
+                        seen["drag taken away", default: 0] += 1
+                    } else {
+                        for command in pointer.button(button, .up, at: lifted, on: fit.surface, of: desk) {
+                            desktop.hear(command)
+                        }
+                        #expect(try #require(desktop.pointer) == on(lifted))
+                        seen["drag \(button)", default: 0] += 1
+                    }
+                case .slide(_, .pan):
+                    let says = pointer.pan(
+                        dx: rng.double(-40, 40), dy: rng.double(-40, 40), at: place, on: fit.surface,
+                        of: desk)
+                    #expect(!says.contains { if case .button = $0 { true } else { false } })
+                    for command in says { desktop.hear(command) }
+                    seen["pan", default: 0] += 1
+                }
+                #expect(desktop.buttons.isEmpty, "\(gesture): \(desktop.buttons)")
             }
-            #expect(try #require(desktop.pointer) == on(lifted))
-            #expect(desktop.buttons.isEmpty)
         }
+        let needed = ["tap left", "hold right", "tap right", "drag left", "drag taken away", "pan"]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
     }
 
     /// The desktop's content follows the fingers that pan it: what was scrolled is what
@@ -773,5 +783,125 @@ private struct Desktop {
             sent += desktop.scrolled.messages
         }
         #expect(sent > 1000)
+    }
+}
+
+/// The device's clipboard, as a register meets it: another app copies to it, the register
+/// writes the desktop's to it, and the person's password manager marks what it copies.
+private final class Board: Pasteboard {
+    private(set) var changeCount: Int
+    var isConcealed = false
+    var holds = Copied.nothing
+    /// How many times what it holds was read.
+    private(set) var reads = 0
+
+    init(changeCount: Int) {
+        self.changeCount = changeCount
+    }
+
+    /// Another app copied `copied`.
+    func copy(_ copied: Copied, concealed: Bool) {
+        holds = copied
+        isConcealed = concealed
+        changeCount += 1
+    }
+
+    func copied() -> Copied {
+        reads += 1
+        return holds
+    }
+
+    func write(_ clipboard: Clipboard) {
+        switch clipboard {
+        case .text(let text):
+            holds = (try? ClipboardText(text)).map(Copied.text) ?? .nothing
+        case .image(let png):
+            holds = (try? Payload(png)).map(Copied.image) ?? .nothing
+        }
+        isConcealed = false
+        changeCount += 1
+    }
+}
+
+@Suite struct ScreenClipboard {
+    /// Over generated runs of copies on the device (some concealed, some of nothing),
+    /// copies on the desktop, and the register asked at any time (as the app becomes
+    /// active, as the device says its clipboard changed, as a session begins), the two
+    /// clipboards are one value: once the register has been asked after the device's last
+    /// change, the desktop holds what the device holds, unless the device's is concealed
+    /// or carries nothing. Nothing is sent twice for one state of the device's clipboard,
+    /// a state the desktop's was written into is never sent back, and the device's is read
+    /// only for a state the register has not met, and never when it is concealed.
+    @Test func theDevicesClipboardAndTheDesktopsAreOneValue() throws {
+        var rng = Xorshift(0x9E37_79B9_7F4A_7C15)
+        var seen: [String: Int] = [:]
+        for _ in 0..<300 {
+            var register = ClipboardRegister()
+            let board = Board(changeCount: rng.below(1000))
+            /// What the desktop's clipboard holds: what it was last sent, or copied itself.
+            var desktop = Copied.nothing
+            /// Whether the register was asked since the device's clipboard last changed.
+            var asked = false
+            /// Whether the device's clipboard holds the desktop's, as the register wrote it.
+            var written = false
+            for _ in 0..<rng.range(1, 40) {
+                let content: Copied =
+                    switch rng.below(4) {
+                    case 0: .nothing
+                    case 1: .image(try Payload(rng.bytes(rng.range(1, 64))))
+                    default:
+                        .text(try ClipboardText(String(repeating: "x", count: rng.below(6)) + "\(rng.below(4))"))
+                    }
+                switch rng.below(6) {
+                case 0, 1:
+                    board.copy(content, concealed: rng.below(4) == 0)
+                    (asked, written) = (false, false)
+                    seen["device copied", default: 0] += 1
+                case 2:
+                    // The desktop copied: it reports text or an image, and the register
+                    // writes it to the device's.
+                    let clipboard: Clipboard =
+                        switch content {
+                        case .text(let text): .text(text.text)
+                        case .image(let png): .image(png.bytes)
+                        case .nothing: .text("")
+                        }
+                    desktop = content
+                    register.take(clipboard, into: board)
+                    (asked, written) = (false, true)
+                    seen["desktop copied", default: 0] += 1
+                default:
+                    let reads = board.reads
+                    let says = register.offer(board)
+                    if asked || written {
+                        #expect(says.isEmpty && board.reads == reads, "\(says)")
+                        seen[written ? "the desktop's not sent back" : "asked again", default: 0] += 1
+                    } else if board.isConcealed {
+                        #expect(says.isEmpty && board.reads == reads, "\(says)")
+                        seen["concealed", default: 0] += 1
+                    } else {
+                        #expect(board.reads == reads + 1)
+                        #expect(says.count <= 1, "\(says)")
+                        for say in says {
+                            switch say {
+                            case .command(.clipboard(let text)): desktop = .text(text)
+                            case .clipImage(let png): desktop = .image(png)
+                            default: Issue.record("\(say) is no clipboard's")
+                            }
+                        }
+                        seen[says.isEmpty ? "nothing to send" : "sent", default: 0] += 1
+                    }
+                    asked = true
+                    if !board.isConcealed, !board.holds.says.isEmpty {
+                        #expect(desktop == board.holds, "\(desktop) \(board.holds)")
+                    }
+                }
+            }
+        }
+        let needed = [
+            "device copied", "desktop copied", "sent", "asked again", "concealed",
+            "the desktop's not sent back", "nothing to send",
+        ]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
     }
 }

@@ -291,7 +291,12 @@ function pressed(code, key, flags) {
 }
 
 /** The keyboard and the clipboard over a run of events: what the page said to the daemon
- * and wrote to the viewer's clipboard at each. */
+ * and wrote to the viewer's clipboard at each.
+ *
+ * A native viewer has no paste: its clipboard is the desktop's already (the Apple viewer's
+ * `ClipboardRegister`), and its paste shortcut is a key like any other. The page is that,
+ * where the browser's paste carries nothing: so each keydown here is followed by such a
+ * paste, and no other paste is made. */
 async function keyboard(rng, isMac) {
 	window.forget();
 	const kbd = target({ value: '', dataset: {}, focus() {} });
@@ -344,10 +349,14 @@ async function keyboard(rng, isMac) {
 				}),
 			};
 		};
+		const press = (dom) => {
+			kbd.dispatch('keydown', dom);
+			kbd.dispatch('paste', { preventDefault() {}, clipboardData: null });
+		};
 		const keydown = () => {
 			const pressing = key();
 			down.set(pressing.event.said.code, pressing.key);
-			kbd.dispatch('keydown', pressing.event.dom);
+			press(pressing.event.dom);
 			return { keydown: pressing.event.said };
 		};
 		const does = rng.pick([
@@ -360,7 +369,7 @@ async function keyboard(rng, isMac) {
 				return { keyup: event.said };
 			},
 			() => {
-				// The shortcut key and V: the paste shortcut, which the page holds back.
+				// The shortcut key and V: the paste shortcut.
 				const event = pressed('KeyV', rng.pick(['v', 'V']), {
 					repeat: rng.once(8),
 					composing: false,
@@ -371,22 +380,8 @@ async function keyboard(rng, isMac) {
 					altGraph: false,
 				});
 				down.set('KeyV', ['KeyV', 'v', undefined]);
-				kbd.dispatch('keydown', event.dom);
+				press(event.dom);
 				return { keydown: event.said };
-			},
-			() => {
-				const pasted = rng.pick([
-					() => null,
-					() => text(rng, 0),
-					() => text(rng, 8) + 'p',
-					() => rng.pick(['same', 'again']),
-				])();
-				kbd.dispatch('paste', {
-					preventDefault() {},
-					clipboardData:
-						pasted === null ? null : { getData: () => pasted, items: [] },
-				});
-				return { paste: pasted === null ? 'nothing' : { text: hex(pasted) } };
 			},
 			() => {
 				const remote = rng.pick([

@@ -93,13 +93,13 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
 }
 
 @Suite struct PageKeyboard {
-    /// The same key events, pastes, composed text, edits and losses of focus come to the
-    /// same commands, in the same order, as the page's keyboard sends for them; and the
+    /// The same key events, composed text, edits and losses of focus come to the same
+    /// commands, in the same order, as the page's keyboard sends for them; and the
     /// desktop's clipboard text is the viewer's when the page writes it to its own, which
-    /// it does unless it is the text taken or pasted last. Over generated runs, under both
-    /// shortcut keys: flags that agree with the keys held and flags that do not, repeats,
-    /// composing events, keyups of keys never pressed, and the paste shortcut held back
-    /// until its paste, its key's release, or a loss of focus.
+    /// it does unless it is the text taken last. Over generated runs, under both shortcut
+    /// keys: flags that agree with the keys held and flags that do not, repeats, composing
+    /// events, keyups of keys never pressed, and the paste shortcut, which is a key like
+    /// any other where the browser's paste carries nothing.
     @Test func theKeyboardSaysWhatThePagesSays() throws {
         var seen: [String: Int] = [:]
         for vector in try vectors("page.jsonl", kind: "keyboard") {
@@ -116,12 +116,6 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                     (says, struck) = keyboard.keyDown(try keyEvent(of))
                     seen["keydown \(struck)", default: 0] += 1
                 case "keyup": says = keyboard.keyUp(try keyEvent(of))
-                case "paste":
-                    // A paste that carries no clipboard is said by a word.
-                    let pasted: Pasted =
-                        of.value is String
-                        ? .nothing : .text(try ClipboardText(try of["text"].text))
-                    says = keyboard.paste(pasted)
                 case "remote":
                     let text = try of.text
                     if echo.remote(text) { wrote.append(text) }
@@ -139,8 +133,6 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                 case "blur": says = keyboard.releaseAll()
                 default: throw Vector.Missing(description: "\(step): no such event")
                 }
-                // What the viewer pasted is the text the desktop reports next, and no news.
-                for case .command(.clipboard(let pasted)) in says { echo.local(pasted.text) }
                 let stated = try said(step)
                 #expect(try texts(says) == stated.sent, "\(step)")
                 #expect(wrote == stated.wrote, "\(step)")
@@ -150,9 +142,8 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
             }
         }
         let needed = [
-            "keydown pressed", "keydown nothing", "keydown deferred", "keyup that says",
-            "paste that says", "remote", "written", "composed that says", "edit that says",
-            "blur",
+            "keydown pressed", "keydown nothing", "keyup that says", "remote", "written",
+            "composed that says", "edit that says", "blur",
         ]
         #expect(needed.allSatisfy { seen[$0, default: 0] > 20 }, "\(seen)")
     }

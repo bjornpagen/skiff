@@ -4,10 +4,11 @@
 // keyboard, a mouse or trackpad and fingers do, with its window's size and whether anybody
 // can see it.
 //
-// It decides nothing: where the picture is drawn, what is seen, how the cursor is drawn and
-// what each device says are Voxl's (`Fit`, `Sight`, `Cursor.Image.drawn`,
-// `HardwareKeyboard`, `OnScreenKeyboard`, `Mouse`, `Pointer`), which tests hold; this file
-// hands them UIKit's events and does what they say.
+// It decides nothing: where the picture is drawn, what is seen, how the cursor is drawn,
+// what each device says and what of the clipboard goes where are Voxl's (`Fit`, `Sight`,
+// `Cursor.Image.drawn`, `HardwareKeyboard`, `OnScreenKeyboard`, `Mouse`, `FingerGesture`,
+// `Pointer`, `ClipboardRegister`), which tests hold; this file hands them UIKit's events
+// and does what they say.
 //
 // It draws one thing of its own over the picture: a button in the system's glass that
 // brings the on-screen keyboard and sends it away. That keyboard types into `TextEntry`.
@@ -22,8 +23,9 @@
 // a real transport; no input has been tried on a device (no finger, on-screen or hardware
 // keyboard, mouse, trackpad or pencil), so no key a person held has repeated, and no
 // keyboard a person installed has typed; a desktop whose size changes on the way has been
-// drawn only in the simulator; and two fingers panning, a mouse's buttons past the second
-// and the desktop's clipboard image have not run at all.
+// drawn only in the simulator; and two fingers panning, a finger held for a right click, a
+// mouse's buttons past the second, the device's clipboard sent to the desktop's and the
+// desktop's clipboard image have not run at all.
 #if canImport(UIKit)
     import AVFoundation
     import CoreMedia
@@ -116,6 +118,46 @@
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
             state = .failed
+        }
+    }
+
+    /// The device's clipboard, as the register meets it.
+    private struct DevicePasteboard: Pasteboard {
+        /// The type a password manager marks what it copies with, so that what it copies
+        /// is not shared (the convention of nspasteboard.org).
+        private static let concealed = "org.nspasteboard.ConcealedType"
+        private let board = UIPasteboard.general
+
+        var changeCount: Int { board.changeCount }
+
+        /// Asked of the types of every item, which the system tells without asking the
+        /// person.
+        var isConcealed: Bool {
+            board.contains(pasteboardTypes: [DevicePasteboard.concealed], inItemSet: nil)
+        }
+
+        /// Its text, or else its image as a PNG; nothing when it holds neither, or more
+        /// than one message carries. Each is read only if the system says the clipboard
+        /// holds one, which it says without asking the person.
+        func copied() -> Copied {
+            if board.hasStrings, let text = board.string {
+                do throws(ClipboardText.TooLong) { return .text(try ClipboardText(text)) } catch {
+                    return .nothing
+                }
+            }
+            if board.hasImages, let png = board.image?.pngData() {
+                do throws(Payload.Unsendable) { return .image(try Payload(Array(png))) } catch {
+                    return .nothing
+                }
+            }
+            return .nothing
+        }
+
+        func write(_ clipboard: Clipboard) {
+            switch clipboard {
+            case .text(let text): board.string = text
+            case .image(let png): board.setData(Data(png), forPasteboardType: "public.png")
+            }
         }
     }
 
@@ -267,7 +309,12 @@
         private let room = UILayoutGuide()
         private var pointer = Pointer()
         private var mouse = Mouse()
-        /// Where the two fingers that pan were as their pan began.
+        /// The system's recognisers of fingers that stay where they came down, and what
+        /// each recognises and clicks (`FingerGesture.all`).
+        private var presses: [UIGestureRecognizer: (FingerGesture.Press, PointerButton)] = [:]
+        /// The system's recognisers of fingers that move, and what each does.
+        private var slides: [UIPanGestureRecognizer: FingerGesture.Slide] = [:]
+        /// Where the fingers that pan were as their pan began.
         private var fingersPanAt = Pointing.away
 
         init(
@@ -342,6 +389,7 @@
                     window: window, wants: Wants(video: true, sound: false), inputs: inputs)
                 onEnd(end, self?.ended() ?? .none)
             }
+            offerClipboard()
         }
 
         /// The session is over: the picture it leaves is no longer live, and is what the
@@ -487,11 +535,14 @@
             for (name, heard) in [
                 (UIScene.didEnterBackgroundNotification, #selector(sceneLeft(_:))),
                 (UIScene.willEnterForegroundNotification, #selector(sceneCame(_:))),
-                (UIScene.didActivateNotification, #selector(sceneCame(_:))),
+                (UIScene.didActivateNotification, #selector(sceneActive(_:))),
                 (UIScene.willDeactivateNotification, #selector(sceneLostFocus(_:))),
             ] {
                 center.addObserver(self, selector: heard, name: name, object: nil)
             }
+            center.addObserver(
+                self, selector: #selector(pasteboardChanged(_:)),
+                name: UIPasteboard.changedNotification, object: UIPasteboard.general)
             for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
                 center.addObserver(self, selector: #selector(keyboardsChanged), name: name, object: nil)
             }
@@ -513,11 +564,20 @@
             see()
         }
 
-        /// The scene enters the foreground, or is active in it.
+        /// The scene enters the foreground.
         @objc private func sceneCame(_ notification: Notification) {
             guard isOurs(notification) else { return }
             inForeground = true
             see()
+        }
+
+        /// The scene is active in the foreground: what the device's clipboard came to hold
+        /// while it was not is the desktop's.
+        @objc private func sceneActive(_ notification: Notification) {
+            guard isOurs(notification) else { return }
+            inForeground = true
+            see()
+            offerClipboard()
         }
 
         /// The scene is no longer the one the keyboard types into, as a page's window that
@@ -761,14 +821,35 @@
             hidesPointer ? .hidden() : nil
         }
 
-        /// The desktop's clipboard is the device's: text, or an image as a PNG. The device's
-        /// is not the desktop's: reading it asks the person each time (see `HardwareKeyboard`).
+        // MARK: The clipboard
+
+        /// The device's clipboard as the app has accounted for it: one for the app, as the
+        /// device's clipboard is one.
+        private static var register = ClipboardRegister()
+
+        /// The desktop's clipboard is the device's: text, or an image as a PNG.
         fileprivate func clipboard(_ clipboard: Clipboard) {
-            switch clipboard {
-            case .text(let text): UIPasteboard.general.string = text
-            case .image(let png):
-                UIPasteboard.general.setData(Data(png), forPasteboardType: "public.png")
-            }
+            ScreenView.register.take(clipboard, into: DevicePasteboard())
+        }
+
+        /// The device's clipboard goes to the desktop's, if it holds what the desktop has
+        /// not had, while a session runs to take it and the scene is the active one. What
+        /// another app put there the system asks the person before it is read, unless they
+        /// set the app's "Paste from Other Apps" to Allow in Settings, which makes it
+        /// silent; it is read only once it changed (`ClipboardRegister.offer`), so the
+        /// system asks once for each copy, if it asks.
+        private func offerClipboard() {
+            guard case .running = running,
+                window?.windowScene?.activationState == .foregroundActive
+            else { return }
+            say(ScreenView.register.offer(DevicePasteboard()))
+        }
+
+        /// The device's clipboard changed, by another app's hand or by the app's own write
+        /// of the desktop's. The system may say so as the write is made, before the write is
+        /// accounted for, so the register is asked once whatever changed it is done.
+        @objc private func pasteboardChanged(_ notification: Notification) {
+            Task { [weak self] in self?.offerClipboard() }
         }
 
         // MARK: The keyboard
@@ -872,40 +953,6 @@
         @objc private func systemSaidDown(_ command: UIKeyCommand) {
             guard let usage = command.propertyList as? Int else { return }
             say(keyboard.systemSaidDown(usage: usage))
-        }
-
-        // MARK: The device's clipboard to the desktop's
-
-        /// The system offers a paste (the paste shortcut on a hardware keyboard, the
-        /// edit menu) while the device's clipboard holds text or an image.
-        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-            guard action == #selector(paste(_:)) else {
-                return super.canPerformAction(action, withSender: sender)
-            }
-            return UIPasteboard.general.hasStrings || UIPasteboard.general.hasImages
-        }
-
-        /// The system's paste: the person asked for it, so the device's clipboard is read
-        /// without the system asking them again. Text goes to the desktop's clipboard, or
-        /// else an image, as a PNG; then the paste shortcut held back for it is pressed.
-        override func paste(_ sender: Any?) {
-            say(keyboard.paste(ScreenView.pasted(UIPasteboard.general)))
-        }
-
-        /// What the device's clipboard carries to the desktop's: its text, or else its
-        /// image as a PNG; nothing when it holds neither, or more than one message carries.
-        private static func pasted(_ board: UIPasteboard) -> Pasted {
-            if let text = board.string {
-                do throws(ClipboardText.TooLong) { return .text(try ClipboardText(text)) } catch {
-                    return .nothing
-                }
-            }
-            if let png = board.image?.pngData() {
-                do throws(Payload.Unsendable) { return .image(try Payload(Array(png))) } catch {
-                    return .nothing
-                }
-            }
-            return .nothing
         }
 
         // MARK: The on-screen keyboard
@@ -1038,21 +1085,40 @@
                 NSNumber(value: UITouch.TouchType.direct.rawValue),
                 NSNumber(value: UITouch.TouchType.pencil.rawValue),
             ]
-            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-            let slide = UIPanGestureRecognizer(target: self, action: #selector(slid(_:)))
-            slide.maximumNumberOfTouches = 1
-            let twoTap = UITapGestureRecognizer(target: self, action: #selector(tappedWithTwo(_:)))
-            twoTap.numberOfTouchesRequired = 2
-            let twoPan = UIPanGestureRecognizer(
-                target: self, action: #selector(pannedWithTwo(_:)))
-            twoPan.minimumNumberOfTouches = 2
-            twoPan.maximumNumberOfTouches = 2
-            for recogniser in [tap, slide, twoTap, twoPan] {
+            let touches = FingerGesture.all.map(recogniser(of:))
+            for recogniser in touches {
                 recogniser.allowedTouchTypes = fingers
             }
-            for recogniser in [hover, scroll, tap, slide, twoTap, twoPan] {
+            for recogniser in [hover, scroll] + touches {
                 recogniser.delegate = self
                 addGestureRecognizer(recogniser)
+            }
+        }
+
+        /// The system's recogniser of a gesture of fingers, which says it to `pressed` or
+        /// `slid`. Each is the system's own, with its own times and distances: a hold is as
+        /// long, and as still, as the system's long press. No two of them recognise one
+        /// touch: a finger that moves before its hold is recognised is a slide, and one
+        /// whose hold is recognised presses no button but the hold's.
+        private func recogniser(of gesture: FingerGesture) -> UIGestureRecognizer {
+            switch gesture {
+            case .press(let fingers, .tap, let button):
+                let tap = UITapGestureRecognizer(target: self, action: #selector(pressed(_:)))
+                tap.numberOfTouchesRequired = fingers
+                presses[tap] = (.tap, button)
+                return tap
+            case .press(let fingers, .hold, let button):
+                let hold = UILongPressGestureRecognizer(
+                    target: self, action: #selector(pressed(_:)))
+                hold.numberOfTouchesRequired = fingers
+                presses[hold] = (.hold, button)
+                return hold
+            case .slide(let fingers, let slide):
+                let pan = UIPanGestureRecognizer(target: self, action: #selector(slid(_:)))
+                pan.minimumNumberOfTouches = fingers
+                pan.maximumNumberOfTouches = fingers
+                slides[pan] = slide
+                return pan
             }
         }
 
@@ -1118,27 +1184,38 @@
             drawCursor()
         }
 
-        @objc private func tapped(_ tap: UITapGestureRecognizer) {
-            guard tap.state == .ended else { return }
-            // A tap is said as the finger lifts: the system's time for that is the tap's.
+        /// Fingers were recognised where they came down: their button is clicked there,
+        /// once, as they are recognised. A tap is recognised as its fingers lift, and a hold
+        /// while they are still down; what the system says of a hold after that clicks
+        /// nothing.
+        @objc private func pressed(_ recogniser: UIGestureRecognizer) {
+            guard case let (press, button)? = presses[recogniser] else { return }
             let stamp: Stamp
-            switch measuring {
-            case .off: stamp = .untimed
-            case .on(_, _, let witness): stamp = .event(.pointer, witness.lifted)
+            switch (press, recogniser.state) {
+            case (.tap, .ended):
+                // A tap is said as the fingers lift: the system's time for that is the tap's.
+                switch measuring {
+                case .off: stamp = .untimed
+                case .on(_, _, let witness): stamp = .event(.pointer, witness.lifted)
+                }
+            case (.hold, .began): stamp = .untimed
+            case (.tap, _), (.hold, _): return
             }
-            point(at: tap.location(in: self), stamp) { place, surface, desk in
-                pointer.tap(.left, at: place, on: surface, of: desk)
+            point(at: recogniser.location(in: self), stamp) { place, surface, desk in
+                pointer.tap(button, at: place, on: surface, of: desk)
             }
         }
 
-        @objc private func tappedWithTwo(_ tap: UITapGestureRecognizer) {
-            guard tap.state == .ended else { return }
-            point(at: tap.location(in: self)) { place, surface, desk in
-                pointer.tap(.right, at: place, on: surface, of: desk)
+        /// Fingers moved: they drag a button, or pan the desktop's content.
+        @objc private func slid(_ pan: UIPanGestureRecognizer) {
+            switch slides[pan] {
+            case .drag(let button)?: drag(button, pan)
+            case .pan?: panned(pan)
+            case nil: break
             }
         }
 
-        @objc private func slid(_ slide: UIPanGestureRecognizer) {
+        private func drag(_ button: PointerButton, _ slide: UIPanGestureRecognizer) {
             let at = slide.location(in: self)
             switch slide.state {
             case .began:
@@ -1147,7 +1224,7 @@
                 let moved = slide.translation(in: self)
                 point(at: at) { place, surface, desk in
                     guard let start = try? place.before(dx: moved.x, dy: moved.y) else { return [] }
-                    return pointer.slideBegan(from: start, to: place, on: surface, of: desk)
+                    return pointer.slideBegan(button, from: start, to: place, on: surface, of: desk)
                 }
             case .changed:
                 point(at: at) { place, surface, desk in
@@ -1155,7 +1232,7 @@
                 }
             case .ended:
                 point(at: at) { place, surface, desk in
-                    pointer.button(.left, .up, at: place, on: surface, of: desk)
+                    pointer.button(button, .up, at: place, on: surface, of: desk)
                 }
             case .cancelled, .failed: say(pointer.cancel().map(Say.command))
             case .possible: break
@@ -1176,10 +1253,9 @@
             }
         }
 
-        /// Two fingers on the screen pan: the desktop's content follows them, under the
-        /// place the fingers were as the pan began (the system's place for a pan moves
-        /// with it).
-        @objc private func pannedWithTwo(_ pan: UIPanGestureRecognizer) {
+        /// Fingers on the screen pan: the desktop's content follows them, under the place
+        /// the fingers were as the pan began (the system's place for a pan moves with it).
+        private func panned(_ pan: UIPanGestureRecognizer) {
             if pan.state == .began { fingersPanAt = .at(pan.location(in: self)) }
             guard let moved = moved(by: pan), case .at(let began) = fingersPanAt else { return }
             point(at: began) { place, surface, desk in
