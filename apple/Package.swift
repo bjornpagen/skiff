@@ -8,12 +8,14 @@ let package = Package(
         .library(name: "Voxl", targets: ["Voxl"]),
         .library(name: "VoxlVideoToolbox", targets: ["VoxlVideoToolbox"]),
         .library(name: "VoxlView", targets: ["VoxlView"]),
+        .library(name: "VoxlSockets", targets: ["VoxlSockets"]),
     ],
     targets: [
         .target(name: "Voxl"),
         .target(name: "VoxlVideoToolbox", dependencies: ["Voxl"]),
         .target(name: "VoxlView", dependencies: ["Voxl", "VoxlVideoToolbox"]),
-        .testTarget(name: "VoxlTests", dependencies: ["Voxl"]),
+        .target(name: "VoxlSockets", dependencies: ["Voxl"]),
+        .testTarget(name: "VoxlTests", dependencies: ["Voxl", "VoxlSockets"]),
     ],
     swiftLanguageModes: [.v6]
 )

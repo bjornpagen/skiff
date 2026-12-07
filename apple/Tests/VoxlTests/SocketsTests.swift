@@ -1,0 +1,310 @@
+// The transport over Unix sockets, against Unix sockets: each test listens in a folder of
+// its own, and its far side of a connection is the same stream the app's side is. Nothing
+// waits for time: what a test waits for is a read, a write or a connection's end.
+import Darwin
+import Foundation
+import Testing
+import Voxl
+
+@testable import VoxlSockets
+
+/// A folder of the test's own, gone with it.
+private final class Folder {
+    let path: String
+
+    init() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "voxl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        path = url.path
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    var listing: [String] {
+        get throws { try FileManager.default.contentsOfDirectory(atPath: path) }
+    }
+}
+
+/// A Unix socket that listens at a path, as whatever mounts a desktop does. It lets `queue`
+/// connections wait to be accepted, as the system counts them.
+private final class Listening {
+    struct Failed: Error {
+        let what: String
+    }
+
+    private let descriptor: Int32
+
+    init(at path: String, queue: Int32 = SOMAXCONN) throws {
+        let name = Array(path.utf8)
+        let address = [UInt8(2 + name.count + 1), UInt8(AF_UNIX)] + name + [0]
+        descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        let bound = address.withUnsafeBytes {
+            bind(descriptor, $0.bindMemory(to: sockaddr.self).baseAddress, socklen_t(address.count))
+        }
+        guard bound == 0, listen(descriptor, queue) == 0 else {
+            throw Failed(what: "\(path): \(String(cString: strerror(errno)))")
+        }
+    }
+
+    deinit {
+        close(descriptor)
+    }
+
+    /// The far side of a connection that was made: it waits for none.
+    func accept() throws -> UnixStream {
+        let accepted = Darwin.accept(descriptor, nil, nil)
+        guard accepted >= 0 else { throw Failed(what: String(cString: strerror(errno))) }
+        return try UnixStream(owning: accepted)
+    }
+}
+
+/// What a stream brings until `count` bytes came, or less if it ended first.
+private func read(_ count: Int, of stream: UnixStream) async -> [UInt8] {
+    var all: [UInt8] = []
+    while all.count < count {
+        switch await stream.read() {
+        case .bytes(let bytes): all += bytes
+        case .ended: return all
+        }
+    }
+    return all
+}
+
+/// Everything a stream brings before it ends.
+private func readAll(of stream: UnixStream) async -> [UInt8] {
+    await read(.max, of: stream)
+}
+
+/// Writes `bytes` in pieces of the generator's choosing.
+private func write(
+    _ bytes: [UInt8], to stream: UnixStream, cutBy rng: Xorshift
+) async throws(StreamFault) {
+    var rng = rng
+    var written = 0
+    while written < bytes.count {
+        let piece = rng.range(0, bytes.count - written + 1)
+        try await stream.write(Array(bytes[written..<written + piece]))
+        written += piece
+    }
+}
+
+@Suite struct TheSockets {
+    /// The two ends of one connection: the one that connected, and the one that listened.
+    private func connection(in folder: Folder) throws -> (near: UnixStream, far: UnixStream) {
+        let path = "\(folder.path)/socket"
+        let listening = try Listening(at: path)
+        let near = try UnixStream(connectedTo: path)
+        return (near, try listening.accept())
+    }
+
+    @Test func bytesArriveAsTheyWereWrittenBothWaysAtOnce() async throws {
+        var rng = Xorshift(0x3C6E_F372_FE94_F82B)
+        for _ in 0..<20 {
+            let folder = try Folder()
+            let (near, far) = try connection(in: folder)
+            // More than a connection holds at once, so that a write waits for the read.
+            let up = rng.bytes(rng.range(0, 60_000))
+            let down = rng.bytes(rng.range(0, 60_000))
+            let (cuts, cutsDown) = (Xorshift(rng.next() | 1), Xorshift(rng.next() | 1))
+            async let wroteUp: Void = write(up, to: near, cutBy: cuts)
+            async let wroteDown: Void = write(down, to: far, cutBy: cutsDown)
+            async let cameUp = read(up.count, of: far)
+            async let cameDown = read(down.count, of: near)
+            #expect(await cameUp == up)
+            #expect(await cameDown == down)
+            try await wroteUp
+            try await wroteDown
+        }
+    }
+
+    @Test func theFarSideReadsAllThatWasWrittenBeforeACloseAndThenTheEnd() async throws {
+        var rng = Xorshift(0xA54F_F53A_5F1D_36F1)
+        for round in 0..<20 {
+            let folder = try Folder()
+            let (near, far) = try connection(in: folder)
+            // Either end closes: the one that connected, or the one that listened.
+            let (closing, reading) = round % 2 == 0 ? (near, far) : (far, near)
+            let bytes = rng.bytes(rng.range(0, 60_000))
+            let cuts = Xorshift(rng.next() | 1)
+            async let came = readAll(of: reading)
+            try await write(bytes, to: closing, cutBy: cuts)
+            await closing.close()
+            #expect(await came == bytes)
+            // Each side reads the end from then on, and the one that closed writes no more.
+            for stream in [closing, reading] {
+                guard case .ended = await stream.read() else {
+                    Issue.record("a closed connection was read")
+                    continue
+                }
+            }
+            await #expect(throws: StreamFault.self) { try await closing.write([0]) }
+        }
+    }
+
+    @Test func aWriteToAConnectionTheFarSideLetGoIsAFault() async throws {
+        var rng = Xorshift(0x9B05_688C_2B3E_6C1F)
+        for round in 0..<20 {
+            let folder = try Folder()
+            // The far side is gone with its stream, which nothing holds past this.
+            let left = try {
+                let ends = try connection(in: folder)
+                return round % 2 == 0 ? ends.near : ends.far
+            }()
+            // Were it a signal, as the system makes it unless asked, this would end the
+            // tests.
+            await #expect(throws: StreamFault.self) {
+                try await left.write(rng.bytes(rng.range(1, 60_000)))
+            }
+        }
+    }
+
+    @Test func closingEndsAReadWhetherItWaitsOrIsAskedAfter() async throws {
+        for round in 0..<40 {
+            let folder = try Folder()
+            let (near, far) = try connection(in: folder)
+            let stream = round % 2 == 0 ? near : far
+            // The read is asked before the close or after it, as the tasks fall: it ends
+            // either way, and nothing was written for it to bring.
+            async let came = stream.read()
+            await stream.close()
+            guard case .ended = await came else {
+                Issue.record("a read of a closed stream brought bytes")
+                continue
+            }
+        }
+    }
+
+    @Test func whereNothingListensAConnectionIsRefusedAtOnce() async throws {
+        var rng = Xorshift(0x510E_527F_ADE6_82D1)
+        let folder = try Folder()
+        // A socket nothing listens at any more, as one is left by what stopped.
+        let stale = "\(folder.path)/stale"
+        _ = try Listening(at: stale)
+        #expect(try folder.listing == ["stale"])
+        let file = "\(folder.path)/file"
+        try Data(rng.bytes(rng.range(0, 64))).write(to: URL(fileURLWithPath: file))
+        var paths = [stale, file, "\(folder.path)/absent", "\(folder.path)/absent/socket"]
+        // Paths of every length, past what a socket's address can say.
+        for _ in 0..<20 {
+            paths.append("\(folder.path)/" + String(repeating: "n", count: rng.range(1, 400)))
+        }
+        for path in paths {
+            #expect(throws: StreamFault.self) { try UnixStream(connectedTo: path) }
+            #expect(throws: StreamFault.self) { try SocketTransport(control: path, lane: path) }
+        }
+    }
+
+    @Test func aLaneIsOpenedOrRefusedThoughNobodyAcceptsAndItsTaskWasCancelled() async throws {
+        var rng = Xorshift(0x1F3D_5B79_9B05_688C)
+        for _ in 0..<10 {
+            let folder = try Folder()
+            let (control, lane) = ("\(folder.path)/control", "\(folder.path)/lane")
+            let listening = (try Listening(at: control), try Listening(at: lane, queue: Int32(rng.range(1, 6))))
+            let transport = try SocketTransport(control: control, lane: lane)
+            // Lanes are opened until one is refused, which is when as many wait as the
+            // listener lets wait. Were an open to wait for the listener, this would not
+            // end.
+            let task = Task { () -> (opened: Int, refused: StreamFault) in
+                withUnsafeCurrentTask { $0?.cancel() }
+                var lanes: [any ByteStream] = []
+                while true {
+                    do throws(StreamFault) {
+                        lanes.append(try await transport.openLane())
+                    } catch {
+                        for lane in lanes { await lane.close() }
+                        return (lanes.count, error)
+                    }
+                }
+            }
+            let (opened, _) = await task.value
+            #expect(opened > 0)
+            _ = listening
+        }
+    }
+
+    @Test func aMountThatAFolderListsOpensToWhatListensAtItsTwoSockets() async throws {
+        var rng = Xorshift(0x6A09_E667_F3BC_C908)
+        for _ in 0..<10 {
+            let folder = try Folder()
+            let name = String((0..<rng.range(1, 12)).map { _ in rng.pick(Array("019az.-_ ")) })
+            let control = try Listening(at: "\(folder.path)/\(name).voxl")
+            let lane = try Listening(at: "\(folder.path)/\(name).voxl-lane")
+            guard case .one(let mount) = Mounts(in: try folder.listing) else {
+                Issue.record("\(try folder.listing) is not one mount")
+                continue
+            }
+            #expect(mount.name == name)
+            let transport = try mount.open(in: folder.path)
+            let said = (rng.bytes(rng.range(1, 64)), rng.bytes(rng.range(1, 64)))
+            try await transport.control.write(said.0)
+            #expect(await read(said.0.count, of: try control.accept()) == said.0)
+            let opened = try await transport.openLane()
+            try await opened.write(said.1)
+            #expect(await read(said.1.count, of: try lane.accept()) == said.1)
+        }
+    }
+}
+
+@Suite struct TheMounts {
+    /// The mounts, whichever arm says them.
+    private func all(_ mounts: Mounts) -> Set<Mount> {
+        switch mounts {
+        case .none: []
+        case .one(let mount): [mount]
+        case .several(let mounts): mounts
+        }
+    }
+
+    /// A folder's listing: names from few enough that they meet, each with either socket,
+    /// both or neither, among files that are no mount's.
+    private func listing(_ rng: inout Xorshift) -> [String] {
+        let names = ["", "1", "2", "10", "a", "a.voxl", "a.voxl-lane", "b-lane", "c d"]
+        let endings = [".voxl", ".voxl-lane", "", ".vox", ".voxl-lanes", ".VOXL", ".voxl.part"]
+        return (0..<rng.range(0, 24)).map { _ in rng.pick(names) + rng.pick(endings) }
+    }
+
+    @Test func aMountIsANameWithBothItsSocketsWhateverElseTheFolderHolds() {
+        var rng = Xorshift(0xBB67_AE85_84CA_A73B)
+        for _ in 0..<2000 {
+            let files = listing(&rng)
+            let mounts = Mounts(in: files)
+            // Every name a file could be a socket of: a mount is exactly each of them
+            // that has both.
+            let names = Set(files.flatMap { file in (0...file.count).map { String(file.prefix($0)) } })
+            let both = names.filter {
+                !$0.isEmpty && files.contains($0 + ".voxl") && files.contains($0 + ".voxl-lane")
+            }
+            #expect(all(mounts) == Set(both.map(Mount.init)))
+            // The arm is how many there are.
+            switch mounts {
+            case .none: #expect(both.isEmpty)
+            case .one: #expect(both.count == 1)
+            case .several: #expect(both.count > 1)
+            }
+            // A listing says the same in any order, and with a name said twice.
+            var shuffled = files + files.filter { _ in rng.below(2) == 0 }
+            for index in shuffled.indices { shuffled.swapAt(index, rng.range(index, shuffled.count)) }
+            #expect(Mounts(in: shuffled) == mounts)
+        }
+    }
+
+    @Test func aMountWhoseSocketGoesIsGoneAndNoOtherIs() {
+        var rng = Xorshift(0xCBBB_9D5D_C105_9ED8)
+        var gone = 0
+        for _ in 0..<2000 {
+            let files = listing(&rng)
+            let mounts = all(Mounts(in: files))
+            for mount in mounts {
+                for ending in [".voxl", ".voxl-lane"] {
+                    let without = files.filter { $0 != mount.name + ending }
+                    #expect(all(Mounts(in: without)) == mounts.subtracting([mount]))
+                    gone += 1
+                }
+            }
+        }
+        #expect(gone > 1000)
+    }
+}
