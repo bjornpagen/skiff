@@ -17,6 +17,9 @@
 // The picture is the whole display, black where it does not reach, and the app is the
 // desktop: there is nothing to close. Whatever else it draws is the system's glass.
 //
+// One thing is hidden in the system's Settings, off unless switched on: the timings, which
+// draw how long keys and pointer buttons take to be answered (`Diagnostics`).
+//
 // What has run: in the simulator, each thing it has in front (`Front`), against a stand-in
 // that listened at a mount's two sockets in the simulator's own folder for the app group
 // and sent nothing, so no picture. On a device it has never run: not the system letting it
@@ -122,6 +125,7 @@ private struct Desk: View {
                 let id = session.transport.id
                 VoxlScreen(
                     transport: session.transport, last: session.last,
+                    diagnostics: Desk.diagnostics,
                     onLive: { front.live(id) },
                     onEnd: { end, last in front.ended(id, end, last, in: folder) }
                 )
@@ -143,6 +147,13 @@ private struct Desk: View {
                 front.cameToFront(in: folder)
             }
         }
+    }
+
+    /// What a session's screen measures of itself: nothing, unless the switch in the
+    /// app's page of the system's Settings is on (Settings.bundle, whose key this is; the
+    /// launch argument `-VoxlTimings YES` says the same). It is read as a screen is made.
+    private static var diagnostics: Diagnostics {
+        UserDefaults.standard.bool(forKey: "VoxlTimings") ? .timings : .off
     }
 
     private func look() {

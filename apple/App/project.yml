@@ -19,6 +19,8 @@ targets:
       - path: Sources
       - path: Assets.xcassets
       - path: AppIcon.icon
+      # The app's page in the system's Settings: one switch, the timings.
+      - path: Settings.bundle
     dependencies:
       - package: Voxl
         product: Voxl
