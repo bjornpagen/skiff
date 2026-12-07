@@ -16,7 +16,7 @@
 //
 // What the desktop opens (`voxl open`) opens in another app, never in this one: a web link
 // in the system's handler of it, and a file in the Files app, fetched whole from the
-// desktop's files service and saved where the Files app shows it (`Mount.receive`). The app
+// desktop's files and saved where the Files app shows it (`DesktopFile.receive`). The app
 // holds no viewer: while a file is fetched its name is said in a line over the desktop,
 // and if it cannot be handed on, why, for a moment. Nothing of it waits on the session: a
 // fetch is a connection of its own, and goes on or fails by itself across a reconnect.
@@ -275,14 +275,15 @@ private struct Desk: View {
         }
     }
 
-    /// Fetches `file` from `mount`'s files service into the app's Documents, and opens it
+    /// Fetches `file` from `mount`'s files into the app's Documents, and opens it
     /// in the Files app; said over the desktop while it is fetched, and if it fails, why.
     private func hand(_ file: DesktopFile, of mount: Mount) {
         let fetching = Handing(name: file.name, what: .fetching)
         handing = fetching
         Task {
             do throws(Unhanded) {
-                let url = try await mount.receive(file, in: folder, into: .documentsDirectory)
+                guard let files = mount.files(in: folder) else { throw .unserved }
+                let url = try await file.receive(from: files, into: .documentsDirectory)
                 guard await UIApplication.shared.open(url) else { throw .unopened }
                 if handing == fetching { handing = nil }
             } catch {

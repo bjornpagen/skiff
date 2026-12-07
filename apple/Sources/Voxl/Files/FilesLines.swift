@@ -1,9 +1,9 @@
-// The files service (`voxl files serve`, src/files/tool.rs): one request a connection, a line
-// of JSON, and for an upload its bytes after it; one answer, a line of JSON, and for a
-// download the file's bytes after it. Every client speaks it alike: the relay over ssh for
-// the page, and a native viewer over a mount's files socket. This is the protocol, and no
-// I/O: whoever holds a connection writes a request's `line` and reads its answer with
-// `AnswerLine` and the readers here.
+// The files service's wire (`voxl files serve`, src/files/tool.rs): one request a
+// connection, a line of JSON, and for an upload its bytes after it; one answer, a line of
+// JSON, and for a download the file's bytes after it. Every client speaks it alike: the
+// relay over ssh for the page, and a native viewer over a mount's files socket. This is one
+// way of carrying `DesktopFiles`, and no I/O: whoever holds a connection writes a request's
+// `line` and reads its answer with `AnswerLine` and `FilesAnswer`.
 
 /// A request of the files service, each under its root: a folder on the desktop the
 /// service serves, by its absolute path. Every path in it is relative to that root.
@@ -89,90 +89,6 @@ public struct AnswerLine: Sendable {
     }
 }
 
-/// Why the files service answered no request.
-public enum FilesFault: Error, Equatable, Sendable {
-    /// It refused it, and why, with the HTTP status a page would see.
-    case refused(status: Int, why: String)
-    /// It said what is no answer of its.
-    case malformed
-    /// The connection to it, and what the system said of it.
-    case stream(String)
-
-    /// In plain words.
-    public var why: String {
-        switch self {
-        case .refused(_, let why): why
-        case .malformed: "the desktop's files service answered what is no answer"
-        case .stream(let why): why
-        }
-    }
-}
-
-/// One entry of a folder's listing.
-public struct FilesEntry: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable {
-        case folder
-        /// A file, of this many bytes.
-        case file(size: UInt64)
-    }
-
-    public let name: String
-    public let kind: Kind
-    /// When it was last changed, in milliseconds since 1970 began, before it negative.
-    public let modified: Double
-
-    public init(name: String, kind: Kind, modified: Double) {
-        self.name = name
-        self.kind = kind
-        self.modified = modified
-    }
-}
-
-/// A folder as the service lists it.
-public struct FilesListing: Equatable, Sendable {
-    /// Its path, relative to the root.
-    public let path: String
-    public let entries: [FilesEntry]
-
-    public init(path: String, entries: [FilesEntry]) {
-        self.path = path
-        self.entries = entries
-    }
-}
-
-/// What a download is, as its line says before its bytes.
-public struct FilesDownload: Equatable, Sendable {
-    /// The name it is saved as: a folder's is its zip's.
-    public let name: String
-    /// Its media type, as the desktop names it.
-    public let type: String
-    /// Its size, which a file's line says and a folder's zip, made as it is sent, does not.
-    public let size: Size
-
-    public enum Size: Equatable, Sendable {
-        case bytes(UInt64)
-        case unsaid
-    }
-
-    public init(name: String, type: String, size: Size) {
-        self.name = name
-        self.type = type
-        self.size = size
-    }
-}
-
-/// Where an upload was saved.
-public struct FilesSaved: Equatable, Sendable {
-    /// Its path, relative to the root: its own name, if the one asked was taken.
-    public let path: String
-    public let size: UInt64
-
-    public init(path: String, size: UInt64) {
-        self.path = path
-        self.size = size
-    }
-}
-
 /// An answer's line, as one of the service's: `read` makes what the request asked of the
 /// line's JSON, if it is that.
 private func answer<Answer>(
@@ -180,8 +96,9 @@ private func answer<Answer>(
 ) throws(FilesFault) -> Answer {
     guard let json = try? JSON(parsing: String(decoding: line, as: UTF8.self)), case .object = json
     else { throw .malformed }
-    if case .string(let why)? = one(json, "error"), case .number(let status)? = one(json, "status") {
-        throw .refused(status: Int(status), why: why)
+    // A refusal says the HTTP status a page would see, which a device has no use for.
+    if case .string(let why)? = one(json, "error"), case .number? = one(json, "status") {
+        throw .refused(why)
     }
     guard let read = read(json) else { throw .malformed }
     return read
@@ -204,10 +121,12 @@ private func whole(_ json: JSON, _ name: String) -> UInt64? {
     return UInt64(exactly: n)
 }
 
-extension FilesListing {
-    /// A listing's line, or the service's refusal.
-    public init(answer line: [UInt8]) throws(FilesFault) {
-        self = try answer(line) { json in
+/// The answers of the service, each read from its line as what its request asked, or as the
+/// service's refusal.
+public enum FilesAnswer {
+    /// A listing's line.
+    public static func listing(_ line: [UInt8]) throws(FilesFault) -> FilesListing {
+        try answer(line) { json in
             guard let path = field(json, "path"), case .array(let all)? = one(json, "entries")
             else { return nil }
             var entries: [FilesEntry] = []
@@ -221,13 +140,10 @@ extension FilesListing {
             return FilesListing(path: path, entries: entries)
         }
     }
-}
 
-extension FilesDownload {
-    /// A download's line, or the service's refusal: a file's says its size, a folder's zip's
-    /// does not.
-    public init(answer line: [UInt8]) throws(FilesFault) {
-        self = try answer(line) { json in
+    /// A download's line: a file's says its size, a folder's zip's does not.
+    public static func download(_ line: [UInt8]) throws(FilesFault) -> FilesDownload {
+        try answer(line) { json in
             guard let name = field(json, "name"), let type = field(json, "type") else { return nil }
             switch (json.members(named: "size").isEmpty, whole(json, "size")) {
             case (true, _): return FilesDownload(name: name, type: type, size: .unsaid)
@@ -236,12 +152,10 @@ extension FilesDownload {
             }
         }
     }
-}
 
-extension FilesSaved {
-    /// An upload's line, or the service's refusal.
-    public init(answer line: [UInt8]) throws(FilesFault) {
-        self = try answer(line) { json in
+    /// An upload's line.
+    public static func saved(_ line: [UInt8]) throws(FilesFault) -> FilesSaved {
+        try answer(line) { json in
             guard let path = field(json, "path"), let size = whole(json, "size") else { return nil }
             return FilesSaved(path: path, size: size)
         }

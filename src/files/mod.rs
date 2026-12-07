@@ -5,6 +5,7 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod tool;
+pub(crate) mod wire;
 #[cfg(target_os = "linux")]
 pub use tool::run;
 

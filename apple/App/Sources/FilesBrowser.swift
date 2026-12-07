@@ -1,16 +1,15 @@
 // The desktop's files, from the device: its folders browsed from the one its hello names,
 // a file or a folder (zipped) downloaded to the device and handed to the system's share
 // sheet, which saves it to Files or wherever else, and files from the device uploaded into
-// the folder in front. Every request is the files service's, each on a connection of its
-// own (`FilesSocket`), under the root the hello names.
+// the folder in front. Every request is asked of the desktop's files (`DesktopFiles`),
+// under the root the hello names.
 import SwiftUI
 import UniformTypeIdentifiers
 import Voxl
-import VoxlSockets
 
 /// Where the desktop's files are browsed, and how.
 struct FilesPlace {
-    let files: FilesSocket
+    let files: any DesktopFiles
     /// The shared folder, and the folder under it to begin in, as the hello says.
     let shared: Hello.Files
 }
@@ -170,9 +169,10 @@ private struct FolderView: View {
         work = .downloading((path as NSString).lastPathComponent)
         defer { work = .none }
         do throws(FilesFault) {
-            let (what, bytes) = try await place.files.get(root: place.shared.root, path: path)
+            let reading = try await place.files.read(root: place.shared.root, path: path)
+            let bytes = try await reading.whole()
             let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            let url = folder.appending(path: what.name)
+            let url = folder.appending(path: reading.download.name)
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try Data(bytes).write(to: url)
@@ -200,7 +200,7 @@ private struct FolderView: View {
                 break
             }
             do throws(FilesFault) {
-                _ = try await place.files.put(
+                _ = try await place.files.write(
                     root: place.shared.root, folder: folder, name: url.lastPathComponent, bytes: Array(bytes))
             } catch {
                 fault = error.why

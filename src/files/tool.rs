@@ -21,6 +21,7 @@
 //! HTTP status a page is to see, and then the run exits 1. A `get` that fails once its bytes
 //! have begun exits 1 with nothing more. A command line that is not the service's exits 2.
 
+use super::wire::{Asked, Download, Entry, Listing, Refusal, Saved};
 use super::{ENTRIES_LISTED, JSON_ESCAPED, NAME_MAX, PATH_MAX, U64_DIGITS};
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -35,27 +36,7 @@ struct Allowed(Vec<PathBuf>);
 #[derive(Debug, PartialEq)]
 struct Root(PathBuf);
 
-/// A request as its line says it, before its root is judged.
-#[derive(Debug, PartialEq, serde::Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum Asked {
-    List {
-        root: String,
-        path: String,
-    },
-    Get {
-        root: String,
-        path: String,
-    },
-    Put {
-        root: String,
-        folder: String,
-        name: String,
-        bytes: u64,
-    },
-}
-
-/// What a run is asked, its root judged.
+/// What a run is asked ([`Asked`]), its root judged.
 #[derive(Debug, PartialEq)]
 enum Request {
     /// A folder's entries.
@@ -71,18 +52,11 @@ enum Request {
     },
 }
 
-/// Why a request was refused, with the HTTP status a page sees for it.
-#[derive(Debug, PartialEq)]
-struct Refused {
-    status: u16,
-    message: String,
-}
-
-impl Refused {
-    fn new(status: u16, message: impl Into<String>) -> Refused {
-        Refused {
+impl Refusal {
+    fn new(status: u16, error: impl Into<String>) -> Refusal {
+        Refusal {
             status,
-            message: message.into(),
+            error: error.into(),
         }
     }
 }
@@ -145,21 +119,21 @@ fn parse(args: &[String]) -> Result<Allowed, String> {
 
 impl Allowed {
     /// The root a request names, by its real path, if it is a folder inside one allowed.
-    fn root(&self, said: &str) -> Result<Root, Refused> {
-        let real = std::fs::canonicalize(said).map_err(|_| Refused::new(404, "no such folder"))?;
+    fn root(&self, said: &str) -> Result<Root, Refusal> {
+        let real = std::fs::canonicalize(said).map_err(|_| Refusal::new(404, "no such folder"))?;
         if !real.is_dir() {
-            return Err(Refused::new(400, "the root is not a folder"));
+            return Err(Refusal::new(400, "the root is not a folder"));
         }
         match self.0.iter().any(|a| real.starts_with(a)) {
             true => Ok(Root(real)),
-            false => Err(Refused::new(403, "outside the folders served")),
+            false => Err(Refusal::new(403, "outside the folders served")),
         }
     }
 
     /// The request `line` says, its root judged.
-    fn request(&self, line: &[u8]) -> Result<Request, Refused> {
+    fn request(&self, line: &[u8]) -> Result<Request, Refusal> {
         let asked: Asked = serde_json::from_slice(line)
-            .map_err(|e| Refused::new(400, format!("not a request: {e}")))?;
+            .map_err(|e| Refusal::new(400, format!("not a request: {e}")))?;
         Ok(match asked {
             Asked::List { root, path } => Request::List {
                 root: self.root(&root)?,
@@ -193,7 +167,7 @@ fn serve(allowed: &Allowed, input: &mut impl BufRead, out: &mut impl Write) -> i
         .read_until(b'\n', &mut line);
     let request = match read {
         Ok(_) if line.ends_with(b"\n") => allowed.request(&line),
-        Ok(_) | Err(_) => Err(Refused::new(400, "a request is one line of JSON")),
+        Ok(_) | Err(_) => Err(Refusal::new(400, "a request is one line of JSON")),
     };
     match request {
         Ok(request) => answer(request, input, out),
@@ -204,14 +178,17 @@ fn serve(allowed: &Allowed, input: &mut impl BufRead, out: &mut impl Write) -> i
 /// Answers `request` on `out`, reading an upload from `input`: the exit status.
 fn answer(request: Request, input: &mut impl Read, out: &mut impl Write) -> i32 {
     let result = match request {
-        Request::List { root, path } => list(&root.0, &path).and_then(|v| line(out, &v)),
-        Request::Get { root, path } => get(&root.0, &path, out),
+        Request::List { root, path } => list(&root.0, &path).and_then(|l| line(out, &l)),
+        Request::Get { root, path } => get(&root.0, &path).and_then(|(download, body)| {
+            line(out, &download)?;
+            body.send(out)
+        }),
         Request::Put {
             root,
             folder,
             name,
             len,
-        } => put(&root.0, len, &folder, &name, input).and_then(|v| line(out, &v)),
+        } => put(&root.0, len, &folder, &name, input).and_then(|s| line(out, &s)),
     };
     match result {
         Ok(()) => 0,
@@ -224,30 +201,30 @@ fn answer(request: Request, input: &mut impl Read, out: &mut impl Write) -> i32 
 }
 
 /// Writes the refusal `r` as the run's line: the exit status.
-fn refuse(out: &mut impl Write, r: Refused) -> i32 {
-    let _ = line(
-        out,
-        &serde_json::json!({ "error": r.message, "status": r.status }),
-    );
+fn refuse(out: &mut impl Write, r: Refusal) -> i32 {
+    let _ = line(out, &r);
     1
 }
 
 /// How a run fails: refused before its answer began, or broken while it was written.
 #[derive(Debug)]
 enum Fail {
-    Refused(Refused),
+    Refused(Refusal),
     Broken(std::io::Error),
 }
 
-impl From<Refused> for Fail {
-    fn from(r: Refused) -> Fail {
+impl From<Refusal> for Fail {
+    fn from(r: Refusal) -> Fail {
         Fail::Refused(r)
     }
 }
 
-/// One line of JSON.
-fn line(out: &mut impl Write, v: &serde_json::Value) -> Result<(), Fail> {
-    writeln!(out, "{v}").map_err(Fail::Broken)
+/// An answer's line of JSON.
+fn line(out: &mut impl Write, answer: &impl serde::Serialize) -> Result<(), Fail> {
+    serde_json::to_writer(&mut *out, answer)
+        .map_err(std::io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .map_err(Fail::Broken)
 }
 
 /// A path under the root, as its components below it: the root itself is the empty path.
@@ -257,10 +234,10 @@ struct Inside(PathBuf);
 
 impl Inside {
     /// The canonical path `full`, below `root`; one that is not below it is refused.
-    fn of(root: &Path, full: &Path) -> Result<Inside, Refused> {
+    fn of(root: &Path, full: &Path) -> Result<Inside, Refusal> {
         match full.strip_prefix(root) {
             Ok(below) => Ok(Inside(below.to_path_buf())),
-            Err(_) => Err(Refused::new(403, "outside the root")),
+            Err(_) => Err(Refusal::new(403, "outside the root")),
         }
     }
 
@@ -277,8 +254,8 @@ impl Inside {
 
 /// A page's path ("Downloads/report.pdf") as the names under the root it walks: `.` parts
 /// are nothing, and an absolute path, `..` or a NUL is refused.
-fn relative(rel: &str) -> Result<PathBuf, Refused> {
-    let bad = || Refused::new(400, "invalid path");
+fn relative(rel: &str) -> Result<PathBuf, Refusal> {
+    let bad = || Refusal::new(400, "invalid path");
     if rel.contains('\0') {
         return Err(bad());
     }
@@ -296,12 +273,12 @@ fn relative(rel: &str) -> Result<PathBuf, Refused> {
 /// Resolves a page's path under `root` ([`relative`]); symlinks are followed only if they
 /// stay inside the root. `Missing::Allowed`: a path that does not exist yet is taken as it
 /// is.
-fn resolve(root: &Path, rel: &str, missing: Missing) -> Result<Inside, Refused> {
+fn resolve(root: &Path, rel: &str, missing: Missing) -> Result<Inside, Refusal> {
     let below = relative(rel)?;
     match (root.join(&below).canonicalize(), missing) {
         (Ok(c), Missing::Allowed | Missing::Refused) => Inside::of(root, &c),
         (Err(_), Missing::Allowed) => Ok(Inside(below)),
-        (Err(_), Missing::Refused) => Err(Refused::new(404, "not found")),
+        (Err(_), Missing::Refused) => Err(Refusal::new(404, "not found")),
     }
 }
 
@@ -314,7 +291,7 @@ enum Missing {
 
 /// A folder's entries, hidden ones left out; a folder that does not exist is listed
 /// empty, as the upload folder is until something is uploaded.
-fn list(root: &Path, path: &str) -> Result<serde_json::Value, Fail> {
+fn list(root: &Path, path: &str) -> Result<Listing, Fail> {
     let dir = resolve(root, path, Missing::Allowed)?;
     let mut entries = Vec::new();
     match std::fs::read_dir(dir.full(root)) {
@@ -341,18 +318,24 @@ fn list(root: &Path, path: &str) -> Result<serde_json::Value, Fail> {
                 let Ok(modified) = md.modified() else {
                     continue;
                 };
-                entries.push(serde_json::json!({
-                    "name": name, "dir": md.is_dir(), "size": md.len(), "mtime": millis(modified)
-                }));
+                entries.push(Entry {
+                    dir: md.is_dir(),
+                    mtime: millis(modified),
+                    name,
+                    size: md.len(),
+                });
                 if entries.len() == ENTRIES_LISTED {
                     break;
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Refused::new(404, "not a folder").into()),
+        Err(_) => return Err(Refusal::new(404, "not a folder").into()),
     }
-    Ok(serde_json::json!({ "path": dir.page(), "entries": entries }))
+    Ok(Listing {
+        entries,
+        path: dir.page(),
+    })
 }
 
 /// A time as the page's `Date` takes it: milliseconds since 1970 began, before it
@@ -366,8 +349,27 @@ fn millis(t: std::time::SystemTime) -> i64 {
     }
 }
 
-/// A file's bytes after the line that names them, or a folder zipped as it is read.
-fn get(root: &Path, path: &str, out: &mut impl Write) -> Result<(), Fail> {
+/// A download's bytes, sent after its line: a file's, or a folder zipped as it is read.
+enum Body {
+    File(std::fs::File),
+    Zip { dir: PathBuf, top: String },
+}
+
+impl Body {
+    fn send(self, out: &mut impl Write) -> Result<(), Fail> {
+        match self {
+            Body::File(mut file) => std::io::copy(&mut file, out)
+                .map(drop)
+                .map_err(Fail::Broken),
+            Body::Zip { dir, top } => {
+                write_zip(&dir, &top, out).map_err(|e| Fail::Broken(std::io::Error::other(e)))
+            }
+        }
+    }
+}
+
+/// What the file or the folder at `path` is as a download, and its bytes to send.
+fn get(root: &Path, path: &str) -> Result<(Download, Body), Fail> {
     let inside = resolve(root, path, Missing::Refused)?;
     // The root itself is named as the panel names it: Home.
     let name = match inside.0.file_name() {
@@ -376,26 +378,32 @@ fn get(root: &Path, path: &str, out: &mut impl Write) -> Result<(), Fail> {
     };
     let path = inside.full(root);
     if path.is_dir() {
-        line(
-            out,
-            &serde_json::json!({ "name": format!("{name}.zip"), "type": "application/zip" }),
-        )?;
-        return write_zip(&path, &name, out).map_err(|e| Fail::Broken(std::io::Error::other(e)));
+        let download = Download {
+            name: format!("{name}.zip"),
+            size: None,
+            media: "application/zip".into(),
+        };
+        return Ok((
+            download,
+            Body::Zip {
+                dir: path,
+                top: name,
+            },
+        ));
     }
-    let mut file = std::fs::File::open(&path).map_err(|_| Refused::new(404, "not found"))?;
+    let file = std::fs::File::open(&path).map_err(|_| Refusal::new(404, "not found"))?;
     let md = file
         .metadata()
-        .map_err(|_| Refused::new(404, "not found"))?;
+        .map_err(|_| Refusal::new(404, "not found"))?;
     if !md.is_file() {
-        return Err(Refused::new(400, "not a file").into());
+        return Err(Refusal::new(400, "not a file").into());
     }
-    let media = crate::media::of(&path);
-    line(
-        out,
-        &serde_json::json!({ "name": name, "type": media, "size": md.len() }),
-    )?;
-    std::io::copy(&mut file, out).map_err(Fail::Broken)?;
-    Ok(())
+    let download = Download {
+        name,
+        size: Some(md.len()),
+        media: crate::media::of(&path).into(),
+    };
+    Ok((download, Body::File(file)))
 }
 
 /// Formats that are already compressed: stored as they are rather than deflated again.
@@ -537,8 +545,8 @@ fn put(
     folder: &str,
     name: &str,
     input: &mut impl Read,
-) -> Result<serde_json::Value, Fail> {
-    let name = clean_name(name.as_ref()).ok_or_else(|| Refused::new(400, "invalid file name"))?;
+) -> Result<Saved, Fail> {
+    let name = clean_name(name.as_ref()).ok_or_else(|| Refusal::new(400, "invalid file name"))?;
     // The folder ("Downloads/Photos/2024": the upload folder is made by the first upload)
     // is made as needed, one level at a time from the root, each step checked: a symlink on
     // the way could lead outside the root, and nothing may be made out there. It is a
@@ -546,19 +554,19 @@ fn put(
     let mut inside = Inside(PathBuf::new());
     for part in relative(folder)?.components() {
         let p =
-            clean_name(part.as_os_str()).ok_or_else(|| Refused::new(400, "invalid folder name"))?;
+            clean_name(part.as_os_str()).ok_or_else(|| Refusal::new(400, "invalid folder name"))?;
         let next = inside.full(root).join(p);
         if let Err(e) = std::fs::create_dir(&next) {
             if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(Refused::new(500, format!("cannot create the folder: {e}")).into());
+                return Err(Refusal::new(500, format!("cannot create the folder: {e}")).into());
             }
         }
         inside = match std::fs::canonicalize(&next) {
             Ok(c) => Inside::of(root, &c)?,
-            Err(_) => return Err(Refused::new(403, "outside the root").into()),
+            Err(_) => return Err(Refusal::new(403, "outside the root").into()),
         };
         if !inside.full(root).is_dir() {
-            return Err(Refused::new(409, "a file is in the way of the folder").into());
+            return Err(Refusal::new(409, "a file is in the way of the folder").into());
         }
     }
     let dir = inside.full(root);
@@ -567,7 +575,7 @@ fn put(
         .write(true)
         .create_new(true)
         .open(&part)
-        .map_err(|e| Refused::new(500, format!("cannot write: {e}")))?;
+        .map_err(|e| Refusal::new(500, format!("cannot write: {e}")))?;
     let written = match copy_exactly(input, &mut file, len) {
         Ok(()) => len,
         Err(r) => {
@@ -580,16 +588,19 @@ fn put(
     let chosen = unique(&dir, name);
     if let Err(e) = std::fs::rename(&part, dir.join(&chosen)) {
         let _ = std::fs::remove_file(&part);
-        return Err(Refused::new(500, format!("cannot save: {e}")).into());
+        return Err(Refusal::new(500, format!("cannot save: {e}")).into());
     }
     let saved = Inside(inside.0.join(&chosen));
-    Ok(serde_json::json!({ "path": saved.page(), "size": written }))
+    Ok(Saved {
+        path: saved.page(),
+        size: written,
+    })
 }
 
 /// Copies the `len` bytes of `input` to `file`: an input that ends before them is
 /// refused. What follows them is no part of the request, and is not read.
-fn copy_exactly(input: &mut impl Read, file: &mut impl Write, len: u64) -> Result<(), Refused> {
-    let interrupted = || Refused::new(400, "upload interrupted");
+fn copy_exactly(input: &mut impl Read, file: &mut impl Write, len: u64) -> Result<(), Refusal> {
+    let interrupted = || Refusal::new(400, "upload interrupted");
     let mut buf = [0u8; 64 << 10];
     let mut left = len;
     while left > 0 {
@@ -606,7 +617,7 @@ fn copy_exactly(input: &mut impl Read, file: &mut impl Write, len: u64) -> Resul
         };
         left -= n as u64;
         file.write_all(&buf[..n])
-            .map_err(|e| Refused::new(507, format!("cannot write: {e}")))?;
+            .map_err(|e| Refusal::new(507, format!("cannot write: {e}")))?;
     }
     Ok(())
 }
@@ -961,14 +972,8 @@ mod tests {
                 };
                 file.set_modified(at).unwrap();
                 let listed = list(&root.0, "").unwrap();
-                let entry = listed["entries"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|e| e["name"] == name.as_str())
-                    .cloned()
-                    .unwrap();
-                assert_eq!(entry["mtime"], want, "{name}");
+                let entry = listed.entries.iter().find(|e| e.name == name).unwrap();
+                assert_eq!(entry.mtime, want, "{name}");
             }
         }
     }

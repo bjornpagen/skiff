@@ -327,7 +327,10 @@ held by another program on the same device, which serves each desktop it mounts 
 sockets in one folder, one for each service (`Service`): `<name>.voxl` takes a session's
 control stream, one connection a session; `<name>.voxl-lane` takes a lane with each
 connection; and `<name>.voxl-files`, if the mount serves it, takes one request of the
-files service with each connection (`FilesSocket`). It has the transport over the first
+files service with each connection, which is how it reaches the desktop's files
+(`Mount.files`: the app asks them only through `DesktopFiles`, in `Voxl`, which says
+nothing of how they are reached, so another way of carrying them is another
+implementation of it and nothing else). It has the transport over the first
 two (`SocketTransport`), the stream over one connection (`UnixStream`), and what a folder
 serves, read from its listing (`Mounts`: a mount is a name that has a session's sockets,
 and serves whatever else its sockets are there for). A connection to a Unix socket is made at once or refused

@@ -55,8 +55,9 @@ public struct Mount: Hashable, Sendable {
         try SocketTransport(control: path(of: .control, in: folder), lane: path(of: .lane, in: folder))
     }
 
-    /// Its files service, in the folder at the path `folder`, if it serves one.
-    public func files(in folder: String) -> FilesSocket? {
+    /// The desktop's files, by its files socket in the folder at the path `folder`, if it
+    /// serves one.
+    public func files(in folder: String) -> (any DesktopFiles)? {
         services.contains(.files) ? FilesSocket(path: path(of: .files, in: folder)) : nil
     }
 }

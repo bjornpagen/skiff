@@ -14,6 +14,7 @@
 //! one folder the relay's runs serve.
 
 use super::ssh;
+use crate::files::wire::{Asked, Download, Refusal};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -40,40 +41,6 @@ pub struct Grant {
 }
 
 type Q = Query<HashMap<String, String>>;
-
-/// A request of the files service's, as the page's request asks it, without its root:
-/// written with the shared folder as its root (`line`).
-enum Asked<'a> {
-    List {
-        path: &'a str,
-    },
-    Get {
-        path: &'a str,
-    },
-    Put {
-        folder: &'a str,
-        name: &'a str,
-        bytes: u64,
-    },
-}
-
-impl Asked<'_> {
-    /// The request's line of JSON, its root `root`, without its newline.
-    fn line(&self, root: &str) -> Vec<u8> {
-        let v = match self {
-            Asked::List { path } => serde_json::json!({ "op": "list", "root": root, "path": path }),
-            Asked::Get { path } => serde_json::json!({ "op": "get", "root": root, "path": path }),
-            Asked::Put {
-                folder,
-                name,
-                bytes,
-            } => serde_json::json!({
-                "op": "put", "root": root, "folder": folder, "name": name, "bytes": bytes
-            }),
-        };
-        v.to_string().into_bytes()
-    }
-}
 
 /// Uploads must carry this header. Browsers only send custom headers cross-origin after a
 /// CORS preflight, which the relay never answers, so other sites can't upload.
@@ -135,17 +102,10 @@ enum First {
     Refused(Response),
 }
 
-/// A run's refusal: what it says, and the HTTP status the page is to see.
-#[derive(serde::Deserialize)]
-struct Refusal {
-    error: String,
-    status: u16,
-}
-
-/// Runs the files service for the shared folder `root` with `request` on its stdin, and
-/// after it an upload's body as it comes, and reads its first line.
-async fn first(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>) -> First {
-    let mut child = match ssh::files(&files.to, root) {
+/// Runs the files service for the shared folder `request` is asked under, with `request` on
+/// its stdin, and after it an upload's body as it comes, and reads its first line.
+async fn first(files: &Files, request: Asked, body: Option<Body>) -> First {
+    let mut child = match ssh::files(&files.to, request.root()) {
         Ok(c) => c,
         Err(e) => return First::Refused(failed(StatusCode::BAD_GATEWAY, &format!("ssh: {e}"))),
     };
@@ -155,8 +115,7 @@ async fn first(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>
             "ssh gave no stdin or stdout",
         ));
     };
-    let mut line = request.line(root);
-    line.push(b'\n');
+    let line = request.line();
     // The request, then the body, go to the server while it answers. A body that breaks
     // off, or a server that stops reading, ends the server's stdin short of the length it
     // was told, which it refuses, and its refusal is the answer.
@@ -207,8 +166,8 @@ async fn first(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>
 }
 
 /// The run's whole output once it has ended well: one line of JSON.
-async fn whole(files: &Files, root: &str, request: Asked<'_>, body: Option<Body>) -> Response {
-    let (line, mut child) = match first(files, root, request, body).await {
+async fn whole(files: &Files, request: Asked, body: Option<Body>) -> Response {
+    let (line, mut child) = match first(files, request, body).await {
         First::Answer(line, _, child) => (line, child),
         First::Refused(r) => return r,
     };
@@ -245,7 +204,11 @@ pub async fn list(State(files): State<Arc<Files>>, Query(q): Q) -> Response {
     let Some(path) = q.get("path") else {
         return failed(StatusCode::BAD_REQUEST, "a listing names its folder");
     };
-    whole(&files, &g.root, Asked::List { path }, None).await
+    let list = Asked::List {
+        root: g.root,
+        path: path.clone(),
+    };
+    whole(&files, list, None).await
 }
 
 pub async fn upload(
@@ -287,19 +250,12 @@ pub async fn upload(
         None => dir.clone(),
     };
     let put = Asked::Put {
-        folder: &folder,
-        name,
+        root: g.root,
+        folder,
+        name: name.clone(),
         bytes: length,
     };
-    whole(&files, &g.root, put, Some(body)).await
-}
-
-/// What a download's line says it is.
-#[derive(serde::Deserialize)]
-struct Download {
-    name: String,
-    #[serde(rename = "type")]
-    content_type: String,
+    whole(&files, put, Some(body)).await
 }
 
 /// Streams the server's file, or folder zipped, to the page as it comes, saved under the
@@ -312,7 +268,11 @@ pub async fn download(State(files): State<Arc<Files>>, Query(q): Q) -> Response 
     let Some(path) = q.get("path") else {
         return failed(StatusCode::BAD_REQUEST, "a download names its file");
     };
-    let (line, out, child) = match first(&files, &g.root, Asked::Get { path }, None).await {
+    let get = Asked::Get {
+        root: g.root,
+        path: path.clone(),
+    };
+    let (line, out, child) = match first(&files, get, None).await {
         First::Answer(line, out, child) => (line, out, child),
         First::Refused(r) => return r,
     };
@@ -338,7 +298,7 @@ pub async fn download(State(files): State<Arc<Files>>, Query(q): Q) -> Response 
         }
     });
     let (Ok(content_type), Ok(saved_as)) = (
-        HeaderValue::from_str(&what.content_type),
+        HeaderValue::from_str(&what.media),
         HeaderValue::from_str(&disposition(&what.name)),
     ) else {
         return failed(
