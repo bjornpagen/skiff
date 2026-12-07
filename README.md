@@ -260,17 +260,87 @@ takes `--runtime DIR`, as `voxl attach` does, for a daemon whose runtime folder 
 
 ## The Swift package
 
-`apple/` is a Swift package, `Voxl`: the protocol side of a native viewer for iOS and
-macOS, and no app. It has the control stream's, the lane's and the page's messages as
-types, the relay's session and the page's as one state machine with no I/O in it, the
-page's keyboard, pointer and resize, and a driver that runs a session over two byte
-streams its host hands in. `swift test` in `apple/` holds it to this repository's own Rust
-and TypeScript: vectors the crate's tests write, a fixture the page's modules write, and
-the relay's tests of its session.
+`apple/` is a Swift package, `Voxl`: a native viewer for iOS, less its network. It has
+three libraries.
 
-Its VideoToolbox AV1 decoder (`VoxlVideoToolbox`) compiles and has never run, since the
-Mac it was written on has no AV1 decoder. It has no Opus decoder, no file transfer and no
-microphone yet.
+`Voxl` is the protocol side, for iOS and macOS, and nothing of any platform is in it: the
+control stream's, the lane's and the page's messages as types, the relay's session and the
+page's as one state machine with no I/O in it, the page's keyboard, pointer and resize, a
+driver that runs a session over two byte streams its host hands in, and what a screen
+decides apart from any window (where the picture is drawn, whether anybody sees it, how
+the cursor is drawn, what a hardware keyboard, a mouse and fingers say). `swift test` in
+`apple/` holds it to this repository's own Rust and TypeScript: vectors the crate's tests
+write, a fixture the page's modules write, the relay's tests of its session, and, for the
+screen's decisions, what each must keep over generated cases.
+
+`VoxlVideoToolbox` is the session's video decoder on VideoToolbox's AV1 decoder.
+
+`VoxlView` is the screen, for iOS: one view that runs a session over a transport of the
+host's and shows it. A SwiftUI host writes one line, and a UIKit host makes a
+`VoxlViewController` the same way:
+
+```swift
+VoxlScreen(transport: transport) { end in /* the session ended, and why */ }
+```
+
+The session runs from when the screen is made until it ends; closing the screen, or
+letting it go, closes the session. The host's Info.plist needs
+`UIApplicationSupportsIndirectInputEvents` set to `YES`, or a mouse's clicks arrive as a
+finger's. What the screen does is what the page does, as far as iOS has it:
+
+- Each decoded picture is drawn as it comes, in place of the one before, with no clock
+  between: the decoder's own buffer goes to an `AVSampleBufferDisplayLayer`, marked to be
+  displayed immediately. It is fitted to the view as the page fits its surface.
+- The desktop is asked to be the view's size, at the hello's scale, when the view is laid
+  out and when its size changes; the picture is wanted only while the view is in a window
+  of a scene in the foreground.
+- A hardware keyboard's keys go through the page's own keyboard logic, Command as the
+  shortcut key; everything held is let go when the view loses the keyboard.
+- A mouse or trackpad moves the pointer, presses the desktop's buttons and scrolls; the
+  desktop's cursor is drawn where the pointer is, and the system's pointer hidden.
+- A finger taps to click and slides to drag with the left button; two fingers scroll, and
+  two tapping click the right button.
+- The desktop's clipboard, text or image, becomes the device's.
+
+What it leaves out: the sound (the package has no Opus decoder, so the screen asks for
+none), the microphone and file transfer; the on-screen keyboard, and text that is composed
+(dead keys, input methods); a held key's repeats, which UIKit does not report; the device's
+clipboard on its way to the desktop, since reading it asks the person each time, so the
+paste shortcut pastes what the desktop's clipboard holds; and the page's other gestures (a
+hold, the trackpad mode, the pinch that zooms the view).
+
+**None of this has run on a device.** The Mac it was written on has no AV1 decoder, so the
+VideoToolbox decoder compiles and has never decoded a picture, there or in the simulator.
+The screen has run in the simulator only, on a stand-in for the decoder, with the fingers,
+the mouse and the keys a UI test makes; no hardware keyboard, mouse, trackpad or pencil has
+been tried on it.
+
+### The smoke app
+
+`apple/Smoke` is an iOS app with no network in it, for the first run on a device. It shows
+the package's screen and does two things, saying in words what each came to:
+
+- **Decode the recording** plays the package's recorded AV1 streams
+  (`apple/Fixtures/av1.jsonl`: six, from 64 x 64 to 3840 x 2160, a keyframe and a delta
+  each) through the device's own decoder onto the screen, each as a session of its own, and
+  says for each whether both pictures were decoded and shown or the exact fault.
+- **Stand-in desktop** runs a session whose pictures are drawn, not decoded: its far end
+  keeps what a desktop would (its size, the pointer, what is held down) and each picture
+  shows that state. It needs no AV1 decoder, so the screen, the window's size and every
+  input can be tried in the simulator.
+
+Its Xcode project is written by [xcodegen](https://github.com/yonaskolb/XcodeGen) and is
+not in the repository; neither is any signing. To run it on an iPad:
+
+1. `cd apple/Smoke && xcodegen && open Smoke.xcodeproj`
+2. In Xcode, select the Smoke target, and under Signing & Capabilities choose your team
+   and give the app a bundle identifier of your own. (Or say both in
+   `apple/Smoke/Local.xcconfig` before the first step, as `Smoke.xcconfig` describes; the
+   repository holds neither file.)
+3. Choose the iPad as the run destination and run. Tap **Decode the recording**.
+
+The simulator needs no signing. Either mode can be begun at launch by its name as an
+argument: `xcrun simctl launch booted com.example.voxl-smoke stand-in` (or `decoder`).
 
 ## FAQ
 

@@ -137,9 +137,10 @@ private struct Desktop {
 }
 
 @Suite struct ScreenSight {
-    /// Whatever a screen's sight becomes, in any order, a session that heard what each
-    /// change says knows what the screen is now: whether its picture is wanted, the window
-    /// it was last shown in, and, each time it was hidden, that everything held is let go.
+    /// A screen is shown while it is in a window and its app in the foreground. Whatever
+    /// its sight becomes, in any order, a session that heard what each change says knows
+    /// what the screen is now: whether its picture is wanted, the window it was last shown
+    /// in, and, each time it was hidden, that everything held is let go.
     @Test func aSessionToldEachChangeKnowsWhatIsSeen() throws {
         var rng = Xorshift(0xA076_1D64_78BD_642F)
         let sizes: [Double] = [0, 0, 320, 768, 1024.5]
@@ -149,10 +150,10 @@ private struct Desktop {
             var wants = sight.wantsVideo
             var window = sight.window
             for _ in 0..<40 {
-                let next: Sight =
-                    rng.below(3) == 0
-                    ? .hidden
-                    : .shown(WindowSize(width: sizes[rng.below(5)], height: sizes[rng.below(5)]))
+                let (inWindow, inForeground) = (rng.below(5) != 0, rng.below(5) != 0)
+                let size = WindowSize(width: sizes[rng.below(5)], height: sizes[rng.below(5)])
+                let next = Sight(inWindow: inWindow, inForeground: inForeground, size: size)
+                #expect(next == (inWindow && inForeground ? .shown(size) : .hidden))
                 let inputs = sight.inputs(becoming: next)
                 var released = 0
                 for input in inputs {
