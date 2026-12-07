@@ -1,22 +1,29 @@
 // The screen of a native viewer on iOS: a view that runs one session and is everything the
 // session meets of a viewer. It draws each picture the decoder puts out, is the session's
-// `Viewer` (the cursor, the clipboard), and says what a hardware keyboard, a mouse or
-// trackpad and fingers do, with its window's size and whether anybody can see it.
+// `Viewer` (the cursor, the clipboard), and says what a keyboard on the screen, a hardware
+// keyboard, a mouse or trackpad and fingers do, with its window's size and whether anybody
+// can see it.
 //
 // It decides nothing: where the picture is drawn, what is seen, how the cursor is drawn and
 // what each device says are Voxl's (`Fit`, `Sight`, `Cursor.Image.drawn`,
-// `HardwareKeyboard`, `Mouse`, `Pointer`), which tests hold; this file hands them UIKit's
-// events and does what they say.
+// `HardwareKeyboard`, `OnScreenKeyboard`, `Mouse`, `Pointer`), which tests hold; this file
+// hands them UIKit's events and does what they say.
+//
+// It draws one thing of its own over the picture: a button in the system's glass that
+// brings the on-screen keyboard and sends it away. That keyboard types into `TextEntry`.
 //
 // **What has run, and what has not.** In the simulator it has drawn the pictures of a
-// stand-in for the decoder, and taken the fingers, the mouse and the keys a UI test makes.
-// On a device it has done one thing: on 2026-12-07, on an iPad Pro 13-inch (M5), it drew
-// the twelve pictures the device's AV1 decoder put out of the package's recording (the
-// smoke app's decode mode). It has not run a live session or over a real transport; no
-// input has been tried on a device (no finger, hardware keyboard, mouse, trackpad or
-// pencil); a desktop whose size changes on the way has been drawn only in the simulator;
-// and two fingers panning, a mouse's buttons past the second and the desktop's clipboard
-// image have not run at all.
+// stand-in for the decoder; taken the fingers, the mouse and the keys a UI test makes;
+// been typed into from the system's on-screen keyboard, its picture fitted above the keys;
+// and repeated hardware keys held by key events made inside the app, at the simulator's
+// own delay and rate. On a device it has done one thing: on 2026-12-07, on an iPad Pro
+// 13-inch (M5), it drew the twelve pictures the device's AV1 decoder put out of the
+// package's recording (the smoke app's decode mode). It has not run a live session or over
+// a real transport; no input has been tried on a device (no finger, on-screen or hardware
+// keyboard, mouse, trackpad or pencil), so no key a person held has repeated, and no
+// keyboard a person installed has typed; a desktop whose size changes on the way has been
+// drawn only in the simulator; and two fingers panning, a mouse's buttons past the second
+// and the desktop's clipboard image have not run at all.
 #if canImport(UIKit)
     import AVFoundation
     import CoreMedia
@@ -55,7 +62,7 @@
     }
 
     @MainActor
-    final class ScreenView: UIView, UIPointerInteractionDelegate {
+    final class ScreenView: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
         typealias Picture = VideoToolboxAV1Decoder.Picture
 
         // MARK: The session
@@ -120,6 +127,17 @@
 
         /// Apple's keyboards: Command is the shortcut key, as the page has it on an iPad.
         private var keyboard = HardwareKeyboard(shortcut: .command)
+        /// What an on-screen keyboard types into: the first responder while the person
+        /// wants that keyboard, in place of this view.
+        private lazy var entry = TextEntry(
+            say: { [weak self] says in self?.say(says) },
+            firstResponder: { [weak self] isIt in self?.entryFocused(isIt) })
+        /// The one control the screen draws over the picture: it brings the on-screen
+        /// keyboard and sends it away, as the page's toolbar has one that does.
+        private let keyboardControl = UIButton(configuration: .glass())
+        /// The part of the view the picture is drawn in: all of it, but for what a
+        /// keyboard on the screen covers.
+        private let room = UILayoutGuide()
         private var pointer = Pointer()
         private var mouse = Mouse()
         /// Where the two fingers that pan were as their pan began.
@@ -145,6 +163,8 @@
             addInteraction(pointerInteraction)
             recognisers()
             listen()
+            addSubview(entry)
+            controls()
 
             let video = decoder { [weak self] (picture: Picture) async throws(DecoderFault) in
                 try await self?.show(picture)
@@ -215,7 +235,7 @@
                 case .background, .unattached: inForeground = false
                 @unknown default: inForeground = false
                 }
-                becomeFirstResponder()
+                takeKeys()
             }
             see()
         }
@@ -348,7 +368,11 @@
             switch showing {
             case .nothing: break
             case .picture(let sample, let desk, _):
-                let size = WindowSize(width: bounds.width, height: bounds.height)
+                // The desktop keeps the size it was asked to be while a keyboard is on the
+                // screen (a new size would lay out every window on it again): its picture
+                // is fitted into what the keyboard leaves, so none of it is under the keys.
+                let left = room.layoutFrame.size
+                let size = WindowSize(width: left.width, height: left.height)
                 do throws(NotASize) {
                     let fit = try Fit(desk, in: size, pixelsPerPoint: traitCollection.displayScale)
                     let surface = fit.surface
@@ -457,43 +481,136 @@
             return resigned
         }
 
+        /// Takes the hardware keyboard's keys, unless the on-screen keyboard's text entry
+        /// has them: its keys come through it to this view.
+        private func takeKeys() {
+            if !entry.isFirstResponder { becomeFirstResponder() }
+        }
+
+        /// The modifiers of the page's key events, as UIKit's flags.
+        private static let modifiers: [(UIKeyModifierFlags, Modifier)] = [
+            (.control, .control), (.command, .meta), (.shift, .shift), (.alternate, .alt),
+        ]
+
         private static func flags(_ held: UIKeyModifierFlags) -> Set<Modifier> {
-            let each: [(UIKeyModifierFlags, Modifier)] = [
-                (.control, .control), (.command, .meta), (.shift, .shift), (.alternate, .alt),
-            ]
-            return Set(each.filter { held.contains($0.0) }.map(\.1))
+            Set(modifiers.filter { held.contains($0.0) }.map(\.1))
         }
 
-        /// The presses that are a keyboard's keys, in the order they came, and the rest.
-        private func keys(_ presses: Set<UIPress>) -> (keys: [UIKey], rest: Set<UIPress>) {
-            let typed = presses.sorted { $0.timestamp < $1.timestamp }.compactMap(\.key)
-            return (typed, presses.filter { $0.key == nil })
+        /// The presses that are a keyboard's keys, in the order they came.
+        private func keys(_ presses: Set<UIPress>) -> [UIKey] {
+            presses.sorted { $0.timestamp < $1.timestamp }.compactMap(\.key)
         }
 
-        // Every key is the desktop's, so none is passed on to the app's own shortcuts: a
-        // key the system keeps for itself never comes.
+        // Every key is the desktop's, and is said as its press comes. The press is then
+        // passed on, which is how the system comes to offer the key to `keyCommands`:
+        // with nothing passed on it performs no command, and a held key is never said
+        // again.
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let (keys, rest) = keys(presses)
-            for key in keys {
+            for key in keys(presses) {
                 say(
                     keyboard.pressed(
                         usage: key.keyCode.rawValue, typed: key.characters,
                         unmodified: key.charactersIgnoringModifiers,
                         flags: ScreenView.flags(key.modifierFlags)))
             }
-            if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+            super.pressesBegan(presses, with: event)
         }
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let (keys, rest) = keys(presses)
-            for key in keys { say(keyboard.released(usage: key.keyCode.rawValue)) }
-            if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+            for key in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
+            super.pressesEnded(presses, with: event)
         }
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let (keys, rest) = keys(presses)
-            for key in keys { say(keyboard.released(usage: key.keyCode.rawValue)) }
-            if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
+            for key in keys(presses) { say(keyboard.released(usage: key.keyCode.rawValue)) }
+            super.pressesCancelled(presses, with: event)
+        }
+
+        /// A command for each held key the system may repeat, which is the key itself:
+        /// what it types with no modifier, and the modifiers it went down with. The
+        /// system performs it as the key goes down and again for each repeat, at the
+        /// delay and the rate of the person's Settings (Accessibility, Keyboards, Key
+        /// Repeat), and that is all the screen knows of a repeat: it keeps no time. The
+        /// command is before the system's own use of the key, so a key held is typed by
+        /// the system into nothing: with the on-screen keyboard's text entry the first
+        /// responder, a hardware key reaches the desktop once, from its press.
+        override var keyCommands: [UIKeyCommand]? {
+            keyboard.repeatable.map { key in
+                let flags = ScreenView.modifiers.filter { key.flags.contains($0.1) }.map(\.0)
+                let command = UIKeyCommand(
+                    title: "", image: nil, action: #selector(systemSaidDown(_:)),
+                    input: key.input, modifierFlags: UIKeyModifierFlags(flags),
+                    propertyList: key.usage)
+                command.wantsPriorityOverSystemBehavior = true
+                command.repeatBehavior = .repeatable
+                return command
+            }
+        }
+
+        @objc private func systemSaidDown(_ command: UIKeyCommand) {
+            guard let usage = command.propertyList as? Int else { return }
+            say(keyboard.systemSaidDown(usage: usage))
+        }
+
+        // MARK: The on-screen keyboard
+
+        private static let keyboardShown = (symbol: "keyboard.chevron.compact.down", says: "Hide keyboard")
+        private static let keyboardHidden = (symbol: "keyboard", says: "Show keyboard")
+
+        /// The keyboard's control, in the system's glass, floating over the picture's
+        /// corner at the system's margins and over a keyboard that is up; and the room
+        /// the picture has.
+        private func controls() {
+            // The picture goes to the view's bottom edge while no keyboard is up.
+            keyboardLayoutGuide.usesBottomSafeArea = false
+            addLayoutGuide(room)
+            keyboardControl.translatesAutoresizingMaskIntoConstraints = false
+            keyboardControl.addTarget(self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
+            addSubview(keyboardControl)
+            control(keyboardUp: false)
+            let resting = keyboardControl.bottomAnchor.constraint(
+                equalTo: layoutMarginsGuide.bottomAnchor)
+            resting.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                room.topAnchor.constraint(equalTo: topAnchor),
+                room.leadingAnchor.constraint(equalTo: leadingAnchor),
+                room.trailingAnchor.constraint(equalTo: trailingAnchor),
+                room.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+                keyboardControl.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
+                keyboardControl.bottomAnchor.constraint(
+                    lessThanOrEqualTo: layoutMarginsGuide.bottomAnchor),
+                keyboardLayoutGuide.topAnchor.constraint(
+                    greaterThanOrEqualToSystemSpacingBelow: keyboardControl.bottomAnchor,
+                    multiplier: 1),
+                resting,
+            ])
+        }
+
+        @objc private func toggleKeyboard() {
+            if entry.isFirstResponder { becomeFirstResponder() } else { entry.becomeFirstResponder() }
+        }
+
+        /// The control says which way it takes the keyboard now.
+        private func control(keyboardUp: Bool) {
+            let state = keyboardUp ? ScreenView.keyboardShown : ScreenView.keyboardHidden
+            keyboardControl.configuration?.image = UIImage(systemName: state.symbol)
+            keyboardControl.accessibilityLabel = state.says
+        }
+
+        /// The text entry became the first responder, or no longer is. As it leaves, the
+        /// hardware keys held are let go, as when this view loses them: their releases
+        /// may go unheard.
+        private func entryFocused(_ isIt: Bool) {
+            control(keyboardUp: isIt)
+            if !isIt { say(keyboard.lost()) }
+        }
+
+        /// A touch on the screen's own control is the control's, and no gesture on the
+        /// desktop.
+        func gestureRecognizer(_ recogniser: UIGestureRecognizer, shouldReceive touch: UITouch)
+            -> Bool
+        {
+            !(touch.view is UIControl)
         }
 
         // MARK: The mouse, and fingers
@@ -539,6 +656,7 @@
                 recogniser.allowedTouchTypes = fingers
             }
             for recogniser in [hover, scroll, tap, slide, twoTap, twoPan] {
+                recogniser.delegate = self
                 addGestureRecognizer(recogniser)
             }
         }
@@ -576,7 +694,7 @@
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            becomeFirstResponder()
+            takeKeys()
             mouseMoved(touches, event)
         }
 
