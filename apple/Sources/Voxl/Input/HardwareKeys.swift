@@ -3,7 +3,8 @@
 // text it types, and the modifiers held. `Keys` reads a key event in the page's vocabulary
 // (a W3C keyboard event's `code` and `key`), and this is the way there: the usage is the
 // `code`, by the table the W3C's UI Events code values give for USB, and the `key` is the
-// key's name where it types nothing and the text it types where it types.
+// key's name where it types nothing and the text it types where it types. The key bar's
+// keys (`BarKey`) are a hardware keyboard's keys by their usages, pressed as its are.
 //
 // No hardware keyboard has been tried with it: its keys have come from a UI test's typing
 // and from key events made inside the simulator.
@@ -93,9 +94,12 @@ public enum HIDKey {
     }
 }
 
-/// A hardware keyboard: each press and release is one step, and what it says to the daemon
-/// is what the step returns, in order: the key event it is, in the page's vocabulary,
-/// through the page's keyboard (`Keyboard`).
+/// The device's keyboards, as one: a hardware keyboard's keys, the key bar's (`BarKey`),
+/// which are presses of a hardware keyboard's keys by their usages, and the text a keyboard
+/// that types text typed (`Typed`). Each press and release is one step, and what it says to
+/// the daemon is what the step returns, in order: the key event it is, in the page's
+/// vocabulary, through the page's keyboard (`Keyboard`), the one behind them all, so that
+/// Control latched (`control`) holds for the next key of any of them.
 ///
 /// A press's flags are the keyboard's word of the modifiers held as the key went down. A
 /// release's are the modifier keys this keyboard holds, as the viewer saw them pressed:
@@ -110,7 +114,7 @@ public enum HIDKey {
 /// key command for each key in `repeatable`, and the system performs a held key's command
 /// once as the key goes down and once more for each repeat, at the delay and the rate the
 /// person chose in Settings (`systemSaidDown`).
-public struct HardwareKeyboard: Sendable {
+public struct DeviceKeyboard: Sendable {
     /// What the system has said, since a key's press, of the key being down.
     private enum SystemSaid: Sendable {
         case nothing
@@ -168,6 +172,21 @@ public struct HardwareKeyboard: Sendable {
     /// A keydown goes through the page's keyboard.
     private mutating func strike(_ event: KeyEvent) -> [Say] {
         keyboard.keyDown(event).says
+    }
+
+    /// Control, as the key bar latches it: for the next key of any keyboard here, or for
+    /// every key until it is let go.
+    public var control: Latch {
+        get { keyboard.control }
+        set { keyboard.control = newValue }
+    }
+
+    /// A keyboard that types text typed `typed`.
+    public mutating func type(_ typed: Typed) -> [Say] {
+        switch typed {
+        case .text(let text): keyboard.type(text)
+        case .edit(let edit): keyboard.edit(edit)
+        }
     }
 
     /// The key of this usage went down, typing `typed` (`unmodified` with no modifier),
@@ -228,11 +247,57 @@ public struct HardwareKeyboard: Sendable {
         }
     }
 
+    /// The key of this usage, held, repeats by a clock of the viewer's own (a key bar's
+    /// key held, which the system repeats for no one): said as the page says a keydown
+    /// that repeats, the modifiers as they are. Of a key not held it says nothing.
+    public mutating func repeated(usage: Int) -> [Say] {
+        guard var event = down.first(where: { $0.usage == usage })?.event else { return [] }
+        event.isRepeat = true
+        event.flags = held
+        return strike(event)
+    }
+
     /// The keyboard's focus went elsewhere: its keys' releases will not be heard, so it
     /// holds nothing, and everything held on the desktop is let go, as the page lets go
     /// when its window loses its focus.
     public mutating func lost() -> [Say] {
         down = []
         return keyboard.releaseAll()
+    }
+}
+
+/// The key bar's keys, in its order: the keys a terminal needs that an on-screen keyboard
+/// has none of. Each is a hardware keyboard's key by its usage, but Control, which the bar
+/// latches (`Latch`) and never holds.
+public enum BarKey: CaseIterable, Sendable {
+    case escape
+    case tab
+    case control
+    case left
+    case up
+    case down
+    case right
+
+    /// What a press of it does.
+    public enum Press: Equatable, Sendable {
+        /// The key of this usage goes down, and up as the press ends.
+        case key(usage: Int)
+        /// The key of this usage goes down, repeats while the press is held, and comes up
+        /// as it ends.
+        case held(usage: Int)
+        /// A tap latches Control (`Latch.tapped`).
+        case latch
+    }
+
+    public var press: Press {
+        switch self {
+        case .escape: .key(usage: 0x29)
+        case .tab: .key(usage: 0x2B)
+        case .control: .latch
+        case .right: .held(usage: 0x4F)
+        case .left: .held(usage: 0x50)
+        case .down: .held(usage: 0x51)
+        case .up: .held(usage: 0x52)
+        }
     }
 }

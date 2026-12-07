@@ -1,7 +1,8 @@
 // What a keyboard that types text types into: the on-screen keyboard, the system's or one
 // the person installed (a dictation keyboard), and an input method. It is a view of no
 // size inside the screen that is the first responder while the person wants the keyboard,
-// and it decides nothing: what its edits say is Voxl's (`OnScreenKeyboard`).
+// and it decides nothing: what its edits type is Voxl's (`OnScreenKeyboard`), and what that
+// says is the screen's keyboard's (`DeviceKeyboard`).
 //
 // It is a `UITextInput` and not a `UIKeyInput` alone because Apple's documentation of
 // `UIKeyInput` says a responder that adopts only it is offered "only a small subset of the
@@ -51,13 +52,13 @@
             override var isEmpty: Bool { from == to }
         }
 
-        private var keyboard = OnScreenKeyboard(shortcut: .command)
-        private let say: ([Say]) -> Void
+        private var keyboard = OnScreenKeyboard()
+        private let type: (Typed) -> Void
         /// Told when this becomes the first responder, and when it no longer is.
         private let firstResponder: (Bool) -> Void
 
-        init(say: @escaping ([Say]) -> Void, firstResponder: @escaping (Bool) -> Void) {
-            self.say = say
+        init(type: @escaping (Typed) -> Void, firstResponder: @escaping (Bool) -> Void) {
+            self.type = type
             self.firstResponder = firstResponder
             super.init(frame: .zero)
             // No bar of the system's shortcuts over the desktop when a hardware keyboard
@@ -96,11 +97,11 @@
         var hasText: Bool { true }
 
         func insertText(_ text: String) {
-            say(keyboard.insert(text))
+            type(keyboard.insert(text))
         }
 
         func deleteBackward() {
-            say(keyboard.deleteBackward())
+            if let typed = keyboard.deleteBackward() { type(typed) }
         }
 
         // A terminal gets exactly what was typed or said: the system corrects, completes
@@ -143,7 +144,7 @@
         func replace(_ range: UITextRange, withText text: String) {
             let span = span(of: range)
             guard span.upperBound <= length else { return }
-            say(keyboard.replace(span, with: text))
+            type(keyboard.replace(span, with: text))
         }
 
         var selectedTextRange: UITextRange? {
@@ -159,7 +160,7 @@
         }
 
         func unmarkText() {
-            say(keyboard.settle())
+            type(keyboard.settle())
         }
 
         var beginningOfDocument: UITextPosition { Position(0) }

@@ -6,12 +6,14 @@
 //
 // It decides nothing: where the picture is drawn, what is seen, how the cursor is drawn,
 // what each device says and what of the clipboard goes where are Voxl's (`Fit`, `Sight`,
-// `Cursor.Image.drawn`, `HardwareKeyboard`, `OnScreenKeyboard`, `Mouse`, `FingerGesture`,
+// `Cursor.Image.drawn`, `DeviceKeyboard`, `OnScreenKeyboard`, `Mouse`, `FingerGesture`,
 // `Pointer`, `ClipboardRegister`), which tests hold; this file hands them UIKit's events
 // and does what they say.
 //
-// It draws one thing of its own over the picture: a button in the system's glass that
-// brings the on-screen keyboard and sends it away. That keyboard types into `TextEntry`.
+// It draws its own controls over the picture's corner, in the system's glass: a button that
+// brings the on-screen keyboard and sends it away, which types into `TextEntry`; and beside
+// it one that shows the key bar (`KeyBar`) and hides it, which every screen begins with
+// hidden.
 //
 // **What has run, and what has not.** In the simulator it has drawn the pictures of a
 // stand-in for the decoder; taken the fingers, the mouse and the keys a UI test makes;
@@ -295,15 +297,23 @@
         private let pacing: Pacing
 
         /// Apple's keyboards: Command is the shortcut key, as the page has it on an iPad.
-        private var keyboard = HardwareKeyboard(shortcut: .command)
+        /// The key bar draws its Control as the keyboard latches it.
+        private var keyboard = DeviceKeyboard(shortcut: .command) {
+            didSet { if keyboard.control != oldValue.control { keyBar.show(control: keyboard.control) } }
+        }
         /// What an on-screen keyboard types into: the first responder while the person
         /// wants that keyboard, in place of this view.
         private lazy var entry = TextEntry(
-            say: { [weak self] says in self?.say(says, .event(.typed, Stopwatch.began())) },
+            type: { [weak self] typed in self?.type(typed) },
             firstResponder: { [weak self] isIt in self?.entryFocused(isIt) })
-        /// The one control the screen draws over the picture: it brings the on-screen
-        /// keyboard and sends it away, as the page's toolbar has one that does.
+        /// The control that brings the on-screen keyboard and sends it away, as the page's
+        /// toolbar has one that does.
         private let keyboardControl = UIButton(configuration: .glass())
+        /// The control beside it that shows the key bar and hides it.
+        private let keyBarControl = UIButton(configuration: .glass())
+        /// The keys a terminal needs that an on-screen keyboard has none of, hidden until
+        /// they are asked for.
+        private lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
         /// The part of the view the picture is drawn in: all of it, but for what a
         /// keyboard on the screen covers.
         private let room = UILayoutGuide()
@@ -875,8 +885,12 @@
             switch typing {
             case .hardware:
                 keyboardControl.isHidden = true
+                keyBarControl.isHidden = true
+                showKeyBar(false)
                 if entry.isFirstResponder { becomeFirstResponder() }
-            case .onScreen: keyboardControl.isHidden = false
+            case .onScreen:
+                keyboardControl.isHidden = false
+                keyBarControl.isHidden = false
             }
         }
 
@@ -961,8 +975,8 @@
         private static let keyboardHidden = (symbol: "keyboard", says: "Show keyboard")
 
         /// The keyboard's control, in the system's glass, floating over the picture's
-        /// corner at the system's margins and over a keyboard that is up; and the room
-        /// the picture has.
+        /// corner at the system's margins and over a keyboard that is up, the key bar's
+        /// control beside it and the key bar beside that; and the room the picture has.
         private func controls() {
             // The picture goes to the view's bottom edge while no keyboard is up.
             keyboardLayoutGuide.usesBottomSafeArea = false
@@ -978,6 +992,13 @@
             keyboardControl.addTarget(self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
             addSubview(keyboardControl)
             control(keyboardUp: false)
+            keyBarControl.translatesAutoresizingMaskIntoConstraints = false
+            keyBarControl.configuration?.image = UIImage(systemName: "arrowkeys")
+            keyBarControl.addTarget(self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
+            addSubview(keyBarControl)
+            keyBar.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(keyBar)
+            showKeyBar(false)
             keyboardsChanged()
             switch measuring {
             case .off: break
@@ -1021,6 +1042,14 @@
                     greaterThanOrEqualToSystemSpacingBelow: keyboardControl.bottomAnchor,
                     multiplier: 1),
                 resting,
+                keyBarControl.leadingAnchor.constraint(
+                    equalToSystemSpacingAfter: keyBar.trailingAnchor, multiplier: 1),
+                keyboardControl.leadingAnchor.constraint(
+                    equalToSystemSpacingAfter: keyBarControl.trailingAnchor, multiplier: 1),
+                keyBarControl.centerYAnchor.constraint(equalTo: keyboardControl.centerYAnchor),
+                keyBar.centerYAnchor.constraint(equalTo: keyboardControl.centerYAnchor),
+                keyBar.leadingAnchor.constraint(
+                    greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
             ])
         }
 
@@ -1029,6 +1058,37 @@
             case (.onScreen, false): entry.becomeFirstResponder()
             case (.onScreen, true), (.hardware, _): becomeFirstResponder()
             }
+        }
+
+        @objc private func toggleKeyBar() {
+            showKeyBar(keyBar.isHidden)
+        }
+
+        /// Shows the key bar, or hides it; hidden, it holds Control for no key, and its
+        /// control says it would show it.
+        private func showKeyBar(_ shown: Bool) {
+            keyBar.isHidden = !shown
+            if !shown { keyboard.control = .off }
+            keyBarControl.configuration = shown ? .prominentGlass() : .glass()
+            keyBarControl.configuration?.image = UIImage(systemName: "arrowkeys")
+            keyBarControl.accessibilityLabel = shown ? "Hide keys" : "Show keys"
+        }
+
+        /// A key of the key bar's was touched: its key pressed, held or let go, as a
+        /// hardware keyboard's would be; or Control tapped, which latches it.
+        private func struck(_ struck: KeyBar.Struck) {
+            switch struck {
+            case .down(let usage):
+                say(keyboard.pressed(usage: usage, typed: "", unmodified: "", flags: []))
+            case .repeated(let usage): say(keyboard.repeated(usage: usage))
+            case .up(let usage): say(keyboard.released(usage: usage))
+            case .latch(let taps): keyboard.control = keyboard.control.tapped(count: taps)
+            }
+        }
+
+        /// An on-screen keyboard typed.
+        private func type(_ typed: Typed) {
+            say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
         }
 
         /// The control says which way it takes the keyboard now.

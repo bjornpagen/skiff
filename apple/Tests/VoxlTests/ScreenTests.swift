@@ -316,7 +316,7 @@ private struct Desktop {
         ]
         var seen: [String: Int] = [:]
         for run in 0..<400 {
-            var keyboard = HardwareKeyboard(shortcut: run % 2 == 0 ? .command : .control)
+            var keyboard = DeviceKeyboard(shortcut: run % 2 == 0 ? .command : .control)
             var desktop = Desktop()
             var down: [Int] = []
             for _ in 0..<rng.range(1, 60) {
@@ -396,7 +396,7 @@ private struct Desktop {
         ]
         var seen: [String: Int] = [:]
         for run in 0..<400 {
-            var keyboard = HardwareKeyboard(shortcut: run % 2 == 0 ? .command : .control)
+            var keyboard = DeviceKeyboard(shortcut: run % 2 == 0 ? .command : .control)
             var desktop = Desktop()
             /// The keys held: what each pressed, and the system's words of it since.
             var down: [Int: (pressed: Keysym?, words: Int, repeats: Bool)] = [:]
@@ -501,9 +501,10 @@ private struct Desktop {
         var rng = Xorshift(0x9E37_79B9_7F4A_7C15)
         var typed = 0
         for _ in 0..<600 {
-            var keyboard = OnScreenKeyboard(shortcut: .command)
+            var keyboard = OnScreenKeyboard()
+            var device = DeviceKeyboard(shortcut: .command)
             let text = ScreenText.text(&rng)
-            let says = keyboard.insert(text)
+            let says = device.type(keyboard.insert(text))
             #expect(says == ScreenText.taps(text))
             #expect(says.count == 2 * text.unicodeScalars.count)
             var desktop = Desktop()
@@ -529,7 +530,9 @@ private struct Desktop {
         ]
         var seen: [String: Int] = [:]
         for run in 0..<400 {
-            var keyboard = OnScreenKeyboard(shortcut: .command)
+            var keyboard = OnScreenKeyboard()
+            var device = DeviceKeyboard(shortcut: .command)
+            let type = { (typed: Typed?) in typed.map { device.type($0) } ?? [] }
             /// What is composed, as the test keeps it: by code point.
             var composing: [Unicode.Scalar] = []
             for _ in 0..<rng.range(1, 40) {
@@ -538,7 +541,7 @@ private struct Desktop {
                 let expected: [Say]
                 switch rng.below(7) {
                 case 0, 1:
-                    says = keyboard.insert(text)
+                    says = type(keyboard.insert(text))
                     expected = ScreenText.taps(text)
                     composing = []
                     seen["inserted", default: 0] += 1
@@ -548,7 +551,7 @@ private struct Desktop {
                     composing = Array(text.unicodeScalars)
                     seen["composed", default: 0] += 1
                 case 3:
-                    says = keyboard.settle()
+                    says = type(keyboard.settle())
                     expected = composing.flatMap { ScreenText.taps(String($0)) }
                     if !composing.isEmpty { seen["settled", default: 0] += 1 }
                     composing = []
@@ -559,13 +562,13 @@ private struct Desktop {
                     let units = { (count: Int) in
                         composing.prefix(count).reduce(0) { $0 + String($1).utf16.count }
                     }
-                    says = keyboard.replace(units(from)..<units(to), with: text)
+                    says = type(keyboard.replace(units(from)..<units(to), with: text))
                     let whole = composing[..<from] + Array(text.unicodeScalars) + composing[to...]
                     expected = whole.flatMap { ScreenText.taps(String($0)) }
                     composing = []
                     seen["replaced", default: 0] += 1
                 case 5:
-                    says = keyboard.deleteBackward()
+                    says = type(keyboard.deleteBackward())
                     if composing.isEmpty {
                         expected = backSpace
                         seen["deleted on the desktop", default: 0] += 1
@@ -595,6 +598,159 @@ private struct Desktop {
             "deleted of what is composed", "dismissed",
         ]
         #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
+    }
+}
+
+@Suite struct TheKeyBar {
+    /// Control's latch, tapped: a tap latches it for the next key or lets it go, and the
+    /// second of two in quick succession locks it, whatever it was.
+    @Test func aTapLatchesControlAndASecondInSuccessionLocksIt() {
+        for latch in [Latch.off, .next, .locked] {
+            #expect(latch.tapped(count: 2) == .locked)
+            for count in [1, 3, 4] {
+                #expect(latch.tapped(count: count) == (latch == .off ? .next : .off), "\(latch) \(count)")
+            }
+        }
+        #expect(Latch.off.tapped(count: 1).tapped(count: 2) == .locked)
+        #expect(Latch.locked.tapped(count: 1) == .off)
+    }
+
+    /// The bar's keys are Escape, Tab and the four arrows, each a key of a hardware
+    /// keyboard's by its usage, and Control, which it latches; and only the arrows repeat.
+    @Test func theBarsKeysAreAKeyboardsKeys() throws {
+        var named: [String] = []
+        for key in BarKey.allCases {
+            switch key.press {
+            case .key(let usage):
+                named.append(try #require(HIDKey.names[usage]))
+            case .held(let usage):
+                let name = try #require(HIDKey.names[usage])
+                #expect(name.hasPrefix("Arrow"))
+                named.append(name)
+            case .latch: named.append("latch")
+            }
+        }
+        #expect(named == ["Escape", "Tab", "latch", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight"])
+    }
+
+    /// What the desktop hears of a step: each key it is pressed, in order, and whether
+    /// Control was held on the desktop as it went down.
+    private static func struck(_ says: [Say], on desktop: inout Desktop) throws -> [(Keysym, Bool)] {
+        let control = Keysym(KeyTable.control.left)
+        var struck: [(Keysym, Bool)] = []
+        for say in says {
+            guard case .command(let command) = say else { throw Vector.Missing(description: "\(say)") }
+            if case .key(let keysym, .down) = command, keysym != control {
+                struck.append((keysym, desktop.keys.contains(control)))
+            }
+            desktop.hear(command)
+        }
+        return struck
+    }
+
+    /// Control latched holds for the next key of any keyboard, and locked for every key
+    /// until it is tapped again: over generated runs of the bar's keys pressed, held,
+    /// repeated and let go, text and edits an on-screen keyboard typed, and Control tapped
+    /// once and twice in succession, each key the desktop is pressed has Control held
+    /// exactly when the latch held for it, one key lets a latch for the next key go (text
+    /// of several characters lets it go at the first), and the desktop holds nothing once
+    /// each key is let go.
+    @Test func controlLatchedHoldsForTheNextKeyOfAnyKeyboard() throws {
+        var rng = Xorshift(0x243F_6A88_85A3_08D3)
+        let letters = Array("abcxyzC1 é")
+        var seen: [String: Int] = [:]
+        for _ in 0..<300 {
+            var keyboard = DeviceKeyboard(shortcut: .command)
+            var desktop = Desktop()
+            /// The latch, as the test keeps it.
+            var latch = Latch.off
+            for _ in 0..<rng.range(1, 40) {
+                /// The keys the step strikes, each a keysym.
+                var keys: [Keysym] = []
+                var says: [Say] = []
+                switch rng.below(6) {
+                case 0:
+                    // A tap, or two in quick succession.
+                    let taps = rng.below(2) == 0 ? [1] : [1, 2]
+                    for count in taps {
+                        keyboard.control = keyboard.control.tapped(count: count)
+                        latch = count == 2 ? .locked : (latch == .off ? .next : .off)
+                    }
+                    seen["tapped \(taps.count)", default: 0] += 1
+                case 1, 2:
+                    let key = BarKey.allCases[rng.below(BarKey.allCases.count)]
+                    let usage: Int
+                    switch key.press {
+                    case .key(let one), .held(let one): usage = one
+                    case .latch: continue
+                    }
+                    says += keyboard.pressed(usage: usage, typed: "", unmodified: "", flags: [])
+                    for _ in 0..<rng.below(3) { says += keyboard.repeated(usage: usage) }
+                    says += keyboard.released(usage: usage)
+                    let name = try #require(HIDKey.names[usage])
+                    keys = [Keysym(try #require(KeyTable.named[name]))]
+                    seen["bar \(key)", default: 0] += 1
+                case 3, 4:
+                    let text = String((0..<rng.range(1, 4)).map { _ in letters[rng.below(letters.count)] })
+                    says = keyboard.type(.text(text))
+                    keys = text.unicodeScalars.map(KeyTable.character)
+                    seen["typed", default: 0] += 1
+                default:
+                    let edit = Edit.allCases[rng.below(Edit.allCases.count)]
+                    says = keyboard.type(.edit(edit))
+                    keys = [edit.taps]
+                    seen["edited", default: 0] += 1
+                }
+                let struck = try TheKeyBar.struck(says, on: &desktop)
+                #expect(struck.map(\.0) == keys)
+                for (at, (_, controlled)) in struck.enumerated() {
+                    let held = latch != .off
+                    #expect(controlled == held, "\(keys) under \(latch)")
+                    if held { seen["held for a key under \(latch)", default: 0] += 1 }
+                    if at == 0 { latch = latch == .next ? .off : latch }
+                }
+                #expect(keyboard.control == latch)
+                #expect(desktop.keys.isEmpty, "\(desktop.keys)")
+            }
+        }
+        let needed = [
+            "tapped 1", "tapped 2", "typed", "edited", "bar escape", "bar left",
+            "held for a key under next", "held for a key under locked",
+        ]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
+    }
+
+    /// An arrow held repeats as often as the bar says it does, and Control latched for its
+    /// press holds through its repeats until it is let go.
+    @Test func anArrowHeldRepeatsAsOftenAsItsClockSays() throws {
+        var rng = Xorshift(0x1319_8A2E_0370_7344)
+        let control = Keysym(KeyTable.control.left)
+        for _ in 0..<200 {
+            var keyboard = DeviceKeyboard(shortcut: .command)
+            if rng.below(2) == 0 { keyboard.control = .next }
+            let latched = keyboard.control == .next
+            guard case .held(let usage) = BarKey.allCases[rng.range(3, 7)].press else {
+                Issue.record("not an arrow")
+                continue
+            }
+            var desktop = Desktop()
+            try desktop.hear(keyboard.pressed(usage: usage, typed: "", unmodified: "", flags: []))
+            #expect(desktop.keys.contains(control) == latched)
+            let times = rng.below(30)
+            var repeats = 0
+            for _ in 0..<times {
+                for say in keyboard.repeated(usage: usage) {
+                    if case .command(.key(_, .repeat)) = say { repeats += 1 }
+                    try desktop.hear([say])
+                }
+            }
+            #expect(repeats == times)
+            #expect(desktop.keys.contains(control) == latched)
+            try desktop.hear(keyboard.released(usage: usage))
+            #expect(desktop.keys.isEmpty)
+            #expect(keyboard.repeated(usage: usage).isEmpty)
+            #expect(keyboard.control == .off)
+        }
     }
 }
 
