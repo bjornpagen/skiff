@@ -288,6 +288,19 @@ ssh desktop voxl record > clip.mp4
 ssh desktop voxl stats
 ```
 
+`voxl stats` says what the pipeline did since the daemon started, and each viewer: the
+counts (`captured`, `encoded`, `bytes`, `keyframes`), and each step's times as a
+distribution (`gate_wait`, `capture_wait`, `grab`, `convert`, `encode`, `send`), each a
+`count`, `sum_us`, the median `p50_us`, the `p99_us` 99 in 100 are within, and
+`buckets_us`, every bucket that holds any as its least time and its count. `update_bytes`
+is the same of each update's size in bytes (`sum_bytes`, `p50_bytes` and the rest), a
+keyframe's (`key`) apart from the rest's (`delta`). `took` is each lane message's time from
+going onto its lane to the page's word that it took it, and `took_video` and `took_audio`
+the updates' and the Opus packets'. `took_update` takes the updates' apart again, so a large
+frame's time is read beside a small one's: `key` is the keyframes', and `delta` a list of the
+rest's by size, smallest first, one entry for each octave that had any, `from_bytes` (a power
+of two) through just under twice that.
+
 A recording is the AV1 voxl already encodes, saved without encoding it again,
 so it costs almost no CPU. With `--audio-enabled`, it carries the desktop's sound as an
 Opus track beside the video, with the silences kept as gaps. It doesn't include the cursor (viewers draw it), and a restart

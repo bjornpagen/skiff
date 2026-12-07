@@ -1054,6 +1054,7 @@ fn encode_frames(
         hub.stats
             .bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        hub.stats.update_bytes.size(coding, bytes.len() as u64);
         // The viewers a keyframe starts start on it, and are sent it, with every viewer in
         // the chain: those the capture went on without left it when it was planned.
         if let Plan::Key(starts) = &job.frame {
@@ -1062,7 +1063,7 @@ fn encode_frames(
         }
         hub.clients_into(&mut viewers);
         for c in &viewers {
-            c.takes(&bytes, version);
+            c.takes(&bytes, coding, version);
         }
         home(job.buf);
         // What the viewers were sent is on their lanes now: dropped here, its arena is
@@ -1429,7 +1430,10 @@ pub(crate) mod tests {
     /// keyframe and are a run of the whole stream's, in its order, none left out: what a
     /// viewer is sent refers only to what it was sent before. The fourth's lane carries the
     /// stream from its first keyframe for as long as its gate was open, none left out, and
-    /// nothing from the frame its gate first passed it by at.
+    /// nothing from the frame its gate first passed it by at. And what `voxl stats` says of
+    /// the updates' bytes is the whole stream's: the keyframes' sizes apart from the rest's,
+    /// each an update's header and picture, so together they are every update encoded and
+    /// every byte.
     #[test]
     fn every_lane_starts_on_a_keyframe_and_misses_nothing_after() {
         let (w, h) = (64u32, 64u32);
@@ -1495,6 +1499,25 @@ pub(crate) mod tests {
                 all.len(),
                 61,
                 "case {case}: the first viewer missed a frame"
+            );
+            let said = hub.stats();
+            let (mut count, mut sum) = (0, 0);
+            for (coding, name) in [(Coding::Key, "key"), (Coding::Delta, "delta")] {
+                let coded = |u: &&Vec<u8>| Header::read(u).is_ok_and(|v| v.header.coding == coding);
+                let sizes: Vec<u64> = all.iter().filter(coded).map(|u| u.len() as u64).collect();
+                let bytes = &said["update_bytes"][name];
+                assert_eq!(bytes["count"], sizes.len(), "case {case}: {name}");
+                assert_eq!(
+                    bytes["sum_bytes"],
+                    sizes.iter().sum::<u64>(),
+                    "case {case}: {name}"
+                );
+                count += bytes["count"].as_u64().unwrap();
+                sum += bytes["sum_bytes"].as_u64().unwrap();
+            }
+            assert_eq!(
+                [said["encoded"].clone(), said["bytes"].clone()],
+                [count, sum]
             );
             let stuck = updates(&stuck);
             assert!(

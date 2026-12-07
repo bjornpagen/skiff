@@ -6,8 +6,13 @@
 //! of its own, and above that the times of one bucket share their [`BITS`] + 1 most
 //! significant bits. So a bucket is never wider than a [`STEPS`]th of the times in it, and
 //! every `u64` of microseconds has one: nothing is clamped, and no time is out of range.
+//!
+//! The same buckets count sizes ([`Sizes`], an update's bytes), and times kept apart by the
+//! size of what took them ([`ByOctave`]), so a large frame's time is read beside a small
+//! one's.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// The bits of a time, below its leading one, that pick its bucket: a bucket is at most
@@ -104,12 +109,34 @@ impl Reading {
     }
 }
 
+/// What a histogram's values are, as `voxl stats` names its fields: `sum_us` and the rest
+/// of times in microseconds, `sum_bytes` and the rest of sizes in bytes.
+#[derive(Clone, Copy, Debug)]
+enum Unit {
+    Micros,
+    Bytes,
+}
+
+impl Unit {
+    /// The end of each field's name that has the unit.
+    fn suffix(self) -> &'static str {
+        match self {
+            Unit::Micros => "us",
+            Unit::Bytes => "bytes",
+        }
+    }
+}
+
 impl Histogram {
     /// A step took `time`: counted. A time past `u64::MAX` microseconds is counted as that.
     pub fn took(&self, time: Duration) {
-        let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
-        self.buckets[bucket(micros)].fetch_add(1, Ordering::Relaxed);
-        self.sum.fetch_add(micros, Ordering::Relaxed);
+        self.count(u64::try_from(time.as_micros()).unwrap_or(u64::MAX));
+    }
+
+    /// One value counted, in its bucket and in the sum.
+    fn count(&self, value: u64) {
+        self.buckets[bucket(value)].fetch_add(1, Ordering::Relaxed);
+        self.sum.fetch_add(value, Ordering::Relaxed);
     }
 
     /// What `voxl stats` says of it: `together` of it alone.
@@ -122,6 +149,17 @@ impl Histogram {
     /// bucket, so under the true one by less than a sixteenth; null of no times), and every
     /// bucket that holds any, as its least time and its count.
     pub fn together(parts: &[&Histogram]) -> serde_json::Value {
+        Histogram::read(parts, Unit::Micros)
+    }
+
+    /// What `voxl stats` says of the values counted in `parts`, all together, each field
+    /// named for `unit` (`together`).
+    fn read(parts: &[&Histogram], unit: Unit) -> serde_json::Value {
+        serde_json::Value::Object(Histogram::fields(parts, unit))
+    }
+
+    /// The fields of `read`.
+    fn fields(parts: &[&Histogram], unit: Unit) -> serde_json::Map<String, serde_json::Value> {
         let count = |index: usize| -> u64 {
             let counted = |h: &&Histogram| h.buckets[index].load(Ordering::Relaxed);
             parts.iter().map(counted).sum()
@@ -135,13 +173,103 @@ impl Histogram {
             .filter(|(_, count)| **count > 0)
             .map(|(index, count)| serde_json::json!([least(index), count]))
             .collect();
-        serde_json::json!({
-            "count": reading.count(),
-            "sum_us": sum.fold(0u64, u64::wrapping_add),
-            "p50_us": reading.within(HALF),
-            "p99_us": reading.within(TAIL),
-            "buckets_us": held,
-        })
+        let u = unit.suffix();
+        let mut o = serde_json::Map::new();
+        o.insert("count".into(), reading.count().into());
+        o.insert(format!("sum_{u}"), sum.fold(0u64, u64::wrapping_add).into());
+        o.insert(format!("p50_{u}"), reading.within(HALF).into());
+        o.insert(format!("p99_{u}"), reading.within(TAIL).into());
+        o.insert(format!("buckets_{u}"), held.into());
+        o
+    }
+}
+
+/// Sizes, as a distribution: every size counted in the bucket it falls in, as a time is.
+#[derive(Default)]
+pub struct Sizes(Histogram);
+
+impl Sizes {
+    /// Something of `bytes` was made: counted.
+    pub fn size(&self, bytes: u64) {
+        self.0.count(bytes);
+    }
+
+    /// What `voxl stats` says of it: as of a [`Histogram`], each field in bytes
+    /// (`count`, `sum_bytes`, `p50_bytes`, `p99_bytes`, `buckets_bytes`).
+    pub fn stats(&self) -> serde_json::Value {
+        Histogram::read(&[&self.0], Unit::Bytes)
+    }
+}
+
+/// The classes [`ByOctave`] keeps a size's times apart by: a size's octave, the place of its
+/// leading bit, so a class holds the sizes from a power of two to under the next; and one
+/// class more, of nothing at all. So every `u64` of bytes has a class, and none is clamped.
+///
+/// @limitKind derived
+/// @owner the daemon's `voxl stats`
+/// @unit classes
+/// @scope a frame's time to its took, by its size (`hub::Tooks`)
+/// @constraint the classes must tell apart sizes that cost the transport a different number
+/// of round trips, and no finer, or a class's few times say nothing
+/// @source the coarse step of this module's own scale (a bucket's octave, above), and the
+/// transport's congestion window, which in slow start grows by every byte acknowledged and
+/// so doubles each round trip (RFC 9002 §7.3.1): a frame of the next octave needs at most
+/// one round trip more than one of this
+/// @verified 2026-12-07
+const OCTAVES: usize = u64::BITS as usize + 1;
+
+/// The class of a size of `bytes`: 0 of nothing, else one more than its leading bit's place.
+fn octave(bytes: u64) -> usize {
+    bytes.checked_ilog2().map_or(0, |place| place as usize + 1)
+}
+
+/// The least size of class `class`.
+fn octave_from(class: usize) -> u64 {
+    match class.checked_sub(1) {
+        None => 0,
+        Some(place) => 1 << place,
+    }
+}
+
+/// Times kept apart by the size of what took them, a [`Histogram`] for each octave of a
+/// size ([`OCTAVES`]). A class's histogram is made when its first time is counted, so only
+/// the sizes that came hold any memory.
+pub struct ByOctave {
+    classes: [OnceLock<Box<Histogram>>; OCTAVES],
+}
+
+impl Default for ByOctave {
+    fn default() -> ByOctave {
+        ByOctave {
+            classes: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+}
+
+impl ByOctave {
+    /// Something of `bytes` took `time`: counted in its size's class.
+    pub fn took(&self, bytes: u64, time: Duration) {
+        self.classes[octave(bytes)]
+            .get_or_init(Box::default)
+            .took(time);
+    }
+
+    /// The classes that hold any time, smallest first, each with its least size.
+    fn held(&self) -> impl Iterator<Item = (u64, &Histogram)> {
+        let classes = self.classes.iter().enumerate();
+        classes.filter_map(|(class, h)| h.get().map(|h| (octave_from(class), &**h)))
+    }
+
+    /// What `voxl stats` says of it: each class that holds any time, smallest first, as a
+    /// [`Histogram`]'s reading with `from_bytes`, the class's least size, beside it (it holds
+    /// the sizes under twice that, or nothing but 0 at 0).
+    pub fn stats(&self) -> serde_json::Value {
+        let class = |(from, h): (u64, &Histogram)| {
+            let mut fields = Histogram::fields(&[h], Unit::Micros);
+            fields.insert("from_bytes".into(), from.into());
+            serde_json::Value::Object(fields)
+        };
+        serde_json::Value::Array(self.held().map(class).collect())
     }
 }
 
@@ -271,5 +399,108 @@ mod tests {
             narrow += usize::from(band && n > 1);
         }
         assert!(empty > 100 && narrow > 300, "{empty} {narrow}");
+    }
+
+    /// A reading's fields with `_us` at their ends ended `_bytes` instead.
+    fn in_bytes(reading: serde_json::Value) -> serde_json::Value {
+        let serde_json::Value::Object(fields) = reading else {
+            panic!("a reading is an object: {reading}");
+        };
+        let renamed = fields.into_iter().map(|(name, value)| {
+            let name = match name.strip_suffix("_us") {
+                Some(stem) => format!("{stem}_bytes"),
+                None => name,
+            };
+            (name, value)
+        });
+        serde_json::Value::Object(renamed.collect())
+    }
+
+    /// A size is counted as a time of as many microseconds is, and said in bytes. Over
+    /// generated runs of sizes of every size (none, one, and up to 300): the reading of
+    /// [`Sizes`] is a [`Histogram`]'s of the same numbers as times, its fields named in bytes.
+    #[test]
+    fn a_size_is_counted_as_a_time_is() {
+        let mut rng = Xorshift::new(0x6a09_e667_f3bc_c908);
+        for run in 0..500 {
+            let (sizes, times) = (Sizes::default(), Histogram::default());
+            for _ in 0..rng.below(301) {
+                let bytes = any_time(&mut rng);
+                sizes.size(bytes);
+                times.took(Duration::from_micros(bytes));
+            }
+            assert_eq!(sizes.stats(), in_bytes(times.stats()), "run {run}");
+        }
+    }
+
+    /// Times kept apart by size are each counted in the class of its size, and nowhere else.
+    /// Over generated runs of times of things of generated sizes (none, every size, and runs
+    /// whose sizes are a few apart around a power of two): the classes said are exactly those
+    /// some size fell in, smallest first, each named by its least size, a power of two or 0;
+    /// a class's reading is a [`Histogram`]'s of exactly the times whose size is from its
+    /// least to under twice that (0 alone in the class of 0); so every time is in one class.
+    #[test]
+    fn a_time_is_counted_in_the_octave_of_its_size() {
+        let mut rng = Xorshift::new(0xbb67_ae85_84ca_a73b);
+        let (mut zero, mut edges, mut several) = (0, 0, 0);
+        for run in 0..800 {
+            let by = ByOctave::default();
+            let around = 1u64 << rng.below(64);
+            let pairs: Vec<(u64, u64)> = (0..rng.below(120))
+                .map(|_| {
+                    let bytes = match rng.below(4) {
+                        0 => around.saturating_add(rng.below(3)).saturating_sub(1),
+                        1 => rng.below(2),
+                        2.. => any_time(&mut rng),
+                    };
+                    (bytes, any_time(&mut rng) >> 16)
+                })
+                .collect();
+            for &(bytes, time) in &pairs {
+                by.took(bytes, Duration::from_micros(time));
+            }
+            let said = by.stats();
+            let classes = said.as_array().expect("an array of classes");
+            let mut froms: Vec<u64> = Vec::new();
+            let mut counted = 0;
+            for class in classes {
+                let from = class["from_bytes"].as_u64().expect("a least size");
+                assert!(
+                    from == 0 || from.is_power_of_two(),
+                    "run {run}: from {from}"
+                );
+                let within = |bytes: u64| match from {
+                    0 => bytes == 0,
+                    1.. => from <= bytes && u128::from(bytes) < 2 * u128::from(from),
+                };
+                let want = Histogram::default();
+                for &(bytes, time) in &pairs {
+                    if within(bytes) {
+                        want.took(Duration::from_micros(time));
+                    }
+                }
+                let mut reading = class.clone();
+                reading.as_object_mut().unwrap().remove("from_bytes");
+                assert_eq!(reading, want.stats(), "run {run}: from {from}");
+                counted += reading["count"].as_u64().unwrap();
+                froms.push(from);
+            }
+            assert!(
+                froms.windows(2).all(|w| w[0] < w[1]),
+                "run {run}: {froms:?}"
+            );
+            assert_eq!(
+                counted,
+                pairs.len() as u64,
+                "run {run}: every time in a class"
+            );
+            zero += usize::from(froms.first() == Some(&0));
+            edges += usize::from(froms.contains(&around) && froms.contains(&(around / 2)));
+            several += usize::from(froms.len() > 3);
+        }
+        assert!(
+            zero > 200 && edges > 100 && several > 200,
+            "{zero} {edges} {several}"
+        );
     }
 }

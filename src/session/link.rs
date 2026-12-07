@@ -40,7 +40,7 @@
 //! earlier than the one before it. The session's lock orders them and the clock is read
 //! under it (`hub::Client`), so a later time less an earlier one is taken as it is.
 
-use crate::wire::{Sequence, Track};
+use crate::wire::{Coding, Sequence, Track};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -71,12 +71,29 @@ pub enum Gate {
     Late,
 }
 
+/// What a lane carried: a video update, coded as it was, or an Opus packet. An update's
+/// time to its took and a packet's are told apart, and a keyframe's from the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carried {
+    Update(Coding),
+    Packet,
+}
+
+impl Carried {
+    /// The track the lane carries it on.
+    pub fn track(self) -> Track {
+        match self {
+            Carried::Update(_) => Track::Video,
+            Carried::Packet => Track::Audio,
+        }
+    }
+}
+
 /// A frame (a video update or an Opus packet) sent on a lane and not yet told taken.
 #[derive(Clone, Copy, Debug)]
 pub struct Sent {
     pub sequence: Sequence,
-    /// What it is: an update's time to its took and a packet's are told apart.
-    pub track: Track,
+    pub carried: Carried,
     pub at: Instant,
     pub bytes: u64,
     /// It went onto a lane with nothing on the way: its time to its took is the path's as
@@ -93,6 +110,14 @@ pub struct Outstanding {
     /// The least time a frame was on the way, from its going onto the lane to its took,
     /// since the lane last had nothing on the way; none before the lane's first took.
     fastest: Option<Duration>,
+}
+
+/// A frame a took took: what it was, its bytes, and how long it was on the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub carried: Carried,
+    pub bytes: u64,
+    pub time: Duration,
 }
 
 /// What `voxl stats` says of a lane's link.
@@ -115,12 +140,12 @@ fn micros<S: serde::Serializer>(time: &Option<Duration>, to: S) -> Result<S::Ok,
 }
 
 impl Outstanding {
-    /// A frame of `track` and `bytes`, named `sequence`, went onto the lane at `now`.
-    pub fn sent(&mut self, sequence: Sequence, track: Track, bytes: u64, now: Instant) {
+    /// A frame that is `carried` of `bytes`, named `sequence`, went onto the lane at `now`.
+    pub fn sent(&mut self, sequence: Sequence, carried: Carried, bytes: u64, now: Instant) {
         let alone = self.frames.is_empty();
         self.frames.push_back(Sent {
             sequence,
-            track,
+            carried,
             at: now,
             bytes,
             alone,
@@ -130,17 +155,13 @@ impl Outstanding {
     /// The page took the frame named `sequence`, and so every frame the lane carried before
     /// it: they are on the way no longer. If no frame on the way has that name, nothing
     /// is taken: a took of a lane since replaced, or of nothing ever sent. The took came at
-    /// `now`: `taken` is told each frame it took, its track and how long it was on the way,
-    /// from its going onto the lane to this took (`voxl stats`' `took`). This is where a took
+    /// `now`: `taken` is told each frame it took, what it was, its bytes and how long it was
+    /// on the way, from its going onto the lane to this took (`voxl stats`' `took`). This is
+    /// where a took
     /// meets its send, so it is the one place that time is known, and where the lane's
     /// fastest is kept: the time of a frame that went onto the lane at rest, or the least
     /// since.
-    pub fn took(
-        &mut self,
-        sequence: Sequence,
-        now: Instant,
-        mut taken: impl FnMut(Track, Duration),
-    ) {
+    pub fn took(&mut self, sequence: Sequence, now: Instant, mut taken: impl FnMut(Taken)) {
         if let Some(at) = self.frames.iter().position(|s| s.sequence == sequence) {
             for frame in self.frames.drain(..=at) {
                 let time = now - frame.at;
@@ -148,7 +169,11 @@ impl Outstanding {
                     (true, _) | (false, None) => time,
                     (false, Some(fastest)) => fastest.min(time),
                 });
-                taken(frame.track, time);
+                taken(Taken {
+                    carried: frame.carried,
+                    bytes: frame.bytes,
+                    time,
+                });
             }
         }
     }
@@ -194,8 +219,8 @@ impl Outstanding {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Gate, Outstanding, RESPONSE};
-    use crate::wire::{Sequence, Track};
+    use super::{Carried, Gate, Outstanding, RESPONSE};
+    use crate::wire::{Coding, Sequence};
     use crate::xorshift::Xorshift;
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
@@ -209,11 +234,12 @@ pub(crate) mod tests {
     impl Link {
         /// An update goes onto the lane.
         pub(crate) fn sent(&mut self, sequence: Sequence, bytes: u64, now: Instant) {
-            self.on.sent(sequence, Track::Video, bytes, now);
+            self.on
+                .sent(sequence, Carried::Update(Coding::Delta), bytes, now);
         }
 
         pub(crate) fn took(&mut self, sequence: Sequence, now: Instant) {
-            self.on.took(sequence, now, |_, _| {});
+            self.on.took(sequence, now, |_| {});
         }
 
         pub(crate) fn gate(&self, now: Instant) -> Gate {

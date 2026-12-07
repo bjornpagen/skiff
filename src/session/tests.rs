@@ -11,7 +11,7 @@ use crate::event::{BinUp, MicMsg};
 use crate::hub::Hub;
 use crate::session::sender::Way;
 use crate::wire::Byte;
-use crate::wire::{Capability, Down, Frame, Framer, Holds, Sequence, Track, Up};
+use crate::wire::{Capability, Coding, Down, Frame, Framer, Holds, Sequence, Track, Up};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -336,7 +336,7 @@ async fn after_the_close_no_lane_gets_a_byte() {
     let client = hub.clients.lock()[0].clone();
     for i in 0..5u8 {
         let frame = bytes::Bytes::from(vec![i; 3000]);
-        client.lane(|s| s.video(&frame, Instant::now()));
+        client.lane(|s| s.video(&frame, Coding::Delta, Instant::now()));
     }
     let mut framer = Framer::new();
     for carried in 0..5 {
@@ -349,7 +349,7 @@ async fn after_the_close_no_lane_gets_a_byte() {
         tokio::task::yield_now().await;
     }
     for _ in 5..10 {
-        client.lane(|s| s.video(&frame, Instant::now()));
+        client.lane(|s| s.video(&frame, Coding::Delta, Instant::now()));
         client.lane(|s| s.audio(&frame[..200], 0, Instant::now()));
     }
     assert!(
@@ -762,7 +762,7 @@ async fn a_broken_lane_ends_and_the_next_attaches() {
         let mut sent = 0u8;
         let mut send = |rng: &mut crate::xorshift::Xorshift| {
             let frame = bytes::Bytes::from(vec![sent; rng.range(1, most) as usize]);
-            client.lane(|s| s.video(&frame, Instant::now()));
+            client.lane(|s| s.video(&frame, Coding::Delta, Instant::now()));
             sent = sent.wrapping_add(1);
             sent.wrapping_sub(1)
         };
@@ -841,12 +841,15 @@ async fn carried(lane: &mut UnixStream, framer: &mut Framer) -> Vec<(Sequence, T
 /// lane taken. After every step what the link has outstanding is the model's: the current
 /// lane's frames not yet named, as many and of as many bytes; and what `voxl stats` says was
 /// taken is the model's: `took` counts every frame a took took, `took_video` the updates
-/// among them and `took_audio` the packets, and none of a lane replaced.
+/// among them and `took_audio` the packets, `took_update`'s `key` the keyframes among the
+/// updates and its `delta` the rest, each in the class of its size's octave (the bytes that
+/// went onto the lane from a power of two to under twice that), and none of a lane replaced.
 #[tokio::test]
 async fn a_took_counts_for_the_lane_it_was_sent_on() {
     let mut rng = crate::xorshift::Xorshift::new(0x7137_449f_23ef_65cd);
     let (mut stale, mut counted, mut sound) = (0, 0, 0);
-    let mut both = 0;
+    let (mut both, mut keyed) = (0, 0);
+    let mut octaves = std::collections::BTreeSet::new();
     for _ in 0..40 {
         let hub = Hub::new(crate::hub::tests::hello()).unwrap();
         let d = daemon(&hub);
@@ -860,15 +863,27 @@ async fn a_took_counts_for_the_lane_it_was_sent_on() {
         // and bytes; every name ever sent on a lane before it.
         let mut outstanding: Vec<(Sequence, u64)> = Vec::new();
         let mut gone: Vec<Sequence> = Vec::new();
-        // Each outstanding frame's track, in step with them; the updates and the packets
-        // told taken so far.
-        let mut tracks: Vec<Track> = Vec::new();
-        let (mut updates, mut packets) = (0u64, 0u64);
+        // Each outstanding frame's track, and an update's coding, in step with them; the
+        // updates and the packets told taken so far, the keyframes among the updates, and
+        // the rest by their size's octave, as the least size of each.
+        let mut tracks: Vec<(Track, Coding)> = Vec::new();
+        let (mut updates, mut packets, mut keys) = (0u64, 0u64, 0u64);
+        let mut deltas: std::collections::BTreeMap<u64, u64> = Default::default();
+        // How the next update is coded.
+        let mut coding = Coding::Delta;
         for _ in 0..rng.range(5, 40) {
             match rng.below(6) {
                 0 | 1 => {
-                    let frame = bytes::Bytes::from(vec![9u8; rng.range(1, 5_000) as usize]);
-                    client.lane(|s| s.video(&frame, Instant::now()));
+                    coding = match rng.below(4) {
+                        0 => Coding::Key,
+                        1.. => Coding::Delta,
+                    };
+                    let len = match rng.below(3) {
+                        0 => rng.range(1, 100),
+                        1.. => rng.range(100, 70_000),
+                    };
+                    let frame = bytes::Bytes::from(vec![9u8; len as usize]);
+                    client.lane(|s| s.video(&frame, coding, Instant::now()));
                 }
                 2 => {
                     let packet = vec![4u8; rng.range(1, 400) as usize];
@@ -880,11 +895,25 @@ async fn a_took_counts_for_the_lane_it_was_sent_on() {
                         let upto = rng.below(n as u64) as usize;
                         let sequence = outstanding[upto].0;
                         relay.say(Up::Took { sequence }).await;
-                        gone.extend(outstanding.drain(..=upto).map(|(name, _)| name));
-                        for track in tracks.drain(..=upto) {
-                            match track {
-                                Track::Video => updates += 1,
-                                Track::Audio => packets += 1,
+                        let named = outstanding.drain(..=upto);
+                        for ((name, bytes), (track, coding)) in named.zip(tracks.drain(..=upto)) {
+                            gone.push(name);
+                            match (track, coding) {
+                                (Track::Video, Coding::Key) => {
+                                    (updates, keys) = (updates + 1, keys + 1)
+                                }
+                                (Track::Video, Coding::Delta) => {
+                                    updates += 1;
+                                    // The power of two the size is from, found apart from how
+                                    // the stats find it: halved until under 2, and doubled back.
+                                    let (mut v, mut from) = (bytes, 1u64);
+                                    while v >= 2 {
+                                        v /= 2;
+                                        from *= 2;
+                                    }
+                                    *deltas.entry(from).or_default() += 1;
+                                }
+                                (Track::Audio, Coding::Key | Coding::Delta) => packets += 1,
                             }
                         }
                         counted += 1;
@@ -909,7 +938,7 @@ async fn a_took_counts_for_the_lane_it_was_sent_on() {
             for (name, track, bytes) in carried(&mut lane, &mut framer).await {
                 sound += usize::from(track == Track::Audio);
                 outstanding.push((name, bytes));
-                tracks.push(track);
+                tracks.push((track, coding));
             }
             let Way::Lane(stats) = client.lane(|s| s.stats(Instant::now())) else {
                 panic!("a session with a lane says its lane");
@@ -923,13 +952,33 @@ async fn a_took_counts_for_the_lane_it_was_sent_on() {
                 [taken("took"), taken("took_video"), taken("took_audio")],
                 [Some(updates + packets), Some(updates), Some(packets)]
             );
+            let update = &said["took_update"];
+            assert_eq!(update["key"]["count"].as_u64(), Some(keys), "{said}");
+            let classes: std::collections::BTreeMap<u64, u64> = update["delta"]
+                .as_array()
+                .expect("the classes of the deltas")
+                .iter()
+                .map(|c| {
+                    (
+                        c["from_bytes"].as_u64().unwrap(),
+                        c["count"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(classes, deltas, "{said}");
             both += usize::from(updates > 0 && packets > 0);
+            octaves.extend(deltas.keys().copied());
+            keyed += usize::from(keys > 0 && !deltas.is_empty());
         }
         drop(lane);
     }
     assert!(
         stale > 30 && counted > 30 && sound > 30 && both > 30,
         "{stale} stale, {counted} counted, {sound} packets, {both} with both taken"
+    );
+    assert!(
+        octaves.len() > 12 && keyed > 30,
+        "{octaves:?} octaves, {keyed} with keyframes and deltas taken"
     );
 }
 
@@ -961,7 +1010,7 @@ async fn a_took_wakes_the_capture_loop() {
         let mut last = None;
         for _ in 0..rng.range(1, 6) {
             let frame = bytes::Bytes::from(vec![3u8; rng.range(1, 3_000) as usize]);
-            client.lane(|s| s.video(&frame, Instant::now()));
+            client.lane(|s| s.video(&frame, Coding::Delta, Instant::now()));
             last = Some(next_frame(&mut lane, &mut framer).await.0);
         }
         let last = last.expect("an update was sent");

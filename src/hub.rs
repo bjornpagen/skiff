@@ -2,12 +2,12 @@
 //! sessions that watch them.
 
 use crate::event::Switch;
-use crate::histogram::Histogram;
+use crate::histogram::{ByOctave, Histogram, Sizes};
 use crate::session::control::Audio;
-use crate::session::link::Gate;
+use crate::session::link::{Carried, Gate, Taken};
 use crate::session::sender::{Sender, Writer};
 pub use crate::wire::Holds;
-use crate::wire::{Capability, Sequence, Track, Version};
+use crate::wire::{Capability, Coding, Sequence, Version};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -462,9 +462,8 @@ impl Client {
     /// message that took is counted in `tooks`, by how long it was on the way.
     pub fn took(&self, sequence: Sequence, tooks: &Tooks) {
         let mut v = self.viewing.lock();
-        v.sender.took(sequence, Instant::now(), |track, time| {
-            tooks.took(track, time)
-        });
+        v.sender
+            .took(sequence, Instant::now(), |taken| tooks.took(taken));
     }
 
     /// What `voxl stats` says of it now, as one read of it sees it.
@@ -551,13 +550,13 @@ impl Client {
 
     /// The encode loop has an update named `version` to send: a client in the chain takes it
     /// onto its lane, and holds it. Whether it took it.
-    pub fn takes(&self, bytes: &Bytes, version: Version) -> bool {
+    pub fn takes(&self, bytes: &Bytes, coding: Coding, version: Version) -> bool {
         let mut v = self.viewing.lock();
         let Viewing { viewer, sender, .. } = &mut *v;
         match viewer {
             Viewer::Started { through } => {
                 *through = version;
-                sender.video(bytes, Instant::now());
+                sender.video(bytes, coding, Instant::now());
                 true
             }
             Viewer::NotWatching(_) | Viewer::Watching(_) | Viewer::Promised => false,
@@ -651,6 +650,9 @@ pub struct Stats {
     pub encoded: AtomicU64,
     pub bytes: AtomicU64,
     pub keyframes: AtomicU64,
+    /// Each update's bytes as the encode loop sends it, its header and its picture (what
+    /// `bytes` sums): a keyframe's apart from the rest.
+    pub update_bytes: UpdateBytes,
     /// How long what a capture shows waited while no capture was let go: nobody watched, or
     /// no watching viewer's gate was open (`video::Hold`). It is the viewers' links' time,
     /// and no part of any time below.
@@ -675,18 +677,55 @@ pub struct Stats {
 /// are two populations (a packet is a few hundred bytes, a hundred a second; an update is
 /// whatever the screen made it, and its count is the frames a page was shown), and `voxl
 /// stats` says each and both together.
+///
+/// An update's are kept apart again by what it is, so a large frame's time is read beside a
+/// small one's: a keyframe's on their own, and every other update's by its size's octave
+/// (`histogram::ByOctave`), its size the bytes that went onto the lane, its header and its
+/// picture. Together they are `video`'s.
 #[derive(Default)]
 pub struct Tooks {
     video: Histogram,
     audio: Histogram,
+    /// A keyframe's.
+    key: Histogram,
+    /// Every other update's, by its size.
+    delta: ByOctave,
 }
 
 impl Tooks {
-    /// A page took a message of `track` that was `time` on the way.
-    pub fn took(&self, track: Track, time: std::time::Duration) {
-        match track {
-            Track::Video => self.video.took(time),
-            Track::Audio => self.audio.took(time),
+    /// A page took a message that was on the way as `taken` says.
+    pub fn took(&self, taken: Taken) {
+        let Taken {
+            carried,
+            bytes,
+            time,
+        } = taken;
+        match carried {
+            Carried::Update(coding) => {
+                self.video.took(time);
+                match coding {
+                    Coding::Key => self.key.took(time),
+                    Coding::Delta => self.delta.took(bytes, time),
+                }
+            }
+            Carried::Packet => self.audio.took(time),
+        }
+    }
+}
+
+/// The bytes of each update the encode loop sent, a keyframe's apart from the rest's.
+#[derive(Default)]
+pub struct UpdateBytes {
+    key: Sizes,
+    delta: Sizes,
+}
+
+impl UpdateBytes {
+    /// An update coded as `coding`, of `bytes`, was sent.
+    pub fn size(&self, coding: Coding, bytes: u64) {
+        match coding {
+            Coding::Key => self.key.size(bytes),
+            Coding::Delta => self.delta.size(bytes),
         }
     }
 }
@@ -859,9 +898,17 @@ impl Hub {
             "convert": st.convert.stats(),
             "encode": st.encode.stats(),
             "send": st.send.stats(),
+            "update_bytes": {
+                "key": st.update_bytes.key.stats(),
+                "delta": st.update_bytes.delta.stats(),
+            },
             "took": Histogram::together(&[&st.took.video, &st.took.audio]),
             "took_video": st.took.video.stats(),
             "took_audio": st.took.audio.stats(),
+            "took_update": {
+                "key": st.took.key.stats(),
+                "delta": st.took.delta.stats(),
+            },
             "clients": clients,
         })
     }
@@ -1378,7 +1425,7 @@ pub(crate) mod tests {
                     }
                 }
                 for (i, (c, _)) in c.iter().enumerate() {
-                    if c.takes(&Bytes::from_static(&[0; 16]), version) {
+                    if c.takes(&Bytes::from_static(&[0; 16]), Coding::Delta, version) {
                         sent.push(i);
                         // A way out it has (one without a lane takes frames into nothing,
                         // until a lane attaches and starts it over).

@@ -26,12 +26,14 @@
 //! task (`lane.rs`) takes that lock for each write, so what it writes is its session's lane
 //! as it is at that moment, and a lane that has ended gets not one byte more.
 
-use super::link::{Gate, Outstanding, Stats};
+use super::link::{Carried, Gate, Outstanding, Stats, Taken};
 use crate::hub::Out;
-use crate::wire::{Capability, Frame, Sequence, Track, PLAYER_PACKETS};
+#[cfg(test)]
+use crate::wire::Track;
+use crate::wire::{Capability, Coding, Frame, Sequence, PLAYER_PACKETS};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// A viewer's way out, as `voxl stats` says it.
 #[derive(Debug, serde::Serialize)]
@@ -84,13 +86,13 @@ impl Session {
         }
     }
 
-    /// A frame of `track` and `bytes` onto `lane` at `now`, named the next of the session's
-    /// names, and on the way until it is told taken.
-    fn send(&mut self, lane: &mut Lane, track: Track, bytes: &[u8], now: Instant) {
+    /// A frame that is `carried`, of `bytes`, onto `lane` at `now`, named the next of the
+    /// session's names, and on the way until it is told taken.
+    fn send(&mut self, lane: &mut Lane, carried: Carried, bytes: &[u8], now: Instant) {
         let sequence = self.next;
         self.next = sequence.next();
-        lane.push(sequence, track, bytes);
-        lane.sent.sent(sequence, track, bytes.len() as u64, now);
+        lane.push(sequence, carried, bytes);
+        lane.sent.sent(sequence, carried, bytes.len() as u64, now);
     }
 
     /// The Opus packets `lane` holds go onto it, oldest first, each while the gate is open
@@ -104,7 +106,7 @@ impl Session {
             let Some(packet) = lane.held.pop_front() else {
                 return;
             };
-            self.send(lane, Track::Audio, &packet, now);
+            self.send(lane, Carried::Packet, &packet, now);
             lane.spare.push(packet);
         }
     }
@@ -189,9 +191,9 @@ impl Lane {
     }
 
     /// Queues the frame named `sequence`, and wakes the writer.
-    fn push(&mut self, sequence: Sequence, track: Track, bytes: &[u8]) {
+    fn push(&mut self, sequence: Sequence, carried: Carried, bytes: &[u8]) {
         let mut buf = self.buffer();
-        Frame::encode(sequence, track, bytes, &mut buf);
+        Frame::encode(sequence, carried.track(), bytes, &mut buf);
         self.messages.push_back(buf);
         self.writer.0.notify_one();
     }
@@ -299,8 +301,9 @@ impl Sender {
     /// The relay said at `now` that the page took the frame named `sequence`, which may open
     /// the gate to the sound the lane holds. A session with no lane has nothing on the way; a
     /// recording and a closed session are told nothing. `taken` is told each frame the took
-    /// took: its track, and how long it was on the way (`link::Outstanding::took`).
-    pub fn took(&mut self, sequence: Sequence, now: Instant, taken: impl FnMut(Track, Duration)) {
+    /// took: what it was, its bytes, and how long it was on the way
+    /// (`link::Outstanding::took`).
+    pub fn took(&mut self, sequence: Sequence, now: Instant, taken: impl FnMut(Taken)) {
         match &mut self.state {
             State::Attached(s, lane) => {
                 lane.sent.took(sequence, now, taken);
@@ -320,13 +323,13 @@ impl Sender {
         }
     }
 
-    /// A video update, its header and its picture, at `now`, sent because the gate was open
-    /// when its capture was planned: onto the lane, counted until it is told taken, or to a
-    /// recording as it is. A recording whose recorder has gone takes nothing: its viewer is
-    /// removed with it.
-    pub fn video(&mut self, bytes: &bytes::Bytes, now: Instant) {
+    /// A video update, its header and its picture, coded as `coding` says, at `now`, sent
+    /// because the gate was open when its capture was planned: onto the lane, counted until
+    /// it is told taken, or to a recording as it is. A recording whose recorder has gone
+    /// takes nothing: its viewer is removed with it.
+    pub fn video(&mut self, bytes: &bytes::Bytes, coding: Coding, now: Instant) {
         match &mut self.state {
-            State::Attached(s, lane) => s.send(lane, Track::Video, bytes, now),
+            State::Attached(s, lane) => s.send(lane, Carried::Update(coding), bytes, now),
             State::Recording(to) => {
                 if to.send(Out::Bin(bytes.clone())).is_err() {
                     log::debug!("a recording ended before its viewer left");
@@ -446,7 +449,7 @@ impl Sender {
     pub(crate) fn delivered(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let frames = self.frames();
         for (sequence, _, _) in &frames {
-            self.took(*sequence, now, |_, _| {});
+            self.took(*sequence, now, |_| {});
         }
         video(frames)
     }
@@ -549,9 +552,10 @@ mod tests {
     /// - a took takes exactly the frames up to the one it names on the lane, and a took of
     ///   any other name takes nothing: what is on the way is the model's frames, video and
     ///   audio alike, byte for byte;
-    /// - each frame a took takes is told once, in the lane's order, with its track and the
-    ///   time from its going onto the lane to that took, by the model's own record of when
-    ///   each went; a frame of a lane replaced, and a took that names nothing, tell none;
+    /// - each frame a took takes is told once, in the lane's order, with what it was (an
+    ///   update, coded as it was sent, or a packet), its bytes, and the time from its going
+    ///   onto the lane to that took, by the model's own record of each; a frame of a lane
+    ///   replaced, and a took that names nothing, tell none;
     /// - the lane's fastest is the time its own tooks told of the last frame that went onto
     ///   it with nothing on the way, or the least told since, and none on a lane no took has
     ///   named a frame of: a lane that takes another's place starts with none, whatever the
@@ -566,17 +570,17 @@ mod tests {
         let (mut shut, mut dropped, mut released, mut stale) = (0, 0, 0, 0);
         let (mut late, mut several, mut first_flight, mut cumulative) = (0, 0, 0, 0);
         let (mut started_over, mut timed_out, mut afresh) = (0, 0, 0);
-        let (mut told_video, mut told_audio, mut long) = (0, 0, 0);
+        let (mut told_video, mut told_keys, mut told_audio, mut long) = (0, 0, 0, 0);
         for case in 0..400 {
             let (mut s, _writer) = Sender::with_lane();
             // The least time a frame of the lane was on the way, as the model has it.
             let mut fastest: Option<Duration> = None;
             let mut now = Instant::now();
             let mut held: VecDeque<u32> = VecDeque::new();
-            let mut on: Vec<(Sequence, Track, u64)> = Vec::new();
+            let mut on: Vec<(Sequence, Carried, u64)> = Vec::new();
             // When each frame on the lane went onto it, in step with `on`; and every frame
-            // told taken, its track and its time on the way, as the model has them (`taken`)
-            // and as the sender told them (`told`).
+            // told taken, what it was, its bytes and its time on the way, as the model has
+            // them (`taken`) and as the sender told them (`told`).
             let mut went: Vec<(Instant, bool)> = Vec::new();
             let (mut taken, mut told) = (Vec::new(), Vec::new());
             let mut names: HashSet<Sequence> = HashSet::new();
@@ -585,6 +589,11 @@ mod tests {
             for step in 0..rng.range(20, 300) {
                 let before = s.gate(now);
                 let does = STEPS[rng.below(STEPS.len() as u64) as usize];
+                // How the step's update, if it sends one, is coded.
+                let coding = match rng.below(4) {
+                    0 => Coding::Key,
+                    1.. => Coding::Delta,
+                };
                 match does {
                     Step::Capture => match before {
                         Some(Gate::Open) => {
@@ -592,7 +601,7 @@ mod tests {
                                 0 => rng.range(50_000, 400_000),
                                 1.. => rng.range(100, 5_000),
                             };
-                            s.video(&bytes::Bytes::from(vec![7; len as usize]), now)
+                            s.video(&bytes::Bytes::from(vec![7; len as usize]), coding, now)
                         }
                         Some(Gate::Late) | None => {}
                     },
@@ -615,28 +624,33 @@ mod tests {
                         0 => {}
                         n @ 1.. => {
                             let upto = rng.below(n as u64) as usize;
-                            s.took(on[upto].0, now, |track, time| told.push((track, time)));
+                            s.took(on[upto].0, now, |t| told.push(t));
                             cumulative += upto;
                             // Each frame it took, by when the frame went onto the lane.
-                            for ((name, track, _), (sent, alone)) in
+                            for ((name, carried, bytes), (sent, alone)) in
                                 on.drain(..=upto).zip(went.drain(..=upto))
                             {
-                                taken.push((track, now - sent));
+                                taken.push(Taken {
+                                    carried,
+                                    bytes,
+                                    time: now - sent,
+                                });
                                 fastest = Some(match (alone, fastest) {
                                     (true, _) | (false, None) => now - sent,
                                     (false, Some(f)) => f.min(now - sent),
                                 });
                                 afresh += usize::from(alone);
                                 gone.push(name);
-                                match track {
-                                    Track::Video => told_video += 1,
-                                    Track::Audio => told_audio += 1,
+                                match carried {
+                                    Carried::Update(Coding::Key) => told_keys += 1,
+                                    Carried::Update(Coding::Delta) => told_video += 1,
+                                    Carried::Packet => told_audio += 1,
                                 }
                             }
                             long += usize::from(
                                 taken
                                     .last()
-                                    .is_some_and(|(_, t)| *t > Duration::from_secs(1)),
+                                    .is_some_and(|t| t.time > Duration::from_secs(1)),
                             );
                         }
                     },
@@ -650,7 +664,7 @@ mod tests {
                                 }
                             },
                         };
-                        s.took(name, now, |track, time| told.push((track, time)));
+                        s.took(name, now, |t| told.push(t));
                         stale += 1;
                     }
                     Step::Stall => now += Duration::from_millis(rng.range(500, 30_000)),
@@ -666,6 +680,10 @@ mod tests {
                 let at = format!("case {case} step {step} ({does:?})");
                 for (sequence, track, bytes) in s.frames() {
                     assert!(names.insert(sequence), "{at}: a name given twice");
+                    let carried = match track {
+                        Track::Video => Carried::Update(coding),
+                        Track::Audio => Carried::Packet,
+                    };
                     match track {
                         Track::Video => assert_eq!(does, Step::Capture, "{at}"),
                         Track::Audio => {
@@ -681,7 +699,7 @@ mod tests {
                         }
                     }
                     went.push((now, on.is_empty()));
-                    on.push((sequence, track, bytes.len() as u64));
+                    on.push((sequence, carried, bytes.len() as u64));
                 }
                 assert!(s.held() <= PLAYER_PACKETS, "{at}");
                 assert_eq!(s.held(), held.len(), "{at}");
@@ -735,8 +753,8 @@ mod tests {
             "{started_over} {timed_out} {afresh}"
         );
         assert!(
-            told_video > 1_000 && told_audio > 4_000 && long > 500,
-            "{told_video} {told_audio} {long}"
+            told_video > 1_000 && told_keys > 300 && told_audio > 4_000 && long > 500,
+            "{told_video} {told_keys} {told_audio} {long}"
         );
     }
 }
