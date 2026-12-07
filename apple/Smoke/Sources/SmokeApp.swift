@@ -4,8 +4,9 @@
 //
 //   Decode the recording   plays the package's recorded AV1 streams through the device's
 //                          own decoder (`VideoToolboxAV1Decoder`) onto the screen.
-//   Stand-in desktop       runs a session whose pictures are drawn, not decoded, so the
-//                          screen, the window's size and every input can be tried anywhere.
+//   Stand-in desktop       runs a session whose pictures are drawn, not decoded, and show
+//                          what the desktop was told and what was typed, so the screen,
+//                          the window's size and every input can be tried anywhere.
 //
 // Either can be begun as the app is launched, by its name as an argument (`decoder`,
 // `stand-in`).
@@ -54,11 +55,13 @@ private struct Root: View {
                     .decoding)
                 choice(
                     "Stand-in desktop",
-                    "Runs a session whose pictures are drawn, not decoded: the screen, the window's size, the keyboard, the mouse and fingers can be tried. Needs no AV1 decoder.",
+                    "Runs a session whose pictures are drawn, not decoded, and show what the desktop was told: the window's size, what is typed on the on-screen keyboard or a hardware one, the mouse and fingers can be tried. Needs no AV1 decoder.",
                     .standingIn)
             }
             .padding(40)
             .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ground.ignoresSafeArea())
         case .decoding: DecodingScreen { doing = .choosing }
         case .standingIn: StandInScreen { doing = .choosing }
         }
@@ -66,26 +69,35 @@ private struct Root: View {
 
     private func choice(_ name: String, _ what: String, _ does: Doing) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button(name) { doing = does }.buttonStyle(.borderedProminent)
+            Button(name) { doing = does }.buttonStyle(.glass)
             Text(what).foregroundStyle(.secondary)
         }
     }
 }
 
-/// Words over the screen, where they cover the least of it.
+/// What the app draws behind its own screens: black in the dark, as a display that is
+/// off where nothing is drawn, and the system's background in the light.
+private let ground = Color(
+    uiColor: UIColor { $0.userInterfaceStyle == .dark ? .black : .systemBackground })
+
+/// Words over the screen, where they cover the least of it: a surface of the system's
+/// glass, and the way back beside it.
 private struct Words: View {
     let lines: [String]
     let back: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(lines.indices, id: \.self) { Text(lines[$0]) }
-            Button("Back", action: back).padding(.top, 4)
+        GlassEffectContainer {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(lines.indices, id: \.self) { Text(lines[$0]) }
+                }
+                .font(.system(.footnote, design: .monospaced))
+                .padding(16)
+                .glassEffect(.regular, in: .rect(cornerRadius: 26))
+                Button("Back", action: back).buttonStyle(.glass)
+            }
         }
-        .font(.system(.footnote, design: .monospaced))
-        .foregroundStyle(.white)
-        .padding(10)
-        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
         .padding(12)
     }
 }

@@ -26,10 +26,34 @@ struct StandInDesktop: Codable, Equatable, Sendable {
     var keys: [UInt32] = []
     var lastKey: [UInt32] = []
     var keyPresses = 0
+    /// How many repeats of a held key there have been.
+    var keyRepeats = 0
+    /// What was typed, as a terminal would hold it: the line being typed (a key that types
+    /// adds its character, BackSpace takes the last away, Return ends the line), and the
+    /// line before it.
+    var line = ""
+    var lineBefore = ""
     /// How often the desktop's text was copied (Control and C).
     var copies = 0
     /// How many pictures the desktop has sent before this one.
     var picture = 0
+
+    /// A key went down or repeated with no Control held: what it types is typed.
+    mutating func type(_ keysym: UInt32) {
+        switch keysym {
+        case KeyTable.backspace.value:
+            if !line.isEmpty { line.removeLast() }
+        case KeyTable.enter.value:
+            lineBefore = line
+            line = ""
+        // A keysym that is a character: Latin-1's own, or one past it by its code point.
+        case 0x20...0x7E, 0xA0...0xFF:
+            if let scalar = Unicode.Scalar(keysym) { line.unicodeScalars.append(scalar) }
+        case 0x0100_0000...0x0110_FFFF:
+            if let scalar = Unicode.Scalar(keysym - 0x0100_0000) { line.unicodeScalars.append(scalar) }
+        default: break
+        }
+    }
 }
 
 /// The far end of a stand-in session: it reads what the viewer says as a daemon does, and
@@ -116,16 +140,23 @@ actor StandInDaemon {
             }
         case (.key, 2):
             guard let keysym = numbers[0].flatMap({ UInt32(exactly: $0) }) else { break }
-            if numbers[1] == 0 {
-                desktop.keys.removeAll { $0 == keysym }
-                break
-            }
-            if !desktop.keys.contains(keysym) { desktop.keys.append(keysym) }
-            desktop.lastKey = [keysym]
-            desktop.keyPresses += 1
-            // Control and C copy the desktop's text: the viewer is sent the clipboard.
             let control = [KeyTable.control.left, KeyTable.control.right]
-            if keysym == 0x63, desktop.keys.contains(where: control.contains) {
+            let chord = desktop.keys.contains(where: control.contains)
+            switch numbers[1] {
+            case 0:
+                desktop.keys.removeAll { $0 == keysym }
+            case 1:
+                if !desktop.keys.contains(keysym) { desktop.keys.append(keysym) }
+                desktop.lastKey = [keysym]
+                desktop.keyPresses += 1
+                if !chord { desktop.type(keysym) }
+            case 2:
+                desktop.keyRepeats += 1
+                if !chord { desktop.type(keysym) }
+            default: break
+            }
+            // Control and C copy the desktop's text: the viewer is sent the clipboard.
+            if numbers[1] == 1, keysym == 0x63, chord {
                 desktop.copies += 1
                 let text = "copied from the stand-in desktop, \(desktop.copies)"
                 await self.control.feed(Down.text(#"{"t":"clip","d":"\#(text)"}"#).framed)
@@ -283,7 +314,11 @@ actor StandInDecoder: VideoDecoder {
                 + "   presses: \(desktop.presses)",
             "scrolled: \(tenths(desktop.scrolled[0])), \(tenths(desktop.scrolled[1]))",
             "keys held: \(desktop.keys.map(hex).joined(separator: " "))   presses: \(desktop.keyPresses)",
-            "last key: \(desktop.lastKey.map(hex).joined())   copies: \(desktop.copies)",
+            "last key: \(desktop.lastKey.map(hex).joined())   repeats: \(desktop.keyRepeats)"
+                + "   copies: \(desktop.copies)",
+            "typed:",
+            "  " + desktop.lineBefore,
+            "  " + desktop.line + "_",
         ]
         let size = max(14, h / 30)
         let font = CTFontCreateWithName("Menlo" as CFString, size, nil)
