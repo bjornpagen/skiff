@@ -165,14 +165,17 @@ public struct HardwareKeyboard: Sendable {
             flags: held)
     }
 
-    /// A keydown goes through the page's keyboard: one the page would hold back for a
-    /// paste is pressed at once.
+    /// A keydown goes through the page's keyboard. The paste shortcut is held back, as the
+    /// page holds it: the viewer's `paste` puts its clipboard on the desktop's and then
+    /// presses it, and its release presses it if no paste came.
     private mutating func strike(_ event: KeyEvent) -> [Say] {
-        let (says, struck) = keyboard.keyDown(event)
-        switch struck {
-        case .pressed, .nothing: return says
-        case .deferred: return says + keyboard.paste(.nothing)
-        }
+        keyboard.keyDown(event).says
+    }
+
+    /// The viewer pasted, which the paste shortcut asks of it: what its clipboard carries
+    /// goes to the desktop's, and then the shortcut held back for it is pressed.
+    public mutating func paste(_ pasted: Pasted) -> [Say] {
+        keyboard.paste(pasted)
     }
 
     /// The key of this usage went down, typing `typed` (`unmodified` with no modifier),
@@ -205,9 +208,12 @@ public struct HardwareKeyboard: Sendable {
         modifier(of: key.event) == nil && !key.unmodified.isEmpty
     }
 
-    /// The keys held that the system may repeat, in the order pressed.
+    /// The keys held that the system may repeat, in the order pressed. A paste shortcut
+    /// held back is none: the system's own command for it is the viewer's paste, which
+    /// alone may read the viewer's clipboard without asking.
     public var repeatable: [Repeatable] {
-        down.filter(repeats).map {
+        let paste = keyboard.pasteHeld
+        return down.filter { repeats($0) && $0.event.code != paste }.map {
             Repeatable(usage: $0.usage, input: $0.unmodified, flags: $0.event.flags)
         }
     }

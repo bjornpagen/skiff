@@ -54,6 +54,15 @@ public struct Keyboard: Sendable {
         commands.map(Say.command)
     }
 
+    /// The `code` of the paste shortcut's key while it is held back for the viewer's
+    /// clipboard; none while no paste is held back.
+    public var pasteHeld: String? {
+        switch pendingPaste {
+        case .nothing: nil
+        case .paste(let code, _): code
+        }
+    }
+
     /// The paste, if one is held back, lands: its key is pressed.
     private mutating func flushPaste() -> [Say] {
         switch pendingPaste {

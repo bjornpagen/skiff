@@ -874,6 +874,40 @@
             say(keyboard.systemSaidDown(usage: usage))
         }
 
+        // MARK: The device's clipboard to the desktop's
+
+        /// The system offers a paste (the paste shortcut on a hardware keyboard, the
+        /// edit menu) while the device's clipboard holds text or an image.
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            guard action == #selector(paste(_:)) else {
+                return super.canPerformAction(action, withSender: sender)
+            }
+            return UIPasteboard.general.hasStrings || UIPasteboard.general.hasImages
+        }
+
+        /// The system's paste: the person asked for it, so the device's clipboard is read
+        /// without the system asking them again. Text goes to the desktop's clipboard, or
+        /// else an image, as a PNG; then the paste shortcut held back for it is pressed.
+        override func paste(_ sender: Any?) {
+            say(keyboard.paste(ScreenView.pasted(UIPasteboard.general)))
+        }
+
+        /// What the device's clipboard carries to the desktop's: its text, or else its
+        /// image as a PNG; nothing when it holds neither, or more than one message carries.
+        private static func pasted(_ board: UIPasteboard) -> Pasted {
+            if let text = board.string {
+                do throws(ClipboardText.TooLong) { return .text(try ClipboardText(text)) } catch {
+                    return .nothing
+                }
+            }
+            if let png = board.image?.pngData() {
+                do throws(Payload.Unsendable) { return .image(try Payload(Array(png))) } catch {
+                    return .nothing
+                }
+            }
+            return .nothing
+        }
+
         // MARK: The on-screen keyboard
 
         private static let keyboardShown = (symbol: "keyboard.chevron.compact.down", says: "Hide keyboard")

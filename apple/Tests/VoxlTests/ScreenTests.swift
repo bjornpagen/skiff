@@ -374,6 +374,48 @@ private struct Desktop {
         #expect(seen["held nothing"] == 400)
     }
 
+    /// The paste shortcut on a hardware keyboard, with either shortcut key: its press
+    /// presses no key on the desktop, and it is no key the system repeats, so the
+    /// system's paste reaches the screen. A paste puts the device's clipboard on the
+    /// desktop's first and then presses the shortcut's key; with no paste, its release
+    /// presses it all the same. Either way the desktop holds nothing once the keyboard
+    /// holds nothing, and a paste's text is the clipboard's word before any key.
+    @Test func thePasteShortcutWaitsForTheDevicesClipboard() throws {
+        var rng = Xorshift(0xD1B5_4A32_D192_ED03)
+        var seen: [String: Int] = [:]
+        for run in 0..<200 {
+            let shortcut: ShortcutKey = run % 2 == 0 ? .command : .control
+            let (usage, accelerator): (Int, Modifier) = shortcut == .command ? (0xE3, .meta) : (0xE0, .control)
+            var keyboard = HardwareKeyboard(shortcut: shortcut)
+            var desktop = Desktop()
+            try desktop.hear(keyboard.pressed(usage: usage, typed: "", unmodified: "", flags: [accelerator]))
+            let pressed = keyboard.pressed(
+                usage: 0x19, typed: accelerator == .control ? "\u{16}" : "v", unmodified: "v",
+                flags: [accelerator])
+            #expect(!pressed.contains { if case .command(.key(_, .down)) = $0 { true } else { false } })
+            try desktop.hear(pressed)
+            #expect(!keyboard.repeatable.contains { $0.usage == 0x19 }, "run \(run)")
+            let pastes = rng.below(2) == 0
+            if pastes {
+                let text = String((0..<rng.range(1, 40)).map { _ in Character(Unicode.Scalar(UInt8(rng.range(32, 127)))) })
+                let pasted = keyboard.paste(.text(try ClipboardText(text)))
+                #expect(pasted.first == .command(.clipboard(try ClipboardText(text))), "run \(run)")
+                #expect(pasted.last == .command(.key(KeyTable.character("v"), .down)), "run \(run)")
+                try desktop.hear(pasted)
+                seen["pasted", default: 0] += 1
+            } else {
+                seen["released unpasted", default: 0] += 1
+            }
+            let released = keyboard.released(usage: 0x19)
+            // With no paste, the shortcut lands only now.
+            #expect(pastes != released.contains(.command(.key(KeyTable.character("v"), .down))), "run \(run)")
+            try desktop.hear(released)
+            try desktop.hear(keyboard.released(usage: usage))
+            #expect(desktop.keys.isEmpty, "run \(run): \(desktop.keys)")
+        }
+        #expect(seen["pasted", default: 0] > 50 && seen["released unpasted", default: 0] > 50, "\(seen)")
+    }
+
     /// The system says a held key is down once for its press and once more for each
     /// repeat. Over generated presses, releases, lost focus and words of the system's, of
     /// keys held and not: a key's first word since its press says nothing; each word after
@@ -410,6 +452,9 @@ private struct Desktop {
                 case 0..<12:
                     if down[key.usage] != nil { continue }
                     let flags = Set(down.keys.compactMap { modifierOf[$0] })
+                    // The paste shortcut is held back for the device's clipboard: its own test.
+                    let accelerator: Modifier = run % 2 == 0 ? .meta : .control
+                    if key.usage == 0x19, flags.contains(accelerator), !flags.contains(.alt) { continue }
                     let says = keyboard.pressed(
                         usage: key.usage, typed: flags.contains(.control) ? "\u{1}" : key.unmodified,
                         unmodified: key.unmodified, flags: flags)
