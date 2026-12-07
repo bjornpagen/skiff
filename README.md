@@ -261,7 +261,8 @@ takes `--runtime DIR`, as `voxl attach` does, for a daemon whose runtime folder 
 ## The Swift package
 
 `apple/` is a Swift package, `Voxl`: a native viewer for iOS, less its network. It has
-three libraries.
+four libraries, and beside them two apps: one to try the screen with nothing behind it,
+and Voxl, which is the desktop on an iPad.
 
 `Voxl` is the protocol side, for iOS and macOS, and nothing of any platform is in it: the
 control stream's, the lane's and the page's messages as types, the relay's session and the
@@ -283,6 +284,17 @@ host's and shows it. A SwiftUI host writes one line, and a UIKit host makes a
 ```swift
 VoxlScreen(transport: transport) { end in /* the session ended, and why */ }
 ```
+
+`VoxlSockets` is a transport for that screen, for where the connection to the host is
+held by another program on the same device, which serves each desktop it mounts as two
+Unix sockets in one folder: `<name>.voxl` takes a session's control stream, one
+connection a session, and `<name>.voxl-lane` takes a lane with each connection. It has
+the transport over the two (`SocketTransport`), the stream over one connection
+(`UnixStream`), and what a folder serves, read from its listing (`Mounts`: a mount is a
+name that has both its sockets). A connection to a Unix socket is made at once or refused
+at once, so nothing in it waits to connect, and a stream keeps nothing beside the
+connection: what arrived, what waits and whether it is closed are the system's. `swift
+test` holds it against sockets the tests listen at, on a Mac.
 
 The session runs from when the screen is made until it ends; closing the screen, or
 letting it go, closes the session. The host's Info.plist needs
@@ -372,6 +384,59 @@ not in the repository; neither is any signing. To run it on an iPad:
 
 The simulator needs no signing. Either mode can be begun at launch by its name as an
 argument: `xcrun simctl launch booted com.example.voxl-smoke stand-in` (or `decoder`).
+
+### The app
+
+`apple/App` is Voxl, an app for the iPad whose whole job is: tap the icon, see the
+desktop. It holds no key, no host and no network. Another app of the same developer team
+keeps the connection to the host and mounts each desktop as two sockets in an app
+group's folder (`VoxlSockets`). Voxl is signed for that app group, so the system lets it
+open the folder: that is all it is given, and all the login there is.
+
+- With one desktop mounted it opens straight into it; with several it lists them to pick
+  from; with none it says so.
+- It connects once when it comes to the front with no session on, at launch and on each
+  return, and once more each time it is asked. A session that ended shows why, and one
+  control: Connect again. Nothing is tried again by itself, and a session that is on
+  stays on while the app is away.
+- The picture is the whole display, black where it does not reach, with the status bar
+  and the system's overlays hidden. There is nothing to close: the app is the desktop.
+  Whatever else it draws is the system's glass, and the one control over the picture is
+  the screen's own, for the keyboard.
+
+Its Xcode project is written by xcodegen and is not in the repository, and neither is
+whose app it is or where its desktops are: `apple/App/Local.xcconfig`, which the
+repository does not hold, says them (`App.xcconfig` describes it).
+
+```
+DEVELOPMENT_TEAM = <your team's ten characters>
+PRODUCT_BUNDLE_IDENTIFIER = <an identifier of your own>
+VOXL_APP_GROUP = <the app group whose folder the desktops are mounted in>
+VOXL_MOUNTER_URL = <a URL that opens whatever mounts them; leave it out for no button>
+```
+
+With `VOXL_MOUNTER_URL` set, where no desktop answers the app offers a button that opens
+that URL, beside the one that tries again. To run it on an iPad the first time:
+
+1. Write `apple/App/Local.xcconfig` as above, then `cd apple/App && xcodegen && open
+   Voxl.xcodeproj`.
+2. In Xcode's Settings, under Accounts, have the team's account signed in. Select the
+   VoxlApp target; under Signing & Capabilities, with signing managed automatically,
+   Xcode registers the app's identifier with the App Groups capability and the group, and
+   makes a profile for it. A profile that is the team's for any app will not do: it has
+   no app groups.
+3. Choose the iPad as the run destination and run.
+
+Without a `Local.xcconfig` the app builds for the simulator, which needs no signing, and
+says that it names no app group.
+
+**What has run.** In the simulator, each thing the app shows: no desktop, several to
+pick from, one that does not answer, a session, its end and Connect again, and the
+button that opens a URL; the launch and each return to the front made one connection, and
+a return with a session on made none. The far side was a stand-in that listened at a
+mount's two sockets in the simulator's own folder for the app group and sent nothing, so
+there was no picture. On a device the app has never run: not the system letting it into
+the folder, not a connection to a real mount, not a desktop.
 
 ## FAQ
 
