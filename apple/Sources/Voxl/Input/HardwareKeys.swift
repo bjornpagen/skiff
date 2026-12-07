@@ -5,7 +5,8 @@
 // `code`, by the table the W3C's UI Events code values give for USB, and the `key` is the
 // key's name where it types nothing and the text it types where it types.
 //
-// No hardware keyboard has been tried with it.
+// No hardware keyboard has been tried with it: its keys have come from a UI test's typing
+// and from key events made inside the simulator.
 
 /// The keys of a keyboard by their USB HID usage, in the page's vocabulary.
 public enum HIDKey {
@@ -103,9 +104,32 @@ public enum HIDKey {
 ///
 /// The viewer has no clipboard it pastes from, so the paste shortcut is held back for
 /// nothing: it is pressed as it comes, and pastes what the desktop's clipboard holds.
+///
+/// A held key repeats when the system says so and not otherwise: nothing here counts time.
+/// UIKit says nothing of a repeat in a press, so the screen asks it another way: it has a
+/// key command for each key in `repeatable`, and the system performs a held key's command
+/// once as the key goes down and once more for each repeat, at the delay and the rate the
+/// person chose in Settings (`systemSaidDown`).
 public struct HardwareKeyboard: Sendable {
-    /// The keys held, by their usage, with the event each was pressed as.
-    private var down: [(usage: Int, event: KeyEvent)] = []
+    /// What the system has said, since a key's press, of the key being down.
+    private enum SystemSaid: Sendable {
+        case nothing
+        /// Its first word, which is of the press itself: the press said it already.
+        case thePress
+    }
+
+    /// A key held.
+    private struct Held: Sendable {
+        let usage: Int
+        /// The event it was pressed as.
+        let event: KeyEvent
+        /// What it types with no modifier.
+        let unmodified: String
+        var systemSaid = SystemSaid.nothing
+    }
+
+    /// The keys held, in the order pressed.
+    private var down: [Held] = []
     private var keyboard: Keyboard
 
     public init(shortcut: ShortcutKey) {
@@ -126,7 +150,7 @@ public struct HardwareKeyboard: Sendable {
             code: code, key: HIDKey.key(usage: usage, typed: typed, unmodified: unmodified),
             flags: flags)
         down.removeAll { $0.usage == usage }
-        down.append((usage, event))
+        down.append(Held(usage: usage, event: event, unmodified: unmodified))
         return event
     }
 
@@ -141,13 +165,9 @@ public struct HardwareKeyboard: Sendable {
             flags: held)
     }
 
-    /// The key of this usage went down, typing `typed` (`unmodified` with no modifier),
-    /// with `flags` held.
-    public mutating func pressed(
-        usage: Int, typed: String, unmodified: String, flags: Set<Modifier>
-    ) -> [Say] {
-        guard let event = press(usage: usage, typed: typed, unmodified: unmodified, flags: flags)
-        else { return [] }
+    /// A keydown goes through the page's keyboard: one the page would hold back for a
+    /// paste is pressed at once.
+    private mutating func strike(_ event: KeyEvent) -> [Say] {
         let (says, struck) = keyboard.keyDown(event)
         switch struck {
         case .pressed, .nothing: return says
@@ -155,10 +175,62 @@ public struct HardwareKeyboard: Sendable {
         }
     }
 
+    /// The key of this usage went down, typing `typed` (`unmodified` with no modifier),
+    /// with `flags` held.
+    public mutating func pressed(
+        usage: Int, typed: String, unmodified: String, flags: Set<Modifier>
+    ) -> [Say] {
+        guard let event = press(usage: usage, typed: typed, unmodified: unmodified, flags: flags)
+        else { return [] }
+        return strike(event)
+    }
+
     /// The key of this usage came up, or its press was taken away.
     public mutating func released(usage: Int) -> [Say] {
         guard let event = release(usage: usage) else { return [] }
         return keyboard.keyUp(event)
+    }
+
+    /// A held key the system may repeat, as the system knows it in a key command: by
+    /// what it types with no modifier, and the modifiers held as it went down.
+    public struct Repeatable: Equatable, Sendable {
+        public let usage: Int
+        public let input: String
+        public let flags: Set<Modifier>
+    }
+
+    /// Whether a held key is one the system may repeat: it is no modifier, and it types
+    /// something with no modifier, which is all the system can know it by.
+    private func repeats(_ key: Held) -> Bool {
+        modifier(of: key.event) == nil && !key.unmodified.isEmpty
+    }
+
+    /// The keys held that the system may repeat, in the order pressed.
+    public var repeatable: [Repeatable] {
+        down.filter(repeats).map {
+            Repeatable(usage: $0.usage, input: $0.unmodified, flags: $0.event.flags)
+        }
+    }
+
+    /// The system says the key of this usage is down: it performed the key's command. Its
+    /// first word since the key's press is of the press, which the press said; each word
+    /// after it is a repeat, and is said as the page says a keydown that repeats: the
+    /// key's repeat, the modifiers as they are. Of a key not held, or one that does not
+    /// repeat, it says nothing.
+    public mutating func systemSaidDown(usage: Int) -> [Say] {
+        guard let at = down.firstIndex(where: { $0.usage == usage }), repeats(down[at]) else {
+            return []
+        }
+        switch down[at].systemSaid {
+        case .nothing:
+            down[at].systemSaid = .thePress
+            return []
+        case .thePress:
+            var event = down[at].event
+            event.isRepeat = true
+            event.flags = held
+            return strike(event)
+        }
     }
 
     /// The keyboard's focus went elsewhere: its keys' releases will not be heard, so it

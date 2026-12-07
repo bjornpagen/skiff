@@ -362,6 +362,229 @@ private struct Desktop {
         #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
         #expect(seen["held nothing"] == 400)
     }
+
+    /// The system says a held key is down once for its press and once more for each
+    /// repeat. Over generated presses, releases, lost focus and words of the system's, of
+    /// keys held and not: a key's first word since its press says nothing; each word after
+    /// it, of a key that is no modifier and types something, says that key's repeat and
+    /// nothing else while the desktop holds the key, and presses it where the desktop let
+    /// it go (Command's release lets every key go, as the page has it); a word of any
+    /// other key says nothing. And nothing is said that the system did not say: the
+    /// repeats are as many as its words after the first.
+    @Test func aHeldKeyRepeatsAsOftenAsTheSystemSaysItIsDownAfterItsPress() throws {
+        var rng = Xorshift(0x2545_F491_4F6C_DD1D)
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
+        /// A key that types, a key the system names, a key it knows by nothing, a modifier.
+        let keys: [(usage: Int, unmodified: String)] =
+            (0..<26).map { (0x04 + $0, String(letters[$0])) }
+            + [(0x52, "UIKeyInputUpArrow"), (0x2A, "\u{8}"), (0x28, "\r"), (0x46, ""), (0x49, "")]
+            + (0xE0...0xE7).map { ($0, "") }
+        let modifierOf: [Int: Modifier] = [
+            0xE0: .control, 0xE1: .shift, 0xE2: .alt, 0xE3: .meta,
+            0xE4: .control, 0xE5: .shift, 0xE6: .alt, 0xE7: .meta,
+        ]
+        var seen: [String: Int] = [:]
+        for run in 0..<400 {
+            var keyboard = HardwareKeyboard(shortcut: run % 2 == 0 ? .command : .control)
+            var desktop = Desktop()
+            /// The keys held: what each pressed, and the system's words of it since.
+            var down: [Int: (pressed: Keysym?, words: Int, repeats: Bool)] = [:]
+            for _ in 0..<rng.range(1, 80) {
+                // A key held as often as any key.
+                let heldNow = down.keys.sorted()
+                let other = keys[rng.below(keys.count)]
+                let one = heldNow.isEmpty ? other.usage : heldNow[rng.below(heldNow.count)]
+                let key = rng.below(2) == 0 ? try #require(keys.first { $0.usage == one }) : other
+                switch rng.below(40) {
+                case 0..<12:
+                    if down[key.usage] != nil { continue }
+                    let flags = Set(down.keys.compactMap { modifierOf[$0] })
+                    let says = keyboard.pressed(
+                        usage: key.usage, typed: flags.contains(.control) ? "\u{1}" : key.unmodified,
+                        unmodified: key.unmodified, flags: flags)
+                    try desktop.hear(says)
+                    let pressed: Keysym? =
+                        if case .command(.key(let keysym, .down))? = says.last { keysym } else { nil }
+                    let repeats = modifierOf[key.usage] == nil && !key.unmodified.isEmpty
+                    down[key.usage] = (pressed, 0, repeats)
+                    #expect(
+                        keyboard.repeatable.contains { $0.usage == key.usage } == repeats,
+                        "run \(run): \(key)")
+                case 12..<30:
+                    let says = keyboard.systemSaidDown(usage: key.usage)
+                    guard let held = down[key.usage] else {
+                        #expect(says.isEmpty, "run \(run): a key not held said \(says)")
+                        seen["not held", default: 0] += 1
+                        continue
+                    }
+                    down[key.usage]?.words += 1
+                    guard held.repeats, held.words > 0 else {
+                        #expect(says.isEmpty, "run \(run): \(key) said \(says)")
+                        seen[held.repeats ? "the press" : "no repeat", default: 0] += 1
+                        continue
+                    }
+                    let pressed = try #require(held.pressed, "run \(run): \(key) pressed nothing")
+                    if desktop.keys.contains(pressed) {
+                        #expect(says == [.command(.key(pressed, .repeat))], "run \(run): \(says)")
+                        seen["repeat", default: 0] += 1
+                    } else {
+                        #expect(says.last == .command(.key(pressed, .down)), "run \(run): \(says)")
+                        #expect(!says.contains { if case .command(.key(_, .repeat)) = $0 { true } else { false } })
+                        seen["pressed again", default: 0] += 1
+                    }
+                    try desktop.hear(says)
+                case 30..<39:
+                    guard down.removeValue(forKey: key.usage) != nil else { continue }
+                    try desktop.hear(keyboard.released(usage: key.usage))
+                    seen["released", default: 0] += 1
+                default:
+                    try desktop.hear(keyboard.lost())
+                    down = [:]
+                    #expect(keyboard.repeatable.isEmpty)
+                    seen["lost", default: 0] += 1
+                }
+            }
+            for usage in down.keys.sorted() { try desktop.hear(keyboard.released(usage: usage)) }
+            #expect(desktop.keys.isEmpty, "run \(run): \(desktop.keys)")
+            #expect(keyboard.repeatable.isEmpty)
+        }
+        let needed = ["not held", "the press", "no repeat", "repeat", "released", "lost"]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
+        // The rarest: it takes Command let go under a held key, and then a word of that key.
+        #expect(seen["pressed again", default: 0] > 0, "\(seen)")
+    }
+}
+
+@Suite struct ScreenText {
+    /// Text as a keyboard may insert it: ASCII, a newline, Latin-1, the rest of the basic
+    /// plane, a combining mark, and characters past the basic plane.
+    private static func text(_ rng: inout Xorshift) -> String {
+        var scalars = String.UnicodeScalarView()
+        for _ in 0..<rng.below(12) {
+            let value: Int =
+                switch rng.below(7) {
+                case 0, 1: rng.range(0x20, 0x7F)
+                case 2: 0x0A
+                case 3: rng.range(0xA0, 0x100)
+                case 4: rng.range(0x100, 0xD800)
+                case 5: 0x301
+                default: rng.range(0x1F600, 0x1F650)
+                }
+            if let scalar = Unicode.Scalar(value) { scalars.append(scalar) }
+        }
+        return String(scalars)
+    }
+
+    /// What typing `text` says: each code point's keysym down and up, a newline's Return.
+    private static func taps(_ text: String) -> [Say] {
+        text.unicodeScalars.flatMap { scalar -> [Say] in
+            let keysym = scalar == "\n" ? KeyTable.enter : KeyTable.character(scalar)
+            return [.command(.key(keysym, .down)), .command(.key(keysym, .up))]
+        }
+    }
+
+    /// Any text a keyboard inserts is typed as its code points, in order, each tapped
+    /// once, a newline as Return; and the desktop holds one key at the most on the way
+    /// and none after.
+    @Test func insertedTextIsItsCodePointsEachTappedOnceInOrder() throws {
+        var rng = Xorshift(0x9E37_79B9_7F4A_7C15)
+        var typed = 0
+        for _ in 0..<600 {
+            var keyboard = OnScreenKeyboard(shortcut: .command)
+            let text = ScreenText.text(&rng)
+            let says = keyboard.insert(text)
+            #expect(says == ScreenText.taps(text))
+            #expect(says.count == 2 * text.unicodeScalars.count)
+            var desktop = Desktop()
+            for say in says {
+                try desktop.hear([say])
+                #expect(desktop.keys.count <= 1)
+            }
+            #expect(desktop.keys.isEmpty)
+            typed += text.unicodeScalars.count
+        }
+        #expect(typed > 2000)
+    }
+
+    /// Over generated edits (text inserted, composed, settled, a range of what is
+    /// composed replaced, deletions, the keyboard dismissed): the desktop is typed what
+    /// was inserted and what was settled, each once and in order; what was composed and
+    /// then replaced, deleted or dismissed is typed never; a deletion is BackSpace only
+    /// when nothing is composed; and nothing is held after any edit.
+    @Test func whatIsComposedIsTypedOnceItIsSettledAndNotBefore() throws {
+        var rng = Xorshift(0xD1B5_4A32_D192_ED03)
+        let backSpace: [Say] = [
+            .command(.key(KeyTable.backspace, .down)), .command(.key(KeyTable.backspace, .up)),
+        ]
+        var seen: [String: Int] = [:]
+        for run in 0..<400 {
+            var keyboard = OnScreenKeyboard(shortcut: .command)
+            /// What is composed, as the test keeps it: by code point.
+            var composing: [Unicode.Scalar] = []
+            for _ in 0..<rng.range(1, 40) {
+                let text = ScreenText.text(&rng)
+                let says: [Say]
+                let expected: [Say]
+                switch rng.below(7) {
+                case 0, 1:
+                    says = keyboard.insert(text)
+                    expected = ScreenText.taps(text)
+                    composing = []
+                    seen["inserted", default: 0] += 1
+                case 2:
+                    keyboard.compose(text)
+                    (says, expected) = ([], [])
+                    composing = Array(text.unicodeScalars)
+                    seen["composed", default: 0] += 1
+                case 3:
+                    says = keyboard.settle()
+                    expected = composing.flatMap { ScreenText.taps(String($0)) }
+                    if !composing.isEmpty { seen["settled", default: 0] += 1 }
+                    composing = []
+                case 4:
+                    // A range of what is composed, between two of its code points.
+                    let from = rng.below(composing.count + 1)
+                    let to = rng.range(from, composing.count + 1)
+                    let units = { (count: Int) in
+                        composing.prefix(count).reduce(0) { $0 + String($1).utf16.count }
+                    }
+                    says = keyboard.replace(units(from)..<units(to), with: text)
+                    let whole = composing[..<from] + Array(text.unicodeScalars) + composing[to...]
+                    expected = whole.flatMap { ScreenText.taps(String($0)) }
+                    composing = []
+                    seen["replaced", default: 0] += 1
+                case 5:
+                    says = keyboard.deleteBackward()
+                    if composing.isEmpty {
+                        expected = backSpace
+                        seen["deleted on the desktop", default: 0] += 1
+                    } else {
+                        expected = []
+                        // A character may be several code points.
+                        var string = String(String.UnicodeScalarView(composing))
+                        string.removeLast()
+                        composing = Array(string.unicodeScalars)
+                        seen["deleted of what is composed", default: 0] += 1
+                    }
+                default:
+                    keyboard.dismissed()
+                    (says, expected) = ([], [])
+                    composing = []
+                    seen["dismissed", default: 0] += 1
+                }
+                #expect(says == expected, "run \(run)")
+                #expect(Array(keyboard.composing.unicodeScalars) == composing, "run \(run)")
+                var desktop = Desktop()
+                try desktop.hear(says)
+                #expect(desktop.keys.isEmpty)
+            }
+        }
+        let needed = [
+            "inserted", "composed", "settled", "replaced", "deleted on the desktop",
+            "deleted of what is composed", "dismissed",
+        ]
+        #expect(needed.allSatisfy { seen[$0, default: 0] > 50 }, "\(seen)")
+    }
 }
 
 @Suite struct ScreenPointing {
