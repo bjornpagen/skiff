@@ -45,35 +45,42 @@ public struct Keysym: Hashable, Sendable {
     }
 }
 
-/// A distance in desktop pixels, finite and at most `Pixels.most` either way (`Pixels` in
-/// src/event.rs): the daemon reads no other.
+/// A distance in desktop pixels as a scroll says it, with one digit after the point: one
+/// the daemon reads, finite and at most `Pixels.most` either way as written (`Pixels` in
+/// src/event.rs).
 public struct Pixels: Equatable, Sendable {
     /// The longest pixel scroll one message carries: 2^20 desktop pixels (`MAX_SCROLL_PX`
     /// in src/event.rs).
     public static let most = 1_048_576.0
 
-    public let value: Double
+    /// The distance in tenths of a pixel, either way: the tenth nearest the value, the
+    /// larger of two equally near, as JavaScript's `toFixed(1)` rounds.
+    let tenths: Int
+    /// The value was under zero: it is written with a minus, whatever it rounds to.
+    let negative: Bool
 
     /// A distance the daemon does not read.
     public struct OutOfRange: Error, Equatable, Sendable {}
 
     public init(_ value: Double) throws(OutOfRange) {
-        guard value.magnitude <= Pixels.most else { throw OutOfRange() }
-        self.value = value
-    }
-
-    /// With one digit after the point, as JavaScript's `toFixed(1)` writes a number: the
-    /// tenth nearest its exact value, the larger of two equally near, and a minus for any
-    /// distance under zero, whatever it rounds to.
-    var fixed1: String {
+        // Past the bound by a pixel is past it however it rounds; and then it is a whole
+        // number of tenths an `Int` holds.
+        guard value.magnitude <= Pixels.most + 1 else { throw OutOfRange() }
         let whole = value.magnitude.rounded(.down)
         // Exact: the fraction of a number loses no bit of it.
         let fraction = value.magnitude - whole
         // How many of the halves between two tenths the fraction has reached. Each is the
         // sign of `fraction * 10 - (tenth + 0.5)`, fused, so rounded once: its sign is exact.
-        let tenths = (0..<10).count { (-(Double($0) + 0.5)).addingProduct(fraction, 10) >= 0 }
-        let total = Int(whole) * 10 + tenths
-        return "\(value < 0 ? "-" : "")\(total / 10).\(total % 10)"
+        let reached = (0..<10).count { (-(Double($0) + 0.5)).addingProduct(fraction, 10) >= 0 }
+        let tenths = Int(whole) * 10 + reached
+        guard tenths <= Int(Pixels.most) * 10 else { throw OutOfRange() }
+        self.tenths = tenths
+        negative = value < 0
+    }
+
+    /// As JavaScript's `toFixed(1)` writes the value.
+    var fixed1: String {
+        "\(negative ? "-" : "")\(tenths / 10).\(tenths % 10)"
     }
 }
 

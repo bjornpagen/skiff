@@ -14,14 +14,16 @@ links = "voxl"
 keywords = ["remote-desktop", "streaming", "x11", "av1"]
 categories = ["command-line-utilities", "multimedia::video"]
 # What `cargo publish` uploads: the sources build.rs and the server need, nothing from bench/.
-# apple/Fixtures is what the crate's own tests hold the Apple viewer's vectors to.
+# The two files of apple/Fixtures are what the crate's own tests hold the Apple viewer's
+# vectors to.
 include = [
 	"/Cargo.toml",
 	"/Cargo.lock",
 	"/build.rs",
 	"/src",
 	"/web",
-	"/apple/Fixtures",
+	"/apple/Fixtures/wire.jsonl",
+	"/apple/Fixtures/av1.jsonl",
 	"/README.md",
 	"/LICENSE",
 ]

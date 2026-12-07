@@ -76,6 +76,10 @@ struct Vector: CustomStringConvertible {
     var int: Int { get throws { try self.as(NSNumber.self).intValue } }
     var double: Double { get throws { try self.as(NSNumber.self).doubleValue } }
     var bytes: [UInt8] { get throws { try unhex(try string) } }
+    /// A float, which a vector says by its bits in hex.
+    var float: Double {
+        get throws { Double(bitPattern: try #require(UInt64(try string, radix: 16))) }
+    }
     /// Text, which a vector says as its UTF-8 in hex: Foundation's reader of JSON drops a
     /// byte-order mark from a string, and a text is held to its bytes.
     var text: String { get throws { try #require(String(validating: try bytes, as: UTF8.self)) } }
