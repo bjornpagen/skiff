@@ -1,5 +1,5 @@
 //! The daemon's two unix sockets, bound where the flags say, each with the mode its callers
-//! need: the control socket only for this user, the lane socket also for the proxy's group.
+//! need: the control socket only for this user, the lane socket also for the tunnel's group.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -11,7 +11,7 @@ enum Mode {
     /// The daemon's own user (`voxl attach` over ssh): 0600. The peer's uid is checked
     /// as well (`peer`), so a mode loosened by hand lets nobody else in.
     User,
-    /// The user and the socket's group, which the proxy's user is in: 0660.
+    /// The user and the socket's group, which the tunnel's user is in: 0660.
     Group,
 }
 
@@ -109,7 +109,7 @@ fn listener(what: &'static str, path: &Path, mode: Mode) -> Result<UnixListener,
 pub fn control(path: &Path) -> Result<UnixListener, Unbound> {
     listener("control", path, Mode::User)
 }
-/// The lane socket at `path`, where a proxy's TCP to the lane port arrives.
+/// The lane socket at `path`, where each connection the tunnel carries arrives.
 pub fn lane(path: &Path) -> Result<UnixListener, Unbound> {
     listener("lane", path, Mode::Group)
 }

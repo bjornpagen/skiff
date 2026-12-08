@@ -4,11 +4,11 @@
 //!
 //! The control stream carries the page's messages up as they are, the daemon's down as they
 //! are, the lane's confirmation, and the relay's own word of each frame the page took. The
-//! lane is one stream through an HTTP CONNECT proxy, which carries every frame whole and in
-//! order: the screen's updates and the sound.
+//! lane is one stream from a unix socket, the local end of a tunnel to the daemon's lane
+//! socket, which carries every frame whole and in order: the screen's updates and the sound.
 //!
-//! **The start.** Nothing waits for what it does not need. The proxy is asked for the lane's
-//! stream as the session begins, beside ssh: the stream needs nothing of the session. The
+//! **The start.** Nothing waits for what it does not need. The lane socket is connected as
+//! the session begins, beside ssh: the stream needs nothing of the session. The
 //! session's capability, the control stream's first message, is written on the stream as
 //! soon as both are there, and the hello is given to the page as soon as it comes, whether
 //! the lane is open yet or not. What the page says goes up the control stream from the
@@ -31,7 +31,6 @@
 //! spends the turn, and only the page's word makes the next, so no frame is given while one
 //! waits to be taken.
 
-use super::proxy::{self, ProxyError};
 use super::ssh;
 use crate::wire::{self, Capability, Down, Frame, Framer, Header, Holds, Sequence, Track, Up};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -47,27 +46,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::Notify;
 use turn::{Turn, Untaken};
 
-/// How a session gets its lane's stream: one way, said once on the command line.
-#[derive(Debug, PartialEq)]
-pub enum Way {
-    /// By an HTTP CONNECT through `proxy` to `place`, as the server's proxy is asked for
-    /// it: that daemon's lane.
-    Proxy {
-        proxy: proxy::Endpoint,
-        place: proxy::Place,
-    },
-    /// By connecting a unix socket of this machine, the local end of a tunnel that
-    /// carries each connection, as it is, to the daemon's lane socket.
-    Socket(Socket),
-}
-
-/// A lane socket's path (`--lane-socket`): absolute, so it names the same socket wherever
-/// the relay was started.
+/// A lane socket's path (`--lane-socket`): a unix socket of this machine, the local end of a
+/// tunnel that carries each connection, as it is, to the daemon's lane socket. Absolute, so
+/// it names the same socket wherever the relay was started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Socket(PathBuf);
 
@@ -86,8 +72,8 @@ impl Socket {
 
 /// What every session is started with.
 pub struct Config {
-    /// How the lane's stream is got.
-    pub lane: Way,
+    /// The lane socket each session's lane is connected from.
+    pub lane: Socket,
     pub ssh: ssh::Destination,
     /// Which daemon on the server `voxl attach` reaches.
     pub daemon: ssh::Daemon,
@@ -150,8 +136,6 @@ pub enum End {
     /// The control stream's first message was not the capability, a second one came, or the
     /// lane was confirmed when it was not waiting to be.
     Capability,
-    /// The lane could not be opened through the proxy.
-    Proxy(ProxyError),
     /// The lane's socket could not be connected.
     Socket(std::io::Error),
     /// The lane ended before it was attached: the daemon or the transport refuses it.
@@ -175,7 +159,6 @@ impl fmt::Display for End {
             End::Control(e) => write!(f, "the control stream is broken: {e}"),
             End::Text(e) => write!(f, "the server's voxl sent text that is no message: {e}"),
             End::Capability => write!(f, "the server's voxl did not open the session as expected"),
-            End::Proxy(error) => write!(f, "the lane: {error}"),
             End::Socket(e) => write!(f, "the lane: its socket: {e}"),
             End::LaneEnded(why) => write!(f, "the lane ended before it was attached: {why}"),
             End::Lane(error) => write!(f, "the lane is broken: {error}"),
@@ -209,7 +192,6 @@ async fn run(socket: WebSocket, cfg: Arc<Config>) {
         | End::Control(_)
         | End::Text(_)
         | End::Capability
-        | End::Proxy(_)
         | End::Socket(_)
         | End::LaneEnded(_)
         | End::Lane(_) => {
@@ -357,8 +339,8 @@ async fn upward(
     }
 }
 
-/// How the lane's stream is got: from the proxy or the lane socket, in a session; in the
-/// tests, in memory.
+/// How the lane's stream is got: from the lane socket, in a session; in the tests, in
+/// memory.
 trait Door: Clone + Send {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
     /// Asks for the lane's stream. It needs nothing of the session, so it is asked for as
@@ -366,30 +348,26 @@ trait Door: Clone + Send {
     fn connect(self) -> impl Future<Output = Result<Connected<Self::Stream>, End>> + Send;
 }
 
-/// The lane's stream as its door gave it: nothing has been sent on it.
-struct Connected<S> {
-    stream: S,
-    /// What came with the proxy's answer, past its head: the lane's first bytes. A lane
-    /// socket's stream comes with none.
-    framer: Framer,
-}
+/// The lane's stream as its door gave it: nothing has been sent on it, and nothing has come.
+struct Connected<S>(S);
 
 impl<S: AsyncWrite + Unpin> Connected<S> {
     /// Attaches the lane to the session: its capability and what the page holds of the
     /// stream are the lane's first bytes, and the only ones the relay ever sends on it.
-    async fn attach(mut self, key: &Capability, holds: Holds) -> Result<Open<S>, End> {
+    async fn attach(self, key: &Capability, holds: Holds) -> Result<Open<S>, End> {
+        let Connected(mut stream) = self;
         let mut said = Vec::new();
         holds.encode(&mut said);
         // The capability goes from where it lies: it is copied into no buffer.
         for bytes in [&key.bytes()[..], &said] {
-            self.stream
+            stream
                 .write_all(bytes)
                 .await
                 .map_err(|e| End::LaneEnded(format!("writing its first bytes: {e}")))?;
         }
         Ok(Open {
-            stream: self.stream,
-            framer: self.framer,
+            stream,
+            framer: Framer::new(),
             read: vec![0; READ],
             standing: Standing::Unconfirmed,
         })
@@ -468,11 +446,11 @@ impl<S: AsyncRead + Unpin> Open<S> {
     }
 }
 
-/// The proxy being asked for the lane's stream, before the session's capability came.
+/// The lane socket being connected, before the session's capability came.
 type Connecting<'d, S> = Pin<Box<dyn Future<Output = Result<Connected<S>, End>> + Send + 'd>>;
 
-/// The lane being opened, once the capability is known: the proxy asked for its stream (or
-/// already answered), then the capability written on it.
+/// The lane being opened, once the capability is known: its socket connected (or already
+/// connected), then the capability written on it.
 type Attaching<'k, S> = Pin<Box<dyn Future<Output = Result<Open<S>, End>> + Send + 'k>>;
 
 /// The lane opened through `door` and attached with `key`, its page holding `holds`.
@@ -486,14 +464,14 @@ fn attaching<'k, D: Door + 'k>(
 
 /// The lane before the session's capability came: nothing can be written on it.
 enum Unkeyed<'d, S> {
-    /// The proxy is being asked.
-    Asking(Connecting<'d, S>),
-    /// The proxy answered: the stream waits for the capability.
+    /// The lane socket is being connected.
+    Connecting(Connecting<'d, S>),
+    /// The lane socket is connected: the stream waits for the capability.
     Connected(Connected<S>),
 }
 
 /// A session's lane, once its capability came, and the page's turn, which are one state. The
-/// lane's stream needs the proxy's answer and the capability written; a turn needs the hello
+/// lane's stream needs its socket connected and the capability written; a turn needs the hello
 /// given; giving a frame needs an open lane and a turn. Each arm holds what has come, and
 /// waits for exactly what is still missing (`serve` says what each waits on).
 enum Lane<'k, S> {
@@ -627,31 +605,8 @@ impl Control for Ssh<'_> {
     }
 }
 
-/// A way to the daemon's lane in a session: an HTTP CONNECT through the proxy.
-#[derive(Clone, Copy)]
-struct Proxied<'a> {
-    proxy: &'a proxy::Endpoint,
-    place: &'a proxy::Place,
-}
-
-impl Door for Proxied<'_> {
-    type Stream = TcpStream;
-
-    async fn connect(self) -> Result<Connected<TcpStream>, End> {
-        let reader = proxy::connect(self.proxy, self.place)
-            .await
-            .map_err(End::Proxy)?;
-        let mut framer = Framer::new();
-        framer.push(reader.buffer());
-        Ok(Connected {
-            stream: reader.into_inner(),
-            framer,
-        })
-    }
-}
-
-/// A way to the daemon's lane in a session: a unix socket of this machine, connected. Its
-/// stream is the lane's from its first byte, with no asking and no answer.
+/// The way to the daemon's lane in a session: the lane socket, connected. Its stream is the
+/// lane's from its first byte.
 #[derive(Clone, Copy)]
 struct Socketed<'a>(&'a Socket);
 
@@ -659,12 +614,11 @@ impl Door for Socketed<'_> {
     type Stream = UnixStream;
 
     async fn connect(self) -> Result<Connected<UnixStream>, End> {
-        Ok(Connected {
-            stream: UnixStream::connect(self.0.path())
+        Ok(Connected(
+            UnixStream::connect(self.0.path())
                 .await
                 .map_err(End::Socket)?,
-            framer: Framer::new(),
-        })
+        ))
     }
 }
 
@@ -686,16 +640,7 @@ async fn session(
         from_daemon,
         child,
     };
-    match &cfg.lane {
-        Way::Proxy { proxy, place } => {
-            let door = Proxied { proxy, place };
-            converse(door, control, to_daemon, from_page, page).await
-        }
-        Way::Socket(socket) => {
-            let door = Socketed(socket);
-            converse(door, control, to_daemon, from_page, page).await
-        }
-    }
+    converse(Socketed(&cfg.lane), control, to_daemon, from_page, page).await
 }
 
 /// A session over its streams, until it ends: its two halves, each waiting on its own. One
@@ -720,15 +665,15 @@ async fn converse(
 /// The half of a session that reads the control stream and the lane, and writes the page.
 ///
 /// It begins by waiting for the session's capability, the control stream's first message,
-/// beside the proxy's answer ([`Unkeyed`]). From then on each round acts on every control
-/// message already read (one read often holds several: the capability, the hello, the
+/// beside the lane socket's connecting ([`Unkeyed`]). From then on each round acts on every
+/// control message already read (one read often holds several: the capability, the hello, the
 /// cursor, and a message left in the framer would wait on a read that may never come),
 /// gives the page the lane's next frame if it may, and then waits for one thing, by what the
 /// lane is ([`Lane`]). The control stream is read in every state, and beside it:
-/// - asking, before the capability: the proxy's answer;
+/// - connecting, before the capability: the lane socket's connecting;
 /// - connected, before the capability: nothing else (the stream waits for the capability);
-/// - attaching and opening: the proxy's answer and then the capability's write, in one
-///   future;
+/// - attaching and opening: the lane socket's connecting and then the capability's write,
+///   in one future;
 /// - unmet: nothing else (the lane is not read before the page has the hello);
 /// - free: the lane's bytes;
 /// - held: the page's word that it took its frame.
@@ -744,7 +689,7 @@ async fn serve<D: Door>(
 ) -> Result<Infallible, End> {
     let mut framer = Framer::new();
     let mut buf = vec![0u8; READ];
-    let mut unkeyed = Unkeyed::Asking(Box::pin(door.clone().connect()));
+    let mut unkeyed = Unkeyed::Connecting(Box::pin(door.clone().connect()));
     let key = loop {
         if let Some(m) = framer.frame().map_err(End::Control)? {
             match Down::decode(m).map_err(End::Control)? {
@@ -753,10 +698,10 @@ async fn serve<D: Door>(
             }
         }
         unkeyed = match unkeyed {
-            Unkeyed::Asking(mut connecting) => tokio::select! {
+            Unkeyed::Connecting(mut connecting) => tokio::select! {
                 n = control.first(&mut buf) => {
                     framer.push(&buf[..n?]);
-                    Unkeyed::Asking(connecting)
+                    Unkeyed::Connecting(connecting)
                 }
                 connected = &mut connecting => Unkeyed::Connected(connected?),
             },
@@ -773,7 +718,7 @@ async fn serve<D: Door>(
     let mut holds = Holds::Nothing;
     let mut lane: Lane<'_, D::Stream> = Lane::Attaching {
         attaching: match unkeyed {
-            Unkeyed::Asking(connecting) => {
+            Unkeyed::Connecting(connecting) => {
                 Box::pin(async move { connecting.await?.attach(key, holds).await })
             }
             Unkeyed::Connected(connected) => Box::pin(connected.attach(key, holds)),
@@ -944,26 +889,23 @@ mod tests {
         }
     }
 
-    /// The proxy's answer to one asking for the lane's stream: the fake daemon gives the
-    /// relay's end of a pipe when it will, or drops this, which is the proxy refusing.
-    type Answer = tokio::sync::oneshot::Sender<DuplexStream>;
+    /// The tunnel's accepting of one connection of the lane socket: the fake daemon gives
+    /// the relay's end of a pipe when it will, or drops this, which is the connection
+    /// refused.
+    type Accept = tokio::sync::oneshot::Sender<DuplexStream>;
 
-    /// The fake proxy: each asking for the lane's stream arrives at the fake daemon.
+    /// The fake lane socket: each connecting of it arrives at the fake daemon.
     #[derive(Clone)]
-    struct Fake(UnboundedSender<Answer>);
+    struct Fake(UnboundedSender<Accept>);
 
     impl Door for Fake {
         type Stream = DuplexStream;
 
         async fn connect(self) -> Result<Connected<DuplexStream>, End> {
-            let (answer, stream) = tokio::sync::oneshot::channel();
-            self.0
-                .send(answer)
-                .map_err(|_| End::Proxy(ProxyError::Answer))?;
-            Ok(Connected {
-                stream: stream.await.map_err(|_| End::Proxy(ProxyError::Answer))?,
-                framer: Framer::new(),
-            })
+            let refused = || End::Socket(std::io::ErrorKind::ConnectionRefused.into());
+            let (accept, stream) = tokio::sync::oneshot::channel();
+            self.0.send(accept).map_err(|_| refused())?;
+            Ok(Connected(stream.await.map_err(|_| refused())?))
         }
     }
 
@@ -993,8 +935,8 @@ mod tests {
     /// memory.
     struct Rig {
         session: JoinHandle<End>,
-        /// Each asking of the proxy for the lane's stream.
-        asks: UnboundedReceiver<Answer>,
+        /// Each connecting of the lane socket.
+        asks: UnboundedReceiver<Accept>,
         /// The control stream down: the daemon's end.
         control: DuplexStream,
         /// The control stream up: the daemon's end.
@@ -1143,13 +1085,13 @@ mod tests {
         }
     }
 
-    /// The fake proxy answers one asking: the daemon's end of the lane's stream.
-    async fn answer(asks: &mut UnboundedReceiver<Answer>) -> DuplexStream {
+    /// The fake tunnel accepts one connecting: the daemon's end of the lane's stream.
+    async fn accept(asks: &mut UnboundedReceiver<Accept>) -> DuplexStream {
         let (relay, daemon) = tokio::io::duplex(PIPE);
-        let ask = within("ask the proxy for the lane", asks.recv())
+        let ask = within("connect the lane socket", asks.recv())
             .await
             .expect("the relay's door is there");
-        ask.send(relay).expect("the relay waits for the answer");
+        ask.send(relay).expect("the relay waits for the connection");
         daemon
     }
 
@@ -1190,13 +1132,13 @@ mod tests {
     /// How a fake session starts: what the relay has when.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Start {
-        /// The proxy answers before the capability comes.
-        AnswerFirst,
-        /// The capability comes before the proxy answers.
+        /// The lane socket is connected before the capability comes.
+        ConnectedFirst,
+        /// The capability comes before the lane socket is connected.
         CapabilityFirst,
-        /// The capability and the hello come, and the proxy answers only once the page has
-        /// the hello.
-        HelloBeforeTheAnswer,
+        /// The capability and the hello come, and the lane socket is connected only once the
+        /// page has the hello.
+        HelloBeforeTheConnection,
     }
 
     /// What the fake daemon does once the lane is attached, in its order.
@@ -1216,16 +1158,17 @@ mod tests {
     }
 
     /// Everything the page is given and the daemon is told, over generated sessions. The
-    /// proxy answers before the capability comes or after it, or only after the page has
-    /// the hello. The daemon writes updates of generated sizes and Opus packets on the lane,
+    /// lane socket is connected before the capability comes or after it, or only after the
+    /// page has the hello. The daemon writes updates of generated sizes and Opus packets on
+    /// the lane,
     /// each named the next of a sequence that starts anywhere and wraps, confirms each lane before its frames or among them, writes the hello on
     /// the control stream before the lane's first frames or after some of them, sends the
     /// page texts and binary messages, and ends the lane at drawn places, after which the
     /// relay asks for it again. The page takes each frame when the test lets it, and says
     /// other things (input, the microphone) before and after its word. In every session:
-    /// - the proxy is asked for the lane at once, before anything has come from the daemon;
+    /// - the lane socket is connected at once, before anything has come from the daemon;
     ///   the lane's first bytes are the session's capability, on every lane; and the hello
-    ///   reaches the page though the proxy has not answered;
+    ///   reaches the page though the lane socket is not connected yet;
     /// - the page is given no frame before the session's hello, whichever of the two
     ///   streams brought its own first;
     /// - the page is given one frame at a time: while it holds one, nothing of the lane
@@ -1257,9 +1200,9 @@ mod tests {
         let mut axes = [[0u32; 2]; 3];
         for case in 0..60 {
             let start = [
-                Start::AnswerFirst,
+                Start::ConnectedFirst,
                 Start::CapabilityFirst,
-                Start::HelloBeforeTheAnswer,
+                Start::HelloBeforeTheConnection,
             ][case % 3];
             starts[case % 3] += 1;
             let greeting = hello(&mut rng);
@@ -1270,8 +1213,8 @@ mod tests {
             // after some of them.
             let steps = rng.range(4, 50);
             let hello_at = match start {
-                Start::HelloBeforeTheAnswer => None,
-                Start::AnswerFirst | Start::CapabilityFirst => Some(rng.below(steps.min(5))),
+                Start::HelloBeforeTheConnection => None,
+                Start::ConnectedFirst | Start::CapabilityFirst => Some(rng.below(steps.min(5))),
             };
             let mut met = hello_at.is_none();
             for i in 0..steps {
@@ -1339,8 +1282,8 @@ mod tests {
                 })
                 .collect();
             let hello_first = match start {
-                Start::HelloBeforeTheAnswer => Some(Message::Text(greeting.clone().into())),
-                Start::AnswerFirst | Start::CapabilityFirst => None,
+                Start::HelloBeforeTheConnection => Some(Message::Text(greeting.clone().into())),
+                Start::ConnectedFirst | Start::CapabilityFirst => None,
             };
             let tells: Vec<Message> = hello_first
                 .into_iter()
@@ -1360,11 +1303,11 @@ mod tests {
                 mut page,
                 says,
             } = rig();
-            // The proxy is asked before anything has come from the daemon.
+            // The lane socket is connected before anything has come from the daemon.
             settle().await;
             assert!(
                 !asks.is_empty(),
-                "case {case}: the proxy was not asked for the lane at once"
+                "case {case}: the lane socket was not connected at once"
             );
             // The fake daemon. `arrived` is the frames the page has been given, `greeted`
             // whether it has the hello, and `done` whether the daemon wrote everything.
@@ -1410,8 +1353,8 @@ mod tests {
                     let key = Capability::mint().unwrap();
                     let capability = down(Down::Capability(key.lend()));
                     let mut lane = match start {
-                        Start::AnswerFirst => {
-                            let lane = answer(&mut asks).await;
+                        Start::ConnectedFirst => {
+                            let lane = accept(&mut asks).await;
                             settle().await;
                             control.write_all(&capability).await.unwrap();
                             lane
@@ -1419,14 +1362,14 @@ mod tests {
                         Start::CapabilityFirst => {
                             control.write_all(&capability).await.unwrap();
                             settle().await;
-                            answer(&mut asks).await
+                            accept(&mut asks).await
                         }
-                        Start::HelloBeforeTheAnswer => {
+                        Start::HelloBeforeTheConnection => {
                             control.write_all(&capability).await.unwrap();
                             let hello = down(Down::Text(&greeting));
                             control.write_all(&hello).await.unwrap();
                             wait(&greeted.0, || greeted.1.load(Ordering::SeqCst)).await;
-                            answer(&mut asks).await
+                            accept(&mut asks).await
                         }
                     };
                     // A session's first lane says its page holds nothing.
@@ -1458,7 +1401,7 @@ mod tests {
                                     .await;
                                 settle().await;
                                 drop(lane);
-                                lane = answer(&mut asks).await;
+                                lane = accept(&mut asks).await;
                                 let says = attached(&mut lane, &key).await;
                                 assert_eq!(says, shown, "what a lane opened again says");
                                 held_through.fetch_add(
@@ -1663,7 +1606,8 @@ mod tests {
     }
 
     /// What ends a session, each for its cause: over generated sessions that go well for a
-    /// drawn number of frames and then meet one fault. The proxy refusing the lane; a first
+    /// drawn number of frames and then meet one fault. The lane socket refusing the
+    /// connection; a first
     /// message that is not the capability, or a second capability; a lane that ends before
     /// the daemon confirmed it; a confirmation of a lane already confirmed; the page's word
     /// with nothing held; a frame shorter than its name, a frame of no track, an update
@@ -1675,7 +1619,7 @@ mod tests {
     async fn a_fault_ends_the_session_for_its_cause() {
         #[derive(Clone, Copy, Debug)]
         enum Fault {
-            ProxyRefused,
+            Unconnected,
             NotTheCapability,
             EndedUnopened,
             Refused,
@@ -1694,7 +1638,7 @@ mod tests {
             PageLost,
         }
         const FAULTS: [Fault; 17] = [
-            Fault::ProxyRefused,
+            Fault::Unconnected,
             Fault::NotTheCapability,
             Fault::EndedUnopened,
             Fault::Refused,
@@ -1727,8 +1671,8 @@ mod tests {
             let flags = 2 << rng.below(7) | rng.below(2) as u8;
             let ended = match fault {
                 // Before the session's capability: nothing else has happened.
-                Fault::ProxyRefused => {
-                    drop(within("ask the proxy for the lane", asks.recv()).await);
+                Fault::Unconnected => {
+                    drop(within("connect the lane socket", asks.recv()).await);
                     session
                 }
                 Fault::NotTheCapability => {
@@ -1760,7 +1704,7 @@ mod tests {
                 | Fault::ControlEnded
                 | Fault::PageClosed
                 | Fault::PageLost => {
-                    let mut lane = answer(&mut asks).await;
+                    let mut lane = accept(&mut asks).await;
                     control
                         .write_all(&down(Down::Capability(key.lend())))
                         .await
@@ -1808,7 +1752,7 @@ mod tests {
                     .to_vec();
                     let named = Sequence(9);
                     match fault {
-                        Fault::ProxyRefused | Fault::NotTheCapability | Fault::EndedUnopened => {
+                        Fault::Unconnected | Fault::NotTheCapability | Fault::EndedUnopened => {
                             unreachable!("met before the capability")
                         }
                         Fault::Refused => drop(kept.0.take()),
@@ -1866,7 +1810,7 @@ mod tests {
                         Ok(end) => {
                             let end = end.unwrap();
                             let right = match fault {
-                                Fault::ProxyRefused
+                                Fault::Unconnected
                                 | Fault::NotTheCapability
                                 | Fault::EndedUnopened => false,
                                 Fault::Refused => matches!(end, End::LaneEnded(_)),
@@ -1908,7 +1852,9 @@ mod tests {
                 .unwrap_or_else(|_| panic!("case {case} ({fault:?}): the session went on"))
                 .unwrap();
             let right = match fault {
-                Fault::ProxyRefused => matches!(end, End::Proxy(ProxyError::Answer)),
+                Fault::Unconnected => {
+                    matches!(&end, End::Socket(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
+                }
                 Fault::NotTheCapability => matches!(end, End::Capability),
                 Fault::EndedUnopened => {
                     matches!(&end, End::ControlEnded(s) if s == "before the capability")
@@ -1959,38 +1905,9 @@ mod tests {
         assert_eq!(Holds::decode(said), Ok(holds));
     }
 
-    /// A lane's stream comes from the proxy by a CONNECT, and attaching it sends the
-    /// session's capability, what its page holds, and nothing else. Against a proxy on
-    /// 127.0.0.1 that answers the CONNECT and reads what follows until the relay's end
-    /// closes.
-    #[tokio::test]
-    async fn a_proxied_lane_attaches_with_the_capability() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let proxy = proxy::Endpoint::parse(&format!("127.0.0.1:{port}")).unwrap();
-        let place = proxy::Place::protocol();
-        let sent = tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
-            let mut asked = Vec::new();
-            while !asked.ends_with(b"\r\n\r\n") {
-                let mut b = [0u8; 1];
-                tcp.read_exact(&mut b).await.unwrap();
-                asked.push(b[0]);
-            }
-            tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-            let mut sent = Vec::new();
-            tcp.read_to_end(&mut sent).await.unwrap();
-            sent
-        });
-        let door = Proxied {
-            proxy: &proxy,
-            place: &place,
-        };
-        attaches_with_the_capability(door, sent, 0xa54f_f53a_5f1d_36f1).await;
-    }
-
-    /// A lane's stream comes from a lane socket by connecting it, and attaching it sends
-    /// the same and nothing before it: no asking, as the socket's other end is the lane.
+    /// A lane's stream comes from a lane socket by connecting it, and attaching it sends the
+    /// session's capability, what its page holds, and nothing else: the socket's other end
+    /// is the lane.
     /// Against a unix socket whose listener reads what comes until the relay's end closes.
     #[tokio::test]
     async fn a_socketed_lane_attaches_with_the_capability() {

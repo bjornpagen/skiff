@@ -699,7 +699,7 @@ fn a_runtime_folder_is_one_nobody_else_may_write_in() {
 }
 
 /// What the daemon makes in its runtime folder is reachable by the folder's group only
-/// where the proxy needs it: the lane socket is the group's too (0660), the control
+/// where the tunnel needs it: the lane socket is the group's too (0660), the control
 /// socket and the keymap scratch file the user's alone (0600), whatever the umask, and
 /// whatever mode a keymap a crashed voxl left had.
 #[tokio::test]

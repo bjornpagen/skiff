@@ -2,7 +2,7 @@
 //! socket takes them, and each frame (a video update or an Opus packet) counted until the
 //! relay says the page took it.
 //!
-//! The lane is one stream through the transport (a QUIC stream, or TCP, under the proxy).
+//! The lane is one stream through the transport (a QUIC stream, or TCP, under the tunnel).
 //! Its socket takes whatever the daemon writes, far past what has arrived: the transport's
 //! window is megabytes deep. So nothing here reads the socket for what the link carries.
 //! What was delivered is told on the control stream: the lane keeps what it was sent and

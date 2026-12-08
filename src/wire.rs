@@ -1,7 +1,7 @@
 //! Every message the lane and the control stream carry, and the one way each is written and
 //! read.
 //!
-//! The lane is one stream through the transport's proxy: the session's [`Capability`] and
+//! The lane is one stream through the transport's tunnel: the session's [`Capability`] and
 //! what its page holds of the stream ([`Holds`]) (relay to daemon, the lane's first bytes
 //! and its only ones that way), then frames (daemon to relay, [`Frame`]): each named by its [`Sequence`], and each a message for the page, a
 //! video update (its [`Header`], then its picture) or an Opus packet.
@@ -14,11 +14,6 @@
 //! Reading never panics and never allocates by a length it read: every reader checks a
 //! length against the bytes in hand and against [`MAX_MESSAGE`] first, and returns a
 //! [`Malformed`] for anything else.
-
-/// Where the lane goes when `--place` names nowhere else, as the proxy is asked for it: the
-/// relay's port on the server's own loopback, which the server's proxy maps to the daemon's
-/// lane socket.
-pub const DESTINATION: &str = "localhost:6901";
 
 /// The longest message, a frame or a control message: the most the page's WebSocket took of
 /// one message before the control stream replaced it (`ws.max_message_size(64 << 20)`,

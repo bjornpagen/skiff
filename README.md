@@ -1,6 +1,6 @@
 # voxl
 
-A fork of [tembo/voxl](https://github.com/tembo/voxl) that went its own way: it carries the desktop over one stream through an HTTP CONNECT proxy, and lets the transport under it do its job.
+A fork of [tembo/voxl](https://github.com/tembo/voxl) that went its own way: it carries the desktop over one stream through a tunnel, and lets the transport under it do its job.
 
 Low-latency desktop streaming for the browser, written in Rust. voxl streams an X11
 display as AV1 to a small web client that decodes
@@ -16,11 +16,12 @@ cargo install --git https://github.com/bjornpagen/voxl   # needs libaom, libyuv,
 DISPLAY=:1 voxl             # streams display :1 to the sessions that attach to it
 ```
 
-On the machine you watch from, name the HTTP proxy that reaches the server and run the
-relay:
+On the machine you watch from, open a tunnel whose local end is a unix socket and whose
+other end is the daemon's lane socket (`lane-stream` in its runtime folder), and run the
+relay with that socket:
 
 ```sh
-voxl relay --proxy 127.0.0.1:1080 --ssh desktop --port 6901
+voxl relay --lane-socket /tmp/voxl-lane --ssh desktop --port 6901
 ```
 
 Open `http://127.0.0.1:6901/`. The daemon runs on Linux; the relay runs on Linux and
@@ -31,7 +32,7 @@ macOS.
 ```
 browser page --WebSocket, 127.0.0.1--> voxl relay (the viewer's machine)
    voxl relay --ssh--> voxl attach --unix socket--> voxl daemon   (the control stream)
-   voxl relay --one stream, through a proxy--> the server's proxy --unix socket--> voxl daemon
+   voxl relay --unix socket--> a tunnel --unix socket--> voxl daemon   (the lane)
 ```
 
 - **The relay** (`voxl relay`) runs where you watch. It serves the page on 127.0.0.1 and,
@@ -42,8 +43,9 @@ browser page --WebSocket, 127.0.0.1--> voxl relay (the viewer's machine)
   microphone, and the relay's word of each frame the page took. `voxl attach` only joins
   ssh's stdio to the daemon's control socket, which takes connections from the daemon's
   own user and no one else.
-- **The lane** is one HTTP CONNECT stream through the proxy, whose server end reaches the
-  daemon's lane socket at `localhost:6901`. It carries video and audio, interleaved, one
+- **The lane** is one stream through a tunnel: the relay connects a unix socket of its
+  machine, the tunnel's local end, and the tunnel carries the connection, as it is, to the
+  daemon's lane socket, `lane-stream`. It carries video and audio, interleaved, one
   way, from the daemon to the relay. Each session's daemon makes a 256-bit capability and
   sends it first on the control stream; the lane presents it as its first bytes, and the
   daemon reads nothing else a lane sends. The capability dies with the control stream, and
@@ -138,7 +140,7 @@ frame being decoded. voxl's column is its best run of each test. To reproduce, s
 - **Links:** a bottleneck with a deep queue: a TCP proxy for the WebSocket servers, and
   `tc netem` for Neko's WebRTC media and Sunshine's video (UDP). None of them drop
   packets, where UDP with error correction would have the edge.
-- These runs predate the lane through a proxy and the AV1 encoder: voxl's video then
+- These runs predate the lane and the AV1 encoder: voxl's video then
   crossed one WebSocket, as the other WebSocket servers' did, coded by the encoder voxl
   had before. They have not been run again.
 
@@ -175,8 +177,8 @@ It listens on two unix sockets and no network port, all in its runtime folder
 (`--runtime`), with the microphone's FIFO and its scratch keymap: `control`,
 `lane-stream`, `mic` and `keymap`. The folder must be the daemon user's,
 with no write bit for others, or the daemon does not start; make it at boot (a tmpfiles.d
-rule) with the group the proxy's user is in. The server's proxy maps `localhost:6901` to
-the lane socket: TCP to `lane-stream`. PulseAudio's
+rule) with the group the tunnel's user is in. The tunnel's server end connects each lane it
+carries to the lane socket, `lane-stream`. PulseAudio's
 `module-pipe-source` reads the microphone from `mic`. Start Xvfb with `-shmem` for zero-copy
 capture, and use the patched Xvfb
 (`nix-build -E 'with import <nixpkgs> {}; callPackage ./xvfb.nix {}'`) for smooth
@@ -198,27 +200,23 @@ are always on.
 ### The relay
 
 ```sh
-voxl relay --proxy HOST:PORT --ssh DESTINATION --port PORT [--runtime DIR] [--place localhost:PORT]
 voxl relay --lane-socket PATH --ssh DESTINATION --port PORT [--runtime DIR]
 ```
 
 | Flag            |                                                                                                                                      |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `--proxy`       | the HTTP proxy the lane goes through (`host:port`; an IPv6 address in brackets)                                                      |
+| `--lane-socket` | a unix socket of this machine that is the lane: a tunnel's local end, whose other end is the daemon's lane socket (an absolute path) |
 | `--ssh`         | where `voxl attach` runs: anything `ssh` takes as its destination                                                                    |
 | `--port`        | the page's port on `127.0.0.1`                                                                                                       |
 | `--runtime`     | the runtime folder of the daemon `voxl attach` reaches, on the server; else the daemon's default                                     |
-| `--place`       | where the lane goes, as the server's proxy is asked for it; else the protocol's `localhost:6901`                                     |
-| `--lane-socket` | a unix socket of this machine that is the lane: a tunnel's local end, whose other end is the daemon's lane socket (an absolute path) |
 
-`--ssh` and `--port` are required, and so is the lane's way, which is one of two:
-`--proxy`, or `--lane-socket` for a tunnel that is no HTTP proxy (it carries each
-connection to its socket, as it is, to the daemon's `lane-stream`; `--place` is a proxy's,
-and is refused with it). `--runtime` and `--place` are for a server
-that runs more than one daemon, each in a folder of its own with its lane at a port of its
-own on the server's loopback (`localhost:PORT`). The relay listens on `127.0.0.1` only, and
-answers only requests for `127.0.0.1` or `localhost` at its own port, from its own page.
-That keeps out other web pages, which browsers let connect to any address, including pages
+`--lane-socket`, `--ssh` and `--port` are required. The tunnel carries each connection
+to its local socket, as it is, to the daemon's `lane-stream`. `--runtime` is for a server
+that runs more than one daemon, each in a folder of its own with sockets of its own: the
+lane socket is then a tunnel to that daemon's `lane-stream`. The relay listens on
+`127.0.0.1` only, and answers only requests for `127.0.0.1` or `localhost` at its own
+port, from its own page. That keeps out other web pages, which browsers let connect to
+any address, including pages
 whose domain is pointed at 127.0.0.1 (DNS rebinding) and pages of other servers on the
 same machine at a name under `localhost` (`<label>.localhost`). Programs that aren't browsers send no `Origin`
 and get through.
@@ -490,7 +488,7 @@ takes one update at a time and decodes it the moment it arrives with WebCodecs.
 own GPU machine through the Moonlight app, and for that they're the better fit. voxl was
 built for things like software factories that use headless VMs and sandboxes (CI,
 computer-use agents), usually on Xvfb with no GPU, reached over ssh. It streams them to
-a plain browser tab, through a proxy.
+a plain browser tab, through a tunnel.
 
 **How is it different from RustDesk?** RustDesk is an open-source alternative to
 TeamViewer and AnyDesk, for reaching your own computers or helping someone with theirs:

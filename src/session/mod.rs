@@ -1,9 +1,9 @@
 //! The daemon's sessions: one for each `voxl attach`, which is a viewer's relay come over
 //! ssh. A session is its control connection (the ssh channel: hello, input, clipboard,
 //! cursor, microphone, and the word of each video update the page took) and the lane the
-//! relay attaches to it through a proxy, which carries video and audio one way. The daemon
+//! relay attaches to it through a tunnel, which carries video and audio one way. The daemon
 //! serves no network port: the control socket and the lane socket are unix sockets,
-//! reached only through ssh and the proxy on this machine.
+//! reached only through ssh and the tunnel's end on this machine.
 
 pub mod attach;
 pub mod control;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// The folder everything the daemon opens by name is in (`--runtime`): its two sockets,
 /// the microphone's FIFO and the keymap's scratch file, each by a fixed name. The host
-/// makes it at boot (a tmpfiles.d rule, setgid to the group the proxy's user is in); the
+/// makes it at boot (a tmpfiles.d rule, setgid to the group the tunnel's user is in); the
 /// daemon and its subcommands take it only if it is a folder of this user's that nobody
 /// else may write in, so no other user can put a socket or a FIFO of theirs where these
 /// are looked for.
@@ -117,7 +117,7 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 pub struct Sockets {
     /// `voxl attach` connects here; only this user's processes are let in.
     pub control: PathBuf,
-    /// A proxy's TCP to `localhost:6901` arrives here.
+    /// Each connection the tunnel carries from a relay's lane socket arrives here.
     pub lane: PathBuf,
 }
 

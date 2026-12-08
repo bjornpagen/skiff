@@ -24,7 +24,7 @@ the tunnel the lane crosses encrypts it, and every other hop is on one machine. 
 - **The daemon listens on no network port:** its two sockets are unix sockets. The
   control socket is mode 0600 and takes a connection only from the daemon's own user
   (checked by the peer's uid); anything else is closed unread. The lane socket is mode
-  0660, for a group the server's proxy runs in, which reaches it as `localhost:6901`.
+  0660, for a group the tunnel's server end runs in, which carries each lane to it.
 - **Lanes:** for each control connection the daemon makes a 256-bit capability from the
   system's random source and sends it as the session's first control message, over ssh.
   A lane's first bytes must present it; a wrong or stale one gets the lane closed without

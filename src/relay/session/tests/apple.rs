@@ -263,10 +263,7 @@ fn opening(rng: &mut Xorshift) -> Value {
         .expect("a runtime");
     let sent = runtime.block_on(async {
         let (relay, mut daemon) = tokio::io::duplex(64);
-        let connected = Connected {
-            stream: relay,
-            framer: Framer::new(),
-        };
+        let connected = Connected(relay);
         let open = connected
             .attach(&key, says)
             .await

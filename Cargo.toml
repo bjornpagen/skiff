@@ -6,7 +6,7 @@ edition = "2021"
 # The Rust that CI's Linux job builds with (nixpkgs 25.05), so clippy flags anything newer
 # on every platform.
 license = "MIT"
-description = "Low-latency desktop streaming for the browser: an X11 display as AV1, sent over a stream through a proxy and joined in the browser by a relay"
+description = "Low-latency desktop streaming for the browser: an X11 display as AV1, sent over a stream through a tunnel and joined in the browser by a relay"
 repository = "https://github.com/bjornpagen/voxl"
 readme = "README.md"
 # Lets programs that embed voxl read DEP_VOXL_RPATH (see build.rs).

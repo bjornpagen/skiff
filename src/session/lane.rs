@@ -1,5 +1,5 @@
-//! The lane socket: where a proxy's connections to the lane port arrive, and the writer that
-//! sends each lane's queue.
+//! The lane socket: where the tunnel's connections arrive, and the writer that sends each
+//! lane's queue.
 //!
 //! A lane's first bytes are a session's capability and what its page holds of the stream
 //! (`wire::Holds`), and they are the only bytes the daemon ever reads from a lane. A lane
