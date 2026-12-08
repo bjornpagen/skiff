@@ -42,7 +42,8 @@ the tunnel the lane crosses encrypts it, and every other hop is on one machine. 
   before it reads, has a fixed maximum, and returns a typed error; none allocates by a
   length it read.
 - **The relay:** `voxl relay` serves the page on `127.0.0.1` only, and answers only
-  requests for an IP address or `localhost` from its own page, turning away other sites'
-  pages (and DNS rebinding) that browsers would let connect to it. Anyone who can reach
+  requests for `127.0.0.1` or `localhost` at its own port, from its own page, turning
+  away other sites' pages (and DNS rebinding), and pages at a name under `localhost`, that
+  browsers would let connect to it. Anyone who can reach
   127.0.0.1 on the viewer's machine can use its session, so run the relay on a machine
   only you use.

@@ -217,9 +217,10 @@ connection to its socket, as it is, to the daemon's `lane-stream`; `--place` is 
 and is refused with it). `--runtime` and `--place` are for a server
 that runs more than one daemon, each in a folder of its own with its lane at a port of its
 own on the server's loopback (`localhost:PORT`). The relay listens on `127.0.0.1` only, and
-answers only requests for an IP address or `localhost`, from its own page. That keeps out
-other web pages, which browsers let connect to any address, including pages whose domain
-is pointed at 127.0.0.1 (DNS rebinding). Programs that aren't browsers send no `Origin`
+answers only requests for `127.0.0.1` or `localhost` at its own port, from its own page.
+That keeps out other web pages, which browsers let connect to any address, including pages
+whose domain is pointed at 127.0.0.1 (DNS rebinding) and pages of other servers on the
+same machine at a name under `localhost` (`<label>.localhost`). Programs that aren't browsers send no `Origin`
 and get through.
 
 A session's WebSocket, its ssh and its lane start together and end together; the page

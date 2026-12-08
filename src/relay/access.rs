@@ -1,21 +1,22 @@
 //! Which requests the relay answers. Browsers let any web page open a WebSocket to the
 //! relay or send it requests, and a page whose own domain is made to resolve to 127.0.0.1
-//! (DNS rebinding) even counts as the relay's own page. So the relay only answers a `Host`
-//! that can't be rebound (an IP address or localhost), and turns away what a browser sends
-//! from another site's page (its `Origin`). Programs that aren't browsers send no `Origin`
-//! and get through.
+//! (DNS rebinding) even counts as the relay's own page. So the relay only answers the
+//! `Host` its own page is at, `127.0.0.1` or `localhost` at the relay's port, and turns away
+//! what a browser sends from another site's page (its `Origin`). A name under `localhost`
+//! (`<label>.localhost`) reaches the same machine's loopback without any rebinding, and is
+//! another server's, so it is turned away as well. Programs that aren't browsers send no
+//! `Origin` and get through.
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::fmt;
-use std::net::IpAddr;
 
 /// Why a request is turned away.
 #[derive(Debug, PartialEq)]
 enum Refused {
-    /// A host name that could be rebound.
+    /// A host that is not the relay's page's: the host as it was given.
     Host(String),
     /// Another site's page.
     Origin(String),
@@ -24,9 +25,9 @@ enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Refused::Host(name) => write!(
+            Refused::Host(host) => write!(
                 f,
-                "voxl doesn't answer for the host {name:?}: open it at 127.0.0.1 or localhost"
+                "voxl doesn't answer for the host {host:?}: open it at 127.0.0.1 or localhost, at the relay's port"
             ),
             Refused::Origin(origin) => write!(
                 f,
@@ -36,8 +37,23 @@ impl fmt::Display for Refused {
     }
 }
 
-fn host_allowed(name: &str) -> bool {
-    name.parse::<IpAddr>().is_ok() || name == "localhost" || name.ends_with(".localhost")
+/// The names the relay's page is opened at: the address the relay listens on, and
+/// `localhost`. Nothing under `localhost` is one of them.
+const PAGE_NAMES: [&str; 2] = ["127.0.0.1", "localhost"];
+
+/// The relay's own page, as a `Host` names it: one of [`PAGE_NAMES`], at the port the relay
+/// listens on (`--port`).
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub port: u16,
+}
+
+impl Page {
+    /// Whether `host` is this page's: its name one of [`PAGE_NAMES`], and its port the
+    /// relay's once a missing one is HTTP's.
+    fn is(self, host: &Authority) -> bool {
+        PAGE_NAMES.contains(&host.name.as_str()) && host.port.number(HTTP_PORT) == self.port
+    }
 }
 
 /// A request header as the access rule reads it.
@@ -90,7 +106,7 @@ const SCHEMES: [(&str, u16); 4] = [
 
 /// Whether a request with these `Host` and `Origin` headers is answered, or why it is
 /// turned away.
-fn admit(host: Header<'_>, origin: Header<'_>) -> Result<(), Refused> {
+fn admit(page: Page, host: Header<'_>, origin: Header<'_>) -> Result<(), Refused> {
     let host = match host {
         // Browsers always send a Host, so a request without one comes from another kind of
         // client, which sends no Origin either; one that does is not the relay's page.
@@ -103,9 +119,8 @@ fn admit(host: Header<'_>, origin: Header<'_>) -> Result<(), Refused> {
         }
         Header::NotText => return Err(Refused::Host("a value that is not text".into())),
         Header::Text(h) => match authority(h) {
-            Some(a) if host_allowed(&a.name) => a,
-            Some(a) => return Err(Refused::Host(a.name)),
-            None => return Err(Refused::Host(h.to_string())),
+            Some(a) if page.is(&a) => a,
+            Some(_) | None => return Err(Refused::Host(h.to_string())),
         },
     };
     let origin = match origin {
@@ -166,14 +181,14 @@ fn value(req: &Request, name: HeaderName) -> Header<'_> {
 
 /// Middleware for every route: answers 403 instead of running the handler for a request
 /// [`admit`] turns away.
-pub async fn check(req: Request, next: Next) -> Response {
+pub async fn check(State(page): State<Page>, req: Request, next: Next) -> Response {
     // HTTP/2 carries the host as the request's authority, not a Host header.
     let host = match (value(&req, header::HOST), req.uri().authority()) {
         (Header::Absent, Some(a)) => Header::Text(a.as_str()),
         (host @ Header::Absent, None) => host,
         (host @ (Header::Text(_) | Header::NotText), Some(_) | None) => host,
     };
-    if let Err(why) = admit(host, value(&req, header::ORIGIN)) {
+    if let Err(why) = admit(page, host, value(&req, header::ORIGIN)) {
         log::warn!("refused {} {}: {why}", req.method(), req.uri().path());
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
@@ -185,55 +200,79 @@ mod tests {
     use super::*;
     use crate::xorshift::Xorshift;
 
-    /// A host name as drawn: what it is written as, and whether it can be rebound.
+    /// The port the relays of the tests listen on: one an HTTP Host leaves out (80), and
+    /// one it writes.
+    const RELAY_PORTS: [u16; 2] = [80, 6901];
+
+    /// A host name as drawn: what it is written as, and whether it is the relay's page's.
     fn draw_name(rng: &mut Xorshift) -> (String, bool) {
-        match rng.below(6) {
-            0 => (
+        match rng.below(8) {
+            0 => ("127.0.0.1".into(), true),
+            1 => (
+                ["localhost", "LocalHost", "localhost."][rng.below(3) as usize].into(),
+                true,
+            ),
+            2 => (
                 std::net::Ipv4Addr::from(rng.next() as u32).to_string(),
                 false,
             ),
-            1 => (
+            3 => (
                 format!(
                     "[{}]",
                     std::net::Ipv6Addr::from(u128::from(rng.next()) << rng.below(64))
                 ),
                 false,
             ),
-            2 => (
-                ["localhost", "LocalHost", "localhost."][rng.below(3) as usize].into(),
+            4 => (format!("{}.localhost", label(rng)), false),
+            5 => (format!("rebound{}.example", rng.below(100)), false),
+            // Looks like an address, is a name.
+            6 => (
+                format!("{}.{}.example", rng.below(256), rng.below(256)),
                 false,
             ),
-            3 => (format!("app{}.localhost", rng.below(100)), false),
-            4 => (format!("rebound{}.example", rng.below(100)), true),
-            // Looks like an address, is a name.
-            5.. => (
-                format!("{}.{}.example", rng.below(256), rng.below(256)),
-                true,
+            7.. => (
+                ["127.0.0.2", "127.1", "[::1]", "0.0.0.0"][rng.below(4) as usize].into(),
+                false,
             ),
         }
     }
 
-    /// Over drawn `Host` and `Origin` headers, each absent, not text, or text: a request is
-    /// answered exactly when it carries no Host and no Origin (a client that is no
-    /// browser), or a Host that cannot be rebound (an IP address or localhost) with a port
-    /// that is a port, and no Origin or its own page's: http(s) or ws(s), the same name, and
-    /// the same port once a missing one is the scheme's default. The oracle is the
-    /// drawing's own record of what it drew.
+    /// A DNS label: a cap's (61 characters of lowercase base32), or a short name of any case.
+    fn label(rng: &mut Xorshift) -> String {
+        const BASE32: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+        const NAME: &[u8] = b"abcXYZ019-";
+        let (alphabet, len) = match rng.below(2) {
+            0 => (BASE32, 61),
+            1.. => (NAME, 1 + rng.below(20)),
+        };
+        (0..len)
+            .map(|_| char::from(alphabet[rng.below(alphabet.len() as u64) as usize]))
+            .collect()
+    }
+
+    /// Over drawn `Host` and `Origin` headers, each absent, not text, or text, to a relay at
+    /// each of [`RELAY_PORTS`]: a request is answered exactly when it carries no Host and no
+    /// Origin (a client that is no browser), or the Host of the relay's page (`127.0.0.1` or
+    /// `localhost`, at the relay's port, written or left to HTTP's) with no Origin or its
+    /// own page's: http(s) or ws(s), the same name, and the same port once a missing one is
+    /// the scheme's default. The oracle is the drawing's own record of what it drew.
     #[test]
-    fn only_the_relays_own_page_on_an_unrebindable_host_is_answered() {
+    fn only_the_relays_own_page_is_answered() {
         let mut rng = Xorshift::new(0x9E3779B97F4A7C15);
         for _ in 0..100_000 {
-            let (name, rebindable) = draw_name(&mut rng);
+            let relay = RELAY_PORTS[rng.below(2) as usize];
+            let page = Page { port: relay };
+            let (name, pages) = draw_name(&mut rng);
             let port: Option<u16> = match rng.below(3) {
                 0 => None,
-                1 => Some(6901),
+                1 => Some(relay),
                 2.. => Some(rng.below(65536) as u16),
             };
             // A Host as a browser writes it, or one whose port is not a port.
-            let (host, port_ok) = match (rng.below(8), port) {
+            let (host, at_page) = match (rng.below(8), port) {
                 (0, Some(_) | None) => (format!("{name}:x"), false),
-                (1.., Some(p)) => (format!("{name}:{p}"), true),
-                (1.., None) => (name.clone(), true),
+                (1.., Some(p)) => (format!("{name}:{p}"), pages && p == relay),
+                (1.., None) => (name.clone(), pages && relay == HTTP_PORT),
             };
             let schemes = [("http", 80), ("ws", 80), ("https", 443), ("wss", 443)];
             let (scheme, default) = schemes[rng.below(4) as usize];
@@ -267,13 +306,38 @@ mod tests {
             let (host_header, answered_if) = match rng.below(10) {
                 0 => (Header::Absent, origin.is_none()),
                 1 => (Header::NotText, false),
-                2.. => (Header::Text(&host), port_ok && !rebindable && own),
+                2.. => (Header::Text(&host), at_page && own),
             };
-            let answered = admit(host_header, origin_header).is_ok();
+            let answered = admit(page, host_header, origin_header).is_ok();
             assert_eq!(
                 answered, answered_if,
-                "Host {host_header:?} Origin {origin_header:?}"
+                "relay :{relay} Host {host_header:?} Origin {origin_header:?}"
             );
+        }
+    }
+
+    /// Any `<label>.localhost` Host is refused, whatever its port (the relay's among them)
+    /// and whatever its Origin (its own page's among them): over drawn labels, a cap's and
+    /// others, under `localhost` in any case.
+    #[test]
+    fn a_name_under_localhost_is_refused() {
+        let mut rng = Xorshift::new(0x2545_F491_4F6C_DD1D);
+        for _ in 0..20_000 {
+            let relay = RELAY_PORTS[rng.below(2) as usize];
+            let under = ["localhost", "LOCALHOST", "localhost."][rng.below(3) as usize];
+            let name = format!("{}.{under}", label(&mut rng));
+            let host = match rng.below(3) {
+                0 => name.clone(),
+                1 => format!("{name}:{relay}"),
+                2.. => format!("{name}:{}", rng.below(65536)),
+            };
+            let origin = format!("http://{host}");
+            for origin in [Header::Absent, Header::Text(&origin)] {
+                assert!(
+                    admit(Page { port: relay }, Header::Text(&host), origin).is_err(),
+                    "relay :{relay} Host {host} Origin {origin:?}"
+                );
+            }
         }
     }
 }

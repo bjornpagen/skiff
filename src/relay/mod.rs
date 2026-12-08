@@ -157,7 +157,7 @@ async fn serve(flags: Flags) -> std::io::Result<()> {
         ssh: flags.ssh,
         daemon: flags.daemon,
     });
-    let app = router(sessions);
+    let app = router(sessions, flags.port);
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {
         if let Err(e) = tcp.set_nodelay(true) {
@@ -210,7 +210,8 @@ async fn isolated(mut r: axum::response::Response) -> axum::response::Response {
     r
 }
 
-fn router(sessions: Arc<session::Config>) -> Router {
+/// The page's routes, for the relay listening at `port`.
+fn router(sessions: Arc<session::Config>, port: u16) -> Router {
     let index = asset(
         "text/html; charset=utf-8",
         include_bytes!("../../web/index.html"),
@@ -235,7 +236,10 @@ fn router(sessions: Arc<session::Config>) -> Router {
         .layer(axum::middleware::map_response(isolated))
         // Last, so it runs first: a request for the wrong host or from another site's
         // page is turned away before anything else.
-        .layer(axum::middleware::from_fn(access::check))
+        .layer(axum::middleware::from_fn_with_state(
+            access::Page { port },
+            access::check,
+        ))
 }
 
 #[cfg(test)]
