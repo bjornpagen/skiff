@@ -81,7 +81,7 @@ func update(_ rng: inout Xorshift, _ coding: Coding, most: Int) -> VideoUpdate {
         picture: rng.bytes(rng.range(1, most)))
 }
 
-let helloText = #"{"t":"hello","codec":"av01.0.08M.08","audio":true,"resize":{"scale":1.5}}"#
+let helloText = #"{"t":"hello","codec":"av01.0.08M.08","resize":{"scale":1.5}}"#
 let greeting = Hello(codec: "av01.0.08M.08", resize: Hello.Resize(scale: 1.5))
 
 /// A session between a fake daemon and a fake host, all values: what the session did is

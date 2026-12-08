@@ -511,10 +511,7 @@ async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
     let audio = flags.audio;
     let hello = hub::Hello {
         codec,
-        startup: hub::Startup {
-            audio,
-            resize: flags.resize,
-        },
+        resize: flags.resize,
     };
     let hub = hub::Hub::new(hello).unwrap_or_else(|e| {
         log::error!("the hub's waker: {e}");

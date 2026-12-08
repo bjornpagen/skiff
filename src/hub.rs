@@ -3,7 +3,6 @@
 
 use crate::event::Switch;
 use crate::histogram::{ByOctave, Histogram, Sizes};
-use crate::session::control::Audio;
 use crate::session::link::{Carried, Gate, Taken};
 use crate::session::sender::{Sender, Writer};
 pub use crate::wire::Holds;
@@ -80,15 +79,10 @@ impl ServerMessage {
             ServerMessage::Open(_) => "open",
         });
         match self {
-            ServerMessage::Hello(Hello { codec, startup: s }) => {
+            ServerMessage::Hello(Hello { codec, resize: r }) => {
                 o.text("codec", codec);
-                let audio = match s.audio {
-                    Audio::Sent => "true",
-                    Audio::Off => "false",
-                };
-                o.raw("audio", audio);
                 let mut resize = Object::empty();
-                resize.raw("scale", &float(s.resize.scale));
+                resize.raw("scale", &float(r.scale));
                 o.raw("resize", &resize.end());
             }
             ServerMessage::Clip { d } => o.text("d", d),
@@ -162,7 +156,7 @@ fn float(f: f64) -> String {
     }
 }
 
-/// The `hello` message: the stream's codec and what voxl started with, the fields `Hello` in
+/// The `hello` message: the stream's codec and the desktop's scale, the fields `Hello` in
 /// web/src/protocol.ts names, the same for the daemon's whole life. The desktop's size is
 /// the keyframe's: the page lays out from the picture it decodes.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,13 +166,6 @@ pub struct Hello {
     /// keeps it across every stream (a resize starts a new one), each of which declares
     /// its own level, no higher, in its sequence header.
     pub codec: String,
-    pub startup: Startup,
-}
-
-/// What voxl started with, as a viewer needs it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Startup {
-    pub audio: Audio,
     /// Dynamic resolution, the one way a desktop is sized: its scale.
     pub resize: Resize,
 }
@@ -1693,14 +1680,6 @@ pub(crate) mod tests {
         fn float(&mut self) -> f64 {
             f64::from_bits(self.next())
         }
-        fn startup(&mut self) -> Startup {
-            Startup {
-                audio: [Audio::Sent, Audio::Off][self.below(2) as usize],
-                resize: Resize {
-                    scale: self.float(),
-                },
-            }
-        }
         /// A link to open, as `voxl open` parses one: a web scheme and a host, then any text
         /// with no blank and no control character.
         fn link(&mut self) -> crate::open::Link {
@@ -1717,7 +1696,9 @@ pub(crate) mod tests {
             match self.below(4) {
                 0 => ServerMessage::Hello(Hello {
                     codec: self.text(),
-                    startup: self.startup(),
+                    resize: Resize {
+                        scale: self.float(),
+                    },
                 }),
                 1 => ServerMessage::Clip { d: self.text() },
                 2 => ServerMessage::Mic {
@@ -1738,10 +1719,7 @@ pub(crate) mod tests {
         let stream = crate::av1::Stream::new(shape, std::num::NonZeroUsize::MIN).unwrap();
         Hello {
             codec: stream.codec(),
-            startup: Startup {
-                audio: Audio::Sent,
-                resize: Resize { scale: 1.5 },
-            },
+            resize: Resize { scale: 1.5 },
         }
     }
 
@@ -1759,11 +1737,10 @@ pub(crate) mod tests {
             let (kind, fields) = match &m {
                 // Its codec and what voxl started with, as `Hello` in web/src/protocol.ts
                 // names them.
-                ServerMessage::Hello(Hello { codec, startup: s }) => {
+                ServerMessage::Hello(Hello { codec, resize }) => {
                     let mut f = serde_json::Map::new();
                     f.insert("codec".into(), codec.clone().into());
-                    f.insert("audio".into(), (s.audio == Audio::Sent).into());
-                    let scale = s.resize.scale;
+                    let scale = resize.scale;
                     f.insert("resize".into(), serde_json::json!({ "scale": scale }));
                     ("hello", serde_json::Value::Object(f))
                 }

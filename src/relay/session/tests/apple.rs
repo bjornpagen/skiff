@@ -13,8 +13,7 @@
 use super::super::{Connected, End, Greeting, Open, Standing};
 use crate::av1;
 use crate::event::Bin;
-use crate::hub::{Hello, Resize, ServerMessage, Startup};
-use crate::session::control::Audio;
+use crate::hub::{Hello, Resize, ServerMessage};
 use crate::wire::{
     self, Byte, Capability, Coding, Down, Frame, Framer, Header, Holds, Malformed, Pipe, Sequence,
     Track, Up, Version,
@@ -349,20 +348,12 @@ fn said(rng: &mut Xorshift) -> Value {
                 },
             };
             let codec = format!("av01.0.{:02}M.08", rng.below(20));
-            let sent = rng.below(2) == 0;
             let hello = ServerMessage::Hello(Hello {
                 codec: codec.clone(),
-                startup: Startup {
-                    audio: match sent {
-                        true => Audio::Sent,
-                        false => Audio::Off,
-                    },
-                    resize: Resize { scale },
-                },
+                resize: Resize { scale },
             });
             let is = json!({ "hello": {
                 "codec": utf8(&codec),
-                "audio": sent,
                 "scale": format!("{:016x}", scale.to_bits()),
             } });
             (hello, is)

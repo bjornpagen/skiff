@@ -193,7 +193,6 @@ function text(seed: number, draw: (n: number) => number) {
 			written = {
 				t: 'hello',
 				codec,
-				audio: draw(2) === 1,
 				resize: { scale },
 			};
 			needed = ['codec', 'resize'];

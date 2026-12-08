@@ -870,8 +870,7 @@ enum Greeting {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::{Hello, Resize, ServerMessage, Startup};
-    use crate::session::control::Audio;
+    use crate::hub::{Hello, Resize, ServerMessage};
     use crate::wire::Byte;
     use crate::xorshift::Xorshift;
     use tokio::io::DuplexStream;
@@ -892,11 +891,8 @@ mod tests {
                 .collect();
             let hello = ServerMessage::Hello(Hello {
                 codec: format!("av01.0.{:02}M.08", rng.below(20)),
-                startup: Startup {
-                    audio: [Audio::Sent, Audio::Off][rng.below(2) as usize],
-                    resize: Resize {
-                        scale: 0.5 + rng.below(8) as f64 / 4.0,
-                    },
+                resize: Resize {
+                    scale: 0.5 + rng.below(8) as f64 / 4.0,
                 },
             });
             assert!(
@@ -1133,7 +1129,7 @@ mod tests {
     /// A session's hello, as the daemon writes it.
     fn hello(rng: &mut Xorshift) -> String {
         format!(
-            "{{\"t\":\"hello\",\"codec\":\"av01.0.{:02}M.08\",\"audio\":true,\"resize\":{{\"scale\":1.5}}}}",
+            "{{\"t\":\"hello\",\"codec\":\"av01.0.{:02}M.08\",\"resize\":{{\"scale\":1.5}}}}",
             rng.below(20)
         )
     }
