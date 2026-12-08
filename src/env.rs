@@ -1,7 +1,5 @@
-//! The environment voxl runs in: the variables that configure it, and the `VOXL_*`
-//! variables for looking inside it (its debugging logs, and the switch that turns off
-//! reading Xvfb's framebuffer in place). They are read
-//! once, when voxl starts, and handed to what each one changes.
+//! The environment voxl runs in: the variables that configure it, read once when voxl
+//! starts and handed to what each one changes.
 
 use std::ffi::OsString;
 
@@ -11,15 +9,13 @@ pub struct Env {
     pub log: Log,
 }
 
-/// The environment the daemon reads besides: the desktop it streams and the `VOXL_*`
-/// debugging variables. Each is required, or has the meaning its absence states.
+/// The environment the daemon reads besides: the desktop it streams.
 #[cfg(any(target_os = "linux", test))]
 pub struct Desktop {
-    /// The `VOXL_*` debugging variables.
-    pub debug: Debugging,
     /// `DISPLAY`: the X display.
     pub display: String,
 }
+
 /// env_logger's two variables, as `env_logger::Builder::from_env` would read them.
 pub struct Log {
     /// `RUST_LOG`, else `info`: which records are logged.
@@ -44,44 +40,6 @@ impl Log {
             .parse_filters(&self.filter)
             .write_style(self.style)
             .build()
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-/// What voxl's `VOXL_*` debugging variables ask for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Debugging {
-    /// Xvfb's framebuffer is read in place when it can be found, unless
-    /// `VOXL_NO_DIRECT_FB` is set.
-    pub direct_fb: bool,
-    /// `VOXL_DEBUG_MARKER`: the bench loadgen's marker is read off every capture, the
-    /// pipeline logs its timings, and a frame's header carries the time it was sent in
-    /// place of its latency.
-    pub marker: Option<Marker>,
-    /// `VOXL_DEBUG_DAMAGE`: every damage rectangle is logged.
-    pub damage: bool,
-    /// `VOXL_DEBUG_ENCODES`: every frame's encode is logged.
-    pub encodes: bool,
-}
-
-#[cfg(any(target_os = "linux", test))]
-/// Where on the screen the bench loadgen draws its marker: `VOXL_DEBUG_MARKER=x,y`, in
-/// whole pixels from the top left.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Marker {
-    pub x: usize,
-    pub y: usize,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl Marker {
-    /// `x,y`: two whole numbers around one comma.
-    fn parse(at: &str) -> Option<Marker> {
-        let (x, y) = at.split_once(',')?;
-        Some(Marker {
-            x: x.parse().ok()?,
-            y: y.parse().ok()?,
-        })
     }
 }
 
@@ -132,134 +90,14 @@ impl Desktop {
                 .map_err(|v| format!("${name}={v:?}: not text"))
         };
         Ok(Desktop {
-            debug: Debugging::read(&var)?,
             display: text("DISPLAY")?,
         })
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl Debugging {
-    /// Reads the debugging variables through `var`, as [`Env::read`] does. A
-    /// `VOXL_DEBUG_MARKER` that is not `x,y` is the error, the line that says so: the
-    /// marker would be looked for where the loadgen did not draw it.
-    pub fn read(var: impl Fn(&str) -> Option<OsString>) -> Result<Debugging, String> {
-        let marker = match var("VOXL_DEBUG_MARKER") {
-            None => None,
-            Some(at) => Some(at.to_str().and_then(Marker::parse).ok_or_else(|| {
-                format!(
-                    "VOXL_DEBUG_MARKER={at:?}: not where the bench loadgen's marker is, \
-                     x,y in whole pixels (its clients look at 300,150 unless told)"
-                )
-            })?),
-        };
-        // Set to anything, even what is not text, is set.
-        let set = |name| var(name).is_some();
-        let debug = Debugging {
-            direct_fb: !set("VOXL_NO_DIRECT_FB"),
-            marker,
-            damage: set("VOXL_DEBUG_DAMAGE"),
-            encodes: set("VOXL_DEBUG_ENCODES"),
-        };
-        Ok(debug)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `x,y` as its definition says it: an optional `+` and digits (how Rust reads a whole
-    /// number), a comma, the same again, and nothing else.
-    fn model(at: &str) -> Option<Marker> {
-        let whole = |t: &str| {
-            let digits = t.strip_prefix('+').unwrap_or(t);
-            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| digits.parse().unwrap())
-        };
-        match at.split(',').collect::<Vec<_>>()[..] {
-            [x, y] => Some(Marker {
-                x: whole(x)?,
-                y: whole(y)?,
-            }),
-            [] | [_] | [_, _, _, ..] => None,
-        }
-    }
-
-    /// The marker an environment with `VOXL_DEBUG_MARKER=at` gives, or the line refusing
-    /// the value.
-    fn marker(at: Option<OsString>) -> Result<Option<Marker>, String> {
-        Debugging::read(|name| at.clone().filter(|_| name == "VOXL_DEBUG_MARKER")).map(|d| d.marker)
-    }
-
-    /// Every value of up to six characters from digits, signs, commas, a space and a
-    /// letter puts the marker where the model says, or is refused: none falls back to a
-    /// place nobody asked for.
-    #[test]
-    fn a_marker_is_where_it_says_or_refused() {
-        const CHARS: [char; 7] = ['0', '7', '+', '-', ',', ' ', 'x'];
-        let mut values = vec![String::new()];
-        for _ in 0..6 {
-            let longer: Vec<String> = values
-                .iter()
-                .filter(|v| v.len() == values.last().unwrap().len())
-                .flat_map(|v| CHARS.map(|c| format!("{v}{c}")))
-                .collect();
-            values.extend(longer);
-        }
-        assert_eq!(values.len(), (7usize.pow(7) - 1) / 6);
-        for at in &values {
-            match (marker(Some(at.into())), model(at)) {
-                (Ok(Some(m)), Some(want)) => assert_eq!(m, want, "{at:?}"),
-                (Err(e), None) => assert!(e.starts_with("VOXL_DEBUG_MARKER="), "{e}"),
-                (read @ (Ok(Some(_)) | Ok(None)), want @ None)
-                | (read @ (Ok(None) | Err(_)), want @ Some(_)) => {
-                    panic!("{at:?}: read {read:?}, model {want:?}")
-                }
-            }
-        }
-        assert_eq!(marker(None), Ok(None));
-    }
-
-    /// Any place on any screen is read back as it was written, up to the largest whole
-    /// number, and one past it is refused.
-    #[test]
-    fn a_marker_is_read_back() {
-        let mut state = 0u64;
-        for _ in 0..10_000 {
-            // splitmix64, each coordinate cut to a random number of bits
-            let mut next = || {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                (z >> (z % 64)) as usize
-            };
-            let (x, y) = (next(), next());
-            assert_eq!(
-                marker(Some(format!("{x},{y}").into())),
-                Ok(Some(Marker { x, y }))
-            );
-        }
-        let max = usize::MAX;
-        assert_eq!(
-            marker(Some(format!("{max},{max}").into())),
-            Ok(Some(Marker { x: max, y: max }))
-        );
-        assert!(marker(Some(format!("{max}0,1").into())).is_err());
-        assert!(marker(Some(format!("1,{max}0").into())).is_err());
-    }
-
-    /// A value that is not Unicode is refused, not taken as unset.
-    #[test]
-    fn a_marker_that_is_not_text_is_refused() {
-        let at = {
-            use std::os::unix::ffi::OsStringExt;
-            OsString::from_vec(b"300,150\xff".to_vec())
-        };
-        assert!(marker(Some(at)).is_err());
-    }
 
     /// The daemon's environment is read as it was set, and a display that is unset, empty
     /// or not text is the error naming it.
@@ -270,7 +108,6 @@ mod tests {
             move |name: &str| (name == "DISPLAY").then(|| v.clone()).flatten()
         };
         let d = Desktop::read(set(Some(":1".into()))).expect("a display is all it needs");
-        assert_eq!(d.debug, Debugging::read(|_| None).unwrap());
         assert_eq!(d.display, ":1");
         for missing in [
             None,
@@ -351,33 +188,5 @@ mod tests {
             }
         }
         assert!(read > 1_000 && refused > 1_000, "{read} {refused}");
-    }
-
-    /// A debugging switch is on when its variable is set to anything, even what is not text,
-    /// and off when it is unset.
-    #[test]
-    fn a_switch_is_set_by_any_value() {
-        use std::os::unix::ffi::OsStringExt;
-        for value in [
-            None,
-            Some(OsString::new()),
-            Some("1".into()),
-            Some(OsString::from_vec(b"\xff".to_vec())),
-        ] {
-            let set = value.is_some();
-            let switches = [
-                "VOXL_NO_DIRECT_FB",
-                "VOXL_DEBUG_DAMAGE",
-                "VOXL_DEBUG_ENCODES",
-            ];
-            let d =
-                Debugging::read(|name| switches.contains(&name).then(|| value.clone()).flatten())
-                    .expect("no marker is asked for");
-            assert_eq!(
-                (d.direct_fb, d.damage, d.encodes),
-                (!set, set, set),
-                "{value:?}"
-            );
-        }
     }
 }

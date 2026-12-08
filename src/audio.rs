@@ -157,7 +157,6 @@ fn run(hub: &Hub) -> Result<(), String> {
         }
         log::info!("audio capture started");
         // The frames of silence skipped since this stream's last packet.
-        let mut silent = 0u32;
         while hub.audio_wanted() {
             // SAFETY: `pcm` holds the bytes asked for.
             let read =
@@ -168,7 +167,6 @@ fn run(hub: &Hub) -> Result<(), String> {
                 return Err(format!("PulseAudio's read: error {err}"));
             }
             if pcm.iter().all(|&s| s == 0) {
-                silent = silent.saturating_add(1);
                 continue;
             }
             // SAFETY: a live encoder, a frame of samples, and room for a packet.
@@ -182,10 +180,7 @@ fn run(hub: &Hub) -> Result<(), String> {
                 )
             };
             match usize::try_from(n) {
-                Ok(n) => {
-                    hub.audio(&out[..n], silent);
-                    silent = 0;
-                }
+                Ok(n) => hub.audio(&out[..n]),
                 Err(_) => {
                     unsafe { pa_simple_free(s) };
                     return Err(format!("Opus's encode: error {n}"));

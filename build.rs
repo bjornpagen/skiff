@@ -130,8 +130,7 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
             lib => Some(lib.expect(l)),
         })
         .collect();
-    // Embed library dirs so the binary runs outside the build shell. The link args only
-    // reach voxl's own binary, so programs that embed voxl get the dirs as DEP_VOXL_RPATH.
+    // Embed library dirs so the binary runs outside the build shell.
     let dirs: Vec<_> = std::iter::once(&aom)
         .chain(others.iter())
         .flat_map(|lib| &lib.link_paths)
@@ -139,8 +138,6 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     for p in &dirs {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.display());
     }
-    let rpath = std::env::join_paths(&dirs).expect("library dirs");
-    println!("cargo:rpath={}", rpath.to_string_lossy());
     aom.include_paths
 }
 

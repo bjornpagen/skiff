@@ -103,13 +103,16 @@ private struct BitsOut {
     /// header may follow another OBU, one with an extension byte, and its size may be
     /// written long.
     ///
-    /// Its record holds each field where the recorder's test reads it: the places are read
-    /// from src/mp4.rs, which lays the record out field by field, in the binding's order.
+    /// Its record holds each field where the AV1 Codec ISO Media File Format Binding
+    /// lays it out, bit for bit.
     @Test func aSequenceHeaderOfAnyFormIsReadToItsFields() throws {
-        let places = try source("src/mp4.rs").matches(of: #/\(bits\((\d+), (\d+), (\d+)\), /#).map {
-            (byte: try #require(Int($0.1)), from: try #require(Int($0.2)), bits: try #require(Int($0.3)))
-        }
-        try #require(places.count == 14, "the record's fields, as src/mp4.rs reads them")
+        // AV1CodecConfigurationRecord bit positions: (byte, bit offset from MSB, bit width).
+        let places: [(byte: Int, from: Int, bits: Int)] = [
+            (0, 0, 1), (0, 1, 7),
+            (1, 0, 3), (1, 3, 5),
+            (2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 3, 1), (2, 4, 1), (2, 5, 1), (2, 6, 2),
+            (3, 0, 3), (3, 3, 1), (3, 4, 4),
+        ]
         var rng = Xorshift(0x9E37_79B9_7F4A_7C15)
         var forms: Set<[Bool]> = []
         for _ in 0..<3000 {

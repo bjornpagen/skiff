@@ -24,8 +24,6 @@ pub struct Daemon {
     pub audio: Audio,
     /// The microphone's thread.
     pub mic: std::sync::mpsc::Sender<MicMsg>,
-    /// The longest recording: what one holds in memory is bound by it.
-    pub max_record: std::time::Duration,
 }
 
 /// Whether desktop audio is sent (`--audio-enabled`, and a desktop that has it).
@@ -141,8 +139,6 @@ async fn control_writer(
             Out::Bin(b) => Down::Binary(b).encode(&mut out),
             Out::Text(t) => Down::Text(&t.json()).encode(&mut out),
             Out::Attached => Down::Attached.encode(&mut out),
-            // A recording's alone: a session's audio goes on its lane.
-            Out::Audio { .. } => continue,
         }
         if write.write_all(&out).await.is_err() {
             return;

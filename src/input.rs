@@ -208,23 +208,9 @@ const MAPPING_SETTLE: Duration = Duration::from_millis(8);
 /// number of pixels on the viewer, against the pixels it moves on the desktop.
 const PX_PER_NOTCH: f64 = 180.0;
 
-/// The most notches one pixel scroll turns, either way, on an X server without smooth
-/// scrolling; the rest of a longer scroll is dropped.
-///
-/// Who needs it: X turns its wheel by a press and a release of a button per notch, so
-/// this bounds what one message makes the input thread send X at 40 events.
-///
-/// What sets it: 93ad2d4 clamps every wheel message to 20 notches on X, macOS and
-/// Windows, and the pixel-scroll fallback to wheel clicks keeps that clamp. A message is
-/// what pointer.ts gathered in one animation frame; at the default 180 px a notch, 20
-/// notches is 3,600 desktop pixels in a sixtieth of a second. Unmeasured beyond that:
-/// half of it drops the rest of a flick above 1,800 px a frame, double lets one message
-/// send X 80 events.
-const MAX_NOTCHES: i8 = 20;
-
 /// Smooth scrolling through relative motion on the XTEST pointer's scroll axes.
-/// Stock X servers give that device no scroll axes; Xvfb built with
-/// patches/xorg-server-xtest-scroll.patch does.
+/// Xvfb built with patches/xorg-server-xtest-scroll.patch provides these axes; a server
+/// without them is refused at startup.
 struct SmoothScroll {
     device: u16,
     vaxis: u8,
@@ -234,10 +220,9 @@ struct SmoothScroll {
 }
 
 impl SmoothScroll {
-    /// The XTEST pointer's scroll axes, if the X server gives it some (an Xvfb with
-    /// patches/xorg-server-xtest-scroll.patch does, a stock server does not): none is a
-    /// server that scrolls by wheel clicks; a failed request is the error.
-    fn detect(conn: &RustConnection) -> Result<Option<Self>, String> {
+    /// The XTEST pointer's scroll axes (an Xvfb with patches/xorg-server-xtest-scroll.patch).
+    /// A server without them is refused.
+    fn detect(conn: &RustConnection) -> Result<Self, String> {
         use x11rb::connection::RequestConnection;
         use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, ScrollType};
         let e = |e: &dyn std::fmt::Display| format!("smooth scrolling: {e}");
@@ -246,7 +231,7 @@ impl SmoothScroll {
             extension(x11rb::protocol::xtest::X11_EXTENSION_NAME)?,
             extension(xinput::X11_EXTENSION_NAME)?,
         ) else {
-            return Ok(None);
+            return Err("smooth scrolling: XTEST or XInput extension missing".into());
         };
         conn.xinput_xi_query_version(2, 2)
             .map_err(|x| e(&x))?
@@ -274,16 +259,16 @@ impl SmoothScroll {
                 }
             }
             if let (Some(vaxis), Some(haxis)) = (v.filter(|&a| a < 6), h.filter(|&a| a < 6)) {
-                return Ok(Some(SmoothScroll {
+                return Ok(SmoothScroll {
                     device: dev.deviceid,
                     vaxis,
                     haxis,
                     xtest_opcode: xtest.major_opcode,
                     xi_first_event: xi.first_event,
-                }));
+                });
             }
         }
-        Ok(None)
+        Err("smooth scrolling: XTEST pointer has no XI2 scroll axes".into())
     }
 
     /// XTestFakeInput with an XI DeviceMotionNotify (relative) followed by a
@@ -337,9 +322,8 @@ struct Injector {
     pressed: HashMap<u32, Held>,
     buttons: [Press; 16],
     clipboard: crate::desktop::ClipboardHandle,
-    smooth: Option<SmoothScroll>,
-    /// Scroll units (120 per notch) not yet sent: fractions, or partial notches
-    /// when falling back to wheel clicks.
+    smooth: SmoothScroll,
+    /// Scroll units (120 per notch) not yet sent.
     scroll_acc: (f64, f64),
     shift_kc: u8,
     scratch_path: std::path::PathBuf,
@@ -356,6 +340,13 @@ impl Injector {
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         let repeat = repeat_off(&conn)?;
+        let smooth = SmoothScroll::detect(&conn)?;
+        log::info!(
+            "smooth scrolling via XTEST device {} (axes {}/{})",
+            smooth.device,
+            smooth.vaxis,
+            smooth.haxis
+        );
         let mut me = Injector {
             conn,
             root,
@@ -370,7 +361,7 @@ impl Injector {
             pressed: HashMap::new(),
             buttons: [Press::Up; 16],
             clipboard,
-            smooth: None,
+            smooth,
             scroll_acc: (0.0, 0.0),
             shift_kc: 0,
             scratch_path: keymap,
@@ -414,16 +405,6 @@ impl Injector {
             Some(&(k, _)) => k,
             None => return Err("the keymap has no Shift_L".into()),
         };
-        me.smooth = SmoothScroll::detect(&me.conn)?;
-        match &me.smooth {
-            Some(s) => log::info!(
-                "smooth scrolling via XTEST device {} (axes {}/{})",
-                s.device,
-                s.vaxis,
-                s.haxis
-            ),
-            None => log::info!("XTEST pointer has no scroll axes; scrolling with wheel clicks"),
-        }
         Ok(me)
     }
 
@@ -611,17 +592,6 @@ impl Injector {
         }
     }
 
-    /// Turns the wheel by `notches`, a press and a release of one of X's wheel buttons
-    /// for each: the first of `(back, forth)` for a negative count (4 up, 6 left), the
-    /// second for a positive one (5 down, 7 right).
-    fn wheel(&self, notches: i8, (back, forth): (u8, u8)) {
-        let button = if notches < 0 { back } else { forth };
-        for _ in 0..notches.unsigned_abs() {
-            self.fake(xproto::BUTTON_PRESS_EVENT, button, 0, 0);
-            self.fake(xproto::BUTTON_RELEASE_EVENT, button, 0, 0);
-        }
-    }
-
     fn handle(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Move { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y),
@@ -645,26 +615,11 @@ impl Injector {
                 let k = NOTCH / PX_PER_NOTCH;
                 self.scroll_acc.0 += dx.get() * k;
                 self.scroll_acc.1 += dy.get() * k;
-                if let Some(sm) = &self.smooth {
-                    let (ux, uy) = (self.scroll_acc.0.trunc(), self.scroll_acc.1.trunc());
-                    if ux != 0.0 || uy != 0.0 {
-                        self.scroll_acc.0 -= ux;
-                        self.scroll_acc.1 -= uy;
-                        sm.send(&self.conn, uy as i32, ux as i32);
-                    }
-                } else {
-                    // Whole notches only; the remainder carries into the next gesture event.
-                    // One turns at most MAX_NOTCHES each way, and the rest of a longer
-                    // scroll is dropped.
-                    let (nx, ny) = (
-                        (self.scroll_acc.0 / NOTCH).trunc(),
-                        (self.scroll_acc.1 / NOTCH).trunc(),
-                    );
-                    self.scroll_acc.0 -= nx * NOTCH;
-                    self.scroll_acc.1 -= ny * NOTCH;
-                    let most = f64::from(MAX_NOTCHES);
-                    self.wheel(ny.clamp(-most, most) as i8, (4, 5));
-                    self.wheel(nx.clamp(-most, most) as i8, (6, 7));
+                let (ux, uy) = (self.scroll_acc.0.trunc(), self.scroll_acc.1.trunc());
+                if ux != 0.0 || uy != 0.0 {
+                    self.scroll_acc.0 -= ux;
+                    self.scroll_acc.1 -= uy;
+                    self.smooth.send(&self.conn, uy as i32, ux as i32);
                 }
             }
             InputEvent::Key { keysym, act } => self.key(keysym, act),

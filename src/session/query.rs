@@ -1,24 +1,67 @@
 //! What a control connection is: its first message says, before the daemon says anything.
-//! `voxl attach` opens a session; `voxl stats`, `voxl screenshot`, `voxl record` and `voxl
-//! open` ask a query, which is answered once, on the same connection, and closed. A query
-//! never gets a capability and never reaches a lane: it is not a session.
+//! `voxl attach` opens a session; `voxl stats`, `voxl screenshot` and `voxl open` ask a
+//! query, which is answered once, on the same connection, and closed. A query never gets a
+//! capability and never reaches a lane: it is not a session.
 //!
-//! An opening is one tag byte; for a recording what ends it: `0` its asker's stream
-//! closing, or `1` and a big-endian u32 of seconds over 0; and for an open, its link's
-//! text, to the end of its asker's stream. An answer is one byte, `0` and what
-//! was asked (JSON, a PNG, an MP4, nothing for an open), or `1` and the reason it was
-//! refused, in UTF-8; then the connection closes.
+//! An opening is one tag byte; for an open, its link's text, to the end of its asker's
+//! stream. An answer is one byte, `0` and what was asked (JSON, a PNG, nothing for an
+//! open), or `1` and the reason it was refused, in UTF-8; then the connection closes.
 
 use super::control::Daemon;
+use crate::hub::Hub;
 use crate::wire::Byte;
-use std::num::NonZeroU32;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWrite;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+/// The screen as captured (BGRX, 4 bytes a pixel, rows packed), for a screenshot.
+pub struct Snapshot {
+    pub width: usize,
+    pub height: usize,
+    pub bgrx: Vec<u8>,
+}
+
+impl Snapshot {
+    /// RGB (8 bits per channel), exactly as on screen.
+    fn to_rgb(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.width * self.height * 3];
+        let (rgb, bgrx) = (out.as_chunks_mut::<3>().0, self.bgrx.as_chunks::<4>().0);
+        for (o, [b, g, r, _]) in rgb.iter_mut().zip(bgrx) {
+            *o = [*r, *g, *b];
+        }
+        out
+    }
+
+    /// As a PNG.
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        let (w, h) = (self.width as u32, self.height as u32);
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header()
+            .and_then(|mut w| w.write_image_data(&self.to_rgb()))
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+}
+
+/// The screen now, as a PNG: the capture thread copies it at its next look, and the PNG
+/// is made off that thread.
+pub async fn screenshot(hub: &Hub) -> Result<Vec<u8>, String> {
+    let (tx, rx) = oneshot::channel();
+    hub.snapshots.lock().push(tx);
+    hub.wake();
+    let shot = rx.await.map_err(|_| "the capture has ended".to_string())?;
+    tokio::task::spawn_blocking(move || shot.png())
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 /// What a control connection is.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,19 +78,8 @@ pub enum Query {
     Stats,
     /// The screen as a PNG: `voxl screenshot`.
     Screenshot,
-    /// An MP4 of what the stream sends until this ends it: `voxl record`.
-    Record(Recording),
     /// The link handed to every viewer attached: `voxl open`. It is refused when none is.
     Open(crate::open::Link),
-}
-
-/// What ends a recording asked for, before `--max-record-seconds` does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Recording {
-    /// Its asker's stream closing (`voxl record` reading its stdin to its end).
-    UntilClosed,
-    /// This many seconds (`voxl record --seconds N`).
-    Seconds(NonZeroU32),
 }
 
 /// An opening's first byte: what the connection is.
@@ -56,44 +88,18 @@ enum Kind {
     Session,
     Stats,
     Screenshot,
-    Record,
     Open,
 }
 
 impl Byte for Kind {
-    const ALL: &'static [Kind] = &[
-        Kind::Session,
-        Kind::Stats,
-        Kind::Screenshot,
-        Kind::Record,
-        Kind::Open,
-    ];
+    const ALL: &'static [Kind] = &[Kind::Session, Kind::Stats, Kind::Screenshot, Kind::Open];
 
     fn byte(self) -> u8 {
         match self {
             Kind::Session => 1,
             Kind::Stats => 2,
             Kind::Screenshot => 3,
-            Kind::Record => 4,
             Kind::Open => 5,
-        }
-    }
-}
-
-/// A recording's second byte: what ends it.
-#[derive(Clone, Copy)]
-enum Ends {
-    UntilClosed,
-    Seconds,
-}
-
-impl Byte for Ends {
-    const ALL: &'static [Ends] = &[Ends::UntilClosed, Ends::Seconds];
-
-    fn byte(self) -> u8 {
-        match self {
-            Ends::UntilClosed => 0,
-            Ends::Seconds => 1,
         }
     }
 }
@@ -105,10 +111,6 @@ pub enum NoOpening {
     Ended,
     /// No opening has this tag.
     Tag(u8),
-    /// No recording ends this way.
-    Recording(u8),
-    /// A recording of 0 seconds.
-    NoSeconds,
     /// An open whose link is none.
     Link(crate::open::Refused),
 }
@@ -120,14 +122,6 @@ impl Opening {
             Opening::Session => vec![Kind::Session.byte()],
             Opening::Query(Query::Stats) => vec![Kind::Stats.byte()],
             Opening::Query(Query::Screenshot) => vec![Kind::Screenshot.byte()],
-            Opening::Query(Query::Record(Recording::UntilClosed)) => {
-                vec![Kind::Record.byte(), Ends::UntilClosed.byte()]
-            }
-            Opening::Query(Query::Record(Recording::Seconds(s))) => {
-                let mut b = vec![Kind::Record.byte(), Ends::Seconds.byte()];
-                b.extend_from_slice(&s.get().to_be_bytes());
-                b
-            }
             Opening::Query(Query::Open(link)) => {
                 [&[Kind::Open.byte()][..], link.text().as_bytes()].concat()
             }
@@ -136,12 +130,9 @@ impl Opening {
 
     /// Reads one from the front of `r`, taking exactly its bytes and nothing after them.
     pub async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Opening, NoOpening> {
-        let mut byte = async || {
-            let mut b = [0u8; 1];
-            r.read_exact(&mut b).await.map_err(|_| NoOpening::Ended)?;
-            Ok(b[0])
-        };
-        let kind = byte().await?;
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).await.map_err(|_| NoOpening::Ended)?;
+        let kind = b[0];
         match Kind::of(kind).ok_or(NoOpening::Tag(kind))? {
             Kind::Session => Ok(Opening::Session),
             Kind::Stats => Ok(Opening::Query(Query::Stats)),
@@ -154,21 +145,6 @@ impl Opening {
                 crate::open::Link::parse(&link)
                     .map(|l| Opening::Query(Query::Open(l)))
                     .map_err(NoOpening::Link)
-            }
-            Kind::Record => {
-                let ends = byte().await?;
-                match Ends::of(ends).ok_or(NoOpening::Recording(ends))? {
-                    Ends::UntilClosed => Ok(Opening::Query(Query::Record(Recording::UntilClosed))),
-                    Ends::Seconds => {
-                        let mut s = [0u8; 4];
-                        for b in s.iter_mut() {
-                            *b = byte().await?;
-                        }
-                        NonZeroU32::new(u32::from_be_bytes(s))
-                            .map(|s| Opening::Query(Query::Record(Recording::Seconds(s))))
-                            .ok_or(NoOpening::NoSeconds)
-                    }
-                }
             }
         }
     }
@@ -195,30 +171,13 @@ impl Byte for Answer {
 /// Answers `query` on its connection, then closes it.
 pub async fn answer(
     query: Query,
-    mut read: tokio::net::unix::OwnedReadHalf,
+    _read: tokio::net::unix::OwnedReadHalf,
     mut write: tokio::net::unix::OwnedWriteHalf,
     d: Arc<Daemon>,
 ) {
     let answer = match query {
         Query::Stats => Ok(d.hub.stats().to_string().into_bytes()),
-        Query::Screenshot => crate::record::screenshot(&d.hub).await,
-        Query::Record(Recording::Seconds(s)) => {
-            let until = crate::record::Until::Elapsed(Duration::from_secs(s.get().into()));
-            crate::record::record(&d.hub, until, d.max_record).await
-        }
-        Query::Record(Recording::UntilClosed) => {
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            // The asker's stream closing ends it; anything it sends before is not read
-            // for meaning.
-            tokio::spawn(async move {
-                drained(&mut read).await;
-                if stop.send(()).is_err() {
-                    log::debug!("a recording ended before its asker's stream did");
-                }
-            });
-            let until = crate::record::Until::Stopped(stopped);
-            crate::record::record(&d.hub, until, d.max_record).await
-        }
+        Query::Screenshot => screenshot(&d.hub).await,
         Query::Open(link) => match d.hub.open(&link) {
             0 => Err(format!("no viewer is attached to open {link}")),
             told => {
@@ -242,7 +201,7 @@ pub async fn answer(
 }
 
 #[cfg(target_os = "linux")]
-/// Runs a query subcommand (`voxl stats|screenshot|record`) against the daemon's control
+/// Runs a query subcommand (`voxl stats|screenshot`) against the daemon's control
 /// socket `control`: its answer on stdout, or the refusal on stderr and exit status 1.
 pub fn run(query: Query, control: &Path) -> ! {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -287,44 +246,21 @@ pub enum Asked {
     Refused(String),
 }
 
-/// Reads `r` until it ends, making nothing of what it says: closed, or failed, which ends a
-/// stream for its reader as its close does.
-async fn drained(r: &mut (impl AsyncRead + Unpin)) {
-    let mut sink = [0u8; 256];
-    loop {
-        match r.read(&mut sink).await {
-            Ok(1..) => {}
-            Ok(0) | Err(_) => return,
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
-/// Asks `query` on `socket`; for a recording until closed, `input` ending closes the
-/// asking side. The answer is copied to `output`.
+/// Asks `query` on `socket`. The answer is copied to `output`.
 pub async fn ask(
     query: Query,
     socket: tokio::net::UnixStream,
-    mut input: impl AsyncRead + Unpin + Send + 'static,
+    _input: impl AsyncRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin,
 ) -> std::io::Result<Asked> {
     let (mut from, mut to) = socket.into_split();
     to.write_all(&Opening::Query(query.clone()).bytes()).await?;
-    let ends = match query {
-        Query::Record(Recording::UntilClosed) => Some(tokio::spawn(async move {
-            drained(&mut input).await;
-            // A daemon that has already answered has closed its end.
-            if let Err(e) = to.shutdown().await {
-                eprintln!("voxl: the end of the recording not told: {e}");
-            }
-        })),
+    match query {
         // Its link ends with the stream.
-        Query::Open(_) => {
-            to.shutdown().await?;
-            None
-        }
-        Query::Stats | Query::Screenshot | Query::Record(Recording::Seconds(_)) => None,
-    };
+        Query::Open(_) => to.shutdown().await?,
+        Query::Stats | Query::Screenshot => {}
+    }
     let mut tag = [0u8; 1];
     from.read_exact(&mut tag).await?;
     let [tag] = tag;
@@ -344,8 +280,5 @@ pub async fn ask(
             Asked::Refused(String::from_utf8_lossy(&why).into_owned())
         }
     };
-    if let Some(ends) = ends {
-        ends.abort();
-    }
     Ok(asked)
 }

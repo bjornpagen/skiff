@@ -5,9 +5,6 @@ Usage: voxl [--flag=value]...
        voxl attach [--runtime DIR]
        voxl stats [--runtime DIR]           the pipeline's counts and each viewer, as JSON
        voxl screenshot [--runtime DIR]      the screen as a PNG on stdout
-       voxl record [--seconds N] [--runtime DIR]
-                                            an MP4 on stdout, of N seconds or until
-                                            stdin ends
        voxl open [--runtime DIR] LINK       the attached viewers open a web link
        voxl relay ...
 

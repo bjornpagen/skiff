@@ -27,7 +27,6 @@
 //! as it is at that moment, and a lane that has ended gets not one byte more.
 
 use super::link::{Carried, Gate, Outstanding, Stats, Taken};
-use crate::hub::Out;
 #[cfg(test)]
 use crate::wire::Track;
 use crate::wire::{Capability, Coding, Frame, Sequence, PLAYER_PACKETS};
@@ -43,12 +42,11 @@ pub enum Way {
     Unattached,
     /// Its lane: what is on the way, its fastest frame's time, and the gate.
     Lane(Stats),
-    Recording,
     /// A session whose control connection closed.
     Closed,
 }
 
-/// A viewer's way out: a session's lane, or a recording in this process.
+/// A viewer's way out: a session's lane.
 pub struct Sender {
     state: State,
 }
@@ -61,9 +59,6 @@ enum State {
     Unattached(Session),
     /// Its control connection is open, and a lane takes its frames.
     Attached(Session, Lane),
-    /// A recording (`voxl record`): each update goes to it whole, its header and its AV1, on
-    /// its channel. It has no capability and no lane.
-    Recording(tokio::sync::mpsc::UnboundedSender<Out>),
     /// Its control connection closed: the capability is forgotten, and no lane is sent
     /// another byte.
     Closed,
@@ -247,19 +242,11 @@ impl Sender {
         }
     }
 
-    /// A recording's, its updates sent on `to`.
-    pub fn recording(to: tokio::sync::mpsc::UnboundedSender<Out>) -> Sender {
-        Sender {
-            state: State::Recording(to),
-        }
-    }
-
-    /// Whether `presented` is its capability: never once it has closed, and never a
-    /// recording's, which has none.
+    /// Whether `presented` is its capability: never once it has closed.
     pub fn is(&self, presented: &Capability) -> bool {
         match &self.state {
             State::Unattached(s) | State::Attached(s, _) => s.capability.matches(presented),
-            State::Recording(_) | State::Closed => false,
+            State::Closed => false,
         }
     }
 
@@ -271,19 +258,17 @@ impl Sender {
 
     /// Whether its way out takes a capture at `now`: whether a capture planned now is sent
     /// it, and goes for it. None if it has no way to be sent frames on: it takes no part in
-    /// a capture then. A recording is no link: it takes every frame at once.
+    /// a capture then.
     pub fn gate(&self, now: Instant) -> Option<Gate> {
         match &self.state {
             State::Attached(_, lane) => Some(lane.gate(now)),
-            State::Recording(_) => Some(Gate::Open),
             State::Unattached(_) | State::Closed => None,
         }
     }
 
     /// A lane attaches: it takes the place of the lane before, which is the session's no
     /// longer, and starts with nothing on the way and no took.
-    /// Its writer's hold on it; none for a closed session or a recording, which take no
-    /// lane.
+    /// Its writer's hold on it; none for a closed session, which takes no lane.
     pub fn attach(&mut self) -> Option<Writer> {
         let writer = Writer(Arc::new(tokio::sync::Notify::new()));
         let lane = Lane::new(writer.clone());
@@ -292,7 +277,7 @@ impl Sender {
             State::Unattached(s) | State::Attached(s, _) => {
                 (State::Attached(s, lane), Some(writer))
             }
-            way @ (State::Recording(_) | State::Closed) => (way, None),
+            State::Closed => (State::Closed, None),
         };
         self.state = state;
         attached
@@ -300,16 +285,15 @@ impl Sender {
 
     /// The relay said at `now` that the page took the frame named `sequence`, which may open
     /// the gate to the sound the lane holds. A session with no lane has nothing on the way; a
-    /// recording and a closed session are told nothing. `taken` is told each frame the took
-    /// took: what it was, its bytes, and how long it was on the way
-    /// (`link::Outstanding::took`).
+    /// closed session is told nothing. `taken` is told each frame the took took: what it was,
+    /// its bytes, and how long it was on the way (`link::Outstanding::took`).
     pub fn took(&mut self, sequence: Sequence, now: Instant, taken: impl FnMut(Taken)) {
         match &mut self.state {
             State::Attached(s, lane) => {
                 lane.sent.took(sequence, now, taken);
                 s.flow(lane, now);
             }
-            State::Unattached(_) | State::Recording(_) | State::Closed => {}
+            State::Unattached(_) | State::Closed => {}
         }
     }
 
@@ -318,41 +302,27 @@ impl Sender {
         match &self.state {
             State::Attached(_, lane) => Way::Lane(lane.sent.stats(now)),
             State::Unattached(_) => Way::Unattached,
-            State::Recording(_) => Way::Recording,
             State::Closed => Way::Closed,
         }
     }
 
     /// A video update, its header and its picture, coded as `coding` says, at `now`, sent
     /// because the gate was open when its capture was planned: onto the lane, counted until
-    /// it is told taken, or to a recording as it is. A recording whose recorder has gone
-    /// takes nothing: its viewer is removed with it.
+    /// it is told taken.
     pub fn video(&mut self, bytes: &bytes::Bytes, coding: Coding, now: Instant) {
         match &mut self.state {
             State::Attached(s, lane) => s.send(lane, Carried::Update(coding), bytes, now),
-            State::Recording(to) => {
-                if to.send(Out::Bin(bytes.clone())).is_err() {
-                    log::debug!("a recording ended before its viewer left");
-                }
-            }
             State::Unattached(_) | State::Closed => {}
         }
     }
 
-    /// An Opus packet at `now`, `silent` frames of silence after the one before: onto the
-    /// lane while its gate is open, held among the newest the page's player holds while it
-    /// is not; or to a recording as it is, with the silence it follows.
-    pub fn audio(&mut self, packet: &[u8], silent: u32, now: Instant) {
+    /// An Opus packet at `now`: onto the lane while its gate is open, held among the newest
+    /// the page's player holds while it is not.
+    pub fn audio(&mut self, packet: &[u8], now: Instant) {
         match &mut self.state {
             State::Attached(s, lane) => {
                 lane.hold(packet);
                 s.flow(lane, now);
-            }
-            State::Recording(to) => {
-                let packet = bytes::Bytes::copy_from_slice(packet);
-                if to.send(Out::Audio { packet, silent }).is_err() {
-                    log::debug!("a recording ended before its viewer left");
-                }
             }
             State::Unattached(_) | State::Closed => {}
         }
@@ -364,7 +334,7 @@ impl Sender {
     fn lane_of(&mut self, writer: &Writer) -> Option<&mut Lane> {
         match &mut self.state {
             State::Attached(_, lane) => Some(lane).filter(|lane| lane.writer.is(writer)),
-            State::Unattached(_) | State::Recording(_) | State::Closed => None,
+            State::Unattached(_) | State::Closed => None,
         }
     }
 
@@ -397,7 +367,7 @@ impl Sender {
                 true => State::Unattached(s),
                 false => State::Attached(s, lane),
             },
-            way @ (State::Unattached(_) | State::Recording(_) | State::Closed) => way,
+            way @ (State::Unattached(_) | State::Closed) => way,
         };
     }
 }
@@ -408,7 +378,7 @@ impl Sender {
     pub fn queued(&self) -> usize {
         match &self.state {
             State::Attached(_, lane) => lane.messages.len(),
-            State::Unattached(_) | State::Recording(_) | State::Closed => 0,
+            State::Unattached(_) | State::Closed => 0,
         }
     }
 
@@ -416,7 +386,7 @@ impl Sender {
     pub(crate) fn take(&mut self) -> Option<Vec<u8>> {
         let lane = match &mut self.state {
             State::Attached(_, lane) => lane,
-            State::Unattached(_) | State::Recording(_) | State::Closed => return None,
+            State::Unattached(_) | State::Closed => return None,
         };
         let mut taken = None;
         lane.write(|bytes| {
@@ -458,7 +428,7 @@ impl Sender {
     pub(crate) fn held(&self) -> usize {
         match &self.state {
             State::Attached(_, lane) => lane.held.len(),
-            State::Unattached(_) | State::Recording(_) | State::Closed => 0,
+            State::Unattached(_) | State::Closed => 0,
         }
     }
 
@@ -466,7 +436,7 @@ impl Sender {
     pub(crate) fn outstanding(&self) -> u64 {
         match &self.state {
             State::Attached(_, lane) => lane.sent.bytes(),
-            State::Unattached(_) | State::Recording(_) | State::Closed => 0,
+            State::Unattached(_) | State::Closed => 0,
         }
     }
 
@@ -608,7 +578,7 @@ mod tests {
                     Step::Packet => {
                         let mut packet = packets.to_be_bytes().to_vec();
                         packet.resize(rng.range(4, 400) as usize, 1);
-                        s.audio(&packet, 0, now);
+                        s.audio(&packet, now);
                         held.push_back(packets);
                         packets += 1;
                         if held.len() > PLAYER_PACKETS {

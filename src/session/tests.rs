@@ -29,7 +29,6 @@ fn daemon_heard(hub: &Arc<Hub>) -> (Arc<Daemon>, std::sync::mpsc::Receiver<MicMs
         hub: hub.clone(),
         audio: super::control::Audio::Sent,
         mic,
-        max_record: Duration::from_secs(300),
     });
     (d, heard)
 }
@@ -350,7 +349,7 @@ async fn after_the_close_no_lane_gets_a_byte() {
     }
     for _ in 5..10 {
         client.lane(|s| s.video(&frame, Coding::Delta, Instant::now()));
-        client.lane(|s| s.audio(&frame[..200], 0, Instant::now()));
+        client.lane(|s| s.audio(&frame[..200], Instant::now()));
     }
     assert!(
         to_the_end(&mut lane).await.is_empty(),
@@ -497,7 +496,7 @@ fn capture(hub: &Arc<Hub>, w: usize, h: usize, bgrx: Vec<u8>) {
         hub.drain_wake();
         let snaps = std::mem::take(&mut *hub.snapshots.lock());
         for tx in snaps {
-            let shot = crate::record::Snapshot {
+            let shot = super::query::Snapshot {
                 width: w,
                 height: h,
                 bgrx: bgrx.clone(),
@@ -514,23 +513,17 @@ fn capture(hub: &Arc<Hub>, w: usize, h: usize, bgrx: Vec<u8>) {
 
 /// A query is answered once and is no session: its answer is a tag and what was asked,
 /// never a capability; while it runs, a lane presenting any capability is refused; and
-/// the stats it asks list the sessions as they are. Over every query (a recording of
-/// one second, a recording until the asker's stream ends, a screenshot, the stats).
+/// the stats it asks list the sessions as they are. Over every query (a screenshot, the
+/// stats).
 #[tokio::test]
 async fn a_query_never_mints_a_capability_or_reaches_a_lane() {
-    use super::query::{Query, Recording};
+    use super::query::Query;
     let hub = Hub::new(crate::hub::tests::hello()).unwrap();
     capture(&hub, 4, 2, vec![9; 4 * 2 * 4]);
     let d = daemon(&hub);
     let mut relay = Relay::open(&d).await;
     let (c, raw) = relay.greeted().await;
-    let one = std::num::NonZeroU32::new(1).unwrap();
-    for q in [
-        Query::Stats,
-        Query::Screenshot,
-        Query::Record(Recording::UntilClosed),
-        Query::Record(Recording::Seconds(one)),
-    ] {
+    for q in [Query::Stats, Query::Screenshot] {
         let answer = query(&d, q.clone()).await;
         assert!(
             matches!(answer.first(), Some(0 | 1)),
@@ -559,9 +552,8 @@ async fn a_query_never_mints_a_capability_or_reaches_a_lane() {
 }
 
 /// `voxl open` hands its link to every session's viewer, as the `open` message on its
-/// control stream, and is answered with nothing; with no session it is refused, saying so,
-/// and a recording is no viewer. Over links, to no session, a recording alone, and one and
-/// two sessions.
+/// control stream, and is answered with nothing; with no session it is refused, saying so.
+/// Over links, to no session, and one and two sessions.
 #[tokio::test]
 async fn an_open_reaches_every_viewer_and_needs_one() {
     use super::query::Query;
@@ -579,12 +571,6 @@ async fn an_open_reaches_every_viewer_and_needs_one() {
         let why = String::from_utf8(answer[1..].to_vec()).unwrap();
         assert!(why.starts_with("no viewer is attached"), "{why}");
     }
-    let (to, _recorded) = tokio::sync::mpsc::unbounded_channel();
-    let (starts, _started) = tokio::sync::mpsc::unbounded_channel();
-    let recording = hub.add_recorder(to, starts);
-    let answer = query(&d, Query::Open(targets[0].clone())).await;
-    assert_eq!(answer[0], 1, "a recording is no viewer");
-    hub.remove_client(recording.id);
     let mut relays = vec![];
     for _ in 0..2 {
         let mut relay = Relay::open(&d).await;
@@ -887,7 +873,7 @@ async fn a_took_counts_for_the_lane_it_was_sent_on() {
                 }
                 2 => {
                     let packet = vec![4u8; rng.range(1, 400) as usize];
-                    client.lane(|s| s.audio(&packet, 0, Instant::now()));
+                    client.lane(|s| s.audio(&packet, Instant::now()));
                 }
                 3 => match outstanding.len() {
                     0 => {}

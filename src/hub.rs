@@ -23,30 +23,6 @@ pub enum Out {
     Text(ServerMessage),
     /// A lane attached.
     Attached,
-    /// An Opus packet of desktop audio, to a recording alone (a session's audio goes on
-    /// its lane): the packet, and the frames of silence the encoder left out since the
-    /// one before.
-    Audio {
-        packet: Bytes,
-        silent: u32,
-    },
-}
-
-/// What a viewer is, as starting on a keyframe tells it: a page, which learns the stream
-/// from the keyframe itself, or a recording, which is sent each start (`Start`) on a channel
-/// of its own before the keyframe is put on its way: so when the keyframe reaches the
-/// recording, its start is already there.
-pub enum Watcher {
-    Page,
-    Recording(mpsc::UnboundedSender<Start>),
-}
-
-/// A recording starts on the keyframe named `version`, of the stream `configured` so (what
-/// its `av1C` and sample entry say).
-#[derive(Clone, Debug)]
-pub struct Start {
-    pub version: Version,
-    pub configured: Arc<crate::av1::Configuration>,
 }
 
 /// A text message to a viewer: JSON, named by its `t`. `ServerMessage` in
@@ -362,7 +338,6 @@ pub struct Client {
     /// Its control stream's writer.
     control: mpsc::UnboundedSender<Out>,
     viewing: Mutex<Viewing>,
-    watcher: Watcher,
 }
 
 /// What the capture loop sees of a watching client with a lane in one look at it: what it
@@ -379,11 +354,10 @@ pub struct Seen {
 pub struct Starts(Vec<Arc<Client>>);
 
 impl Starts {
-    /// The keyframe named `version`, of the stream `configured`, is coded: each viewer it
-    /// was promised to starts on it.
-    pub fn started(&self, version: Version, configured: &Arc<crate::av1::Configuration>) {
+    /// The keyframe named `version` is coded: each viewer it was promised to starts on it.
+    pub fn started(&self, version: Version) {
         for c in &self.0 {
-            c.started(version, configured);
+            c.started(version);
         }
     }
 }
@@ -490,28 +464,12 @@ impl Client {
         part == Part::Starts
     }
 
-    /// The keyframe it was promised, named `version`, of the stream `configured`, is coded:
-    /// it starts on it, and a recording is told the stream first (`Watcher`). A client that
-    /// has since stopped watching or started over is what that made it.
-    fn started(&self, version: Version, configured: &Arc<crate::av1::Configuration>) {
+    /// The keyframe it was promised, named `version`, is coded: it starts on it. A client
+    /// that has since stopped watching or started over is what that made it.
+    fn started(&self, version: Version) {
         let mut v = self.viewing.lock();
         if v.viewer == Viewer::Promised {
             v.viewer = Viewer::Started { through: version };
-            match &self.watcher {
-                Watcher::Page => {}
-                Watcher::Recording(starts) => {
-                    let configured = configured.clone();
-                    if starts
-                        .send(Start {
-                            version,
-                            configured,
-                        })
-                        .is_err()
-                    {
-                        log::debug!("a recording ended before its viewer left");
-                    }
-                }
-            }
         }
     }
 
@@ -720,7 +678,7 @@ pub struct Hub {
     pub stats: Stats,
     /// Screenshots asked for (`voxl screenshot`), answered by the capture thread with the
     /// screen as it is.
-    pub snapshots: Mutex<Vec<tokio::sync::oneshot::Sender<Arc<crate::record::Snapshot>>>>,
+    pub snapshots: Mutex<Vec<tokio::sync::oneshot::Sender<Arc<crate::session::query::Snapshot>>>>,
     /// When the hub was made: `voxl stats` counts its times from it.
     pub start: Instant,
 }
@@ -765,17 +723,6 @@ impl Hub {
 
     /// A session joins, its control stream written through `control`, its lane `sender`.
     pub fn add_client(&self, control: mpsc::UnboundedSender<Out>, sender: Sender) -> Arc<Client> {
-        self.join(control, sender, Watcher::Page)
-    }
-
-    /// A viewer joins, `watcher`, its control messages sent on `control`, its frames through
-    /// `sender`.
-    fn join(
-        &self,
-        control: mpsc::UnboundedSender<Out>,
-        sender: Sender,
-        watcher: Watcher,
-    ) -> Arc<Client> {
         let c = Arc::new(Client {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             control,
@@ -784,28 +731,8 @@ impl Hub {
                 audio: Switch::Off,
                 sender,
             }),
-            watcher,
         });
         self.clients.lock().push(c.clone());
-        c
-    }
-
-    /// A recording joins: it takes every frame, as a page's video messages on `to`, and
-    /// starts on a keyframe as any viewer does, told each start on `starts`; it wants the
-    /// desktop's audio, which a desktop without audio never sends.
-    pub fn add_recorder(
-        &self,
-        to: mpsc::UnboundedSender<Out>,
-        starts: mpsc::UnboundedSender<Start>,
-    ) -> Arc<Client> {
-        let c = self.join(
-            to.clone(),
-            Sender::recording(to),
-            Watcher::Recording(starts),
-        );
-        self.set_audio(&c, Switch::On);
-        c.watch();
-        self.wake();
         c
     }
 
@@ -917,30 +844,24 @@ impl Hub {
     }
 
     #[cfg(target_os = "linux")]
-    /// An Opus packet of desktop audio, `silent` frames of silence after the one before:
-    /// onto the lane of every session that wants it.
-    pub fn audio(&self, packet: &[u8], silent: u32) {
+    /// An Opus packet of desktop audio: onto the lane of every session that wants it.
+    pub fn audio(&self, packet: &[u8]) {
         for c in self.clients.lock().iter() {
             let mut v = c.viewing.lock();
             match v.audio {
-                Switch::On => v.sender.audio(packet, silent, Instant::now()),
+                Switch::On => v.sender.audio(packet, Instant::now()),
                 Switch::Off => {}
             }
         }
     }
 
     /// Hands `link` to every session's viewer, as the `open` message: how many it was
-    /// handed to. A recording is no viewer, and is handed nothing.
+    /// handed to.
     pub fn open(&self, link: &crate::open::Link) -> usize {
         let mut told = 0;
         for c in self.clients.lock().iter() {
-            match c.watcher {
-                Watcher::Page => {
-                    c.send(Out::Text(ServerMessage::Open(link.clone())));
-                    told += 1;
-                }
-                Watcher::Recording(_) => {}
-            }
+            c.send(Out::Text(ServerMessage::Open(link.clone())));
+            told += 1;
         }
         told
     }
@@ -987,30 +908,19 @@ pub(crate) mod tests {
         Send,
     }
 
-    /// What a client of the model is: a page's session, or a recording, which watches from
-    /// its start and takes every frame at once.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Kind {
-        Page,
-        Recording,
-    }
-
-    /// The steps a model of clients `kinds` takes: each page's own, and the stream's.
-    fn steps(kinds: &[Kind]) -> Vec<Step> {
+    /// The steps a model of `count` pages takes: each page's own, and the stream's.
+    fn steps(count: usize) -> Vec<Step> {
         let mut steps = Vec::new();
-        for (i, kind) in kinds.iter().enumerate() {
-            match kind {
-                Kind::Page => steps.extend([
-                    Step::Watch(i),
-                    Step::StopWatching(i),
-                    Step::Attach(i),
-                    Step::Lose(i),
-                    Step::Leave(i),
-                    Step::Link(i, Gate::Open),
-                    Step::Link(i, Gate::Late),
-                ]),
-                Kind::Recording => {}
-            }
+        for i in 0..count {
+            steps.extend([
+                Step::Watch(i),
+                Step::StopWatching(i),
+                Step::Attach(i),
+                Step::Lose(i),
+                Step::Leave(i),
+                Step::Link(i, Gate::Open),
+                Step::Link(i, Gate::Late),
+            ]);
         }
         steps.extend([Step::Restart, Step::Capture, Step::Send]);
         steps
@@ -1023,19 +933,17 @@ pub(crate) mod tests {
         Live,
         /// Its socket broke; none has attached since.
         Lost,
-        Recording,
     }
 
-    /// What a client's page decodes from (a recording's file, for a recording): the frame its
-    /// decoder showed last, of the stream as it is, if its way out brought every frame up to
-    /// it. The oracle the hub is held to: a page is never sent a delta that does not follow
-    /// the frame it showed.
+    /// What a client's page decodes from: the frame its decoder showed last, of the stream
+    /// as it is, if its way out brought every frame up to it. The oracle the hub is held to:
+    /// a page is never sent a delta that does not follow the frame it showed.
     type Page = Option<Version>;
 
     /// A client as the model keeps it: what it is to the stream, its way out, its page, the
     /// update its page last decoded on any lane and of any stream (what its relay says when
     /// a lane attaches: the page keeps it through a lost lane, and its relay knows of no
-    /// stream rebuilt), and what its link says (a recording's is always open).
+    /// stream rebuilt), and what its link says.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct Seat {
         viewer: Viewer,
@@ -1047,14 +955,10 @@ pub(crate) mod tests {
 
     impl Seat {
         /// A client as it joins.
-        fn joined(kind: Kind) -> Seat {
-            let (viewer, lane) = match kind {
-                Kind::Page => (Viewer::NotWatching(Holds::Nothing), Lane::None),
-                Kind::Recording => (Viewer::Watching(Holds::Nothing), Lane::Recording),
-            };
+        fn joined() -> Seat {
             Seat {
-                viewer,
-                lane,
+                viewer: Viewer::NotWatching(Holds::Nothing),
+                lane: Lane::None,
                 page: None,
                 decoded: None,
                 gate: Gate::Open,
@@ -1064,7 +968,7 @@ pub(crate) mod tests {
         /// Whether the capture loop's look sees it: it watches, with a way to be sent on.
         fn seen(&self) -> bool {
             let watches = !matches!(self.viewer, Viewer::NotWatching(_));
-            watches && matches!(self.lane, Lane::Live | Lane::Recording)
+            watches && self.lane == Lane::Live
         }
     }
 
@@ -1089,9 +993,9 @@ pub(crate) mod tests {
     }
 
     impl Model {
-        fn new(kinds: &[Kind]) -> Model {
+        fn new(count: usize) -> Model {
             Model {
-                c: kinds.iter().map(|&k| Seat::joined(k)).collect(),
+                c: (0..count).map(|_| Seat::joined()).collect(),
                 held: Vec::new(),
                 head: None,
                 coded: None,
@@ -1125,7 +1029,7 @@ pub(crate) mod tests {
             }
             // The page shows what it showed: frames go on without it.
             Step::Lose(i) => m.c[i].lane = Lane::Lost,
-            Step::Leave(i) => m.c[i] = Seat::joined(Kind::Page),
+            Step::Leave(i) => m.c[i] = Seat::joined(),
             Step::Link(i, gate) => m.c[i].gate = gate,
             Step::Restart => {
                 for c in m.c.iter_mut() {
@@ -1182,7 +1086,7 @@ pub(crate) mod tests {
                     if let Viewer::Started { through } = &mut c.viewer {
                         *through = version;
                         sent.push(i);
-                        if matches!(c.lane, Lane::Live | Lane::Recording) {
+                        if c.lane == Lane::Live {
                             (c.page, c.decoded) = (Some(version), Some(version));
                         }
                     }
@@ -1215,27 +1119,17 @@ pub(crate) mod tests {
     }
 
     /// A real client of `hub` as `seat` says: a page with the writer of the lane it was last
-    /// given, if any, or a recording.
+    /// given, if any.
     fn client(hub: &Hub, seat: &Seat) -> (Arc<Client>, Option<Writer>) {
-        let (c, writer) = match seat.lane {
-            Lane::Recording => {
-                let (to, _) = mpsc::unbounded_channel();
-                let (starts, _) = mpsc::unbounded_channel();
-                (hub.add_recorder(to, starts), None)
-            }
-            lane @ (Lane::None | Lane::Live | Lane::Lost) => {
-                let (tx, _rx) = mpsc::unbounded_channel();
-                let c = hub.add_client(tx, Sender::new(Capability::mint().unwrap()));
-                let writer = match lane {
-                    Lane::None => None,
-                    Lane::Live | Lane::Lost | Lane::Recording => Some(attach(&c, Holds::Nothing)),
-                };
-                if let (Lane::Lost, Some(w)) = (lane, &writer) {
-                    c.lane(|s| s.lost(w));
-                }
-                (c, writer)
-            }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx, Sender::new(Capability::mint().unwrap()));
+        let writer = match seat.lane {
+            Lane::None => None,
+            Lane::Live | Lane::Lost => Some(attach(&c, Holds::Nothing)),
         };
+        if let (Lane::Lost, Some(w)) = (seat.lane, &writer) {
+            c.lane(|s| s.lost(w));
+        }
         c.viewing.lock().viewer = seat.viewer;
         (c, writer)
     }
@@ -1245,12 +1139,6 @@ pub(crate) mod tests {
         hub.clients.lock().clear();
         hub.versions.store(m.next, Ordering::Relaxed);
         m.c.iter().map(|seat| client(hub, seat)).collect()
-    }
-
-    /// A stream's configuration, as a keyframe's viewers are told it.
-    fn configured() -> Arc<crate::av1::Configuration> {
-        let mut rng = crate::xorshift::Xorshift::new(0x1f83_d9ab_fb41_bd6b);
-        Arc::new(crate::av1::tests::configuration(&mut rng))
     }
 
     /// What the oracles counted over a run.
@@ -1278,15 +1166,8 @@ pub(crate) mod tests {
     /// - a keyframe goes only to a viewer whose page does not show the chain's newest frame;
     /// - a frame is sent only to a viewer whose gate was open when it was planned;
     /// - a page is never sent a delta that does not follow the frame it showed, on the lane
-    ///   it had or on one attached since, which said what it last decoded;
-    /// - a recording is sent every frame.
-    fn new_step(
-        hub: &Hub,
-        stream: &Arc<crate::av1::Configuration>,
-        m: &Model,
-        step: Step,
-        count: &mut Count,
-    ) -> (Vec<usize>, Model) {
+    ///   it had or on one attached since, which said what it last decoded.
+    fn new_step(hub: &Hub, m: &Model, step: Step, count: &mut Count) -> (Vec<usize>, Model) {
         let mut c = clients(hub, m);
         let mut after = m.clone();
         let mut sent = Vec::new();
@@ -1311,7 +1192,7 @@ pub(crate) mod tests {
                     hub.clients.lock().iter().all(|x| x.id != c[i].0.id),
                     "{what}"
                 );
-                c[i] = client(hub, &Seat::joined(Kind::Page));
+                c[i] = client(hub, &Seat::joined());
                 // A new session's link has nothing on the way.
                 (after.c[i].page, after.c[i].gate) = (None, Gate::Open);
                 after.c[i].decoded = None;
@@ -1328,12 +1209,9 @@ pub(crate) mod tests {
                 let mut seen = Vec::new();
                 hub.look_into(&mut seen);
                 let at = |id: u64| c.iter().position(|(x, _)| x.id == id).unwrap();
-                // Each page's gate is what the model's link says; a recording's is its own.
+                // Each page's gate is what the model's link says.
                 for (x, s) in seen.iter_mut() {
-                    match m.c[at(x.id)].lane {
-                        Lane::Recording => assert_eq!(s.gate, Gate::Open, "{what}"),
-                        Lane::None | Lane::Live | Lane::Lost => s.gate = m.c[at(x.id)].gate,
-                    }
+                    s.gate = m.c[at(x.id)].gate;
                 }
                 let mut open = vec![false; n];
                 let mut shut = vec![false; n];
@@ -1387,7 +1265,7 @@ pub(crate) mod tests {
                 if let Some(key) = &key {
                     for (i, (c, _)) in c.iter().enumerate() {
                         if key[i] {
-                            c.started(version, stream);
+                            c.started(version);
                         }
                     }
                 }
@@ -1396,7 +1274,7 @@ pub(crate) mod tests {
                         sent.push(i);
                         // A way out it has (one without a lane takes frames into nothing,
                         // until a lane attaches and starts it over).
-                        if matches!(m.c[i].lane, Lane::Live | Lane::Recording) {
+                        if m.c[i].lane == Lane::Live {
                             assert!(open[i], "{what}: {i} is sent a frame its shut gate let by");
                             let page = &mut after.c[i].page;
                             let follows = key.is_some() || *page == m.coded;
@@ -1404,11 +1282,6 @@ pub(crate) mod tests {
                             *page = Some(version);
                             after.c[i].decoded = Some(version);
                         }
-                    }
-                }
-                for (i, seat) in m.c.iter().enumerate() {
-                    if seat.lane == Lane::Recording {
-                        assert!(sent.contains(&i), "{what}: the recording missed a frame");
                     }
                 }
                 after.coded = Some(version);
@@ -1419,12 +1292,9 @@ pub(crate) mod tests {
             let way = x.lane(|s| s.stats(Instant::now()));
             let lane = match (writer, way) {
                 (None, Way::Unattached) => Lane::None,
-                (None, Way::Recording) => Lane::Recording,
                 (Some(_), Way::Lane(_)) => Lane::Live,
                 (Some(_), Way::Unattached) => Lane::Lost,
-                (None, way @ Way::Lane(_))
-                | (Some(_), way @ Way::Recording)
-                | (None | Some(_), way @ Way::Closed) => {
+                (None, way @ Way::Lane(_)) | (None | Some(_), way @ Way::Closed) => {
                     panic!("{what}: a session's way is {way:?}")
                 }
             };
@@ -1437,15 +1307,9 @@ pub(crate) mod tests {
 
     /// One step through the methods, held to the rule: whom it sent the frame, and the model
     /// after it.
-    fn checked(
-        hub: &Hub,
-        stream: &Arc<crate::av1::Configuration>,
-        m: &Model,
-        step: Step,
-        count: &mut Count,
-    ) -> (Vec<usize>, Model) {
+    fn checked(hub: &Hub, m: &Model, step: Step, count: &mut Count) -> (Vec<usize>, Model) {
         count.steps += 1;
-        let got = new_step(hub, stream, m, step, count);
+        let got = new_step(hub, m, step, count);
         assert_eq!(got, rule(m, step), "{step:?} from {m:?}");
         got
     }
@@ -1455,27 +1319,19 @@ pub(crate) mod tests {
     /// leave every viewer seen whose gate is open in the chain, sent the frame, and those
     /// stuck sent nothing. So a viewer that missed frames is back on a keyframe, and no
     /// viewer whose gate stays shut holds anyone back.
-    fn unstuck(
-        hub: &Hub,
-        stream: &Arc<crate::av1::Configuration>,
-        state: &Model,
-        stuck: &[bool],
-        count: &mut Count,
-    ) {
+    fn unstuck(hub: &Hub, state: &Model, stuck: &[bool], count: &mut Count) {
         let mut m = state.clone();
         while !m.held.is_empty() {
-            m = checked(hub, stream, &m, Step::Send, count).1;
+            m = checked(hub, &m, Step::Send, count).1;
         }
         for (i, &stuck) in stuck.iter().enumerate() {
-            if m.c[i].lane != Lane::Recording {
-                let gate = [Gate::Open, Gate::Late][usize::from(stuck)];
-                m = checked(hub, stream, &m, Step::Link(i, gate), count).1;
-            }
+            let gate = [Gate::Open, Gate::Late][usize::from(stuck)];
+            m = checked(hub, &m, Step::Link(i, gate), count).1;
         }
-        m = checked(hub, stream, &m, Step::Capture, count).1;
+        m = checked(hub, &m, Step::Capture, count).1;
         let (sent, m) = match m.held.is_empty() {
             true => (Vec::new(), m),
-            false => checked(hub, stream, &m, Step::Send, count),
+            false => checked(hub, &m, Step::Send, count),
         };
         for (i, seat) in m.c.iter().enumerate() {
             match (seat.seen(), stuck[i]) {
@@ -1494,15 +1350,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every combination of stuck pages among `kinds`.
-    fn stuck_sets(kinds: &[Kind]) -> Vec<Vec<bool>> {
-        (0..1u32 << kinds.len())
-            .map(|set| {
-                let stuck = |i: usize| set >> i & 1 == 1 && kinds[i] == Kind::Page;
-                (0..kinds.len()).map(stuck).collect()
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
+    /// Every combination of stuck pages among `count`.
+    fn stuck_sets(count: usize) -> Vec<Vec<bool>> {
+        (0..1u32 << count)
+            .map(|set| (0..count).map(|i| set >> i & 1 == 1).collect())
             .collect()
     }
 
@@ -1510,24 +1361,22 @@ pub(crate) mod tests {
     /// frame it holds; a keyframe is promised only to a viewer with a live lane, its gate open,
     /// whose page does not show the chain's newest; a viewer is sent frames only in the chain,
     /// and only those planned while its gate was open; a page is never sent a delta that does
-    /// not follow the frame it showed; a recording is sent every frame; and a capture goes
-    /// whenever any viewer's gate is open, every viewer seen with its gate open in it,
-    /// whatever the others' gates. Over every state two pages and a recording, each page's
-    /// gate its own, and the encoder reach in up to 8 of the hub's steps, breadth first, every
-    /// step from every state, run on a real hub's clients through the methods: each step does
-    /// what the rule says, and from every state, with any of the pages stuck for good, once
-    /// the encoder has sent what it holds, one capture and its frame leave every other viewer
-    /// in the chain.
+    /// not follow the frame it showed; and a capture goes whenever any viewer's gate is open,
+    /// every viewer seen with its gate open in it, whatever the others' gates. Over every
+    /// state two pages, each page's gate its own, and the encoder reach in up to 8 of the
+    /// hub's steps, breadth first, every step from every state, run on a real hub's clients
+    /// through the methods: each step does what the rule says, and from every state, with any
+    /// of the pages stuck for good, once the encoder has sent what it holds, one capture and
+    /// its frame leave every other viewer in the chain.
     #[test]
     fn a_viewer_starts_only_on_a_keyframe_promised_it() {
         let hub = Hub::new(hello()).unwrap();
-        let stream = configured();
-        let kinds = [Kind::Page, Kind::Page, Kind::Recording];
-        let steps = steps(&kinds);
-        let start = Model::new(&kinds);
+        let count = 2;
+        let steps = steps(count);
+        let start = Model::new(count);
         let mut seen = std::collections::HashSet::from([start.clone()]);
         let mut frontier = vec![start];
-        let mut count = Count::default();
+        let mut stats = Count::default();
         for _depth in 0..8 {
             let mut next = vec![];
             for before in frontier {
@@ -1535,7 +1384,7 @@ pub(crate) mod tests {
                     if !applies(&before, step) {
                         continue;
                     }
-                    let got = checked(&hub, &stream, &before, step, &mut count).1;
+                    let got = checked(&hub, &before, step, &mut stats).1;
                     if seen.insert(got.clone()) {
                         next.push(got);
                     }
@@ -1543,10 +1392,10 @@ pub(crate) mod tests {
             }
             frontier = next;
         }
-        let stuck = stuck_sets(&kinds);
+        let stuck = stuck_sets(count);
         for state in &seen {
             for stuck in &stuck {
-                unstuck(&hub, &stream, state, stuck, &mut Count::default());
+                unstuck(&hub, state, stuck, &mut Count::default());
             }
         }
         let reached: std::collections::HashSet<std::mem::Discriminant<Viewer>> = seen
@@ -1560,7 +1409,7 @@ pub(crate) mod tests {
             passed,
             despite,
             holding,
-        } = count;
+        } = stats;
         println!(
             "{} states, {steps} steps, {resumed} resumed, {passed} passed by, {holding} lanes \
              attached holding the newest",
@@ -1570,25 +1419,17 @@ pub(crate) mod tests {
     }
 
     /// No viewer holds another back: the oracles of each step and the rule, over generated
-    /// sequences of four pages and a recording, each page's gate its own (open, full, late,
-    /// and some never open again), with joins, leaves, `v,0` and `v,1`, lanes replaced and
-    /// lost, restarts, captures and sends; and at each sequence's end, with a generated set
-    /// of pages stuck for good, one capture and its frame leave every other viewer in the
-    /// chain.
+    /// sequences of four pages, each page's gate its own (open, full, late, and some never
+    /// open again), with joins, leaves, `v,0` and `v,1`, lanes replaced and lost, restarts,
+    /// captures and sends; and at each sequence's end, with a generated set of pages stuck for
+    /// good, one capture and its frame leave every other viewer in the chain.
     #[test]
     fn no_viewer_holds_another_back() {
         let hub = Hub::new(hello()).unwrap();
-        let stream = configured();
-        let kinds = [
-            Kind::Page,
-            Kind::Page,
-            Kind::Page,
-            Kind::Page,
-            Kind::Recording,
-        ];
+        let count = 4;
         // Drawn so that sessions get going: a capture, a frame sent, a lane attached and a
         // viewer watching come more often than what ends them.
-        let steps: Vec<Step> = steps(&kinds)
+        let steps: Vec<Step> = steps(count)
             .into_iter()
             .flat_map(|step| {
                 let weight = match step {
@@ -1600,13 +1441,13 @@ pub(crate) mod tests {
                 std::iter::repeat_n(step, weight)
             })
             .collect();
-        let stuck = stuck_sets(&kinds);
+        let stuck = stuck_sets(count);
         let mut rng = crate::xorshift::Xorshift::new(0x9b05_688c_2b3e_6c1f);
-        let mut count = Count::default();
-        for _ in 0..400 {
-            let mut m = Model::new(&kinds);
+        let mut stats = Count::default();
+        for _ in 0..600 {
+            let mut m = Model::new(count);
             // Pages whose gates, once shut, never open again in this sequence.
-            let gone: Vec<bool> = (0..kinds.len()).map(|_| rng.below(4) == 0).collect();
+            let gone: Vec<bool> = (0..count).map(|_| rng.below(4) == 0).collect();
             for _ in 0..60 {
                 let step = steps[rng.below(steps.len() as u64) as usize];
                 let reopens = match step {
@@ -1622,11 +1463,11 @@ pub(crate) mod tests {
                     | Step::Send => true,
                 };
                 if applies(&m, step) && reopens {
-                    m = checked(&hub, &stream, &m, step, &mut count).1;
+                    m = checked(&hub, &m, step, &mut stats).1;
                 }
             }
             let stuck = &stuck[rng.below(stuck.len() as u64) as usize];
-            unstuck(&hub, &stream, &m, stuck, &mut count);
+            unstuck(&hub, &m, stuck, &mut stats);
         }
         let Count {
             steps,
@@ -1634,7 +1475,7 @@ pub(crate) mod tests {
             passed,
             despite,
             holding,
-        } = count;
+        } = stats;
         println!(
             "{steps} steps, {resumed} resumed, {passed} passed by, {despite} despite, {holding} \
              lanes attached holding the newest"

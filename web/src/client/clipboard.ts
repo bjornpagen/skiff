@@ -1,14 +1,11 @@
 // Clipboard from the desktop to the browser. Browsers only allow clipboard writes
 // while the page has focus, so a pending write waits for the next interaction.
-import type { App } from './app';
-
-export function createClipboard(app: App) {
+export function createClipboard() {
 	let last: string | null = null;
 	let pending: string | Blob | null = null;
 
 	function flush() {
-		// Nothing to write, or not allowed now: a frame without focus may not write.
-		if (pending === null || (app.inIframe && !document.hasFocus())) return;
+		if (pending === null) return;
 		void write(pending);
 	}
 	async function write(c: string | Blob) {

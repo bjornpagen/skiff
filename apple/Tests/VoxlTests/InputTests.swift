@@ -105,7 +105,7 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
         for vector in try vectors("page.jsonl", kind: "keyboard") {
             let shortcuts: [String: ShortcutKey] = ["command": .command, "control": .control]
             var keyboard = Keyboard(shortcut: try #require(shortcuts[try vector["shortcut"].string]))
-            var echo = ClipboardEcho()
+            var lastRemote: String?
             for step in try vector["steps"].list {
                 let (name, of) = try step["does"].arm()
                 var says: [Say] = []
@@ -118,7 +118,10 @@ private func keyEvent(_ said: Vector) throws -> KeyEvent {
                 case "keyup": says = keyboard.keyUp(try keyEvent(of))
                 case "remote":
                     let text = try of.text
-                    if echo.remote(text) { wrote.append(text) }
+                    if !(lastRemote?.utf16.elementsEqual(text.utf16) ?? false) {
+                        lastRemote = text
+                        wrote.append(text)
+                    }
                 case "composed": says = keyboard.type(try of.text)
                 case "edit":
                     // The page reads an edit that is not composing, of a kind it knows:

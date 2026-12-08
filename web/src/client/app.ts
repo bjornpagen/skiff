@@ -1,8 +1,8 @@
-// What the page's modules share: the worker, the main elements and the desktop geometry.
+// What the page's modules share: posting to the worker, the main elements and the desktop
+// geometry.
 import type { ToWorker } from '../protocol';
 
 export interface App {
-	worker: Worker;
 	/** Send a text command (see `cmd` in protocol.ts). */
 	send(command: string): void;
 	/** Send a binary message: `type` byte, then `bytes`. */
@@ -14,10 +14,9 @@ export interface App {
 	kbd: HTMLTextAreaElement;
 	tools: HTMLElement;
 	isMac: boolean;
-	inIframe: boolean;
 	/** The desktop as the pictures decoded show it. */
 	desk: Desk;
-	/** On-screen CSS pixels per desktop pixel, before any pinch zoom (zoom.ts). */
+	/** On-screen CSS pixels per desktop pixel. */
 	view: { scale: number };
 }
 
@@ -38,13 +37,7 @@ export function el(id: string): HTMLElement {
 	return e;
 }
 
-/** The input, the text area or the button of this id, which index.html has. */
-export function input(id: string): HTMLInputElement {
-	const e = el(id);
-	if (!(e instanceof HTMLInputElement))
-		throw new Error(`voxl: #${id} is not an input in index.html`);
-	return e;
-}
+/** The text area or the button of this id, which index.html has. */
 export function textarea(id: string): HTMLTextAreaElement {
 	const e = el(id);
 	if (!(e instanceof HTMLTextAreaElement))
@@ -55,14 +48,6 @@ export function button(id: string): HTMLButtonElement {
 	const e = el(id);
 	if (!(e instanceof HTMLButtonElement))
 		throw new Error(`voxl: #${id} is not a button in index.html`);
-	return e;
-}
-
-/** The one element `selector` names under `under`, in markup the page itself wrote. */
-export function part(under: ParentNode, selector: string): HTMLElement {
-	const e = under.querySelector(selector);
-	if (!(e instanceof HTMLElement))
-		throw new Error(`voxl: no ${selector} where the page wrote one`);
 	return e;
 }
 

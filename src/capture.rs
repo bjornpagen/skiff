@@ -1,15 +1,12 @@
-//! X11 screen capture: MIT-SHM GetImage into a persistent BGRX frame, driven by XDamage.
+//! X11 screen capture: direct read of Xvfb's `-shmem` framebuffer, driven by XDamage.
 
-use crate::env::Debugging;
 use crate::video::{Band, Damage};
 use std::os::fd::{AsFd, BorrowedFd};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat,
-};
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -54,58 +51,6 @@ impl Drop for ShmBuf {
     }
 }
 
-/// A segment this process made: marked for removal when dropped, if it was not before, so
-/// it goes once nothing has it attached.
-struct Made(ShmBuf);
-
-impl Made {
-    fn new(len: usize) -> Result<Made, String> {
-        // SAFETY: shmget makes a segment or fails, and reads nothing of ours.
-        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600) };
-        if shmid < 0 {
-            return Err(format!("shmget: {}", std::io::Error::last_os_error()));
-        }
-        match ShmBuf::attach(shmid, len, 0) {
-            Ok(buf) => Ok(Made(buf)),
-            Err(e) => {
-                remove(shmid);
-                Err(e)
-            }
-        }
-    }
-}
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        remove(self.0.shmid);
-    }
-}
-
-/// Marks the segment `shmid` for removal: it goes once the last process detaches it.
-fn remove(shmid: i32) {
-    // SAFETY: IPC_RMID reads no buffer of ours.
-    unsafe { libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut()) };
-}
-
-/// Where the screen's pixels are read.
-enum Source {
-    /// Xvfb's own framebuffer, read in place: the screen begins `offset` bytes into it.
-    InPlace { fb: ShmBuf, offset: usize },
-    /// A segment of this process's, which GetImage fills, attached to the X server as
-    /// `seg`.
-    GetImage { buf: Made, seg: u32 },
-}
-
-impl Source {
-    /// The segment, and where the screen begins in it.
-    fn image(&self) -> (&[u8], usize) {
-        match self {
-            Source::InPlace { fb, offset } => (fb.as_slice(), *offset),
-            Source::GetImage { buf, .. } => (buf.0.as_slice(), 0),
-        }
-    }
-}
-
 pub struct Capturer {
     pub conn: RustConnection,
     root: u32,
@@ -113,18 +58,18 @@ pub struct Capturer {
     pub height: u32,
     resize_pending: bool,
     pub stride: usize,
-    source: Source,
+    fb: ShmBuf,
+    offset: usize,
     /// Kept for the connection's lifetime; raw-rectangle events need no further requests.
     _damage: u32,
     /// Rows touched since the last take (raw damage rectangles, no server round trip).
     pub damage: Damage,
-    debug: Debugging,
     /// The threads that convert its captures.
     rows: crate::convert::Rows,
 }
 
 impl Capturer {
-    pub fn new(display: &str, debug: Debugging, convert_threads: usize) -> Result<Self, String> {
+    pub fn new(display: &str, convert_threads: usize) -> Result<Self, String> {
         let (conn, screen_num) =
             RustConnection::connect(Some(display)).map_err(|e| format!("X connect: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
@@ -162,37 +107,12 @@ impl Capturer {
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?;
-        // Two ways to read the screen, chosen by what the X server is: an Xvfb run with
-        // `-shmem` on this machine keeps its screen in a segment it made, read in place; any
-        // other server is read with MIT-SHM GetImage. Why the first is not taken is said.
-        let framebuffer = match debug.direct_fb {
-            true => xserver_pid(display).and_then(|pid| xvfb_framebuffer(pid, width, height)),
-            false => Err("VOXL_NO_DIRECT_FB is set".into()),
-        };
-        let (source, stride) = match framebuffer {
-            Ok(Framebuffer { fb, offset, stride }) => {
-                log::info!(
-                    "capturing directly from the Xvfb framebuffer (shmid {})",
-                    fb.shmid
-                );
-                (Source::InPlace { fb, offset }, stride)
-            }
-            Err(why) => {
-                let stride = width as usize * 4;
-                let buf = Made::new(stride * height as usize)?;
-                let seg = conn.generate_id().map_err(|e| e.to_string())?;
-                // A shmid shmget gave, so not negative.
-                conn.shm_attach(seg, buf.0.shmid as u32, false)
-                    .map_err(|e| e.to_string())?
-                    .check()
-                    .map_err(|e| e.to_string())?;
-                // Marked for removal as soon as the server has it attached, so it goes
-                // with the last of the two to detach, however this process ends.
-                remove(buf.0.shmid);
-                log::info!("capturing via MIT-SHM GetImage: {why}");
-                (Source::GetImage { buf, seg }, stride)
-            }
-        };
+        let Framebuffer { fb, offset, stride } =
+            xserver_pid(display).and_then(|pid| xvfb_framebuffer(pid, width, height))?;
+        log::info!(
+            "capturing directly from the Xvfb framebuffer (shmid {})",
+            fb.shmid
+        );
         let damage = conn.generate_id().map_err(|e| e.to_string())?;
         conn.damage_create(damage, root, damage::ReportLevel::RAW_RECTANGLES)
             .map_err(|e| e.to_string())?;
@@ -204,10 +124,10 @@ impl Capturer {
             height,
             resize_pending: false,
             stride,
-            source,
+            fb,
+            offset,
             _damage: damage,
-            damage: Damage::Unreported,
-            debug,
+            damage: Damage::None,
             rows: crate::convert::Rows::new(convert_threads)?,
         })
     }
@@ -216,7 +136,7 @@ impl Capturer {
         self.conn.stream().as_fd()
     }
 
-    /// Drain queued X events; returns true if damage was reported.
+    /// Drain queued X events.
     pub fn pump(&mut self) -> Result<(), String> {
         while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
             if let Event::ConfigureNotify(e) = &ev {
@@ -227,20 +147,6 @@ impl Capturer {
                 }
             }
             if let Event::DamageNotify(e) = ev {
-                if self.debug.damage {
-                    log::info!(
-                        "dmg {:?} x{} y{} {}x{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_micros()
-                            % 1_000_000,
-                        e.area.x,
-                        e.area.y,
-                        e.area.width,
-                        e.area.height
-                    );
-                }
                 let (top, bot) = on_screen(e.area.y, e.area.height, self.height);
                 let (left, right) = on_screen(e.area.x, e.area.width, self.width);
                 if bot > top && right > left {
@@ -294,7 +200,6 @@ impl Capturer {
             .reply()
             .map_err(|e| e.to_string())?;
         self.pump()?;
-        self.grab(self.full())?;
         let (row, h) = (self.width as usize * 4, self.height as usize);
         let mut out = Vec::with_capacity(row * h);
         for line in self.pixels().chunks_exact(self.stride).take(h) {
@@ -303,62 +208,19 @@ impl Capturer {
         Ok(out)
     }
 
-    /// The current frame as BGRX pixels and their stride (debug marker probe).
-    pub fn bgrx(&self) -> (&[u8], usize) {
-        (self.pixels(), self.stride)
-    }
-
     /// Whether a root configure event changed the capture dimensions.
     pub fn needs_rebuild(&self) -> bool {
         self.resize_pending
     }
 
-    /// A resize can race a GetImage request before its configure event is processed.
-    pub fn geometry_changed(&self) -> Result<bool, String> {
-        let g = self
-            .conn
-            .get_geometry(self.root)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        Ok((u32::from(g.width), u32::from(g.height)) != (self.width, self.height))
-    }
-
     /// Current frame pixels (BGRX, `stride` bytes per row).
     fn pixels(&self) -> &[u8] {
-        let (image, offset) = self.source.image();
-        &image[offset..offset + self.stride * self.height as usize]
+        let image = self.fb.as_slice();
+        &image[self.offset..self.offset + self.stride * self.height as usize]
     }
 
-    /// Grab a full-width band into the shm frame at its natural offset. Xvfb's own
-    /// framebuffer is the screen already.
-    pub fn grab(&self, band: Band) -> Result<(), String> {
-        let seg = match &self.source {
-            Source::InPlace { .. } => return Ok(()),
-            Source::GetImage { seg, .. } => *seg,
-        };
-        let h = band.y1 - band.y0;
-        if h == 0 {
-            return Ok(());
-        }
-        let off = band.y0 as usize * self.stride;
-        // X's coordinates and sizes are 16 bits, and a screen's segment under 4 GiB: a
-        // band of the screen fits each.
-        self.conn
-            .shm_get_image(
-                self.root,
-                0,
-                band.y0 as i16,
-                self.width as u16,
-                h as u16,
-                !0,
-                ImageFormat::Z_PIXMAP.into(),
-                seg,
-                off as u32,
-            )
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
+    /// Xvfb's own framebuffer is the screen already.
+    pub fn grab(&self, _band: Band) -> Result<(), String> {
         Ok(())
     }
 }

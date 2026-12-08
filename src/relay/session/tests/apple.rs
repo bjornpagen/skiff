@@ -800,25 +800,12 @@ fn planes(shape: av1::Shape, picture: &[Vec<u8>; 3]) -> av1::Planes<'_> {
     }
 }
 
-/// The `av1C` box's body in a recording of `key` under `configured`: the stream's
-/// AV1CodecConfigurationRecord, as the recorder writes it.
-fn av1c(configured: &av1::Configuration, key: &[u8]) -> Vec<u8> {
-    let tracks = crate::mp4::Tracks {
-        frames: vec![crate::mp4::Frame {
-            ms: 0,
-            coding: Coding::Key,
-            data: bytes::Bytes::copy_from_slice(key),
-        }],
-        audio: Vec::new(),
-    };
-    let mp4 = crate::mp4::write(&tracks, configured, 16).expect("a recording of a keyframe");
-    let at = mp4
-        .windows(4)
-        .position(|name| name == b"av1C")
-        .expect("the recording's av1C")
-        - 4;
-    let len = u32::from_be_bytes(mp4[at..at + 4].try_into().unwrap()) as usize;
-    mp4[at + 8..at + len].to_vec()
+/// The `av1C` box's body for a stream `configured` so: its `AV1CodecConfigurationRecord`
+/// (Main profile, `configured.level`, 8-bit 4:2:0, then the sequence header OBU).
+fn av1c(configured: &av1::Configuration, _key: &[u8]) -> Vec<u8> {
+    let mut b = vec![0x81, configured.level.index(), 0b0000_1100, 0];
+    b.extend_from_slice(&configured.sequence_header);
+    b
 }
 
 /// The shapes av1.jsonl holds a stream of: the smallest a level holds, shapes at levels

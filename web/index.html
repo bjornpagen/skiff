@@ -8,23 +8,8 @@
 		<meta name="application-name" content="Voxl Computer Stream" />
 		<meta name="apple-mobile-web-app-title" content="Voxl Computer Stream" />
 		<link rel="icon" href="favicon.ico" />
-		<link
-			rel="preload"
-			href="inter.woff2"
-			as="font"
-			type="font/woff2"
-			crossorigin />
 		<title>Voxl Computer Stream</title>
 		<style>
-			/* Inter (latin subset of the variable font), as used by the Tembo app. */
-			@font-face {
-				font-family: 'Inter';
-				src: url(inter.woff2) format('woff2');
-				font-weight: 100 900;
-				font-style: normal;
-				font-display: swap;
-			}
-			/* Dark theme tokens from the Tembo UI package (packages/ui/src/styles/globals.css). */
 			:root {
 				--surface-raised: #212121;
 				--surface-secondary: #383838;
@@ -58,9 +43,7 @@
 					0 0 1px 0 rgba(0, 0, 0, 0.1);
 				--shadow-lg:
 					0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
-				--font:
-					'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI',
-					sans-serif;
+				--font: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
 			}
 			html,
 			body {
@@ -80,8 +63,6 @@
 				position: relative;
 				outline: none;
 				touch-action: none;
-				/* Pinch zoom (zoom.ts) scales from the top left corner. */
-				transform-origin: 0 0;
 			}
 			.stream {
 				position: absolute;
@@ -92,39 +73,7 @@
 				pointer-events: none;
 				object-fit: fill;
 			}
-			/* Trackpad mode's pointer (touch browsers draw no CSS cursor); a ring while it grabs. */
-			#tp-pointer {
-				position: absolute;
-				left: 0;
-				top: 0;
-				z-index: 1;
-				display: none;
-				pointer-events: none;
-				background-size: 100% 100%;
-				/* trackpad.ts scales it around the hotspot to undo pinch zoom. */
-				transform-origin: var(--hx) var(--hy);
-			}
-			#tp-pointer.dot {
-				width: 12px;
-				height: 12px;
-				border-radius: 50%;
-				background: #fff;
-				box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.6);
-			}
-			#tp-pointer.down::after {
-				content: '';
-				position: absolute;
-				left: calc(var(--hx) - 14px);
-				top: calc(var(--hy) - 14px);
-				width: 24px;
-				height: 24px;
-				border-radius: 50%;
-				border: 2px solid rgba(255, 255, 255, 0.9);
-				box-shadow:
-					0 0 0 1px rgba(0, 0, 0, 0.4),
-					inset 0 0 0 1px rgba(0, 0, 0, 0.4);
-			}
-			/* The keyboard's target (on-screen, so mobile browsers will open the soft keyboard for it): it takes keys, IME composition and pastes. */
+			/* The keyboard's target: it takes keys, IME composition and pastes. */
 			#kbd {
 				position: fixed;
 				left: 0;
@@ -155,7 +104,7 @@
 				box-shadow: var(--focus-ring);
 			}
 
-			/* Toolbar: ghost icon buttons in a frosted bar, like the app's tooltip surface. */
+			/* Toolbar: ghost icon buttons in a frosted bar. */
 			#tools {
 				position: fixed;
 				top: 8px;
@@ -179,11 +128,6 @@
 			#tools.show {
 				opacity: 1;
 				pointer-events: auto;
-			}
-			/* A touchscreen as the main pointer: the toolbar is always up, within a thumb's reach. */
-			#tools.touch-first {
-				top: auto;
-				bottom: 12px;
 			}
 			.ib {
 				width: 28px;
@@ -214,22 +158,9 @@
 				width: 24px;
 				height: 24px;
 			}
-			#tools.touch-first .ib {
-				width: 40px;
-				height: 40px;
-			}
-			#tools.touch-first .ib svg.i {
-				width: 20px;
-				height: 20px;
-			}
-			/* The buttons for touch show when any touchscreen is there. */
-			#kb-btn,
-			#tp-btn,
 			#mic-btn {
 				display: none !important;
 			}
-			#tools.touch #kb-btn,
-			#tools.touch #tp-btn,
 			#tools.mic #mic-btn {
 				display: inline-grid !important;
 			}
@@ -287,43 +218,6 @@
 			tabindex="-1"
 			aria-hidden="true"></textarea>
 		<div id="tools">
-			<button
-				id="kb-btn"
-				class="ib"
-				type="button"
-				title="Keyboard"
-				aria-label="Show keyboard">
-				<svg class="i" viewBox="0 0 24 24" fill="none">
-					<path
-						d="M6 16.125C6.48325 16.125 6.875 16.5168 6.875 17C6.875 17.4832 6.48325 17.875 6 17.875C5.51675 17.875 5.125 17.4832 5.125 17C5.125 16.5168 5.51675 16.125 6 16.125ZM18 16.125C18.4832 16.125 18.875 16.5168 18.875 17C18.875 17.4832 18.4832 17.875 18 17.875C17.5168 17.875 17.125 17.4832 17.125 17C17.125 16.5168 17.5168 16.125 18 16.125ZM6 12.125C6.48325 12.125 6.875 12.5168 6.875 13C6.875 13.4832 6.48325 13.875 6 13.875C5.51675 13.875 5.125 13.4832 5.125 13C5.125 12.5168 5.51675 12.125 6 12.125ZM10 12.125C10.4832 12.125 10.875 12.5168 10.875 13C10.875 13.4832 10.4832 13.875 10 13.875C9.51675 13.875 9.125 13.4832 9.125 13C9.125 12.5168 9.51675 12.125 10 12.125ZM14 12.125C14.4832 12.125 14.875 12.5168 14.875 13C14.875 13.4832 14.4832 13.875 14 13.875C13.5168 13.875 13.125 13.4832 13.125 13C13.125 12.5168 13.5168 12.125 14 12.125ZM18 12.125C18.4832 12.125 18.875 12.5168 18.875 13C18.875 13.4832 18.4832 13.875 18 13.875C17.5168 13.875 17.125 13.4832 17.125 13C17.125 12.5168 17.5168 12.125 18 12.125Z"
-						fill="currentColor"
-						stroke="currentColor"
-						stroke-width="0.75"
-						stroke-linecap="square" />
-					<path
-						d="M10 17H14M14 5L12 3L10 5M4 9H20C21.1046 9 22 9.89543 22 11V19C22 20.1046 21.1046 21 20 21H4C2.89543 21 2 20.1046 2 19V11C2 9.89543 2.89543 9 4 9Z"
-						stroke="currentColor"
-						stroke-width="2"
-						stroke-linecap="round"
-						stroke-linejoin="round" />
-				</svg>
-			</button>
-			<button
-				id="tp-btn"
-				class="ib"
-				type="button"
-				title="Trackpad mode"
-				aria-label="Trackpad mode"
-				aria-pressed="false">
-				<svg class="i" viewBox="0 0 24 24" fill="none">
-					<path
-						d="M3 15H21M12 15V20M6 4H18C19.6569 4 21 5.34315 21 7V17C21 18.6569 19.6569 20 18 20H6C4.34315 20 3 18.6569 3 17V7C3 5.34315 4.34315 4 6 4Z"
-						stroke="currentColor"
-						stroke-width="2"
-						stroke-linecap="round"
-						stroke-linejoin="round" />
-				</svg>
-			</button>
 			<button
 				id="mic-btn"
 				class="ib"

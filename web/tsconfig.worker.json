@@ -1,7 +1,7 @@
 {
 	// The decode/socket worker, and the checks of its reader of the relay's messages, its
 	// records of its session and of the screen, its presenter, the page's meter of its counters, the audio
-	// player's ring, the keys and the touch gestures (run by node, which wants the .ts
+	// player's ring and the keys (run by node, which wants the .ts
 	// extension and reads the fixture as JSON).
 	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
@@ -20,7 +20,6 @@
 		"src/track.test.ts",
 		"src/ring.test.ts",
 		"src/keys.ts",
-		"src/keyboard.test.ts",
-		"src/touch.test.ts"
+		"src/keyboard.test.ts"
 	]
 }

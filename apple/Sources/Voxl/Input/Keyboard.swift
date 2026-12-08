@@ -134,25 +134,3 @@ public struct Keyboard: Sendable {
         said(keys.releaseAll())
     }
 }
-
-/// The desktop's clipboard text, on its way to the viewer's: text the desktop reports is
-/// the viewer's to take unless it is the text taken or sent last, so what the viewer sent
-/// is not echoed back (`last` in web/src/client/clipboard.ts).
-public struct ClipboardEcho: Sendable {
-    private var last: String?
-
-    public init() {}
-
-    /// The desktop's clipboard holds `text`: whether it is news to the viewer.
-    public mutating func remote(_ text: String) -> Bool {
-        // As JavaScript compares strings: by their code units.
-        if let last, last.utf16.elementsEqual(text.utf16) { return false }
-        last = text
-        return true
-    }
-
-    /// The viewer sent `text` to the desktop's clipboard.
-    public mutating func local(_ text: String) {
-        last = text
-    }
-}

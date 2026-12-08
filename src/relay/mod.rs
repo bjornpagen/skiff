@@ -198,10 +198,6 @@ fn router(sessions: Arc<session::Config>, port: u16) -> Router {
             "/favicon.ico",
             asset("image/x-icon", include_bytes!("../../web/favicon.ico")),
         )
-        .route(
-            "/inter.woff2",
-            asset("font/woff2", include_bytes!("../../web/inter.woff2")),
-        )
         .route("/ws", get(session::upgrade))
         .with_state(sessions)
         .layer(axum::middleware::map_response(isolated))

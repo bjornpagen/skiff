@@ -133,7 +133,6 @@ private struct Rig {
     var wants: Wants
     var window: WindowSize
     var size: DesktopSize?
-    var echo = ClipboardEcho()
     var expectedSaid: [Up] = []
     var expectedTold: [Action] = []
 
@@ -246,7 +245,6 @@ private struct Rig {
         case 2:
             let text = rng.pick(["same", "again", "more"])
             let say = Say.command(.clipboard(try! ClipboardText(text)))
-            echo.local(text)
             expectedSaid.append(say.up)
             handle(.say(say))
         case 3:
@@ -289,8 +287,7 @@ private struct Rig {
                 expectedTold.append(.hello(greeting))
             }
             switch tell {
-            case .clip(let text)?:
-                if echo.remote(text) { expectedTold.append(.clipboard(.text(text))) }
+            case .clip(let text)?: expectedTold.append(.clipboard(.text(text)))
             case .mic(let on)?: expectedTold.append(.microphone(on: on))
             case .open(let link)?: expectedTold.append(.open(link))
             case .cursor(let cursor)?: expectedTold.append(.cursor(cursor))

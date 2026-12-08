@@ -201,7 +201,6 @@ public struct Session: Sendable {
     private var control = Framer()
     private var wants: Wants
     private var window: WindowSize
-    private var echo = ClipboardEcho()
 
     /// Whether the daemon has confirmed an open lane (`Standing` in src/relay/session.rs).
     private enum Standing: Sendable {
@@ -411,7 +410,6 @@ public struct Session: Sendable {
             }
         case .decoderFailed(let why): throw .screen(.decoder(why))
         case .say(let say):
-            if case .command(.clipboard(let pasted)) = say { echo.local(pasted.text) }
             actions.append(.send(say.up))
         case .wantsVideo(let on):
             guard wants.video != on else { return }
@@ -529,8 +527,7 @@ public struct Session: Sendable {
             do throws(Said.Fault) { said = try Said(reading: text) } catch { throw .text(error) }
             switch said {
             case .hello(let hello): try greeted(hello, &actions)
-            case .clip(let text):
-                if echo.remote(text) { actions.append(.clipboard(.text(text))) }
+            case .clip(let text): actions.append(.clipboard(.text(text)))
             case .mic(let on): actions.append(.microphone(on: on))
             case .open(let link): actions.append(.open(link))
             case .close(let why): throw .told(why)

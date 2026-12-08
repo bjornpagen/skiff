@@ -3,9 +3,6 @@
 //! `voxl attach` (run over ssh) is a session's control stream; `voxl relay` on the viewer's
 //! machine serves the page and joins the two. The daemon runs on Linux alone; elsewhere
 //! `voxl` is the relay, and the daemon's platform-free core is built there for its tests.
-//!
-//! The `voxl` binary calls [`run`] with its command line; other programs (the Tembo CLI's
-//! `tembo voxl`) embed it the same way.
 
 #[cfg(target_os = "linux")]
 mod audio;
@@ -32,11 +29,7 @@ mod logging;
 #[cfg(target_os = "linux")]
 mod mic;
 #[cfg(any(target_os = "linux", test))]
-mod mp4;
-#[cfg(any(target_os = "linux", test))]
 mod open;
-#[cfg(any(target_os = "linux", test))]
-mod record;
 mod relay;
 #[cfg(target_os = "linux")]
 mod screen;
@@ -303,8 +296,6 @@ enum Command {
     #[cfg(target_os = "linux")]
     Screenshot,
     #[cfg(target_os = "linux")]
-    Record,
-    #[cfg(target_os = "linux")]
     Open,
     Relay,
     /// A build is checked by running it: the version answers on every platform.
@@ -314,11 +305,10 @@ enum Command {
 
 /// This platform's commands, each by its word.
 #[cfg(target_os = "linux")]
-const COMMANDS: [(&str, Command); 6] = [
+const COMMANDS: [(&str, Command); 5] = [
     ("attach", Command::Attach),
     ("stats", Command::Stats),
     ("screenshot", Command::Screenshot),
-    ("record", Command::Record),
     ("open", Command::Open),
     ("relay", Command::Relay),
 ];
@@ -354,19 +344,6 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             let (control, _) = control(rest, &[]);
             session::query::run(session::query::Query::Screenshot, &control)
         }
-        Some((Command::Record, rest)) => {
-            use session::query::{Query, Recording};
-            let (control, mut a) = control(rest, &[SECONDS]);
-            let until = match a.remove(SECONDS) {
-                None => Recording::UntilClosed,
-                Some(Given::Value(s)) => match s.parse::<std::num::NonZeroU32>() {
-                    Ok(s) => Recording::Seconds(s),
-                    Err(_) => seconds_refused(),
-                },
-                Some(Given::Alone) => seconds_refused(),
-            };
-            session::query::run(Query::Record(until), &control)
-        }
         // `voxl open [--runtime DIR] LINK`: the link is the last word.
         Some((Command::Open, rest)) => match rest.split_last() {
             Some((target, flags)) => {
@@ -390,17 +367,6 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         }
     }
 }
-
-/// `voxl record --seconds` given what is not a number of seconds: it ends with status 2.
-#[cfg(target_os = "linux")]
-fn seconds_refused() -> ! {
-    eprintln!("voxl record: --seconds: a whole number of seconds over 0");
-    std::process::exit(2)
-}
-
-/// `voxl record`'s flag beside the runtime folder: how long it records.
-#[cfg(target_os = "linux")]
-const SECONDS: &str = "seconds";
 
 /// A subcommand's flags, the runtime folder's and `also`, and the daemon's control socket in
 /// the runtime folder they name (`--runtime`, the daemon's default when not given): a flag
@@ -458,16 +424,6 @@ fn daemon(args: Vec<String>) {
         }
     };
     logging::init(env.log.logger());
-    // A panic on any thread ends the process, as in voxl's own release build (panic = "abort"),
-    // rather than leaving the server up without that thread when the embedder unwinds.
-    #[cfg(panic = "unwind")]
-    {
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            hook(info);
-            std::process::abort();
-        }));
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -478,12 +434,6 @@ fn daemon(args: Vec<String>) {
         });
     rt.block_on(serve(flags, runtime, desktop));
 }
-
-/// The longest recording `voxl record` makes. Provisional: five minutes of a screen's
-/// video, upstream's bound since recordings came, unmeasured; what would measure it is
-/// the memory a recording of the busiest screen holds at its end.
-#[cfg(target_os = "linux")]
-const MAX_RECORD: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(target_os = "linux")]
 async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
@@ -522,7 +472,7 @@ async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
         log::error!("the cores this daemon may use: {e}");
         logging::exit(1)
     });
-    let vcfg = video::VideoConfig::new(display.clone(), env.debug, cores);
+    let vcfg = video::VideoConfig::new(display.clone(), cores);
     if let Err(e) = video::spawn(vcfg, hub.clone(), screen) {
         log::error!("video init failed: {e}");
         logging::exit(1);
@@ -549,7 +499,6 @@ async fn serve(flags: Flags, runtime: session::Runtime, env: env::Desktop) {
         hub: hub.clone(),
         audio,
         mic,
-        max_record: MAX_RECORD,
     });
     tokio::spawn(stop_on_signal(hub.clone(), finished));
     if let Err(e) = session::serve(&runtime.sockets(), daemon).await {

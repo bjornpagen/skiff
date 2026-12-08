@@ -14,7 +14,6 @@ import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
-import { createZoom } from './zoom';
 
 /** What the page cannot run without, each by the name the refusal gives it. WebCodecs and
  * a secure context (the relay's 127.0.0.1 is one) for the stream; MediaStreamTrackGenerator
@@ -49,7 +48,6 @@ function main() {
 	const post = (m: ToWorker, transfer: Transferable[]) =>
 		worker.postMessage(m, transfer);
 	const app: App = {
-		worker,
 		post,
 		send: (d) => {
 			post({ t: 'send', d }, []);
@@ -68,26 +66,22 @@ function main() {
 		isMac: /Mac|iPhone|iPad/.test(
 			`${navigator.platform} ${navigator.userAgent}`
 		),
-		inIframe: window !== window.top,
 		desk: { s: 'none' },
 		view: { scale: 1 },
 	};
 
 	const cursor = createCursor(app);
-	const zoom = createZoom(app);
 	const video = createVideo(app, () => {
-		// The zoom is fitted first: the trackpad pointer is drawn at it (touch.ts).
-		zoom.fit();
 		cursor.apply();
 	});
-	const clipboard = createClipboard(app);
+	const clipboard = createClipboard();
 	const audio = createAudio(app);
 	// Browsers only allow audio and clipboard writes after a user gesture.
 	const onInteract = () => {
 		audio.start();
 		clipboard.flush();
 	};
-	setupPointer(app, cursor, zoom, onInteract);
+	setupPointer(app, onInteract);
 	setupKeyboard(app, clipboard, onInteract);
 	setupToolbar(app, video.layout);
 	const mic = createMic(app);
@@ -102,8 +96,8 @@ function main() {
 	let decodes: { s: 'nothing' } | { s: 'codec'; codec: string } = {
 		s: 'nothing',
 	};
-	// Read by the bench tools (measure.mjs) and handy in the console: the worker's counters
-	// since the last read, as rates and means, computed when read.
+	// Handy in the console: the worker's counters since the last read, as rates and means,
+	// computed when read.
 	Object.defineProperty(window, 'voxlStats', {
 		get: (): Stats => ({
 			...meter.read(performance.now()),
@@ -203,7 +197,7 @@ function main() {
 		if (statusEl.classList.contains('ended')) post({ t: 'connect' }, []);
 	});
 
-	// Autoplay may be allowed (iframe allow="autoplay"); try right away.
+	// Try starting audio right away if autoplay is already permitted.
 	audio.start();
 }
 

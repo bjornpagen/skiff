@@ -8,32 +8,17 @@
 // clipboard, pointer and resize, each set up on a fake of the few things of a browser it
 // touches (an element that keeps its listeners, a window, the frame callbacks, the
 // clipboard), and driven by events. The page's modules are bundled, so they import each
-// other with no extension: a resolve hook adds it. pointer.ts's touch gestures need a
-// document and are no part of this: they are replaced by one that does nothing, and no
-// touch event is made.
+// other with no extension: a resolve hook adds it.
 //
 // A line is a case. Text is said as its UTF-8 in hex and a float by its bits in hex, so no
 // reader of JSON stands between a case and its bytes.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 
-const TOUCH = 'voxl-fixture:touch';
-
 registerHooks({
 	resolve(specifier, context, nextResolve) {
-		if (specifier === './touch' && context.parentURL?.endsWith('/pointer.ts'))
-			return { url: TOUCH, shortCircuit: true };
 		const bare = /^\.{1,2}\//.test(specifier) && !/\.[a-z]+$/.test(specifier);
 		return nextResolve(bare ? `${specifier}.ts` : specifier, context);
-	},
-	load(url, context, nextLoad) {
-		if (url !== TOUCH) return nextLoad(url, context);
-		const nothing = '{ move() {}, down() {}, up() {}, cancel() {} }';
-		return {
-			format: 'module',
-			source: `export const createTouch = () => (${nothing});`,
-			shortCircuit: true,
-		};
 	},
 });
 
@@ -306,12 +291,11 @@ async function keyboard(rng, isMac) {
 		kbd,
 		surface,
 		isMac,
-		inIframe: false,
 		send: (command) => says.push(hex(command)),
 		sendBin: (type, bytes) =>
 			says.push({ binary: Buffer.from([type, ...bytes]).toString('hex') }),
 	};
-	const clipboard = createClipboard(app);
+	const clipboard = createClipboard();
 	setupKeyboard(app, clipboard, () => clipboard.flush());
 	// What the viewer holds: the keys down, by code, and the modifiers the flags say are
 	// held though no key of theirs went down here (focus came with them held).
@@ -468,7 +452,7 @@ function pointer(rng) {
 		desk,
 		send: (command) => says.push(hex(command)),
 	};
-	setupPointer(app, {}, {}, () => {});
+	setupPointer(app, () => {});
 	const steps = [];
 	// The pointer stays near a place for a while, so that it is often told nowhere new.
 	let near = [rect.left, rect.top];

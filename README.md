@@ -69,7 +69,7 @@ browser page --WebSocket, 127.0.0.1--> voxl relay (the viewer's machine)
   nothing more is sent, and the newest screen goes at the took that clears it: frames are
   dropped, never queued. A screen is captured while any viewer's link lets one go. A slow
   link or a slow page lowers its own viewer's frame rate, and the newest screen goes next;
-  it holds no other viewer, nor a recording, back: frames go on without it, and it starts
+  it holds no other viewer back: frames go on without it, and it starts
   again on a keyframe once its link lets one go. Every frame is coded whole, at one
   quality.
 - **The stream.** A viewer starts on a keyframe, and every frame after it refers to the
@@ -89,8 +89,7 @@ averages under 8 FPS.
 A 16 vCPU AMD EPYC 9334 VM (no GPU), 2560x1600 Xvfb desktop, same workloads, each
 stream decoded by a native client that reads a pixel marker drawn into the content.
 Cells are FPS (worst second), then latency p50/p99 from the content being drawn to the
-frame being decoded. voxl's column is its best run of each test. To reproduce, see
-[`bench/`](bench/README.md).
+frame being decoded. voxl's column is its best run of each test.
 
 | Test                           | voxl                       | [selkies](https://github.com/selkies-project/selkies) | [KasmVNC](https://github.com/kasmtech/KasmVNC) | [Neko](https://github.com/m1k1o/neko) | [Sunshine](https://github.com/LizardByte/Sunshine) | [Sunshine, tuned](https://github.com/LizardByte/Sunshine) | [noVNC](https://github.com/novnc/noVNC) | [Daytona](https://www.daytona.io) |
 | ------------------------------ | -------------------------- | ----------------------------------------------------- | ---------------------------------------------- | ------------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | --------------------------------------- | --------------------------------- |
@@ -162,7 +161,7 @@ cargo install --git https://github.com/bjornpagen/voxl
 ```
 
 One binary does it all: `voxl` runs the daemon and `voxl relay` the relay; `voxl attach`
-is what the relay runs over ssh, `voxl open` is what the desktop opens links with, and `voxl screenshot`, `voxl record` and `voxl stats` are for
+is what the relay runs over ssh, `voxl open` is what the desktop opens links with, and `voxl screenshot` and `voxl stats` are for
 agents and scripts.
 
 ### The daemon
@@ -242,20 +241,16 @@ reached; 2: the link is refused, or none was given.
 
 Each attached session is sent `{"t":"open","link":"https://..."}` on its control stream,
 and that is all `open` carries. The page opens nothing. The iOS app opens the link in the
-system's handler of it, never in itself; a recording is sent nothing.
+system's handler of it, never in itself.
 
 ### For agents and scripts
 
-Screenshots, recordings and the daemon's numbers come over ssh too, through the daemon's
+Screenshots and the daemon's numbers come over ssh too, through the daemon's
 control socket, each command one run:
 
 ```sh
 # the screen as a PNG
 ssh desktop voxl screenshot > shot.png
-# an MP4 of the next 10 s
-ssh desktop voxl record --seconds 10 > clip.mp4
-# or until its stdin ends (Ctrl-D in a terminal, or the end of a script's input)
-ssh desktop voxl record > clip.mp4
 # what the daemon is doing, as JSON
 ssh desktop voxl stats
 ```
@@ -273,12 +268,8 @@ frame's time is read beside a small one's: `key` is the keyframes', and `delta` 
 rest's by size, smallest first, one entry for each octave that had any, `from_bytes` (a power
 of two) through just under twice that.
 
-A recording is the AV1 voxl already encodes, saved without encoding it again,
-so it costs almost no CPU. With `--audio-enabled`, it carries the desktop's sound as an
-Opus track beside the video, with the silences kept as gaps. It doesn't include the cursor (viewers draw it), and a restart
-of the stream (a resize) or five minutes ends it. Each command
-takes `--runtime DIR`, as `voxl attach` does, for a daemon whose runtime folder is not
-`/run/voxl`.
+Each command takes `--runtime DIR`, as `voxl attach` does, for a daemon whose runtime folder
+is not `/run/voxl`.
 
 ## The Swift package
 
@@ -457,7 +448,7 @@ With `VOXL_MOUNTER_URL` set, where no desktop answers the app offers a button th
 that URL, beside the one that tries again. To run it on an iPad the first time:
 
 1. Write `apple/App/Local.xcconfig` as above, then `cd apple/App && xcodegen && open
-   Voxl.xcodeproj`.
+Voxl.xcodeproj`.
 2. In Xcode's Settings, under Accounts, have the team's account signed in. Select the
    VoxlApp target; under Signing & Capabilities, with signing managed automatically,
    Xcode registers the app's identifier with the App Groups capability and the group, and
@@ -508,13 +499,6 @@ the door, so whoever can ssh in as that user gets the desktop. See
 or trackpad. The page needs WebCodecs video and audio, MediaStreamTrackGenerator,
 ClipboardItem and the Keyboard Lock API, and a browser without one of them is told which
 it lacks, rather than run without it. Firefox, Safari and phones are not supported.
-
-**Touchscreens?** A touchscreen works: tap to click, drag, long press to right click, two
-fingers to scroll, pinch to zoom the view (the desktop is unchanged), and an on-screen
-keyboard that only the toolbar's keyboard button raises. The toolbar's trackpad button
-switches the touchscreen to a laptop trackpad: slide to move the pointer, tap to click
-where it is, hold still to grab and slide to drag, two fingers lifted together to right
-click.
 
 **Wayland?** Not yet; on Linux voxl streams X11 displays, Xvfb included. The virtual
 desktops voxl is built for run on Xvfb (E2B's and Daytona's do too), and X11 lets voxl

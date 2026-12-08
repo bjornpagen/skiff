@@ -9,11 +9,9 @@ license = "MIT"
 description = "Low-latency desktop streaming for the browser: an X11 display as AV1, sent over a stream through a tunnel and joined in the browser by a relay"
 repository = "https://github.com/bjornpagen/voxl"
 readme = "README.md"
-# Lets programs that embed voxl read DEP_VOXL_RPATH (see build.rs).
-links = "voxl"
 keywords = ["remote-desktop", "streaming", "x11", "av1"]
 categories = ["command-line-utilities", "multimedia::video"]
-# What `cargo publish` uploads: the sources build.rs and the server need, nothing from bench/.
+# What `cargo publish` uploads: the sources build.rs and the server need.
 # The two files of apple/Fixtures are what the crate's own tests hold the Apple viewer's
 # vectors to.
 include = [
@@ -28,7 +26,6 @@ include = [
 	"/LICENSE",
 ]
 
-# The server, as a library for programs that embed it (the Tembo CLI's `tembo voxl`).
 [lib]
 name = "voxl"
 path = "src/lib.rs"

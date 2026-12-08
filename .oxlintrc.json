@@ -10,7 +10,7 @@
 		"browser": true,
 		"es2022": true
 	},
-	"ignorePatterns": ["target/**", "node_modules/**", "bench/**"],
+	"ignorePatterns": ["target/**", "node_modules/**"],
 	"rules": {
 		"typescript/no-non-null-assertion": "error",
 		"typescript/no-explicit-any": "error",

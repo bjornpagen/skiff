@@ -22,7 +22,6 @@ use crate::av1;
 #[cfg(target_os = "linux")]
 use crate::capture::Capturer;
 use crate::convert::I420;
-use crate::env::{Debugging, Marker};
 #[cfg(target_os = "linux")]
 use crate::hub::wait_any;
 #[cfg(target_os = "linux")]
@@ -46,8 +45,6 @@ pub struct VideoConfig {
     pub cores: std::num::NonZeroUsize,
     /// The threads that convert a capture to I420.
     pub convert_threads: usize,
-    /// The debugging variables (`VOXL_*`), read when voxl started.
-    pub debug: Debugging,
 }
 
 /// The most frames a second. Provisional: the refresh of the common display, which is
@@ -64,12 +61,11 @@ const CONVERT_THREADS: usize = 4;
 #[cfg(target_os = "linux")]
 impl VideoConfig {
     /// The daemon's: every value above, and the `cores` the process may run on.
-    pub fn new(display: String, debug: Debugging, cores: std::num::NonZeroUsize) -> Self {
+    pub fn new(display: String, cores: std::num::NonZeroUsize) -> Self {
         VideoConfig {
             display,
             cores,
             convert_threads: CONVERT_THREADS,
-            debug,
         }
     }
 }
@@ -93,9 +89,6 @@ struct Job {
     /// When what it shows could first be captured (`Waited`): the start of its pipeline
     /// time (`Pipe`).
     origin: Instant,
-    /// What the bench loadgen's marker said when the frame was captured, while
-    /// `VOXL_DEBUG_MARKER` is set (see `marker_reading`).
-    marker_ms: Option<u32>,
 }
 
 /// Rows `y0..y1` of the screen.
@@ -150,22 +143,14 @@ impl Drop for Stopped {
 }
 
 impl Stream {
-    /// The stream of `coded`, its encoder on its thread, which codes `first` (a keyframe of
-    /// the whole screen) first.
-    fn start(
-        hub: &Arc<Hub>,
-        coded: av1::Stream,
-        first: Job,
-        debug: Debugging,
-    ) -> Result<Self, String> {
-        log::info!("streaming");
+    /// The stream of `coded`, its encoder on its thread, opening libaom lazily on its first
+    /// job (always a keyframe of the whole screen).
+    fn start(hub: &Arc<Hub>, coded: av1::Stream) -> Result<Self, String> {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
         // One picture goes round, so no more than one comes back at once.
         let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<I420>>(1);
         let hub = hub.clone();
-        let encode = encoder_thread(hub.clone(), move || {
-            encode_loop(coded, first, job_rx, ret_tx, hub, debug)
-        })?;
+        let encode = encoder_thread(hub.clone(), move || encode_loop(coded, job_rx, ret_tx, hub))?;
         Ok(Stream {
             job_tx,
             ret_rx,
@@ -187,19 +172,9 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
-            let looped = capture_loop(&mut cap, coded, cfg.clone(), hub.clone(), &mut screen);
-            if let Err(e) = looped {
-                match cap.geometry_changed() {
-                    Ok(true) => log::info!("capture geometry changed: {e}"),
-                    Ok(false) => {
-                        log::error!("capture loop ended: {e}");
-                        crate::logging::exit(1);
-                    }
-                    Err(asked) => {
-                        log::error!("capture loop ended: {e}; its geometry: {asked}");
-                        crate::logging::exit(1);
-                    }
-                }
+            if let Err(e) = capture_loop(&mut cap, coded, hub.clone(), &mut screen) {
+                log::error!("capture loop ended: {e}");
+                crate::logging::exit(1);
             }
             drop(cap);
             (cap, coded) = match build(&cfg, &hub) {
@@ -217,7 +192,7 @@ pub fn spawn(
 #[cfg(target_os = "linux")]
 /// The capture of the screen as it is now, and how its stream is coded, for the viewers.
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<(Capturer, av1::Stream), String> {
-    let cap = Capturer::new(&cfg.display, cfg.debug, cfg.convert_threads)?;
+    let cap = Capturer::new(&cfg.display, cfg.convert_threads)?;
     let (w, h) = (cap.width, cap.height);
     let shape = av1::Shape {
         width: w,
@@ -312,8 +287,6 @@ impl Wait {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Damage {
     None,
-    /// To be captured though no area was reported: a new capturer.
-    Unreported,
     /// Rows `y0..y1` drawn, the first of them at `first`.
     Rows {
         first: Instant,
@@ -331,7 +304,7 @@ impl Damage {
                 y0: y0.min(top),
                 y1: y1.max(bot),
             },
-            Damage::None | Damage::Unreported => Damage::Rows {
+            Damage::None => Damage::Rows {
                 first: now,
                 y0: top,
                 y1: bot,
@@ -343,7 +316,7 @@ impl Damage {
     pub(crate) fn first(&self) -> Option<Instant> {
         match *self {
             Damage::Rows { first, .. } => Some(first),
-            Damage::None | Damage::Unreported => None,
+            Damage::None => None,
         }
     }
 
@@ -355,7 +328,7 @@ impl Damage {
                 y0: y0 & !1,
                 y1: ((y1 + 1) & !1).min(height),
             }),
-            Damage::None | Damage::Unreported => None,
+            Damage::None => None,
         }
     }
 }
@@ -509,21 +482,21 @@ fn step<S, B>(look: Look, encoder: Encoder<S, B>) -> Step<S, B> {
         // passed by (`hub::planned`).
         (
             Audience::Nobody,
-            Damage::None | Damage::Unreported | Damage::Rows { .. },
+            Damage::None | Damage::Rows { .. },
             Encoder::Stopped(_) | Encoder::Running(_),
         ) => return Step::Wait(Wait::Gate, encoder),
         // Nobody starts, and nothing moved, or no stream runs to show it on (what moves
         // meanwhile is in the whole screen the next stream starts with): nothing to capture.
         (Audience::Chain, Damage::None, Encoder::Stopped(_) | Encoder::Running(_))
-        | (Audience::Chain, Damage::Unreported | Damage::Rows { .. }, Encoder::Stopped(_)) => {
+        | (Audience::Chain, Damage::Rows { .. }, Encoder::Stopped(_)) => {
             return Step::Wait(Wait::Change, encoder);
         }
         (
             Audience::Starting,
-            Damage::None | Damage::Unreported | Damage::Rows { .. },
+            Damage::None | Damage::Rows { .. },
             Encoder::Stopped(_) | Encoder::Running(_),
         )
-        | (Audience::Chain, Damage::Unreported | Damage::Rows { .. }, Encoder::Running(_)) => {}
+        | (Audience::Chain, Damage::Rows { .. }, Encoder::Running(_)) => {}
     }
     // The loop reads `now` after the capture it stamped `captured`: on one thread, in order.
     let since = now - captured;
@@ -584,8 +557,6 @@ trait Capture {
     fn grab(&mut self, band: Band) -> Result<(), String>;
     /// Converts rows [y0, y1) of the grabbed frame into `dst`, on the capturer's threads.
     fn convert(&self, dst: &mut I420, y0: usize, y1: usize) -> Result<(), String>;
-    /// The grabbed frame as BGRX and its stride (the debug marker's probe).
-    fn bgrx(&self) -> (&[u8], usize);
 }
 
 #[cfg(target_os = "linux")]
@@ -619,9 +590,6 @@ impl Capture for Capturer {
     }
     fn convert(&self, dst: &mut I420, y0: usize, y1: usize) -> Result<(), String> {
         Capturer::convert(self, dst, y0, y1)
-    }
-    fn bgrx(&self) -> (&[u8], usize) {
-        Capturer::bgrx(self)
     }
 }
 
@@ -660,7 +628,6 @@ pub(crate) fn rebuilds_for(
 fn capture_loop(
     cap: &mut impl Capture,
     coded: av1::Stream,
-    cfg: VideoConfig,
     hub: Arc<Hub>,
     screen: &mut impl Resize,
 ) -> Result<(), String> {
@@ -670,25 +637,10 @@ fn capture_loop(
     let min_interval = interval.mul_f64(MIN_INTERVAL_SHARE);
     // When the last capture went: an interval ago, so the first goes at once.
     let mut captured = Instant::now() - interval;
-    let marker = cfg.debug.marker;
-    // The marker is read only where all of it fits this capture (a resize builds a new
-    // loop): past an edge its squares are outside the picture or in the next row.
-    let probe = marker.and_then(|at| {
-        let probe = MarkerProbe::fit(at, w, h);
-        if probe.is_none() {
-            log::error!(
-                "VOXL_DEBUG_MARKER={},{}: the marker does not fit the {w}x{h} capture; \
-                 it is not read",
-                at.x,
-                at.y
-            );
-        }
-        probe
-    });
-    // The encoder, from the first time somebody watches, and where the picture that goes
-    // round is. Every way out of the loop drops it, and with it waits for the encoder to send
-    // what it holds.
-    let mut stream: Option<(Stream, Buffer<Box<I420>>)> = None;
+    // The encode thread, which opens libaom lazily on its first job. Every way out of the
+    // loop drops it, and with it waits for the encoder to send what it holds.
+    let stream = Stream::start(&hub, coded)?;
+    let mut encoder: Encoder<(), Box<I420>> = Encoder::Stopped(());
     // The stream's frames as planned: a new stream's, as `build` started every viewer over.
     let mut chain = Chain::default();
     // What the loop saw of each watching viewer when it last looked: kept, so that a look
@@ -721,7 +673,7 @@ fn capture_loop(
             // The whole current screen, whether or not anyone is watching. Damage stays
             // pending, so the stream still sends what changed. Only the pixels are copied
             // here (the framebuffer is live); the PNG is made off this thread.
-            let shot = Arc::new(crate::record::Snapshot {
+            let shot = Arc::new(crate::session::query::Snapshot {
                 width: w,
                 height: h,
                 bgrx: cap.snapshot()?,
@@ -734,13 +686,11 @@ fn capture_loop(
         }
         // The encoder holds the sender for as long as it runs: once it is gone, no buffer
         // will come back to wake the loop.
-        if let Some((s, home)) = stream.as_mut() {
-            loop {
-                match s.ret_rx.try_recv() {
-                    Ok(buf) => *home = Buffer::Home(buf),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return Err("encoder gone".into()),
-                }
+        loop {
+            match stream.ret_rx.try_recv() {
+                Ok(buf) => encoder = Encoder::Running(Buffer::Home(buf)),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Err("encoder gone".into()),
             }
         }
         // One reading of the clock and one look at each viewer: the stream, the keyframe,
@@ -764,90 +714,59 @@ fn capture_loop(
             captured,
             min_interval,
         };
-        // The one decision, for a stream to start as for one that runs: nothing below
+        // The one decision, for a stream's first frame as for any other: nothing below
         // captures but what `step` let go.
-        let Some((s, picture)) = stream.as_mut() else {
-            match step(look, Encoder::<(), std::convert::Infallible>::Stopped(())) {
-                Step::Wait(wait, _) => wait.wait(cap, &hub)?,
-                Step::Capture(never) => match never {},
-                // A viewer that has left since the look is promised nothing: with nobody
-                // to start, the next look sees who is there.
-                Step::Start(()) => {
-                    if let Some(starts) = chain.parts(&seen) {
-                        let (cw, ch) = cap.size();
-                        let t0 = Instant::now();
-                        let waited = hold.take(cap.damage().first(), t0);
-                        cap.grab(cap.full())?;
-                        // The whole screen is grabbed: it holds what was drawn while
-                        // nobody watched, so that damage is taken with it.
-                        cap.damage().take(ch);
-                        let t1 = Instant::now();
-                        let mut buf = Box::new(I420::new(cw as usize, ch as usize));
-                        cap.convert(&mut buf, 0, ch as usize)?;
-                        counted(&hub.stats, waited, [t0, t1, Instant::now()]);
-                        captured = t0;
-                        let first = Job {
-                            buf,
-                            version: chain.name(&hub),
-                            frame: Plan::Key(starts),
-                            origin: waited.origin,
-                            marker_ms: None,
-                        };
-                        let started = Stream::start(&hub, coded, first, cfg.debug)?;
-                        stream = Some((started, Buffer::Away));
-                    }
-                }
-            }
-            continue;
-        };
-        let home = std::mem::replace(picture, Buffer::Away);
-        let mut buf = match step(look, Encoder::<std::convert::Infallible, _>::Running(home)) {
-            Step::Wait(wait, Encoder::Running(buffer)) => {
-                *picture = buffer;
+        let current = std::mem::replace(&mut encoder, Encoder::Running(Buffer::Away));
+        let (mut buf, starting) = match step(look, current) {
+            Step::Wait(wait, kept) => {
+                encoder = kept;
                 wait.wait(cap, &hub)?;
                 continue;
             }
-            Step::Wait(_, Encoder::Stopped(never)) | Step::Start(never) => match never {},
-            Step::Capture(buf) => buf,
+            Step::Start(()) => (Box::new(I420::new(w, h)), true),
+            Step::Capture(buf) => (buf, false),
         };
         let t0 = Instant::now();
         let waited = hold.take(cap.damage().first(), t0);
-        let band = cap.take_damage();
+        let band = match starting {
+            true => {
+                // The whole screen is grabbed: it holds what was drawn while nobody
+                // watched, so that damage is taken with it.
+                cap.take_damage();
+                Some(cap.full())
+            }
+            false => cap.take_damage(),
+        };
         if let Some(b) = band {
             cap.grab(b)?;
         }
         let t1 = Instant::now();
-        if marker.is_some() {
-            log::info!(
-                "cap dt {:.1} ms band {:?} grab {} us",
-                captured.elapsed().as_secs_f64() * 1000.0,
-                band,
-                (t1 - t0).as_micros()
-            );
-        }
-        let marker_ms = marker_reading(cap.bgrx(), probe);
         // Each viewer's part in this capture, and what it is sent as, decided once; with
-        // nothing to send, the buffer goes back home.
-        let frame = match plan(chain.parts(&seen), band) {
-            Planned::Send(frame) => frame,
-            Planned::Empty => {
-                *picture = Buffer::Home(buf);
+        // nothing to send (or nobody left to start the stream), nothing goes to the encoder.
+        let frame = match (starting, plan(chain.parts(&seen), band)) {
+            (true, Planned::Send(frame @ Plan::Key(_))) => frame,
+            (true, Planned::Send(Plan::Motion) | Planned::Empty) => {
+                encoder = Encoder::Stopped(());
+                continue;
+            }
+            (false, Planned::Send(frame)) => frame,
+            (false, Planned::Empty) => {
+                encoder = Encoder::Running(Buffer::Home(buf));
                 continue;
             }
         };
         if let Some(b) = band {
-            let pic: &mut I420 = &mut buf;
-            cap.convert(pic, b.y0 as usize, b.y1 as usize)?;
+            cap.convert(&mut buf, b.y0 as usize, b.y1 as usize)?;
         }
         counted(&hub.stats, waited, [t0, t1, Instant::now()]);
         captured = t0;
-        if s.job_tx
+        if stream
+            .job_tx
             .send(Job {
                 buf,
                 version: chain.name(&hub),
                 frame,
                 origin: waited.origin,
-                marker_ms,
             })
             .is_err()
         {
@@ -869,23 +788,20 @@ struct Coder {
     /// What libaom put out for the last frame: kept, so a frame allocates nothing.
     out: Vec<u8>,
     arenas: Arenas,
-    debug: bool,
 }
 
 impl Coder {
     /// The stream `coded`'s coder, and its first frame, `first`, a keyframe: a stream starts
     /// with the viewers it starts.
-    fn start(coded: av1::Stream, first: &I420, debug: bool) -> Result<(Coder, Coded), av1::Failed> {
+    fn start(coded: av1::Stream, first: &I420) -> Result<(Coder, Coded), av1::Failed> {
         let mut out = Vec::new();
-        let te = Instant::now();
         let enc = av1::Encoder::start(&coded, &planes(first), &mut out)?;
         let mut coder = Coder {
             enc,
             out,
             arenas: Arenas::new(),
-            debug,
         };
-        let coded = coder.coded(Coding::Key, te);
+        let coded = coder.coded(Coding::Key);
         Ok((coder, coded))
     }
 
@@ -893,23 +809,12 @@ impl Coder {
     /// unit, and what the encoder coded it as.
     fn code(&mut self, buf: &I420, coding: Coding) -> Result<Coded, av1::Failed> {
         self.out.clear();
-        let te = Instant::now();
         let coding = self.enc.encode(&planes(buf), coding, &mut self.out)?;
-        Ok(self.coded(coding, te))
+        Ok(self.coded(coding))
     }
 
-    /// What the encoder put out, begun at `te`, coded as `coding`: its message.
-    fn coded(&mut self, coding: Coding, te: Instant) -> Coded {
-        if self.debug {
-            match thread_cpu_us() {
-                Ok(cpu) => log::info!(
-                    "encode {} us wall, thread cpu total {cpu} us, {} bytes",
-                    te.elapsed().as_micros(),
-                    Header::LEN + self.out.len()
-                ),
-                Err(e) => log::error!("this thread's CPU time: {e}"),
-            }
-        }
+    /// What the encoder put out, coded as `coding`: its message.
+    fn coded(&mut self, coding: Coding) -> Coded {
         Coded {
             coding,
             message: self.arenas.message(&self.out),
@@ -1000,27 +905,28 @@ impl Drop for Woken {
 
 fn encode_loop(
     coded: av1::Stream,
-    first: Job,
     rx: mpsc::Receiver<Job>,
     ret: mpsc::SyncSender<Box<I420>>,
     hub: Arc<Hub>,
-    debug: Debugging,
 ) {
-    if let Err(e) = encode_frames(coded, first, rx, ret, &hub, debug.encodes) {
+    if let Err(e) = encode_frames(coded, rx, ret, &hub) {
         log::error!("the encoder is gone: {e}");
     }
 }
 
-/// Codes `first`, then each frame the capture loop sends, and sends each to the viewers,
-/// until the capture loop is gone; a frame libaom fails is the error, which ends the stream.
+/// Opens libaom lazily on the first job, then codes each frame the capture loop sends, and
+/// sends each to the viewers, until the capture loop is gone; a frame libaom fails is the
+/// error, which ends the stream.
 fn encode_frames(
     coded: av1::Stream,
-    first: Job,
     rx: mpsc::Receiver<Job>,
     ret: mpsc::SyncSender<Box<I420>>,
     hub: &Hub,
-    debug: bool,
 ) -> Result<(), av1::Failed> {
+    let Ok(first) = rx.recv() else {
+        return Ok(());
+    };
+    log::info!("streaming");
     // Kept from frame to frame, so a frame allocates nothing for it.
     let mut viewers = Vec::new();
     // A picture goes home only once its frame is on its viewers' lanes: the capture loop,
@@ -1032,15 +938,13 @@ fn encode_frames(
         }
     };
     let t0 = Instant::now();
-    let (mut coder, out) = Coder::start(coded, &first.buf, debug)?;
-    let configured = coder.enc.configuration().clone();
+    let (mut coder, out) = Coder::start(coded, &first.buf)?;
     let mut sent = |job: Job, coded: Coded, t0: Instant| {
         let Coded {
             coding,
             message: mut bytes,
         } = coded;
         let coded_in = t0.elapsed();
-        let enc_us = coded_in.as_micros();
         let version = job.version;
         let header = Header {
             coding,
@@ -1059,7 +963,7 @@ fn encode_frames(
         // the chain: those the capture went on without left it when it was planned.
         if let Plan::Key(starts) = &job.frame {
             hub.stats.keyframes.fetch_add(1, Ordering::Relaxed);
-            starts.started(version, &configured);
+            starts.started(version);
         }
         hub.clients_into(&mut viewers);
         for c in &viewers {
@@ -1071,12 +975,6 @@ fn encode_frames(
         drop(bytes);
         viewers.clear();
         hub.stats.send.took(job.origin.elapsed());
-        if let Some(ms) = job.marker_ms {
-            match marker_age(ms) {
-                Ok(age) => log::info!("marker sent age {age} ms (encode {enc_us} us)"),
-                Err(e) => log::error!("marker sent: the wall clock: {e}"),
-            }
-        }
     };
     sent(first, out, t0);
     while let Ok(job) = rx.recv() {
@@ -1089,70 +987,6 @@ fn encode_frames(
         sent(job, out, t0);
     }
     Ok(())
-}
-
-/// CPU time this thread has used, in microseconds.
-fn thread_cpu_us() -> nix::Result<i64> {
-    use nix::time::{clock_gettime, ClockId};
-    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID)
-        .map(|t| t.tv_sec() * 1_000_000 + t.tv_nsec() / 1000)
-}
-
-/// The bench loadgen's marker as `bench/loadgen.c` draws it: 40 bits (the wall clock's
-/// milliseconds in the low 24, the frame in the next 16), each a square of 24 px, 20 to
-/// a row, read at each square's centre. These are loadgen's numbers, not chosen here: any
-/// other value reads pixels it did not draw.
-const MARKER_BITS: usize = 40;
-const MARKER_ROW: usize = 20;
-const MARKER_SQUARE: usize = 24;
-
-/// A `VOXL_DEBUG_MARKER` place on a capture the whole marker fits, so every square it
-/// reads is a pixel of the picture in the square's own row.
-#[derive(Clone, Copy, Debug)]
-struct MarkerProbe(Marker);
-
-impl MarkerProbe {
-    /// The marker at `at` on a `width` x `height` capture, if the centre of its last
-    /// square across and its last square down are inside it.
-    fn fit(at: Marker, width: usize, height: usize) -> Option<MarkerProbe> {
-        let last = |from: usize, squares: usize| {
-            from.checked_add((squares - 1) * MARKER_SQUARE + MARKER_SQUARE / 2)
-        };
-        (last(at.x, MARKER_ROW)? < width && last(at.y, MARKER_BITS / MARKER_ROW)? < height)
-            .then_some(MarkerProbe(at))
-    }
-}
-
-/// What the bench loadgen's marker says on this capture, its pixels `bgrx` and their
-/// stride: none unless `VOXL_DEBUG_MARKER` placed it where it fits.
-fn marker_reading((px, stride): (&[u8], usize), probe: Option<MarkerProbe>) -> Option<u32> {
-    probe.map(|at| marker_probe(px, stride, at, "grab"))
-}
-
-/// Debug: decode the bench loadgen marker at `at` and log its age.
-fn marker_probe(buf: &[u8], stride: usize, MarkerProbe(at): MarkerProbe, what: &str) -> u32 {
-    let mut v: u64 = 0;
-    for b in 0..MARKER_BITS {
-        let x = at.x + (b % MARKER_ROW) * MARKER_SQUARE + MARKER_SQUARE / 2;
-        let y = at.y + (b / MARKER_ROW) * MARKER_SQUARE + MARKER_SQUARE / 2;
-        let i = y * stride + x * 4;
-        if buf[i + 2] > 128 {
-            v |= 1 << b;
-        }
-    }
-    let ms = (v & 0xffffff) as u32;
-    match marker_age(ms) {
-        Ok(age) => log::info!("marker {} frame {} age {age} ms", what, v >> 24),
-        Err(e) => log::error!("marker {what}: the wall clock: {e}"),
-    }
-    ms
-}
-
-/// How long ago the loadgen drew a marker of `ms`, the low 24 bits of the wall clock's
-/// milliseconds; a wall clock before 1970 is the error.
-fn marker_age(ms: u32) -> Result<i64, std::time::SystemTimeError> {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    Ok((since.as_millis() as i64 & 0xffffff) - i64::from(ms))
 }
 
 #[cfg(test)]
@@ -1206,198 +1040,7 @@ pub(crate) mod tests {
             version,
             frame,
             origin: Instant::now(),
-            marker_ms: None,
         }
-    }
-
-    /// The top-level boxes of an MP4, each its type and body, if they tile it exactly.
-    fn boxes(b: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
-        let mut out = Vec::new();
-        let mut at = 0;
-        while at < b.len() {
-            let size = u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
-            let name: [u8; 4] = b.get(at + 4..at + 8)?.try_into().ok()?;
-            out.push((name, b.get(at + 8..at + size)?));
-            at += size.max(8);
-        }
-        Some(out)
-    }
-
-    /// The body of the box at `path` inside `b`, through containers.
-    fn inside<'a>(b: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
-        let (first, rest) = path.split_first()?;
-        let (_, body) = boxes(b)?.into_iter().find(|(n, _)| n == *first)?;
-        match rest {
-            [] => Some(body),
-            [_, ..] => inside(body, rest),
-        }
-    }
-
-    /// A recording is an MP4 of the stream's own frames: `ftyp`, then `moov`, then `mdat`,
-    /// tiling the file; one track as large as the screen, an `av01` sample entry whose `av1C`
-    /// names the stream's level; a sample for every frame the recorder took, each, in order,
-    /// exactly the temporal unit a page beside it was sent without its temporal delimiter,
-    /// the first a sync sample. Through the real encode loop with the recorder as a viewer
-    /// beside a page, over generated sizes and runs of 1 to 20 frames after the keyframe that
-    /// starts it.
-    #[tokio::test]
-    async fn a_recording_is_an_mp4_of_its_frames() {
-        let mut rng = Xorshift::new(0x1f83_d9ab_fb41_bd6b);
-        for run in 0..6 {
-            let (w, h) = (2 * rng.range(32, 200) as u32, 2 * rng.range(32, 150) as u32);
-            let hub = Hub::new(crate::hub::tests::hello()).unwrap();
-            let page = viewer(&hub);
-            page.watch();
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let recording = tokio::spawn({
-                let hub = hub.clone();
-                async move {
-                    let until = crate::record::Until::Stopped(stopped);
-                    crate::record::record(&hub, until, Duration::from_secs(3600)).await
-                }
-            });
-            while hub.clients.lock().len() < 2 {
-                tokio::task::yield_now().await;
-            }
-            let mut chain = Chain::default();
-            let (starts, version) = promised(&hub, &mut chain);
-            let first = job(w, h, Plan::Key(starts), version, &mut rng);
-            let s = Stream::start(&hub, coded(w, h), first, Debugging::read(|_| None).unwrap())
-                .unwrap();
-            s.ret_rx.recv().unwrap();
-            let n = 1 + rng.below(20) as usize;
-            for _ in 0..n {
-                let version = chain.name(&hub);
-                s.job_tx
-                    .send(job(w, h, Plan::Motion, version, &mut rng))
-                    .unwrap();
-                s.ret_rx.recv().unwrap();
-            }
-            drop(s);
-            stop.send(()).unwrap();
-            let mp4 = recording.await.unwrap().unwrap();
-            let top = boxes(&mp4).expect("the boxes tile the file");
-            let names: Vec<[u8; 4]> = top.iter().map(|(n, _)| *n).collect();
-            assert_eq!(names, [*b"ftyp", *b"moov", *b"mdat"]);
-            let mdat_at = mp4.len() - top[2].1.len();
-            let traks: Vec<&[u8]> = boxes(top[1].1)
-                .unwrap()
-                .into_iter()
-                .filter(|(n, _)| n == b"trak")
-                .map(|(_, b)| b)
-                .collect();
-            assert_eq!(traks.len(), 1, "one track");
-            let u32_at = |b: &[u8], i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
-            let tkhd = inside(traks[0], &[b"tkhd"]).unwrap();
-            // Version and flags, times, id, reserved, duration, reserved (8), layer and
-            // group, volume and reserved, the matrix (9), then width and height.
-            let size = 4 + 20 + 8 + 4 + 4 + 9 * 4;
-            assert_eq!(
-                (u32_at(tkhd, size), u32_at(tkhd, size + 4)),
-                (w << 16, h << 16)
-            );
-            let stbl = |name| inside(traks[0], &[b"mdia", b"minf", b"stbl", name]).unwrap();
-            let entry = boxes(&stbl(b"stsd")[8..]).unwrap();
-            assert_eq!(entry[0].0, *b"av01");
-            // The visual sample entry's 78 bytes, then its boxes: `av1C`, whose second byte
-            // is the Main profile and the level.
-            let av1c = inside(&entry[0].1[78..], &[b"av1C"]).unwrap();
-            let level = coded(w, h).codec()[7..9].parse::<u8>().unwrap();
-            assert_eq!(av1c[1], level, "run {run}");
-            // One sync sample, the first.
-            assert_eq!(&stbl(b"stss")[4..12], &[0, 0, 0, 1, 0, 0, 0, 1]);
-            let stsz = stbl(b"stsz");
-            assert_eq!(u32_at(stsz, 8) as usize, n + 1, "samples against frames");
-            let at = u32_at(stbl(b"stco"), 8) as usize;
-            assert!(at >= mdat_at && at < mp4.len(), "a chunk outside mdat");
-            let sent = page.lane(|s| s.updates());
-            assert_eq!(sent.len(), n + 1);
-            let mut at = at;
-            for (f, update) in sent.iter().enumerate() {
-                let len = u32_at(stsz, 12 + 4 * f) as usize;
-                let unit = &update[Header::LEN..];
-                assert_eq!(&unit[..2], &av1::TEMPORAL_DELIMITER, "run {run}, frame {f}");
-                assert_eq!(mp4[at..at + len], unit[2..], "run {run}, sample {f}");
-                at += len;
-            }
-        }
-    }
-
-    /// A marker is read where all of it fits the capture, as the time painted on it, and
-    /// nowhere else: a place past an edge (by a pixel, by far, or so far the sum overflows)
-    /// reads none and never leaves its square's row or the picture. Captures of random sizes
-    /// and padding, either side of the marker's own, with random pixels (a fixed seed); the
-    /// places are drawn around the last one that fits, anywhere, and near the largest. The
-    /// model is the 40 squares' centres as loadgen draws them.
-    #[test]
-    fn a_marker_is_read_where_it_fits_and_nowhere_else() {
-        let mut state = 0u64;
-        let mut next = || {
-            // splitmix64
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            (z ^ (z >> 31)) as usize
-        };
-        // Places that fit, that do not, and one pixel either side of the last that fits.
-        let (mut fits, mut not, mut edge) = (0, 0, 0);
-        for _ in 0..4000 {
-            let (w, h) = (440 + next() % 100, 30 + next() % 40);
-            let stride = w * 4 + next() % 3 * 4;
-            let mut buf = vec![0u8; stride * h];
-            for chunk in buf.chunks_mut(8) {
-                chunk.copy_from_slice(&next().to_le_bytes()[..chunk.len()]);
-            }
-            let mut place = |room: usize| match next() % 8 {
-                0..=2 => room.saturating_sub(4) + next() % 8,
-                3..=5 => next() % (room + 8),
-                6 => usize::MAX - next() % 600,
-                7.. => next(),
-            };
-            let at = Marker {
-                x: place(w.saturating_sub(468)),
-                y: place(h.saturating_sub(36)),
-            };
-            let centres: Vec<_> = (0..40)
-                .map(|b| {
-                    let x = at.x.checked_add(b % 20 * 24 + 12).filter(|&x| x < w)?;
-                    let y = at.y.checked_add(b / 20 * 24 + 12).filter(|&y| y < h)?;
-                    Some(y * stride + x * 4)
-                })
-                .collect::<Option<_>>()
-                .unwrap_or_default();
-            let painted = match next() % 4 {
-                0 => next() & !0xff_ffff,
-                1 => next() | 0xff_ffff,
-                2.. => next(),
-            } & 0xff_ffff_ffff;
-            for (b, &i) in centres.iter().enumerate() {
-                let r = next() as u8 % 127;
-                buf[i + 2] = if painted >> b & 1 == 1 { 129 + r } else { r };
-            }
-            let probe = MarkerProbe::fit(at, w, h);
-            assert_eq!(probe.is_some(), !centres.is_empty(), "{at:?} on {w}x{h}");
-            if probe.is_some() {
-                fits += 1;
-            } else {
-                not += 1;
-            }
-            if [469, 468].contains(&w.wrapping_sub(at.x))
-                || [37, 36].contains(&h.wrapping_sub(at.y))
-            {
-                edge += 1;
-            }
-            assert_eq!(
-                marker_reading((&buf[..], stride), probe),
-                probe.map(|_| (painted & 0xff_ffff) as u32),
-                "{at:?} on {w}x{h} {painted:#x}"
-            );
-        }
-        assert!(
-            fits > 300 && not > 300 && edge > 300,
-            "{fits} fit, {not} do not, {edge} at an edge"
-        );
     }
 
     /// Dropping a `Stopped` waits for its work: whatever the work did before it returned
@@ -1454,8 +1097,8 @@ pub(crate) mod tests {
             let mut chain = Chain::default();
             let (starts, version) = promised(&hub, &mut chain);
             let first = job(w, h, Plan::Key(starts), version, &mut rng);
-            let s = Stream::start(&hub, coded(w, h), first, Debugging::read(|_| None).unwrap())
-                .unwrap();
+            let s = Stream::start(&hub, coded(w, h)).unwrap();
+            s.job_tx.send(first).unwrap();
             s.ret_rx.recv().unwrap();
             let (join, reopen) = (rng.range(5, 50), rng.range(5, 40));
             let again = reopen + rng.range(1, 20);
@@ -1561,8 +1204,8 @@ pub(crate) mod tests {
         // has coded that keyframe.
         let second = viewer(&hub);
         second.watch();
-        let s =
-            Stream::start(&hub, coded(w, h), first, Debugging::read(|_| None).unwrap()).unwrap();
+        let s = Stream::start(&hub, coded(w, h)).unwrap();
+        s.job_tx.send(first).unwrap();
         drop(s);
         // build(): every viewer starts over, on the rebuilt stream.
         hub.restart_clients();
@@ -1832,9 +1475,6 @@ pub(crate) mod tests {
         fn snapshot(&mut self) -> Result<Vec<u8>, String> {
             Ok(self.canvas.drawn.lock().bgrx.clone())
         }
-        fn bgrx(&self) -> (&[u8], usize) {
-            (&self.frame, self.canvas.w as usize * 4)
-        }
     }
 
     /// What the stream's threads allocated over a steady run, by thread.
@@ -1949,11 +1589,7 @@ pub(crate) mod tests {
         let (w, h) = (1024u32, 768u32);
         let cfg = VideoConfig {
             convert_threads,
-            ..VideoConfig::new(
-                ":0".into(),
-                Debugging::read(|_| None).unwrap(),
-                std::num::NonZeroUsize::new(4).unwrap(),
-            )
+            ..VideoConfig::new(":0".into(), std::num::NonZeroUsize::new(4).unwrap())
         };
         let hub = Hub::new(crate::hub::tests::hello()).unwrap();
         let client = viewer(&hub);
@@ -1970,7 +1606,7 @@ pub(crate) mod tests {
         });
         let mut drawing = Drawing {
             canvas: canvas.clone(),
-            damage: Damage::Unreported,
+            damage: Damage::None,
             rows: crate::convert::Rows::new(cfg.convert_threads).unwrap(),
             frame: vec![0; (w * h * 4) as usize],
         };
@@ -1993,7 +1629,7 @@ pub(crate) mod tests {
             }
             std::thread::Builder::new()
                 .name("capture".into())
-                .spawn(move || capture_loop(&mut drawing, coded, cfg, hub, &mut Kept((w, h))))
+                .spawn(move || capture_loop(&mut drawing, coded, hub, &mut Kept((w, h))))
                 .unwrap()
         };
         // The viewer: it takes frames off its lane until there is one, as its socket does,
@@ -2122,10 +1758,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// How many looks `each_case` makes: four frame rates, three damages, seven times since
+    /// How many looks `each_case` makes: four frame rates, two damages, seven times since
     /// the last capture, three audiences, the encoder's three states, and damage that came
     /// to an area or to none.
-    const CASES: usize = 4 * 3 * 7 * 3 * 3 * 2;
+    const CASES: usize = 4 * 2 * 7 * 3 * 3 * 2;
 
     /// Every look over a discretised domain: each state the capturer's damage takes; four
     /// frame rates, at seven times since the last capture, either side of the least interval
@@ -2139,7 +1775,6 @@ pub(crate) mod tests {
         let now = Instant::now() + Duration::from_secs(10);
         let damages = [
             Damage::None,
-            Damage::Unreported,
             Damage::Rows {
                 first: now - ms(3),
                 y0: 16,
@@ -2348,21 +1983,19 @@ pub(crate) mod tests {
     }
 
     /// The capturer's damage, against what was drawn: over every sequence of five events
-    /// from a new capturer (rows drawn at three places, a take), damage is due exactly when
-    /// the capturer is new or something was drawn since the last take; it has rows exactly
-    /// when rows were drawn, stamped with the first of them, spanning them all; and a take
-    /// returns those rows widened to even rows within the picture, and leaves nothing.
+    /// from a new capturer (rows drawn at three places, a take), damage has rows exactly
+    /// when rows were drawn since the last take, stamped with the first of them, spanning
+    /// them all; and a take returns those rows widened to even rows within the picture, and
+    /// leaves nothing.
     #[test]
     fn damage_is_what_was_drawn_since_the_take() {
         let t0 = Instant::now();
         let height = 101;
         let rows = [(0, 1), (17, 48), (90, 101)];
         for seq in 0..4u32.pow(5) {
-            let mut damage = Damage::Unreported;
-            // Since the last take: when rows were first drawn and which, and
-            // whether anything at all is due (a new capturer is).
+            let mut damage = Damage::None;
+            // Since the last take: when rows were first drawn and which.
             let mut drawn: Option<(Instant, u32, u32)> = None;
-            let mut due: bool;
             for i in 0..5 {
                 let now = t0 + Duration::from_millis(i as u64);
                 match seq / 4u32.pow(i) % 4 {
@@ -2373,20 +2006,18 @@ pub(crate) mod tests {
                             Some((first, a, b)) => (first, a.min(top), b.max(bot)),
                             None => (now, top, bot),
                         });
-                        due = true;
                     }
                     3.. => {
                         let band = damage.take(height).map(|b| (b.y0, b.y1));
                         let want = drawn.map(|(_, a, b)| (a & !1, ((b + 1) & !1).min(height)));
                         assert_eq!(band, want, "sequence {seq}, event {i}");
                         assert_eq!(damage, Damage::None);
-                        (drawn, due) = (None, false);
+                        drawn = None;
                     }
                 }
-                let want = match (drawn, due) {
-                    (Some((first, y0, y1)), _) => Damage::Rows { first, y0, y1 },
-                    (None, true) => Damage::Unreported,
-                    (None, false) => Damage::None,
+                let want = match drawn {
+                    Some((first, y0, y1)) => Damage::Rows { first, y0, y1 },
+                    None => Damage::None,
                 };
                 assert_eq!(damage, want, "sequence {seq}, event {i}");
                 assert_eq!(damage.first(), drawn.map(|(first, _, _)| first));
