@@ -1221,7 +1221,6 @@ name = "voxl-server"
 version = "0.3.5"
 dependencies = [
  "axum",
- "base64",
  "bindgen",
  "bytes",
  "env_logger",
