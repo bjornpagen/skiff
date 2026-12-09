@@ -1,28 +1,26 @@
-// Checks what the remote desktop holds (keys.ts) against generated sequences of a
-// browser's key events, over many seeded runs:
+// Property-based & scenario tests for physical 144-key HID KeyboardState:
 //   node web/src/keyboard.test.ts
-// The events are keydowns and keyups of characters, named keys, dead keys and the eight
-// modifier keys (and AltGraph), with any modifier flags: now accurate, now set with no
-// modifier keydown before (focus arrived with it held), now clear while a modifier key is
-// down (its keyup was lost). Some are composing; a held key repeats; some keyups are for
-// keys never pressed. AltGraph events carry its Ctrl+Alt flags.
-//
-// The fake remote holds the keysyms it was sent down. What it must hold is stated here
-// from the flags, apart from the code under test. Before a key is pressed (not composing,
-// with a keysym, not a repeat of a held key), the remote holds a modifier exactly when:
-// - the event's flag for it is set, except Ctrl and Alt under AltGraph; and
-// - a key of it is down that the flags have not since said is up, or the event is one
-//   that needs it: Ctrl or Meta always, Shift or Alt only for a shortcut (Ctrl or Meta
-//   set, no AltGraph) or a named key, never for a printable character.
-// A repeat of a held key sends that key's repeat alone. The remote is never sent a down
-// for a key it holds, nor an up for one it does not. After each run's last keystroke,
-// the remote holds no modifier but those of keys still down.
-import { Keys, type KeyAct, type KeyEvent, type Mod } from './keys.ts';
+// Runs against a strict daemon InputState oracle (proto/voxl.proto + Stage 3 rules) AND
+// encodes every emitted Up through web/src/wire/index.ts to prove 100% wire validity.
 
-const RUNS = 20_000;
-const EVENTS = 40;
+import {
+	KeyboardState,
+	chunkTextCommit,
+	isModifierKey,
+	type DomKeyEvent,
+} from './client/keyboard-state.ts';
+import {
+	KEY_USAGES,
+	encodeUp,
+	keyFromDomCode,
+	type KeyUsage,
+	type Up,
+} from './wire/index.ts';
 
-/** A small seeded generator (mulberry32): runs repeat from their seed alone. */
+function assert(cond: boolean, msg: string): void {
+	if (!cond) throw new Error(msg);
+}
+
 function random(seed: number) {
 	let a = seed >>> 0;
 	return (n: number) => {
@@ -34,276 +32,378 @@ function random(seed: number) {
 	};
 }
 
-interface Key {
-	code: string;
-	key: string;
-	/** The keysym pressed; 0 for none. */
-	ks: number;
-	mod: Mod | null;
-	named: boolean;
+/** Exact replica of the daemon's synchronous InputState protocol validator. */
+class DaemonInputOracle {
+	focused = false;
+	readonly held = new Set<KeyUsage>();
+
+	apply(up: Up, ctx: string): void {
+		// Also validate through protobuf wire encoder!
+		encodeUp(up);
+		switch (up.kind) {
+			case 'keyboardEnter':
+				assert(!this.focused, `${ctx}: KeyboardEnter while already focused`);
+				this.focused = true;
+				this.held.clear();
+				for (const u of up.keyboardEnter.pressed) {
+					assert(!this.held.has(u), `${ctx}: duplicate ${u} in KeyboardEnter`);
+					this.held.add(u);
+				}
+				break;
+			case 'key': {
+				assert(
+					this.focused,
+					`${ctx}: Key(${up.key.usage}) before KeyboardEnter`
+				);
+				const { usage, state } = up.key;
+				if (state === 'pressed') {
+					assert(!this.held.has(usage), `${ctx}: double-press ${usage}`);
+					this.held.add(usage);
+				} else if (state === 'repeated') {
+					assert(this.held.has(usage), `${ctx}: repeat unheld ${usage}`);
+				} else {
+					assert(this.held.has(usage), `${ctx}: release unheld ${usage}`);
+					this.held.delete(usage);
+				}
+				break;
+			}
+			case 'leave':
+				this.focused = false;
+				this.held.clear();
+				break;
+			case 'textCommit':
+			case 'textDelete':
+				break;
+			default:
+				throw new Error(`${ctx}: unexpected Up.${up.kind}`);
+		}
+	}
 }
-const modKey = (code: string, key: string, ks: number, mod: Mod): Key => ({
-	code,
-	key,
-	ks,
-	mod,
-	named: false,
-});
-const MODIFIERS: Key[] = [
-	modKey('ControlLeft', 'Control', 0xffe3, 'ctrl'),
-	modKey('ControlRight', 'Control', 0xffe4, 'ctrl'),
-	modKey('MetaLeft', 'Meta', 0xffeb, 'meta'),
-	modKey('MetaRight', 'Meta', 0xffec, 'meta'),
-	modKey('ShiftLeft', 'Shift', 0xffe1, 'shift'),
-	modKey('ShiftRight', 'Shift', 0xffe2, 'shift'),
-	modKey('AltLeft', 'Alt', 0xffe9, 'alt'),
-	modKey('AltRight', 'Alt', 0xffea, 'alt'),
+
+function mkEvent(
+	code: string,
+	overrides: Partial<DomKeyEvent> = {}
+): DomKeyEvent {
+	return {
+		code,
+		key: overrides.key ?? code,
+		repeat: overrides.repeat ?? false,
+		isComposing: overrides.isComposing ?? false,
+		ctrlKey: overrides.ctrlKey ?? false,
+		shiftKey: overrides.shiftKey ?? false,
+		altKey: overrides.altKey ?? false,
+		metaKey: overrides.metaKey ?? false,
+		capsLock: overrides.capsLock ?? false,
+		numLock: overrides.numLock ?? false,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 144 physical HID usages resolve via keyFromDomCode.
+
+assert(KEY_USAGES.length === 144, 'expected 144 KEY_USAGES');
+for (const u of KEY_USAGES) {
+	assert(keyFromDomCode(u) === u, `keyFromDomCode(${u}) failed`);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Targeted invariant scenarios.
+
+// 2a. Pressing a modifier as the first key excludes itself & its family from KeyboardEnter!
+{
+	const kb = new KeyboardState(false);
+	const oracle = new DaemonInputOracle();
+	const r = kb.keyDown(
+		mkEvent('ShiftRight', { shiftKey: true, ctrlKey: true, capsLock: true })
+	);
+	assert(r.consumed, 'modifier press consumed');
+	for (const u of r.ups) oracle.apply(u, 'mod-first');
+	assert(r.ups.length === 2, 'KeyboardEnter + Key');
+	assert(r.ups[0].kind === 'keyboardEnter', 'first is KeyboardEnter');
+	if (r.ups[0].kind === 'keyboardEnter') {
+		assert(
+			r.ups[0].keyboardEnter.pressed.join(',') === 'ControlLeft',
+			`expected only ControlLeft, got ${r.ups[0].keyboardEnter.pressed.join(',')}`
+		);
+		assert(
+			r.ups[0].keyboardEnter.locked.join(',') === 'caps',
+			'expected CapsLock in locked'
+		);
+	}
+	assert(
+		r.ups[1].kind === 'key' &&
+			r.ups[1].key.usage === 'ShiftRight' &&
+			r.ups[1].key.state === 'pressed',
+		'second is ShiftRight pressed'
+	);
+}
+
+// 2b. Opposite-side release of a synthesized modifier (ShiftRight releasing synthesized ShiftLeft).
+{
+	const kb = new KeyboardState(false);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('KeyA', { shiftKey: true })).ups) {
+		oracle.apply(u, 'enter-shift');
+	}
+	assert(oracle.held.has('ShiftLeft') && oracle.held.has('KeyA'), 'both held');
+	for (const u of kb.keyUp(mkEvent('ShiftRight', { shiftKey: false }))) {
+		oracle.apply(u, 'opposite-up');
+	}
+	assert(!oracle.held.has('ShiftLeft'), 'ShiftLeft released via ShiftRight up');
+	assert(oracle.held.has('KeyA'), 'KeyA still held');
+}
+
+// 2c. OS-swallowed keyup recovery (second non-repeat keydown for already held key).
+{
+	const kb = new KeyboardState(false);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('KeyA')).ups) oracle.apply(u, 'first');
+	const second = kb.keyDown(mkEvent('KeyA'));
+	for (const u of second.ups) oracle.apply(u, 'swallowed');
+	assert(
+		second.ups.length === 2 &&
+			second.ups[0].kind === 'key' &&
+			second.ups[0].key.state === 'released' &&
+			second.ups[1].kind === 'key' &&
+			second.ups[1].key.state === 'pressed',
+		'must emit released then pressed on swallowed keyup'
+	);
+}
+
+// 2d. macOS Meta keyup cleanup releases non-modifier keys BEFORE releasing Meta.
+{
+	const kb = new KeyboardState(true);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('MetaLeft', { metaKey: true })).ups) {
+		oracle.apply(u, 'mac-meta-down');
+	}
+	for (const u of kb.keyDown(mkEvent('KeyC', { metaKey: true, key: 'c' }))
+		.ups) {
+		oracle.apply(u, 'mac-c-down');
+	}
+	const up = kb.keyUp(mkEvent('MetaLeft', { metaKey: false }));
+	for (const u of up) oracle.apply(u, 'mac-meta-up');
+	assert(up.length === 2, 'macOS Meta up releases KeyC then MetaLeft');
+	assert(
+		up[0].kind === 'key' &&
+			up[0].key.usage === 'KeyC' &&
+			up[0].key.state === 'released',
+		'KeyC released first'
+	);
+	assert(
+		up[1].kind === 'key' &&
+			up[1].key.usage === 'MetaLeft' &&
+			up[1].key.state === 'released',
+		'MetaLeft released second'
+	);
+	assert(oracle.held.size === 0, 'nothing left held');
+}
+
+// 2e. Async paste queuing preserves strict order & cancels cleanly on leave.
+{
+	const kb = new KeyboardState(true);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('MetaLeft', { metaKey: true })).ups) {
+		oracle.apply(u, 'paste-meta');
+	}
+	// Cmd+V deferred for browser paste event:
+	const vDown = kb.keyDown(mkEvent('KeyV', { metaKey: true, key: 'v' }));
+	assert(!vDown.consumed && vDown.ups.length === 0, 'Cmd+V deferred');
+	const gen = kb.beginClipboardRead();
+	// Keys typed while async image conversion is running are queued:
+	const vUp = kb.keyUp(mkEvent('KeyV', { metaKey: true, key: 'v' }));
+	const metaUp = kb.keyUp(mkEvent('MetaLeft', { metaKey: false }));
+	const enterDown = kb.keyDown(mkEvent('Enter', { key: 'Enter' }));
+	assert(
+		vUp.length === 0 && metaUp.length === 0 && enterDown.ups.length === 0,
+		'all queued while readingClipboard'
+	);
+	// Clipboard finishes -> flush in exact order:
+	const flushed = kb.finishPaste(gen);
+	for (const u of flushed) oracle.apply(u, 'paste-flush');
+	const summary = flushed
+		.filter((u): u is Extract<Up, { kind: 'key' }> => u.kind === 'key')
+		.map((u) => `${u.key.usage}:${u.key.state}`);
+	assert(
+		summary.join(',') ===
+			'KeyV:pressed,KeyV:released,MetaLeft:released,Enter:pressed',
+		`unexpected paste flush order: ${summary.join(',')}`
+	);
+
+	// Stale generation after leave() must flush nothing:
+	oracle.apply(kb.leave(), 'paste-leave');
+	kb.keyDown(mkEvent('KeyV', { metaKey: true, key: 'v' }));
+	const staleGen = kb.beginClipboardRead();
+	oracle.apply(kb.leave(), 'cancel-paste');
+	assert(kb.finishPaste(staleGen).length === 0, 'stale paste must not flush');
+}
+
+// 2f. TextCommit chunking (UTF-8 <= 4096 bytes, surrogate-safe, NUL stripped) & TextDelete.
+{
+	const kb = new KeyboardState(false);
+	const emoji = '😀'.repeat(1500); // 6000 UTF-8 bytes
+	const chunks = chunkTextCommit(`a\0b${emoji}`);
+	assert(chunks.length === 2, `expected 2 chunks, got ${chunks.length}`);
+	const ups = kb.textCommit(`a\0b${emoji}`);
+	for (const u of ups) encodeUp(u);
+	assert(kb.textDelete(0, 0).length === 0, 'zero delete skipped');
+	const del = kb.textDelete(5000, 3);
+	assert(
+		del.length === 1 &&
+			del[0].kind === 'textDelete' &&
+			del[0].textDelete.before === 1024 &&
+			del[0].textDelete.after === 3,
+		'delete clamped to 1024'
+	);
+	encodeUp(del[0]);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Seeded property-based test (15,000 runs across Mac & non-Mac) vs DaemonInputOracle.
+
+const SAMPLE_CODES: readonly string[] = [
+	'ControlLeft',
+	'ControlRight',
+	'ShiftLeft',
+	'ShiftRight',
+	'AltLeft',
+	'AltRight',
+	'MetaLeft',
+	'MetaRight',
+	'KeyA',
+	'KeyC',
+	'KeyV',
+	'KeyZ',
+	'Enter',
+	'Space',
+	'ArrowLeft',
+	'Escape',
+	'UnmappedKey',
 ];
-const ALTGR: Key = {
-	code: 'AltRight',
-	key: 'AltGraph',
-	ks: 0xfe03,
-	mod: null,
-	named: true,
-};
-const plain = (code: string, key: string, ks: number, named = false): Key => ({
-	code,
-	key,
-	ks,
-	mod: null,
-	named,
-});
-const OTHERS: Key[] = [
-	plain('KeyA', 'a', 97),
-	plain('KeyX', 'X', 88),
-	plain('Digit2', '@', 64),
-	plain('Digit5', 'é', 0xe9),
-	plain('Space', ' ', 0x20, true),
-	plain('ArrowLeft', 'ArrowLeft', 0xff51, true),
-	plain('Enter', 'Enter', 0xff0d, true),
-	plain('KeyE', 'Dead', 0),
-	plain('KeyQ', 'Unidentified', 0),
-];
-/** The last keystroke of a run, which the others never use. */
-const LAST = plain('KeyZ', 'z', 122);
-const MOD_NAMES: Mod[] = ['ctrl', 'meta', 'shift', 'alt'];
-/** The keysyms by which the remote holds a modifier. */
-const KEYSYMS: Record<Mod, number[]> = {
-	ctrl: [0xffe3, 0xffe4],
-	meta: [0xffeb, 0xffec],
-	shift: [0xffe1, 0xffe2],
-	alt: [0xffe9, 0xffea],
-};
+
+const RUNS = 15_000;
+const EVENTS = 45;
 
 const reached = {
-	/** A key pressed with a flag set and no key of that modifier down: pressed for it. */
-	inferredCtrlMeta: 0,
-	inferredShiftAlt: 0,
-	/** A printable character with Shift or Alt set alone: no modifier pressed. */
-	printableLeftAlone: 0,
-	/** Ctrl and Alt flags under AltGraph: neither pressed. */
-	altGraphIgnored: 0,
-	/** A modifier key down and its flag set: kept, nothing inferred. */
-	explicitKept: 0,
-	/** A modifier key down whose flag is clear (its keyup was lost): let go. */
-	explicitDropped: 0,
-	/** A composing event, or one with no keysym: no key, modifiers still let go. */
-	composingOrDead: 0,
-	/** A repeat of a held key: sent alone. */
+	enterWithMods: 0,
+	modFirstExcluded: 0,
+	swallowedKeyup: 0,
+	repeatUnheld: 0,
 	repeatHeld: 0,
-	/** A repeat of a key not held: pressed as a key down. */
-	repeatNotHeld: 0,
-	/** A keyup of a key never pressed. */
-	upNotDown: 0,
-	/** A modifier inferred, then let go at the key's keyup. */
-	retired: 0,
-	/** An inferred modifier then pressed explicitly: replaced. */
-	replaced: 0,
-	/** A modifier key of the right side. */
-	rightSide: 0,
+	macMetaReleasedNonMod: 0,
+	pasteFlushedByRead: 0,
+	pasteFlushedByTriggerUp: 0,
+	pasteCancelledByLeave: 0,
+	leave: 0,
 };
 
-for (let run = 0; run < RUNS; run++) {
-	const draw = random(run + 1);
-	const chance = (percent: number) => draw(100) < percent;
-	const pick = <T>(xs: readonly T[]) => xs[draw(xs.length)];
-	const fail = (what: string): never => {
-		throw new Error(`run ${run}: ${what}`);
-	};
+for (let seed = 1; seed <= RUNS; seed++) {
+	const draw = random(seed);
+	const isMac = seed % 2 === 0;
+	const kb = new KeyboardState(isMac);
+	const oracle = new DaemonInputOracle();
+	let pendingGen: number | undefined = undefined;
 
-	// The fake remote.
-	const remote = new Set<number>();
-	let log: { ks: number; act: KeyAct }[] = [];
-	const keys = new Keys(false, {
-		key(ks, act) {
-			log.push({ ks, act });
-			if (act === 'down') {
-				if (remote.has(ks)) fail(`down for held ${ks.toString(16)}`);
-				remote.add(ks);
-			} else if (act === 'up') {
-				if (!remote.delete(ks)) fail(`up for ${ks.toString(16)} not held`);
-			}
-		},
-		releaseAll: () => remote.clear(),
-	});
-	const remoteMods = () =>
-		new Set(MOD_NAMES.filter((m) => KEYSYMS[m].some((ks) => remote.has(ks))));
-
-	// The browser: the keys physically down. The page: the keys it has pressed, by code.
-	const physical = new Set<Key>();
-	const pressed = new Map<string, Key>();
-	const pressedMods = () =>
-		new Set([...pressed.values()].flatMap((k) => (k.mod ? [k.mod] : [])));
-
-	/** Flags: accurate, lost (a keyup was), or set with no key down; AltGraph's Ctrl+Alt. */
-	function flagsOf(altGraph: boolean) {
-		const f: Record<Mod, boolean> = {
-			ctrl: false,
-			meta: false,
-			shift: false,
-			alt: false,
-		};
-		for (const k of physical) if (k.mod) f[k.mod] = true;
-		for (const m of MOD_NAMES) {
-			const r = draw(10);
-			if (f[m] && r === 0) f[m] = false;
-			else if (!f[m] && r < 2) f[m] = true;
-		}
-		if (altGraph) f.ctrl = f.alt = true;
-		return f;
-	}
-
-	/** Sends an event to the code under test and checks what the remote then holds. */
-	function send(type: 'down' | 'up', k: Key, repeat = false) {
-		const altGraph = physical.has(ALTGR);
-		const f = flagsOf(altGraph);
-		const composing = chance(8);
-		const e: KeyEvent = {
-			code: k.code,
-			key: k.key,
-			repeat,
-			isComposing: composing,
-			ctrlKey: f.ctrl,
-			metaKey: f.meta,
-			shiftKey: f.shift,
-			altKey: f.alt,
-			altGraph,
-		};
-		/** The flag for a modifier, but not Ctrl or Alt under AltGraph. */
-		const flag = (m: Mod) =>
-			f[m] && !(altGraph && (m === 'ctrl' || m === 'alt'));
-		const drop = () => {
-			for (const m of MOD_NAMES)
-				if (!flag(m))
-					for (const [c, p] of pressed) if (p.mod === m) pressed.delete(c);
-		};
-		log = [];
-		if (type === 'up') {
-			if (!pressed.has(k.code)) reached.upNotDown++;
-			const inferred = [...remoteMods()].some((m) => !pressedMods().has(m));
-			keys.keyUp(e);
-			pressed.delete(k.code);
-			drop();
-			if (!k.mod) {
-				for (const m of remoteMods())
-					if (!pressedMods().has(m)) fail(`remote still holds inferred ${m}`);
-				if (inferred) reached.retired++;
-			}
-			return;
-		}
-		const typed = !composing && k.ks !== 0;
-		if (typed && repeat && pressed.has(k.code)) {
-			keys.keyDown(e, () => false);
-			if (log.length !== 1 || log[0].act !== 'repeat' || log[0].ks !== k.ks)
-				fail('a repeat of a held key did more than repeat it');
-			reached.repeatHeld++;
-			return;
-		}
-		const lostBefore = pressedMods().size;
-		drop();
-		const explicit = pressedMods();
-		if (pressedMods().size < lostBefore) reached.explicitDropped++;
-		const replaced =
-			k.mod !== null && flag(k.mod) && !explicit.has(k.mod) ? k.mod : null;
-		const inferredBefore = replaced !== null && remoteMods().has(replaced);
-		keys.keyDown(e, () => false);
-		if (!typed) {
-			reached.composingOrDead++;
-			return;
-		}
-		if (repeat) reached.repeatNotHeld++;
-		pressed.set(k.code, k);
-		if (k.mod) {
-			if (inferredBefore) reached.replaced++;
-			if (k.code.endsWith('Right')) reached.rightSide++;
-			return;
-		}
-		const shortcut = (f.ctrl || f.meta) && !altGraph;
-		const want = new Set<Mod>();
-		for (const m of MOD_NAMES) {
-			const needed = m === 'ctrl' || m === 'meta' || shortcut || k.named;
-			if (f[m] && !flag(m)) reached.altGraphIgnored++;
-			if (!flag(m)) continue;
-			if (explicit.has(m)) {
-				want.add(m);
-				reached.explicitKept++;
-			} else if (needed) {
-				want.add(m);
-				reached[
-					m === 'ctrl' || m === 'meta' ? 'inferredCtrlMeta' : 'inferredShiftAlt'
-				]++;
-			} else reached.printableLeftAlone++;
-		}
-		const got = remoteMods();
-		if (got.size !== want.size || [...want].some((m) => !got.has(m)))
-			fail(
-				`remote holds {${[...got]}} for ${k.code} ${JSON.stringify(f)} ` +
-					`altGraph ${altGraph}, wants {${[...want]}}`
-			);
-	}
-
-	/** A key the browser has up, and the page has not pressed (one code, one key). */
-	const free = (k: Key) =>
-		![...physical].some((p) => p.code === k.code) && !pressed.has(k.code);
-
-	for (let i = 0; i < EVENTS; i++) {
+	for (let step = 0; step < EVENTS; step++) {
 		const r = draw(100);
-		const downs = [...physical];
-		if (r < 20) {
-			const k = pick([...MODIFIERS, ALTGR]);
-			if (free(k)) {
-				physical.add(k);
-				send('down', k);
+		if (r < 6 && pendingGen !== undefined) {
+			const flushed = kb.finishPaste(pendingGen);
+			pendingGen = undefined;
+			if (flushed.length > 0) reached.pasteFlushedByRead++;
+			for (const u of flushed) oracle.apply(u, `seed ${seed} finishPaste`);
+			continue;
+		}
+		if (r < 14) {
+			if (kb.hasPendingPaste) reached.pasteCancelledByLeave++;
+			pendingGen = undefined;
+			oracle.apply(kb.leave(), `seed ${seed} leave`);
+			reached.leave++;
+			continue;
+		}
+		const code = SAMPLE_CODES[draw(SAMPLE_CODES.length)];
+		const e = mkEvent(code, {
+			key: code === 'KeyV' ? 'v' : code,
+			repeat: draw(5) === 0,
+			isComposing: draw(12) === 0,
+			ctrlKey: draw(3) === 0,
+			shiftKey: draw(3) === 0,
+			altKey: draw(4) === 0,
+			metaKey: draw(3) === 0,
+			capsLock: draw(5) === 0,
+			numLock: draw(5) === 0,
+		});
+		const usage = keyFromDomCode(code);
+
+		if (r < 62) {
+			const wasFocused = oracle.focused;
+			const wasHeld = usage !== undefined && oracle.held.has(usage);
+			const res = kb.keyDown(e);
+			if (!res.consumed && kb.hasPendingPaste && draw(2) === 0) {
+				pendingGen = kb.beginClipboardRead();
 			}
-		} else if (r < 40) {
-			if (downs.length) {
-				const k = pick(downs);
-				physical.delete(k);
-				// A lost keyup: the browser sends none.
-				if (!(k.mod && chance(30))) send('up', k);
+			for (const u of res.ups) {
+				if (u.kind === 'keyboardEnter' && u.keyboardEnter.pressed.length > 0) {
+					reached.enterWithMods++;
+				}
+				if (
+					!wasFocused &&
+					usage !== undefined &&
+					isModifierKey(usage) &&
+					u.kind === 'keyboardEnter'
+				) {
+					reached.modFirstExcluded++;
+				}
+				if (
+					wasHeld &&
+					!e.repeat &&
+					u.kind === 'key' &&
+					u.key.state === 'released'
+				) {
+					reached.swallowedKeyup++;
+				}
+				if (
+					!wasHeld &&
+					e.repeat &&
+					u.kind === 'key' &&
+					u.key.state === 'pressed'
+				) {
+					reached.repeatUnheld++;
+				}
+				if (
+					wasHeld &&
+					e.repeat &&
+					u.kind === 'key' &&
+					u.key.state === 'repeated'
+				) {
+					reached.repeatHeld++;
+				}
+				oracle.apply(u, `seed ${seed} step ${step} down ${code}`);
 			}
-		} else if (r < 70) {
-			const k = pick(OTHERS);
-			if (free(k)) {
-				physical.add(k);
-				send('down', k);
+		} else {
+			const hadPendingNoRead = kb.hasPendingPaste && pendingGen === undefined;
+			const heldNonModsBefore = [...oracle.held].filter(
+				(u) => !isModifierKey(u)
+			).length;
+			const ups = kb.keyUp(e);
+			if (hadPendingNoRead && !kb.hasPendingPaste) {
+				reached.pasteFlushedByTriggerUp++;
 			}
-		} else if (r < 80) {
-			const k = pick(OTHERS);
-			if (!physical.has(k)) send('up', k);
-		} else if (downs.length) {
-			send('down', pick(downs), true);
+			if (
+				isMac &&
+				(usage === 'MetaLeft' || usage === 'MetaRight') &&
+				heldNonModsBefore > 0 &&
+				ups.some((u) => u.kind === 'key' && !isModifierKey(u.key.usage))
+			) {
+				reached.macMetaReleasedNonMod++;
+			}
+			for (const u of ups) {
+				oracle.apply(u, `seed ${seed} step ${step} up ${code}`);
+			}
 		}
 	}
-
-	// The last keystroke: afterwards the remote holds nothing the flags added.
-	const k = LAST;
-	physical.add(k);
-	send('down', k);
-	physical.delete(k);
-	send('up', k);
 }
 
-for (const [name, n] of Object.entries(reached))
-	if (n === 0) throw new Error(`the generator never reached: ${name}`);
+for (const [clause, n] of Object.entries(reached)) {
+	assert(n > 0, `keyboard.test: never reached ${clause}`);
+}
 console.log(`keyboard: ${RUNS} runs ok`, reached);

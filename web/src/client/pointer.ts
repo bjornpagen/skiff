@@ -1,102 +1,117 @@
-// Mouse and wheel/trackpad input on the desktop surface.
-import { cmd } from '../protocol';
-import type { App } from './app';
+// DOM pointer and wheel capture mapped through Fit into 1/256th picture pixels
+// and ContinuousScroll / DiscreteScroll PointerFrames.
 
-/** DOM button -> X button (left, middle, right, back, forward). */
-const BUTTONS = new Map([
-	[0, 1],
-	[1, 2],
-	[2, 3],
-	[3, 8],
-	[4, 9],
-]);
+import type { Point } from '../wire/index.ts';
+import type { ClientHost } from './app.ts';
+import { clientToPoint } from './fit.ts';
+import { PointerState, domButtonToHid } from './pointer-state.ts';
+import { ScrollAccumulator } from './scroll.ts';
 
-export function setupPointer(app: App, onInteract: () => void) {
-	const { surface, send } = app;
+export interface PointerController {
+	resetLocal(): void;
+}
 
-	function toDesk(
-		p: { clientX: number; clientY: number },
-		w: number,
-		h: number
-	): [number, number] {
+export function setupPointer(
+	host: ClientHost,
+	onInteract: () => void
+): PointerController {
+	const { surface } = host;
+	const state = new PointerState();
+	const scrolls = new ScrollAccumulator();
+	let scrollQueued = false;
+	let scrollAt: Point | undefined = undefined;
+
+	function pointOf(p: { clientX: number; clientY: number }): Point | undefined {
+		const fit = host.fit();
+		if (fit === undefined) return undefined;
 		const r = surface.getBoundingClientRect();
-		const x = Math.round(((p.clientX - r.left) * w) / r.width);
-		const y = Math.round(((p.clientY - r.top) * h) / r.height);
-		return [Math.max(0, Math.min(w - 1, x)), Math.max(0, Math.min(h - 1, y))];
+		return clientToPoint(fit, p.clientX, p.clientY, {
+			left: r.left,
+			top: r.top,
+			width: r.width,
+			height: r.height,
+		});
 	}
-	/** A DOM button pressed or released, as the desktop's; a button the desktop has no
-	 * number for (a pen's eraser) presses nothing. */
-	function button(dom: number, down: boolean) {
-		const x = BUTTONS.get(dom);
-		if (x !== undefined) send(cmd.button(x, down));
-	}
-	let lastMove = '';
-	/** The pointer is at `p`: the desktop is told, if that is somewhere new. */
-	function move(p: { clientX: number; clientY: number }) {
-		const desk = app.desk;
-		// No desktop, no place on it to move to.
-		if (desk.s === 'none') return;
-		const s = cmd.move(...toDesk(p, desk.w, desk.h));
-		if (s !== lastMove) {
-			lastMove = s;
-			send(s);
+
+	function flushScroll(): void {
+		scrollQueued = false;
+		const items = scrolls.drain();
+		const at = scrollAt;
+		scrollAt = undefined;
+		for (let i = 0; i < items.length; i++) {
+			const frame = state.scroll(i === 0 ? at : undefined, items[i]);
+			host.sendUp({ kind: 'pointer', pointer: frame });
 		}
 	}
 
-	// Scroll is sent in desktop pixels, batched per frame.
-	let sx = 0,
-		sy = 0,
-		queued = false;
-	function queueScroll(dx: number, dy: number) {
-		sx += dx;
-		sy += dy;
-		if (queued) return;
-		queued = true;
-		requestAnimationFrame(() => {
-			queued = false;
-			if (Math.abs(sx) < 0.5 && Math.abs(sy) < 0.5) return;
-			send(cmd.scrollPx(sx, sy));
-			sx = 0;
-			sy = 0;
-		});
-	}
-	/** Desktop pixels per on-screen pixel; none without a desktop. */
-	const deskPerPx = () =>
-		app.desk.s === 'shown'
-			? app.desk.w / surface.getBoundingClientRect().width
-			: null;
-
-	surface.addEventListener('pointermove', (e) => {
-		move(e);
+	surface.addEventListener('pointermove', (e: PointerEvent) => {
+		const at = pointOf(e);
+		if (at === undefined) return;
+		const frame = state.move(at);
+		if (frame !== undefined) host.sendUp({ kind: 'pointer', pointer: frame });
 	});
-	surface.addEventListener('pointerdown', (e) => {
+
+	surface.addEventListener('pointerdown', (e: PointerEvent) => {
 		e.preventDefault();
 		onInteract();
-		app.kbd.focus({ preventScroll: true });
-		move(e);
+		host.kbd.focus({ preventScroll: true });
 		surface.setPointerCapture(e.pointerId);
-		button(e.button, true);
+		const at = pointOf(e);
+		if (at === undefined) return;
+		const btn = domButtonToHid(e.button);
+		const frame = btn !== undefined ? state.press(at, btn) : state.move(at);
+		if (frame !== undefined) host.sendUp({ kind: 'pointer', pointer: frame });
 	});
-	surface.addEventListener('pointerup', (e) => {
+
+	surface.addEventListener('pointerup', (e: PointerEvent) => {
 		e.preventDefault();
-		move(e);
-		button(e.button, false);
+		const at = pointOf(e);
+		if (at === undefined) return;
+		const btn = domButtonToHid(e.button);
+		const frame = btn !== undefined ? state.release(at, btn) : state.move(at);
+		if (frame !== undefined) host.sendUp({ kind: 'pointer', pointer: frame });
 	});
+
 	surface.addEventListener('pointercancel', () => {
-		send(cmd.releaseAll);
+		host.releaseAll();
 	});
-	surface.addEventListener('contextmenu', (e) => e.preventDefault());
+
+	surface.addEventListener('contextmenu', (e: MouseEvent) =>
+		e.preventDefault()
+	);
+
 	surface.addEventListener(
 		'wheel',
-		(e) => {
+		(e: WheelEvent) => {
 			e.preventDefault();
-			move(e);
-			const perPx = deskPerPx();
-			// Without a desktop there is nothing to scroll.
-			if (perPx === null) return;
-			const k = (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1) * perPx;
-			queueScroll(e.deltaX * k, e.deltaY * k);
+			const fit = host.fit();
+			if (fit === undefined) return;
+			const rect = surface.getBoundingClientRect();
+			const at = clientToPoint(fit, e.clientX, e.clientY, {
+				left: rect.left,
+				top: rect.top,
+				width: rect.width,
+				height: rect.height,
+			});
+			scrollAt = at;
+			scrolls.add(
+				{ deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode },
+				fit,
+				rect.width
+			);
+			if (!scrollQueued) {
+				scrollQueued = true;
+				requestAnimationFrame(flushScroll);
+			}
 		},
 		{ passive: false }
 	);
+
+	return {
+		resetLocal() {
+			state.reset();
+			scrolls.reset();
+			scrollAt = undefined;
+		},
+	};
 }

@@ -1,74 +1,104 @@
-// The remote cursor, drawn locally by the browser so pointer movement has no stream
-// latency. Cursor messages: type byte, pad, width, height, hot x, hot y (u16 each),
-// serial (u32), then RGBA.
-import type { App } from './app';
-import { context2d } from './app';
+// Remote cursor rendering from premultiplied BGRA8 CursorImage scaled through Fit.
+// Swizzles and unpremultiplies pixels once per CursorImage, rescaling only on Fit change.
 
-// On-screen cursor size bounds in CSS pixels, applied to the image's longer side.
-// 24 is the standard pointer size (Xcursor's default), so a desktop scaled down
-// into a small window keeps a normal-sized pointer.
+import type { Cursor } from '../wire/index.ts';
+import { context2d } from './app.ts';
+import { bgraPremulToRgbaStraight } from './cursor-bgra.ts';
+import type { Fit } from './fit.ts';
+
 const MIN_CURSOR_PX = 24;
 const MAX_CURSOR_PX = 128;
 
-export function createCursor(app: App) {
-	let msg: ArrayBuffer | null = null;
+type CursorCache =
+	| { readonly kind: 'none' }
+	| { readonly kind: 'hidden' }
+	| {
+			readonly kind: 'image';
+			readonly src: HTMLCanvasElement;
+			readonly width: number;
+			readonly height: number;
+			readonly hotX: number;
+			readonly hotY: number;
+	  };
+
+export interface CursorController {
+	set(cursor: Cursor): void;
+	apply(fit: Fit | undefined): void;
+	clear(): void;
+}
+
+export function createCursor(surface: HTMLElement): CursorController {
+	let cache: CursorCache = { kind: 'none' };
+	let currentFit: Fit | undefined = undefined;
 	const scaled = document.createElement('canvas');
 
-	/** Draws the cursor at the current scale; runs on every cursor change and layout. */
-	function apply() {
-		if (!msg) return;
-		const v = new DataView(msg);
-		const w = v.getUint16(2),
-			h = v.getUint16(4),
-			hx = v.getUint16(6),
-			hy = v.getUint16(8);
-		// A cursor of no size is the desktop hiding it.
-		if (!w || !h) {
-			app.surface.style.cursor = 'none';
-			return;
+	function render(): void {
+		switch (cache.kind) {
+			case 'none':
+				surface.style.cursor = '';
+				return;
+			case 'hidden':
+				surface.style.cursor = 'none';
+				return;
+			case 'image': {
+				const { src, width, height, hotX, hotY } = cache;
+				const dpr = window.devicePixelRatio;
+				const viewScale = currentFit?.scale ?? 1;
+				const longest = Math.max(width, height);
+				const s = Math.min(
+					Math.max(viewScale, MIN_CURSOR_PX / longest),
+					MAX_CURSOR_PX / longest
+				);
+				const cssW = Math.max(1, Math.round(width * s));
+				const cssH = Math.max(1, Math.round(height * s));
+				const devW = Math.max(1, Math.round(cssW * dpr));
+				const devH = Math.max(1, Math.round(cssH * dpr));
+
+				scaled.width = devW;
+				scaled.height = devH;
+				const cx = context2d(scaled);
+				cx.imageSmoothingQuality = 'high';
+				cx.clearRect(0, 0, devW, devH);
+				cx.drawImage(src, 0, 0, devW, devH);
+
+				const url = scaled.toDataURL('image/png');
+				const hsx = Math.round(hotX * s);
+				const hsy = Math.round(hotY * s);
+				surface.style.cursor =
+					dpr > 1
+						? `-webkit-image-set(url(${url}) ${dpr}x) ${hsx} ${hsy}, url(${url}) ${hsx} ${hsy}, default`
+						: `url(${url}) ${hsx} ${hsy}, default`;
+				if (dpr > 1 && surface.style.cursor.length === 0) {
+					surface.style.cursor = `url(${url}) ${hsx} ${hsy}, default`;
+				}
+				return;
+			}
 		}
-		const src = document.createElement('canvas');
-		src.width = w;
-		src.height = h;
-		context2d(src).putImageData(
-			new ImageData(new Uint8ClampedArray(msg, 14, w * h * 4), w, h),
-			0,
-			0
-		);
-		// Cursor images are in desktop pixels; show them at the on-screen scale, but
-		// never smaller than a normal pointer.
-		const dpr = window.devicePixelRatio;
-		const size = Math.max(w, h);
-		const s = Math.min(
-			Math.max(app.view.scale, MIN_CURSOR_PX / size),
-			MAX_CURSOR_PX / size
-		);
-		const cw = Math.max(1, Math.round(w * s)),
-			ch = Math.max(1, Math.round(h * s));
-		const dpw = Math.max(1, Math.round(cw * dpr)),
-			dph = Math.max(1, Math.round(ch * dpr));
-		scaled.width = dpw;
-		scaled.height = dph;
-		const cx = context2d(scaled);
-		cx.imageSmoothingQuality = 'high';
-		cx.clearRect(0, 0, dpw, dph);
-		cx.drawImage(src, 0, 0, dpw, dph);
-		const url = scaled.toDataURL('image/png');
-		const hsx = Math.round(hx * s),
-			hsy = Math.round(hy * s);
-		app.surface.style.cursor =
-			dpr > 1
-				? `-webkit-image-set(url(${url}) ${dpr}x) ${hsx} ${hsy}, url(${url}) ${hsx} ${hsy}, default`
-				: `url(${url}) ${hsx} ${hsy}, default`;
-		if (dpr > 1 && !app.surface.style.cursor)
-			app.surface.style.cursor = `url(${url}) ${hsx} ${hsy}, default`;
 	}
 
 	return {
-		set(buf: ArrayBuffer) {
-			msg = buf;
-			apply();
+		set(cursor: Cursor) {
+			if (cursor.kind === 'hidden') {
+				cache = { kind: 'hidden' };
+				render();
+				return;
+			}
+			const { width, height, hotX, hotY, bgra } = cursor.image;
+			const src = document.createElement('canvas');
+			src.width = width;
+			src.height = height;
+			const rgba = bgraPremulToRgbaStraight(bgra);
+			context2d(src).putImageData(new ImageData(rgba, width, height), 0, 0);
+			cache = { kind: 'image', src, width, height, hotX, hotY };
+			render();
 		},
-		apply,
+		apply(fit: Fit | undefined) {
+			currentFit = fit;
+			render();
+		},
+		clear() {
+			cache = { kind: 'none' };
+			render();
+		},
 	};
 }

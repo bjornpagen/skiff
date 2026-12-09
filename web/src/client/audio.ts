@@ -1,56 +1,101 @@
-// Desktop audio: the worker decodes Opus and posts PCM straight to the player worklet
-// over a MessageChannel, so audio never waits on the main thread.
-import { DESKTOP_AUDIO } from '../protocol';
-import type { PlayerOptions } from '../protocol';
-import type { App } from './app';
+// Desktop 48 kHz Opus audio playback controller.
+// Sets up the AudioContext + AudioWorklet + direct worker MessageChannel, syncs AudioWish
+// with browser autoplay unlock and the toolbar speaker toggle, and reflects AudioStatus.
 
-/** Desktop audio's player: not started, starting, playing through `ac`, or unavailable
- * (the player could not start). */
-type Player =
-	| { s: 'idle' }
-	| { s: 'starting' }
-	| { s: 'playing'; ac: AudioContext }
-	| { s: 'unavailable' };
+import { AUDIO_SAMPLE_RATE, type PlayerOptions } from '../audio-format.ts';
+import type { AudioStatus, AudioWish } from '../wire/index.ts';
+import { button, type ClientHost } from './app.ts';
 
-const resume = (ac: AudioContext) =>
-	ac.resume().catch((e: unknown) => console.warn('[voxl] audio', e));
+type PlayerState =
+	| { readonly s: 'idle' }
+	| { readonly s: 'starting' }
+	| { readonly s: 'ready'; readonly ac: AudioContext }
+	| { readonly s: 'unavailable'; readonly detail: string };
 
-export function createAudio(app: App) {
-	let player: Player = { s: 'idle' };
+export interface AudioController {
+	/** Attempts to unlock playback (safe to call on load and on every user gesture). */
+	unlock(): void;
+	/** Reflects daemon Down.audioStatus in the toolbar. */
+	onStatus(status: AudioStatus): void;
+	/** Resets remote status on session end while preserving the user's mute preference. */
+	onClosed(): void;
+	/** Current effective AudioWish to send on initial worker init. */
+	initialWish(): AudioWish;
+}
 
-	/** Starts (or resumes) playback; browsers only allow it after a user gesture. What it
-	 * resolves to says only that every state of the player has its case. */
-	async function start(): Promise<'asked'> {
-		switch (player.s) {
-			case 'playing':
-				if (player.ac.state === 'suspended') await resume(player.ac);
-				return 'asked';
-			case 'starting':
-			case 'unavailable':
-				return 'asked';
-			case 'idle':
-				await begin();
-				return 'asked';
+export function createAudio(host: ClientHost): AudioController {
+	const btn = button('audio-btn');
+	let player: PlayerState = { s: 'idle' };
+	let desired: AudioWish = 'on';
+	let sentWish: AudioWish = 'off';
+	let remoteStatus: AudioStatus = { kind: 'off' };
+
+	function syncWish(): void {
+		const effective: AudioWish =
+			desired === 'on' && player.s === 'ready' && player.ac.state === 'running'
+				? 'on'
+				: 'off';
+		if (effective === sentWish) return;
+		sentWish = effective;
+		host.post({ t: 'audio', wish: effective }, []);
+	}
+
+	function renderButton(): void {
+		const suspended =
+			desired === 'on' && player.s === 'ready' && player.ac.state !== 'running';
+		const on = desired === 'on' && !suspended;
+		btn.classList.toggle('on', on);
+		btn.setAttribute('aria-pressed', String(on));
+
+		if (player.s === 'unavailable') {
+			btn.classList.add('err');
+			btn.title = player.detail;
+			return;
+		}
+		if (remoteStatus.kind === 'unavailable') {
+			btn.classList.add('err');
+			btn.title = `Desktop audio unavailable: ${remoteStatus.detail}`;
+			return;
+		}
+		btn.classList.remove('err');
+		if (suspended) {
+			btn.title = 'Click to enable desktop audio';
+		} else if (!on) {
+			btn.title = 'Unmute desktop audio';
+		} else {
+			btn.title = 'Mute desktop audio';
 		}
 	}
 
-	/** Makes the player, from idle. */
-	async function begin() {
+	async function resumeContext(ac: AudioContext): Promise<void> {
+		try {
+			await ac.resume();
+		} catch (err) {
+			console.warn('[voxl] audio resume failed', err);
+		}
+		syncWish();
+		renderButton();
+	}
+
+	async function startPlayer(): Promise<void> {
 		player = { s: 'starting' };
 		const ac = new AudioContext({
 			latencyHint: 'interactive',
-			sampleRate: DESKTOP_AUDIO.sampleRate,
+			sampleRate: AUDIO_SAMPLE_RATE,
 		});
 		try {
 			await ac.audioWorklet.addModule('audio.js');
 		} catch (err) {
-			console.warn('[voxl] audio unavailable', err);
-			player = { s: 'unavailable' };
+			ac.close().catch(() => {});
+			player = {
+				s: 'unavailable',
+				detail: `Desktop audio worklet unavailable: ${String(err)}`,
+			};
+			syncWish();
+			renderButton();
 			return;
 		}
-		// What the device takes at a time is the context's base latency, in frames: Chrome
-		// renders that many back to back for each of the device's callbacks (measured:
-		// 256 frames of base latency, 187.5 batches of render quanta a second at 48 kHz).
+
 		const options: PlayerOptions = {
 			deviceFrames: Math.round(ac.baseLatency * ac.sampleRate),
 		};
@@ -61,9 +106,69 @@ export function createAudio(app: App) {
 		node.connect(ac.destination);
 		const ch = new MessageChannel();
 		node.port.postMessage({ port: ch.port2 }, [ch.port2]);
-		app.post({ t: 'audioPort', port: ch.port1 }, [ch.port1]);
-		player = { s: 'playing', ac };
-		if (ac.state !== 'running') await resume(ac);
+		host.post({ t: 'audioPort', port: ch.port1 }, [ch.port1]);
+
+		ac.addEventListener('statechange', () => {
+			syncWish();
+			renderButton();
+		});
+
+		player = { s: 'ready', ac };
+		if (desired === 'on' && ac.state !== 'running') {
+			await resumeContext(ac);
+		} else {
+			syncWish();
+			renderButton();
+		}
 	}
-	return { start };
+
+	function unlock(): void {
+		if (desired !== 'on') return;
+		switch (player.s) {
+			case 'idle':
+				void startPlayer();
+				return;
+			case 'ready':
+				if (player.ac.state !== 'running') void resumeContext(player.ac);
+				else syncWish();
+				return;
+			case 'starting':
+			case 'unavailable':
+				return;
+		}
+	}
+
+	btn.addEventListener('click', () => {
+		if (
+			desired === 'on' &&
+			player.s === 'ready' &&
+			player.ac.state !== 'running'
+		) {
+			unlock();
+			return;
+		}
+		desired = desired === 'on' ? 'off' : 'on';
+		if (desired === 'on') {
+			unlock();
+		}
+		syncWish();
+		renderButton();
+	});
+
+	renderButton();
+
+	return {
+		unlock,
+		onStatus(status: AudioStatus) {
+			remoteStatus = status;
+			renderButton();
+		},
+		onClosed() {
+			remoteStatus = { kind: 'off' };
+			renderButton();
+		},
+		initialWish() {
+			return sentWish;
+		},
+	};
 }

@@ -1,26 +1,25 @@
-// Main thread: layout, input capture, cursor, clipboard, microphone and audio.
-// Video decode/paint and the socket live in the worker (worker.ts).
-import { cmd } from '../protocol';
-import type { FromWorker, ToWorker } from '../protocol';
-import { Meter, type Stats } from '../stats';
-import type { App } from './app';
-import { el, textarea } from './app';
-import { createAudio } from './audio';
-import { createClipboard } from './clipboard';
-import { createCursor } from './cursor';
-import { setupKeyboard } from './keyboard';
-import { createMic } from './mic';
-import { setupPointer } from './pointer';
-import { createResize } from './resize';
-import { setupToolbar } from './toolbar';
-import { createVideo } from './video';
+// Main-thread entrypoint bundled by build.rs (`client=web/src/client/main.ts`).
+// Coordinates layout (Fit & Sight), DisplayWish, physical HID keyboard, sub-pixel pointer
+// & scroll, canonical MIME clipboard, premultiplied BGRA cursor, 48 kHz Opus audio & mic.
 
-/** What the page cannot run without, each by the name the refusal gives it. WebCodecs and
- * a secure context (the relay's 127.0.0.1 is one) for the stream; MediaStreamTrackGenerator
- * to present it (its stream is handed to the worker, which writes it); ClipboardItem for clipboard images; Keyboard Lock for the desktop's
- * shortcuts in fullscreen; cross-origin isolation (which the relay's headers give) for the
- * counters the worker shares with the page. */
-const REQUIRED: [string, () => boolean][] = [
+import type { FromWorker, ToWorker, WorkerStatus } from '../messages.ts';
+import { describeEnd, isTerminalEnd } from '../session/index.ts';
+import { Meter, type Stats } from '../stats.ts';
+import type { Up } from '../wire/index.ts';
+import { el, textarea, type ClientHost } from './app.ts';
+import { createAudio } from './audio.ts';
+import { createClipboard } from './clipboard.ts';
+import { createCursor } from './cursor.ts';
+import { createDisplay } from './display.ts';
+import type { Fit, Size } from './fit.ts';
+import { setupKeyboard } from './keyboard.ts';
+import { createMic } from './mic.ts';
+import { setupPointer } from './pointer.ts';
+import { HIDDEN, diffSight, sightOf, type Sight } from './sight.ts';
+import { setupToolbar } from './toolbar.ts';
+import { createVideo } from './video.ts';
+
+const REQUIRED: readonly (readonly [string, () => boolean])[] = [
 	['a secure context (HTTPS or localhost)', () => window.isSecureContext],
 	['WebCodecs video decoding', () => 'VideoDecoder' in window],
 	['WebCodecs audio decoding', () => 'AudioDecoder' in window],
@@ -31,13 +30,21 @@ const REQUIRED: [string, () => boolean][] = [
 	['cross-origin isolation', () => window.crossOriginIsolated],
 ];
 
-function main() {
-	const statusEl = el('status');
+const noop = (): void => {};
 
-	// What the page needs, checked once: a browser without one of them is refused, by name,
-	// rather than run with that part missing.
+function currentSight(): Sight {
+	return sightOf(
+		!document.hidden,
+		window.innerWidth,
+		window.innerHeight,
+		window.devicePixelRatio
+	);
+}
+
+function main(): void {
+	const statusEl = el('status');
 	const missing = REQUIRED.filter(([, has]) => !has()).map(([name]) => name);
-	if (missing.length) {
+	if (missing.length > 0) {
 		statusEl.textContent = `voxl needs a browser with ${missing.join(', ')}. Use a current Chrome or Edge on a desktop, at 127.0.0.1.`;
 		return;
 	}
@@ -45,59 +52,102 @@ function main() {
 	const wsUrl = new URL('ws', location.href);
 	wsUrl.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
 	const worker = new Worker('worker.js');
-	const post = (m: ToWorker, transfer: Transferable[]) =>
-		worker.postMessage(m, transfer);
-	const app: App = {
+	const post = (msg: ToWorker, transfer: Transferable[]): void =>
+		worker.postMessage(msg, transfer);
+
+	const surface = el('surface');
+	const kbd = textarea('kbd');
+	const tools = el('tools');
+	const isMac = /Mac|iPhone|iPad/.test(
+		`${navigator.platform} ${navigator.userAgent}`
+	);
+
+	let desk: Size | undefined = undefined;
+	let currentFit: Fit | undefined = undefined;
+	let resetInputs: () => void = noop;
+
+	const host: ClientHost = {
+		sendUp(up: Up, transfer: Transferable[] = []) {
+			post({ t: 'up', up }, transfer);
+		},
 		post,
-		send: (d) => {
-			post({ t: 'send', d }, []);
+		releaseAll() {
+			resetInputs();
+			post({ t: 'up', up: { kind: 'leave' } }, []);
 		},
-		sendBin: (type, bytes) => {
-			const msg = new Uint8Array(bytes.byteLength + 1);
-			msg[0] = type;
-			msg.set(bytes, 1);
-			post({ t: 'sendBin', d: msg.buffer }, [msg.buffer]);
-		},
-		surface: el('surface'),
-		kbd: textarea('kbd'),
-		tools: el('tools'),
-		// navigator.platform is deprecated and empty in some browsers; the user agent names
-		// Apple's platforms too.
-		isMac: /Mac|iPhone|iPad/.test(
-			`${navigator.platform} ${navigator.userAgent}`
-		),
-		desk: { s: 'none' },
-		view: { scale: 1 },
+		fit: () => currentFit,
+		surface,
+		kbd,
+		tools,
+		isMac,
 	};
 
-	const cursor = createCursor(app);
-	const video = createVideo(app, () => {
-		cursor.apply();
+	const cursor = createCursor(surface);
+	const video = createVideo(surface, (fit) => {
+		currentFit = fit;
+		cursor.apply(fit);
 	});
 	const clipboard = createClipboard();
-	const audio = createAudio(app);
-	// Browsers only allow audio and clipboard writes after a user gesture.
-	const onInteract = () => {
-		audio.start();
+	const audio = createAudio(host);
+	const mic = createMic(host);
+
+	const onInteract = (): void => {
+		audio.unlock();
 		clipboard.flush();
 	};
-	setupPointer(app, onInteract);
-	setupKeyboard(app, clipboard, onInteract);
-	setupToolbar(app, video.layout);
-	const mic = createMic(app);
-	const resize = createResize(app);
+
+	const pointer = setupPointer(host, onInteract);
+	const keyboard = setupKeyboard(host, clipboard, onInteract);
+	resetInputs = () => {
+		keyboard.resetLocal();
+		pointer.resetLocal();
+	};
+
+	let sight: Sight = HIDDEN;
+
+	const display = createDisplay(
+		(wish) => host.sendUp({ kind: 'display', display: wish }),
+		() => {
+			updateSight();
+			video.layout(desk);
+		}
+	);
+
+	function updateSight(): void {
+		const next = currentSight();
+		const diff = diffSight(sight, next);
+		sight = next;
+		if (diff.releaseAll) host.releaseAll();
+		if (diff.watch !== undefined) post({ t: 'watch', on: diff.watch }, []);
+		if (diff.metricsChanged) display.notifyMetrics();
+	}
+
+	setupToolbar(tools, () => {
+		video.layout(desk);
+		updateSight();
+	});
+
+	document.addEventListener('visibilitychange', updateSight);
+	sight = currentSight();
 
 	const meter = new Meter(performance.now());
 	post(
-		{ t: 'init', url: wsUrl.href, counts: meter.counts, track: video.track },
+		{
+			t: 'init',
+			url: wsUrl.href,
+			counts: meter.counts,
+			track: video.track,
+			watch: sight.kind === 'shown',
+			audio: audio.initialWish(),
+		},
 		[video.track]
 	);
-	/** What the decoder decodes, as the worker last said. */
-	let decodes: { s: 'nothing' } | { s: 'codec'; codec: string } = {
+
+	let decodes:
+		| { readonly s: 'nothing' }
+		| { readonly s: 'codec'; readonly codec: string } = {
 		s: 'nothing',
 	};
-	// Handy in the console: the worker's counters since the last read, as rates and means,
-	// computed when read.
 	Object.defineProperty(window, 'voxlStats', {
 		get: (): Stats => ({
 			...meter.read(performance.now()),
@@ -106,99 +156,94 @@ function main() {
 		}),
 	});
 
-	// Stop video when nobody can see it. What the worker was last told of it: nothing yet
-	// (at the start, and when a session opens), or whether the picture is wanted.
-	let told: { s: 'nothing' } | { s: 'video'; on: boolean } = { s: 'nothing' };
-	function tellVideo() {
-		const on =
-			!document.hidden && window.innerWidth > 0 && window.innerHeight > 0;
-		if (told.s === 'video' && told.on === on) return;
-		told = { s: 'video', on };
-		post({ t: 'video', on }, []);
-	}
-	document.addEventListener('visibilitychange', () => {
-		tellVideo();
-		if (document.hidden) app.send(cmd.releaseAll);
-	});
-	window.addEventListener('resize', () => {
-		video.layout();
-		tellVideo();
-	});
-	tellVideo();
-
-	/** Acts on the session's status, as `heard` does on every message. */
-	function status(m: Extract<FromWorker, { t: 'status' }>): 'heard' {
-		switch (m.s) {
-			case 'closed':
-				app.desk = { s: 'none' };
-				mic.stop();
-				resize.closed();
+	function showStatus(status: WorkerStatus): void {
+		switch (status.s) {
+			case 'connecting':
+				desk = undefined;
+				currentFit = undefined;
+				resetInputs();
 				statusEl.style.display = '';
-				statusEl.classList.add('ended');
-				statusEl.textContent = `Ended: ${m.why}. Click to connect again.`;
-				return 'heard';
-			case 'open':
 				statusEl.classList.remove('ended');
 				statusEl.textContent = 'Connecting…';
-				// A new session has been told nothing.
-				told = { s: 'nothing' };
-				tellVideo();
-				return 'heard';
+				return;
+			case 'waiting':
+				statusEl.style.display = '';
+				statusEl.classList.remove('ended');
+				statusEl.textContent = 'Waiting for the picture…';
+				return;
+			case 'ended': {
+				desk = undefined;
+				currentFit = undefined;
+				resetInputs();
+				cursor.clear();
+				mic.onClosed();
+				audio.onClosed();
+				display.closed();
+				statusEl.style.display = '';
+				const terminal = isTerminalEnd(status.end);
+				statusEl.classList.toggle('ended', !terminal);
+				const detail = describeEnd(status.end);
+				statusEl.textContent = terminal
+					? detail
+					: `Ended: ${detail}. Click to connect again.`;
+				return;
+			}
 		}
 	}
 
-	/** Acts on a message of the worker's. What it returns says only that the kind of
-	 * message has its case: one without a case does not compile. */
-	function heard(m: FromWorker): 'heard' {
-		switch (m.t) {
-			// The desktop is the size of the pictures it sends: a keyframe of another size
-			// (a resize) lays the page out again. The pictures go to the track from the
-			// worker, and never come here.
+	function onWorkerMessage(msg: FromWorker): void {
+		switch (msg.t) {
 			case 'size':
-				app.desk = { s: 'shown', w: m.w, h: m.h };
-				video.layout();
-				return 'heard';
-			case 'hello':
-				mic.setup();
-				resize.setup(m.resize);
+				desk = { width: msg.w, height: msg.h };
 				statusEl.style.display = 'none';
-				return 'heard';
+				video.layout(desk);
+				return;
+			case 'open':
+				resetInputs();
+				display.open();
+				mic.onOpen();
+				return;
 			case 'status':
-				return status(m);
+				showStatus(msg.status);
+				return;
 			case 'cursor':
-				cursor.set(m.buf);
-				return 'heard';
-			case 'clip':
-				clipboard.onRemoteText(m.d);
-				return 'heard';
-			case 'clipImage':
-				clipboard.onRemoteImage(m.buf);
-				return 'heard';
-			case 'mic':
-				if (!m.on) mic.stop();
-				return 'heard';
+				cursor.set(msg.cursor);
+				return;
+			case 'selection':
+				clipboard.onRemote(msg.selection);
+				return;
+			case 'link':
+				window.open(msg.url, '_blank', 'noopener,noreferrer');
+				return;
+			case 'audioStatus':
+				audio.onStatus(msg.status);
+				return;
+			case 'micStatus':
+				mic.onStatus(msg.status);
+				return;
 			case 'decodes':
-				decodes = { s: 'codec', codec: m.codec };
-				return 'heard';
+				decodes = { s: 'codec', codec: msg.codec };
+				return;
 			case 'decodesNothing':
 				decodes = { s: 'nothing' };
-				return 'heard';
+				return;
 			case 'log':
-				console.warn('[voxl]', m.s);
-				return 'heard';
+				console.warn('[voxl]', msg.message);
+				return;
 		}
 	}
+
 	worker.addEventListener('message', (e: MessageEvent<FromWorker>) =>
-		heard(e.data)
+		onWorkerMessage(e.data)
 	);
 
-	// A session that ended is opened again when the viewer asks, never by itself.
 	statusEl.addEventListener('click', () => {
-		if (statusEl.classList.contains('ended')) post({ t: 'connect' }, []);
+		if (statusEl.classList.contains('ended')) {
+			post({ t: 'connect' }, []);
+		}
 	});
 
-	// Try starting audio right away if autoplay is already permitted.
-	audio.start();
+	audio.unlock();
 }
 
 main();

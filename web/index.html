@@ -24,25 +24,13 @@
 				--icon-weak: #858585;
 				--state-hover: #ffffff14;
 				--state-pressed: #ffffff29;
-				--fill-tertiary: #ffffff14;
-				--fill-tertiary-hover: #ffffff1f;
-				--fill-tertiary-pressed: #ffffff33;
-				--fill-primary: #5c5c5c;
-				--fill-primary-hover: #858585;
-				--fill-primary-pressed: #9e9e9e;
 				--border-default: #ffffff0f;
 				--accent: #118af3;
-				--accent-subtle: #0083f514;
 				--positive: #25b134;
 				--negative: #f15555;
 				--focus-ring:
 					0 0 0 1px #009eff,
 					0 0 0 2px color-mix(in srgb, #009eff 24%, transparent);
-				--shadow-white-border:
-					0 0 4px 0 rgba(0, 0, 0, 0.04), 0 0 2px 0 rgba(0, 0, 0, 0.06),
-					0 0 1px 0 rgba(0, 0, 0, 0.1);
-				--shadow-lg:
-					0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1);
 				--font: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
 			}
 			html,
@@ -73,7 +61,7 @@
 				pointer-events: none;
 				object-fit: fill;
 			}
-			/* The keyboard's target: it takes keys, IME composition and pastes. */
+			/* Hidden focus target for physical keys, clipboard paste, and settled text edits. */
 			#kbd {
 				position: fixed;
 				left: 0;
@@ -154,9 +142,15 @@
 			.ib.on svg.i {
 				color: var(--icon-title);
 			}
-			.ib.sm {
-				width: 24px;
-				height: 24px;
+			#audio-btn .on,
+			#audio-btn.on .off {
+				display: none;
+			}
+			#audio-btn.on .on {
+				display: block;
+			}
+			#audio-btn.err svg.i {
+				color: var(--negative);
 			}
 			#mic-btn {
 				display: none !important;
@@ -218,6 +212,41 @@
 			tabindex="-1"
 			aria-hidden="true"></textarea>
 		<div id="tools">
+			<button
+				id="audio-btn"
+				class="ib on"
+				type="button"
+				title="Mute desktop audio"
+				aria-label="Desktop audio"
+				aria-pressed="true">
+				<svg class="i on" viewBox="0 0 24 24" fill="none">
+					<path
+						d="M11 5L6 9H2V15H6L11 19V5Z"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+					<path
+						d="M15.54 8.46C16.4774 9.39764 17.0039 10.6692 17.0039 11.995C17.0039 13.3208 16.4774 14.5924 15.54 15.53M19.07 4.93C20.9447 6.80528 21.9979 9.34836 21.9979 12C21.9979 14.6516 20.9447 17.1947 19.07 19.07"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" /></svg
+				><svg class="i off" viewBox="0 0 24 24" fill="none">
+					<path
+						d="M11 5L6 9H2V15H6L11 19V5Z"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+					<path
+						d="M23 9L17 15M17 9L23 15"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				</svg>
+			</button>
 			<button
 				id="mic-btn"
 				class="ib"

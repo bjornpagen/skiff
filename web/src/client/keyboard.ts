@@ -1,147 +1,129 @@
-// Keyboard, IME and paste input. Keys are sent as X keysyms; the server maps them to
-// keycodes, so the browser's layout decides what each key types.
-import { Bin, cmd } from '../protocol';
-import type { App } from './app';
-import { charKeysym, codePoints, Keys, type KeyEvent } from '../keys';
-import type { Clipboard } from './clipboard';
+// DOM keyboard, paste, and text-input bridge over the physical HID KeyboardState machine.
 
-/** A newline's code point. */
-const NEWLINE = 0x0a;
-const XK_BACKSPACE = 0xff08,
-	XK_RETURN = 0xff0d,
-	XK_DELETE = 0xffff;
+import type { Up } from '../wire/index.ts';
+import type { ClientHost } from './app.ts';
+import { readPasteSelection, type ClipboardController } from './clipboard.ts';
+import { KeyboardState, type DomKeyEvent } from './keyboard-state.ts';
 
-async function toPng(file: File): Promise<ArrayBuffer> {
-	if (file.type === 'image/png') return file.arrayBuffer();
-	const bmp = await createImageBitmap(file);
-	const c = new OffscreenCanvas(bmp.width, bmp.height);
-	const context = c.getContext('2d');
-	if (context === null) throw new Error('voxl: a canvas without a 2D context');
-	context.drawImage(bmp, 0, 0);
-	return (await c.convertToBlob({ type: 'image/png' })).arrayBuffer();
+function toDomKeyEvent(e: KeyboardEvent): DomKeyEvent {
+	return {
+		code: e.code,
+		key: e.key,
+		repeat: e.repeat,
+		isComposing: e.isComposing,
+		ctrlKey: e.ctrlKey,
+		shiftKey: e.shiftKey,
+		altKey: e.altKey,
+		metaKey: e.metaKey,
+		capsLock: e.getModifierState('CapsLock'),
+		numLock: e.getModifierState('NumLock'),
+	};
 }
 
-const keyEvent = (e: KeyboardEvent): KeyEvent => ({
-	code: e.code,
-	key: e.key,
-	repeat: e.repeat,
-	isComposing: e.isComposing,
-	ctrlKey: e.ctrlKey,
-	metaKey: e.metaKey,
-	shiftKey: e.shiftKey,
-	altKey: e.altKey,
-	altGraph: e.getModifierState('AltGraph'),
-});
+export interface KeyboardController {
+	/** Resets local held-key & paste state without sending Leave (called by host.releaseAll / reconnect). */
+	resetLocal(): void;
+}
 
 export function setupKeyboard(
-	app: App,
-	clipboard: Clipboard,
+	host: ClientHost,
+	clipboard: ClipboardController,
 	onInteract: () => void
-) {
-	const { kbd, surface, send, isMac } = app;
-	const keys = new Keys(isMac, {
-		key: (ks, act) => send(cmd.key(ks, act)),
-		releaseAll: () => send(cmd.releaseAll),
-	});
-	/** The paste shortcut held back until the browser's paste event (or the key's release)
-	 * has put the local clipboard on the desktop; none while no paste is pending. */
-	let pendingPaste: { code: string; ks: number } | null = null;
-	function releaseAll() {
-		pendingPaste = null; // a paste that lands after the release must not press a key
-		keys.releaseAll();
-	}
-	function flushPaste() {
-		if (!pendingPaste) return;
-		const p = pendingPaste;
-		pendingPaste = null;
-		keys.hold(p.code, p.ks);
+): KeyboardController {
+	const { kbd, surface, isMac } = host;
+	const state = new KeyboardState(isMac);
+
+	function emit(ups: readonly Up[]): void {
+		for (const up of ups) host.sendUp(up);
 	}
 
-	function onKeyDown(e: KeyboardEvent) {
+	function onKeyDown(e: KeyboardEvent): void {
 		if (!e.isComposing) onInteract();
-		const consumed = keys.keyDown(keyEvent(e), (k, ks) => {
-			const accel = isMac ? k.metaKey : k.ctrlKey;
-			if (!accel || k.altKey || (k.key !== 'v' && k.key !== 'V') || k.repeat)
-				return false;
-			// Let the browser deliver a paste event to the hidden textarea first, so the
-			// remote clipboard holds the local contents before the shortcut lands.
-			pendingPaste = { code: k.code, ks };
-			return true;
-		});
-		if (consumed) e.preventDefault();
+		const res = state.keyDown(toDomKeyEvent(e));
+		emit(res.ups);
+		if (res.consumed) e.preventDefault();
 	}
-	function onKeyUp(e: KeyboardEvent) {
+
+	function onKeyUp(e: KeyboardEvent): void {
 		e.preventDefault();
-		if (pendingPaste && pendingPaste.code === e.code) flushPaste();
-		keys.keyUp(keyEvent(e));
+		emit(state.keyUp(toDomKeyEvent(e)));
 	}
+
 	for (const target of [kbd, surface]) {
 		target.addEventListener('keydown', onKeyDown);
 		target.addEventListener('keyup', onKeyUp);
 	}
 
-	kbd.addEventListener('paste', (e) => {
+	// Browser paste event: read canonical Selection (including async image -> PNG)
+	// while KeyboardState queues any keys typed in the meantime so order never scrambles.
+	async function handlePaste(
+		dt: DataTransfer,
+		generation: number
+	): Promise<void> {
+		try {
+			const selection = await readPasteSelection(dt);
+			if (generation !== state.pasteGeneration) return;
+			if (selection !== undefined) {
+				clipboard.noteLocal(selection);
+				host.sendUp({ kind: 'selection', selection });
+			}
+		} catch (err) {
+			console.warn('[voxl] paste read failed', err);
+		} finally {
+			emit(state.finishPaste(generation));
+		}
+	}
+
+	kbd.addEventListener('paste', (e: ClipboardEvent) => {
 		e.preventDefault();
+		const generation = state.beginClipboardRead();
 		const dt = e.clipboardData;
-		// A paste that carries no clipboard pastes nothing: the shortcut goes as it is.
-		if (dt === null) return flushPaste();
-		const text = dt.getData('text/plain');
-		if (text) {
-			clipboard.noteLocal(text);
-			send(cmd.clipboard(text));
-			flushPaste();
+		if (dt === null) {
+			emit(state.finishPaste(generation));
 			return;
 		}
-		const image = [...dt.items].find(
-			(i) => i.kind === 'file' && i.type.startsWith('image/')
-		);
-		// No image either, or one the browser gives no file for: nothing to paste.
-		if (image === undefined) return flushPaste();
-		const file = image.getAsFile();
-		if (file === null) return flushPaste();
-		// The paste shortcut waits for the image to reach the remote clipboard.
-		toPng(file)
-			.then((png) => app.sendBin(Bin.clipImageUp, new Uint8Array(png)))
-			.catch((err) => console.warn('[voxl] image paste failed', err))
-			.finally(flushPaste);
+		void handlePaste(dt, generation);
 	});
 
-	// Text that arrives without usable keydowns (IME, dead-key composition, mobile
-	// keyboards, insertText) is typed as individual keysyms.
-	function typeText(text: string) {
-		for (const cp of codePoints(text))
-			keys.tap(cp === NEWLINE ? XK_RETURN : charKeysym(cp));
-	}
-	kbd.addEventListener('compositionend', (e) => {
-		if (e.data) typeText(e.data);
+	// Settled IME / dictation / input-method edits travel cleanly as TextCommit / TextDelete.
+	kbd.addEventListener('compositionend', (e: CompositionEvent) => {
+		if (e.data.length > 0) emit(state.textCommit(e.data));
 		kbd.value = '';
 	});
-	// On-screen keyboards often deliver text and edits only as input events: what each
-	// kind of edit the page acts on types. An edit of any other kind types nothing.
-	// What an edit carries is its text, or none (the DOM's null) for one that is no text.
-	const edits = new Map<string, (data: string | null) => void>([
-		[
-			'insertText',
-			(data) => {
-				if (data !== null) typeText(data);
-			},
-		],
-		['deleteContentBackward', () => keys.tap(XK_BACKSPACE)],
-		['deleteContentForward', () => keys.tap(XK_DELETE)],
-		['insertLineBreak', () => keys.tap(XK_RETURN)],
-		['insertParagraph', () => keys.tap(XK_RETURN)],
-	]);
-	kbd.addEventListener('input', (e) => {
+
+	kbd.addEventListener('input', (e: Event) => {
 		if (!(e instanceof InputEvent) || e.isComposing) return;
-		const edit = edits.get(e.inputType);
-		if (edit !== undefined) edit(e.data);
+		switch (e.inputType) {
+			case 'insertText':
+				if (e.data !== null && e.data.length > 0) {
+					emit(state.textCommit(e.data));
+				}
+				break;
+			case 'insertLineBreak':
+			case 'insertParagraph':
+				emit(state.textCommit('\n'));
+				break;
+			case 'deleteContentBackward':
+				emit(state.textDelete(1, 0));
+				break;
+			case 'deleteContentForward':
+				emit(state.textDelete(0, 1));
+				break;
+			default:
+				break;
+		}
 		kbd.value = '';
 	});
-	window.addEventListener('blur', releaseAll);
+
+	window.addEventListener('blur', () => host.releaseAll());
 	surface.addEventListener('focus', () => {
 		kbd.focus({ preventScroll: true });
 	});
 	kbd.focus({ preventScroll: true });
 
-	return { releaseAll };
+	return {
+		resetLocal() {
+			state.resetLocal();
+		},
+	};
 }

@@ -1,8 +1,5 @@
 {
-	// The decode/socket worker, and the checks of its reader of the relay's messages, its
-	// records of its session and of the screen, its presenter, the page's meter of its counters, the audio
-	// player's ring and the keys (run by node, which wants the .ts
-	// extension and reads the fixture as JSON).
+	// The decode/socket worker and standalone Node test suites.
 	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
 		"lib": ["ES2022", "WebWorker"],
@@ -10,19 +7,32 @@
 	},
 	"include": [
 		"src/worker.ts",
-		"src/protocol.ts",
-		"src/wire.json",
-		"src/video-header.test.ts",
-		"src/protocol.test.ts",
+		"src/worker",
+		"src/audio-format.ts",
+		"src/messages.ts",
+		"src/session",
+		"src/frames.ts",
+		"src/stats.ts",
+		"src/track.ts",
+		"src/ring.ts",
+		"src/wire",
+		"src/client/fit.ts",
+		"src/client/sight.ts",
+		"src/client/scroll.ts",
+		"src/client/pointer-state.ts",
+		"src/client/keyboard-state.ts",
+		"src/client/clipboard-codec.ts",
+		"src/client/cursor-bgra.ts",
+		"src/wire.test.ts",
 		"src/session.test.ts",
 		"src/frames.test.ts",
 		"src/stats.test.ts",
 		"src/track.test.ts",
 		"src/ring.test.ts",
-		"src/keys.ts",
 		"src/keyboard.test.ts",
-		"src/wire",
-		"src/wire.test.ts",
+		"src/pointer.test.ts",
+		"src/fit.test.ts",
+		"src/clipboard.test.ts",
 		"src/types/node-test.d.ts"
 	]
 }

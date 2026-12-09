@@ -40,11 +40,7 @@
 	},
 	"overrides": [
 		{
-			"files": [
-				"web/src/wire/**/*.ts",
-				"web/src/wire.test.ts",
-				"web/src/protocol*.ts"
-			],
+			"files": ["web/src/wire/**/*.ts", "web/src/wire.test.ts"],
 			"rules": {
 				"eslint/no-restricted-imports": "off"
 			}

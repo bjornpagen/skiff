@@ -1,299 +1,218 @@
-// The worker's record of the screen: its one decoder. The session's hello names the codec,
-// which stays the session's (the daemon declares the level of the largest desktop). A lane
-// is one stream that carries every update in order; a session's first begins with a
-// keyframe, and one opened in its place goes on with the update after the last this page
-// took, or begins with a keyframe again (the relay says what the page took, and the daemon
-// decides): a keyframe starts the decoder, and every update after it decodes, in the order
-// it came. An update before the hello or a delta before the first keyframe is a fault, as is
-// a second hello, a decoder error or a codec the browser cannot decode: each ends the session
-// for its cause. Nothing asks for a keyframe, and nothing is reconfigured.
-//
-// The page holds at most one update whose picture has not come out of the decoder. One,
-// because an update decodes from the picture before it: a second could only wait behind the
-// first, and what waits in the page is lag the daemon cannot see. The relay gives one update
-// at a time, and the next only once the page says it took the one before (`took`, said by
-// session.ts). Took means exactly this: the page is done with that update, which is decoded
-// and its picture handed to the track (`World.present`, which the worker's presenter writes
-// to the page's video track, track.ts). It does not mean the picture
-// was seen: the presenter keeps the newest picture it was handed, and one still waiting
-// behind a write is replaced. So an update is never behind another in the worker, its time
-// from arrival to handed over is its own decode, and one that arrives while another is
-// inside the decoder is a fault like the others.
-//
-// So the record relies on one property of the decoder: it puts out one picture for each
-// update given it, before any further input. The daemon's part holds: its encoder gives
-// each update one shown frame, with nothing reordered (src/av1.rs's test). The decoder's
-// part is the browser's, and WebCodecs does not promise it (worker.ts quotes what it says).
-// Measured on 2026-11-19 in Chrome 157 on an M2 Max, with the decoder configured as
-// worker.ts configures it (`optimizeForLatency: true`, `hardwareAcceleration:
-// 'no-preference'`): 60 of 60 pictures came out before the next input was given, none held
-// back, for AV1 decoded in software (Chromium's dav1d wrapper sets max_frame_delay to 1 in
-// low-delay mode), on this Mac, which has no AV1 hardware; a Mac that has it (M3 and later)
-// is chosen by the browser, with no branch here.
-//
-// A decoder that keeps a picture in all the same leaves the record decoding, and the session
-// waiting, for good: the record neither ends the session nor takes the update. It is not
-// silent: the record tells the world what is inside the decoder at every change
-// (`World.decoder`), and the page's meter shows it as decoding since that update's arrival
-// (stats.ts), for as long as it lasts, which a harness reads. Nothing here keeps a timer.
-//
-// Events go in as calls; what the record does goes out through a `World`, which in the
-// worker is WebCodecs, the page and the relay, and in frames.test.ts a fake of them. Each
-// event is one step from the screen as it is to the screen as it is next: what the step
-// tells the world it tells before the record is in the next state, and nothing the world
-// is told calls the record back.
+// Browser WebCodecs VideoDecoder pipeline owned by the worker.
+// Protocol sequencing (Open, FirstKey, ResyncKey, Holds, Took) lives solely in
+// web/src/session/; Frames manages only the VideoDecoder instance lifecycle,
+// reporting `lost(version)` on recoverable delta/context loss so Session requests
+// a keyframe via Watch(HoldsNothing) without closing the lane, and `failed(why)`
+// on unrecoverable codec/keyframe failures.
 
-import type { Coding } from './protocol.ts';
 import type { Decoder } from './stats.ts';
+import type { Coding } from './wire/index.ts';
 
-/** What an update says of itself (its video header). */
-export interface Update {
-	coding: Coding;
+export interface FrameMeta {
+	readonly version: number;
+	readonly coding: Coding;
 }
 
-/** A session of the screen: its codec. Each is an object of its own, so that what is asked
- * for one session (whether the browser can decode its codec) is answered for that session
- * and lands nowhere once the record has left it. */
-export interface Session {
+/** Token identifying one session's async codec support check. */
+export interface CodecCheck {
 	readonly codec: string;
 }
 
-/** What the record does. `D` is a decoder, `P` a picture, `B` an update's bytes. */
 export interface World<D, P, B> {
-	/** `session` began: whether the browser can decode its codec is to be checked, once,
-	 * and `unsupported(session)` called if it cannot. */
-	check(session: Session): void;
-	/** The record now decodes `codec`: its first keyframe opened the decoder. */
+	check(session: CodecCheck): void;
 	decodes(codec: string): void;
-	/** The record decodes nothing any more: its decoder closed or failed. */
 	decodesNothing(): void;
-	/** A decoder for `codec`; throws if the codec cannot be configured. Its pictures go to
-	 * `output`, and its error, after which it is closed, to `error`. */
 	open(codec: string): D;
-	/** Gives `dec` an update that arrived at `at`, which names the picture it puts out.
-	 * Throws if the decoder refuses it. */
 	decode(dec: D, coding: Coding, at: number, data: B): void;
-	/** What is inside the decoder now: the update it was given, since that update's
-	 * arrival, or nothing. Told at every change. */
 	decoder(state: Decoder): void;
-	/** Closes a decoder the record is done with. */
 	close(dec: D): void;
-	/** Lets go of a picture that is not handed to the page. */
 	letGo(picture: P): void;
-	/** Hands the page a picture to present: its update is out of the decoder, and the
-	 * worker holds none undecoded. */
-	present(picture: P): void;
-	/** The screen cannot go on: the session ends, for `why`. */
-	end(why: string): void;
+	present(picture: P, version: number, coding: Coding, since: number): void;
+	/** Recoverable decoder loss on `version`: Session sends Took + Watch(HoldsNothing). */
+	lost(version: number): void;
+	/** Unrecoverable codec or decoder error: Session ends. */
+	failed(why: string): void;
 }
 
-/** A session with the decoder its first keyframe opened. */
 interface Opened<D> {
-	readonly session: Session;
+	readonly session: CodecCheck;
 	readonly dec: D;
 }
 
-/**
- * The screen: no session (before its hello, after it ended or failed); a session with no
- * keyframe yet; or one with its decoder, which holds nothing (idle) or the one update whose
- * picture it has yet to put out (decoding).
- */
-type Screen<D> =
+type Pipeline<D> =
 	| { readonly s: 'none' }
-	| { readonly s: 'ready'; readonly session: Session }
+	| { readonly s: 'ready'; readonly session: CodecCheck }
 	| ({ readonly s: 'idle' } & Opened<D>)
-	| ({ readonly s: 'decoding' } & Opened<D>);
+	| ({
+			readonly s: 'decoding';
+			readonly version: number;
+			readonly coding: Coding;
+			readonly since: number;
+	  } & Opened<D>);
 
-type None = Extract<Screen<never>, { s: 'none' }>;
-const NONE: None = { s: 'none' };
+const NONE: Pipeline<never> = { s: 'none' };
 
 export class Frames<D, P, B> {
 	readonly #world: World<D, P, B>;
-	#screen: Screen<D> = NONE;
+	#state: Pipeline<D> = NONE;
 
 	constructor(world: World<D, P, B>) {
 		this.#world = world;
 	}
 
-	/** A hello naming `codec`: it begins a session, whose codec is checked (`World.check`).
-	 * A second ends the session. */
-	hello(codec: string) {
-		this.#screen = this.#greeted(this.#screen, { codec });
+	/** Starts a new session's decoder pipeline for `codec`. */
+	openSession(codec: string): void {
+		this.#shut(this.#state);
+		const session: CodecCheck = { codec };
+		this.#state = { s: 'ready', session };
+		this.#world.check(session);
 	}
 
-	/** `session`'s codec cannot be decoded here: the session ends, if the record is still
-	 * in it. An answer for a session the record has left is no state's, and changes none. */
-	unsupported(session: Session) {
-		this.#screen = this.#refused(this.#screen, session);
+	/** Async codec-support check reported `session.codec` unsupported. */
+	unsupported(session: CodecCheck): void {
+		if (this.#state.s === 'none' || this.#state.session !== session) return;
+		this.#fail(this.#state, `this browser cannot decode ${session.codec}`);
 	}
 
-	/** The session closed: the decoder, if any, is closed. */
-	closed() {
-		this.#screen = this.#shut(this.#screen);
+	/** Session ended or closed: tear down any open decoder. */
+	closed(): void {
+		this.#state = this.#shut(this.#state);
 	}
 
-	/** An update arrived at `at`. */
-	part(at: number, u: Update, data: B) {
-		this.#screen = this.#given(this.#screen, at, u, data);
-	}
-
-	/** Decoder `dec` put out `picture`: handed on if it is the picture of the update inside
-	 * the record's decoder, which then holds nothing; let go otherwise. */
-	output(dec: D, picture: P) {
-		this.#screen = this.#out(this.#screen, dec, picture);
-	}
-
-	/** Decoder `dec` failed, and is closed. One the record is done with changes nothing. */
-	error(dec: D, name: string, message: string) {
-		this.#screen = this.#broke(this.#screen, dec, `${name}: ${message}`);
-	}
-
-	#greeted(s: Screen<D>, session: Session): Screen<D> {
+	/** Decodes one frame authorized by Session. */
+	decode(at: number, frame: FrameMeta, data: B): void {
+		const s = this.#state;
 		switch (s.s) {
 			case 'none':
-				this.#world.check(session);
-				return { s: 'ready', session };
-			case 'ready':
-			case 'idle':
+				this.#fail(s, 'frame given before session opened');
+				return;
 			case 'decoding':
-				return this.#fail(s, 'a second hello');
-		}
-	}
-
-	#refused(s: Screen<D>, session: Session): Screen<D> {
-		switch (s.s) {
-			case 'none':
-				return s;
+				this.#fail(s, 'frame given while decoder already holds one');
+				return;
 			case 'ready':
-			case 'idle':
-			case 'decoding':
-				return s.session === session
-					? this.#fail(s, `this browser cannot decode ${session.codec}`)
-					: s;
-		}
-	}
-
-	#given(s: Screen<D>, at: number, u: Update, data: B): Screen<D> {
-		switch (s.s) {
-			case 'none':
-				return this.#fail(s, "an update before the session's hello");
-			case 'ready':
-				return this.#first(s.session, at, u, data);
-			case 'idle':
-				return this.#decode({ ...s, s: 'decoding' }, at, u, data);
-			case 'decoding':
-				return this.#fail(s, 'an update before the one before it was taken');
-		}
-	}
-
-	/** A session's first update: a keyframe, which opens its decoder. */
-	#first(session: Session, at: number, u: Update, data: B): Screen<D> {
-		const ready = { s: 'ready', session } as const;
-		switch (u.coding) {
-			case 'delta':
-				return this.#fail(ready, 'a delta before its keyframe');
-			case 'key': {
-				let dec: D;
-				try {
-					dec = this.#world.open(session.codec);
-				} catch (e) {
-					return this.#fail(ready, `cannot decode ${session.codec}: ${e}`);
+				if (frame.coding === 'delta') {
+					// Decoder was lost while idle; ask Session to resync from a keyframe.
+					this.#world.lost(frame.version);
+					return;
 				}
-				this.#world.decodes(session.codec);
-				return this.#decode({ s: 'decoding', session, dec }, at, u, data);
+				this.#openAndDecode(s.session, at, frame, data);
+				return;
+			case 'idle':
+				this.#decodeOnOpen(s, at, frame, data);
+				return;
+		}
+	}
+
+	/** WebCodecs emitted a decoded picture from `dec`. */
+	output(dec: D, picture: P): void {
+		const s = this.#state;
+		if (s.s !== 'decoding' || s.dec !== dec) {
+			this.#world.letGo(picture);
+			return;
+		}
+		this.#state = { s: 'idle', session: s.session, dec: s.dec };
+		this.#world.decoder({ s: 'idle' });
+		this.#world.present(picture, s.version, s.coding, s.since);
+	}
+
+	/** WebCodecs reported an asynchronous error on `dec` (which WebCodecs already closed). */
+	error(dec: D, name: string, message: string): void {
+		const s = this.#state;
+		if (s.s !== 'idle' && s.s !== 'decoding') return;
+		if (s.dec !== dec) return;
+		const detail = `${name}: ${message}`;
+		if (s.s === 'decoding') {
+			this.#world.decoder({ s: 'idle' });
+		}
+		this.#world.decodesNothing();
+		if (name === 'NotSupportedError') {
+			this.#state = NONE;
+			this.#world.failed(`the decoder failed: ${detail}`);
+			return;
+		}
+		if (s.s === 'decoding') {
+			if (s.coding === 'key') {
+				this.#state = NONE;
+				this.#world.failed(`keyframe decode failed: ${detail}`);
+				return;
 			}
+			// Recoverable delta decode loss: keep session alive and request keyframe.
+			this.#state = { s: 'ready', session: s.session };
+			this.#world.lost(s.version);
+			return;
 		}
+		// Lost while idle (e.g. GPU reset): reopen lazily on next keyframe or resync on next delta.
+		this.#state = { s: 'ready', session: s.session };
 	}
 
-	/** The decoder of `next` is given an update: `next` is the screen if it takes it. */
-	#decode(
-		next: Extract<Screen<D>, { s: 'decoding' }>,
+	#openAndDecode(
+		session: CodecCheck,
 		at: number,
-		u: Update,
+		frame: FrameMeta,
 		data: B
-	): Screen<D> {
+	): void {
+		let dec: D;
 		try {
-			this.#world.decode(next.dec, u.coding, at, data);
-		} catch (e) {
-			// Refused, the update is not inside the decoder.
-			return this.#fail(
-				{ ...next, s: 'idle' },
-				`the decoder refused an update: ${e}`
-			);
+			dec = this.#world.open(session.codec);
+		} catch (err) {
+			this.#state = NONE;
+			this.#world.failed(`cannot decode ${session.codec}: ${String(err)}`);
+			return;
 		}
+		this.#world.decodes(session.codec);
+		this.#decodeOnOpen({ s: 'idle', session, dec }, at, frame, data);
+	}
+
+	#decodeOnOpen(
+		s: Extract<Pipeline<D>, { readonly s: 'idle' }>,
+		at: number,
+		frame: FrameMeta,
+		data: B
+	): void {
+		try {
+			this.#world.decode(s.dec, frame.coding, at, data);
+		} catch (err) {
+			this.#world.close(s.dec);
+			this.#world.decodesNothing();
+			if (frame.coding === 'delta') {
+				this.#state = { s: 'ready', session: s.session };
+				this.#world.lost(frame.version);
+			} else {
+				this.#state = NONE;
+				this.#world.failed(`keyframe refused by decoder: ${String(err)}`);
+			}
+			return;
+		}
+		this.#state = {
+			s: 'decoding',
+			session: s.session,
+			dec: s.dec,
+			version: frame.version,
+			coding: frame.coding,
+			since: at,
+		};
 		this.#world.decoder({ s: 'decoding', since: at });
-		return next;
 	}
 
-	/** A picture came out of `dec`. WebCodecs has no way to take back what a decoder has
-	 * queued, so a decoder closed with its session may still put a picture out: the picture
-	 * names the decoder it came from, and only the screen's own decoder, holding an update,
-	 * has a picture to hand on. */
-	#out(s: Screen<D>, dec: D, picture: P): Screen<D> {
+	#shut(s: Pipeline<D>): Pipeline<never> {
 		switch (s.s) {
 			case 'none':
 			case 'ready':
+				return NONE;
 			case 'idle':
-				this.#world.letGo(picture);
-				return s;
-			case 'decoding':
-				if (s.dec !== dec) {
-					this.#world.letGo(picture);
-					return s;
-				}
-				this.#world.decoder({ s: 'idle' });
-				this.#world.present(picture);
-				return { ...s, s: 'idle' };
-		}
-	}
-
-	/** `dec` failed, for `why`: as with its pictures, only the screen's own decoder's error
-	 * is the screen's. */
-	#broke(s: Screen<D>, dec: D, why: string): Screen<D> {
-		switch (s.s) {
-			case 'none':
-			case 'ready':
-				return s;
-			case 'idle':
-			case 'decoding':
-				if (s.dec !== dec) return s;
-				this.#emptied(s);
+				this.#world.close(s.dec);
 				this.#world.decodesNothing();
-				this.#world.end(`the decoder failed: ${why}`);
 				return NONE;
-		}
-	}
-
-	/** The decoder of `s` is done with: what was inside it is gone. */
-	#emptied(s: Extract<Screen<D>, { s: 'idle' | 'decoding' }>): 'emptied' {
-		switch (s.s) {
-			case 'idle':
-				return 'emptied';
-			case 'decoding':
-				this.#world.decoder({ s: 'idle' });
-				return 'emptied';
-		}
-	}
-
-	/** The decoder, if any, is closed. */
-	#shut(s: Screen<D>): None {
-		switch (s.s) {
-			case 'none':
-			case 'ready':
-				return NONE;
-			case 'idle':
 			case 'decoding':
 				this.#world.close(s.dec);
-				this.#emptied(s);
+				this.#world.decoder({ s: 'idle' });
 				this.#world.decodesNothing();
 				return NONE;
 		}
 	}
 
-	/** The screen cannot go on. */
-	#fail(s: Screen<D>, why: string): None {
-		const none = this.#shut(s);
-		this.#world.end(why);
-		return none;
+	#fail(s: Pipeline<D>, why: string): void {
+		this.#state = this.#shut(s);
+		this.#world.failed(why);
 	}
 }

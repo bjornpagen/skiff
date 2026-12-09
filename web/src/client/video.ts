@@ -1,13 +1,16 @@
-// Presenting decoded frames and fitting the desktop to the window.
-import type { App } from './app';
+// Video track presentation and Fit-based layout of #surface.
 
-/**
- * Decoded frames go to a <video> through a MediaStreamTrackGenerator: the compositor scans
- * YUV out directly. The page makes the track and its element; the track's writable stream
- * is handed to the worker (`track`, in `init`), which writes each picture as it is decoded
- * (track.ts), so no picture crosses this thread.
- */
-export function createVideo(app: App, onLayout: () => void) {
+import { computeFit, type Fit, type Size } from './fit.ts';
+
+export interface VideoPresenter {
+	readonly track: WritableStream<VideoFrame>;
+	layout(desk: Size | undefined): Fit | undefined;
+}
+
+export function createVideo(
+	surface: HTMLElement,
+	onFit: (fit: Fit | undefined) => void
+): VideoPresenter {
 	const gen = new MediaStreamTrackGenerator({ kind: 'video' });
 	const video = document.createElement('video');
 	video.className = 'stream';
@@ -16,20 +19,25 @@ export function createVideo(app: App, onLayout: () => void) {
 	video.playsInline = true;
 	video.disablePictureInPicture = true;
 	video.srcObject = new MediaStream([gen]);
-	app.surface.appendChild(video);
-	video.play().catch((e: unknown) => console.warn('[voxl] video:', e));
-	function layout() {
-		const desk = app.desk;
-		if (desk.s === 'none') return;
-		const { w: dw, h: dh } = desk;
-		const dpr = window.devicePixelRatio;
-		// The largest size that fits the window, snapped to whole device pixels.
-		const fit = Math.min(window.innerWidth / dw, window.innerHeight / dh);
-		const devH = Math.max(1, Math.floor(fit * dh * dpr));
-		app.view.scale = devH / dpr / dh;
-		app.surface.style.width = `${dw * app.view.scale}px`;
-		app.surface.style.height = `${dh * app.view.scale}px`;
-		onLayout();
+	surface.appendChild(video);
+	video.play().catch((err: unknown) => console.warn('[voxl] video:', err));
+
+	function layout(desk: Size | undefined): Fit | undefined {
+		if (desk === undefined) {
+			onFit(undefined);
+			return undefined;
+		}
+		const fit = computeFit(
+			desk,
+			{ width: window.innerWidth, height: window.innerHeight },
+			window.devicePixelRatio
+		);
+		if (fit !== undefined) {
+			surface.style.width = `${fit.surface.width}px`;
+			surface.style.height = `${fit.surface.height}px`;
+		}
+		onFit(fit);
+		return fit;
 	}
 
 	return { track: gen.writable, layout };
