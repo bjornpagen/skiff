@@ -61,6 +61,14 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
             guard status == noErr, let session else {
                 throw DecoderFault("VideoToolbox made no AV1 decoder (\(status))")
             }
+            let realTimeStatus = VTSessionSetProperty(
+                session,
+                key: kVTDecompressionPropertyKey_RealTime,
+                value: kCFBooleanTrue)
+            guard realTimeStatus == noErr || realTimeStatus == kVTPropertyNotSupportedErr else {
+                VTDecompressionSessionInvalidate(session)
+                throw DecoderFault("VideoToolbox rejected real-time decode (\(realTimeStatus))")
+            }
             self.session = session
         }
 

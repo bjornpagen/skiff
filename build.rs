@@ -21,6 +21,7 @@ fn main() {
     }
     let aom = b.generate().expect("bindgen libaom").to_string();
     std::fs::write(out.join("aom.rs"), aom).unwrap();
+    generate_aom_decoder(&out, &libs.aom_includes);
     if target == "linux" {
         generate_pipewire(&out, &libs.pipewire_includes);
     }
@@ -40,6 +41,7 @@ const AOM_ITEMS: &[&str] = &[
     "aom_codec_get_global_headers",
     "aom_codec_destroy",
     "aom_img_wrap",
+    "aom_active_map",
     "AOM_ENCODER_ABI_VERSION",
     "AOM_USAGE_REALTIME",
     "AOM_EFLAG_FORCE_KF",
@@ -65,7 +67,8 @@ const AOM_VALUES: &[&str] = &[
     "AOM_CICP_CP_BT_709",
     "AOM_CICP_TC_SRGB",
     "AOM_CICP_MC_BT_601",
-    "AOM_CR_STUDIO_RANGE",
+    "AOM_CR_FULL_RANGE",
+    "AOME_SET_ACTIVEMAP",
     "AOME_SET_CPUUSED",
     "AV1E_SET_TUNE_CONTENT",
     "AV1E_SET_ENABLE_PALETTE",
@@ -81,9 +84,35 @@ const AOM_VALUES: &[&str] = &[
     "AV1E_SET_COLOR_RANGE",
     "AV1E_SET_ROW_MT",
     "AV1E_SET_TILE_COLUMNS",
+    "AV1E_SET_TILE_ROWS",
     "AV1E_SET_SUPERBLOCK_SIZE",
     "AOM_SUPERBLOCK_SIZE_64X64",
+    "AV1E_SET_ENABLE_CDEF",
+    "AV1E_SET_CDF_UPDATE_MODE",
 ];
+
+/// Test-only decoder ABI version constant (the codec context, image, and color types are
+/// already bound in `aom.rs`, avoiding duplicate `extern "C"` struct definitions).
+fn generate_aom_decoder(out: &std::path::Path, include_paths: &[std::path::PathBuf]) {
+    let mut b = bindgen::Builder::default()
+        .header_contents(
+            "aom_dec.h",
+            "#include <aom/aom_decoder.h>\n#include <aom/aomdx.h>\n",
+        )
+        .parse_callbacks(Box::new(RustCase))
+        .prepend_enum_name(false)
+        .derive_debug(false)
+        .layout_tests(false)
+        .allowlist_var("AOM_DECODER_ABI_VERSION");
+    for p in include_paths {
+        b = b.clang_arg(format!("-I{}", p.display()));
+    }
+    let dec = b
+        .generate()
+        .expect("bindgen libaom decoder abi")
+        .to_string();
+    std::fs::write(out.join("aom_dec.rs"), dec).unwrap();
+}
 
 /// Names libaom's C items as Rust names its own, and binds only the enum values src/av1.rs
 /// names: a type in upper camel case, without C's `_t` (`aom_codec_ctx_t` is

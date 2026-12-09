@@ -1,4 +1,5 @@
-//! Public `Encoder`, `Planes`, and `Failed` types over libaom's AV1 encoder context.
+//! Public `Encoder`, `Planes`, `ActiveMapRef`, `FrameCoding`, and `Failed` types over
+//! libaom's AV1 encoder context.
 
 use super::config::Stream;
 use super::context::Context;
@@ -14,6 +15,29 @@ pub struct Planes<'a> {
     pub v: &'a [u8],
     pub stride_y: usize,
     pub stride_uv: usize,
+}
+
+/// Borrowed 16x16 macroblock active map for a delta frame (`cells.len() == rows * cols`,
+/// each byte `0` = unchanged/skip or `1` = active).
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveMapRef<'a> {
+    pub rows: u32,
+    pub cols: u32,
+    pub cells: &'a [u8],
+}
+
+/// Coding instruction for one frame handed to [`Encoder::encode`].
+///
+/// Keyframes and full deltas carry no active map by construction, making stale active maps
+/// on keyframes unrepresentable.
+#[derive(Clone, Copy, Debug)]
+pub enum FrameCoding<'a> {
+    /// Forced intra keyframe over the entire picture (active map explicitly disabled).
+    Key,
+    /// Inter-predicted delta over the entire picture (active map explicitly disabled).
+    DeltaFull,
+    /// Inter-predicted delta restricted to active 16x16 macroblocks (`AOME_SET_ACTIVEMAP`).
+    DeltaActive(ActiveMapRef<'a>),
 }
 
 /// A libaom call that failed, or an encode invariant broken by the codec.
@@ -50,7 +74,7 @@ impl Encoder {
         out: &mut Vec<u8>,
     ) -> Result<Encoder, Failed> {
         let mut ctx = Context::open(stream)?;
-        ctx.encode((stream.shape, 0), first, Coding::Key, out)?;
+        ctx.encode((stream.shape, 0), first, FrameCoding::Key, out)?;
         let sequence_header = ctx.sequence_header()?;
         Ok(Encoder {
             ctx,
@@ -69,11 +93,11 @@ impl Encoder {
         &self.configuration
     }
 
-    /// Encodes `p` as a keyframe or delta, appending its AV1 temporal unit to `out`.
+    /// Encodes `p` according to `coding`, appending its AV1 temporal unit to `out`.
     pub fn encode(
         &mut self,
         p: &Planes<'_>,
-        coding: Coding,
+        coding: FrameCoding<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Coding, Failed> {
         let at = (self.configuration.shape, self.frame);

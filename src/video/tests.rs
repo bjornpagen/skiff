@@ -1,16 +1,15 @@
-//! Tests for video damage, pacing, gate-hold accounting, direct-to-lane encoding,
-//! cursor packing, and resize rebuilding.
+//! Tests for video damage, 16x16 active maps, pacing, commit decision (no damage loss on
+//! `Part::Skipped`), gate-hold accounting, direct-to-lane encoding, cursor packing, and resize.
 
 use super::capture::{rebuilds_for, Resize};
 use super::cursor::cursor_from_argb32;
-use super::damage::{Band, Damage};
-use super::encode::{Job, Stopped, Stream};
+use super::damage::{ActiveMap, Band, Damage, Pending};
+use super::encode::{FramePlan, FrameSlot, Job, Stopped, Stream};
 use super::pacing::{
-    plan, step, Buffer, Encoder, Hold, Look, On, Plan, Planned, Step, Wait, Waited,
-    MIN_INTERVAL_SHARE,
+    decide, step, Buffer, CaptureAction, ContinueWork, Decision, Encoder, Hold, Look, On, Step,
+    Wait, Waited, MIN_INTERVAL_SHARE,
 };
 use crate::av1;
-use crate::convert::I420;
 use crate::protocol::{Coding, Cursor, DisplayWish, Down, Holds, LaneOpening};
 use crate::seat::{Audience, Chain, Desk, Part, Viewer};
 use crate::session::link::Gate;
@@ -29,15 +28,27 @@ fn test_stream(w: u32, h: u32) -> av1::Stream {
     .unwrap()
 }
 
-fn make_job(w: u32, h: u32, frame: Plan, version: u32, rng: &mut Xorshift) -> Job {
-    let mut buf = I420::new(w as usize, h as usize);
-    for p in &mut buf.y {
+fn make_job(
+    w: u32,
+    h: u32,
+    plan: FramePlan,
+    partial_rect: Option<(u32, u32, u32, u32)>,
+    version: u32,
+    rng: &mut Xorshift,
+) -> Job {
+    let mut slot = FrameSlot::new(w, h);
+    for p in &mut slot.i420.y {
         *p = rng.below(256) as u8;
     }
+    if let Some((l, t, r, b)) = partial_rect {
+        slot.active_map.mark_rect(l, t, r, b);
+    } else {
+        slot.active_map.mark_rect(0, 0, w, h);
+    }
     Job {
-        buf: Box::new(buf),
+        slot: Box::new(slot),
         version,
-        frame,
+        plan,
         origin: Instant::now(),
     }
 }
@@ -84,16 +95,21 @@ fn encode_loop_delivers_directly_into_seated_lane_and_handles_decoder_resync() {
     assert_eq!(desk.plan(Gate::Open, chain.head), Part::Starts);
     let v0 = chain.name(desk.next_version());
     s.job_tx
-        .send(make_job(w, h, Plan::Key, v0, &mut rng))
+        .send(make_job(w, h, FramePlan::Key, None, v0, &mut rng))
         .unwrap();
     s.ret_rx.recv().unwrap();
 
-    // Frames 1..5: Deltas.
-    for _ in 0..4 {
+    // Frames 1..5: mix of partial active-map deltas and full-screen deltas.
+    for i in 0..4 {
         assert_eq!(desk.plan(Gate::Open, chain.head), Part::Sent);
         let v = chain.name(desk.next_version());
+        let rect = if i % 2 == 0 {
+            Some((0, 0, 32, 32))
+        } else {
+            None
+        };
         s.job_tx
-            .send(make_job(w, h, Plan::Motion, v, &mut rng))
+            .send(make_job(w, h, FramePlan::Delta, rect, v, &mut rng))
             .unwrap();
         s.ret_rx.recv().unwrap();
         let delivered = desk.with_lane_mut(|l| l.delivered(Instant::now())).unwrap();
@@ -106,7 +122,7 @@ fn encode_loop_delivers_directly_into_seated_lane_and_handles_decoder_resync() {
     assert_eq!(desk.plan(Gate::Open, chain.head), Part::Starts);
     let v_key = chain.name(desk.next_version());
     s.job_tx
-        .send(make_job(w, h, Plan::Key, v_key, &mut rng))
+        .send(make_job(w, h, FramePlan::Key, None, v_key, &mut rng))
         .unwrap();
     s.ret_rx.recv().unwrap();
 
@@ -123,18 +139,14 @@ fn encode_loop_delivers_directly_into_seated_lane_and_handles_decoder_resync() {
 }
 
 #[test]
-fn pacing_step_and_plan_obey_wait_priorities() {
+fn pacing_step_and_decide_obey_wait_priorities_and_preserve_damage_on_skip() {
     let now = Instant::now() + Duration::from_secs(10);
-    let interval = Duration::from_secs_f64(1.0 / 60.0);
+    let interval = Duration::from_secs_f64(1.0 / f64::from(super::FRAMERATE));
     let min_interval = interval.mul_f64(MIN_INTERVAL_SHARE);
-    let damages = [
-        Damage::None,
-        Damage::Rows {
-            first: now - Duration::from_millis(3),
-            y0: 16,
-            y1: 48,
-        },
-    ];
+    let dirty = Pending::Dirty {
+        first: now - Duration::from_millis(3),
+    };
+    let pendings = [Pending::Clean, dirty];
     let encoders = [
         Encoder::Stopped(()),
         Encoder::Running(Buffer::Home(())),
@@ -147,19 +159,19 @@ fn pacing_step_and_plan_obey_wait_priorities() {
         Duration::from_secs(1),
     ];
 
-    for damage in damages {
+    for pending in pendings {
         for since in sinces {
             for audience in [Audience::Nobody, Audience::Chain, Audience::Starting] {
                 for encoder in encoders {
                     let look = Look {
                         audience,
-                        damage,
+                        pending,
                         now,
                         captured: now - since,
                         min_interval,
                     };
                     let got = step(look, encoder);
-                    let still = (damage == Damage::None || encoder == Encoder::Stopped(()))
+                    let still = (pending == Pending::Clean || encoder == Encoder::Stopped(()))
                         && audience == Audience::Chain;
                     let early = (since < min_interval).then(|| min_interval - since);
                     let want = match (audience, still, early, encoder) {
@@ -188,38 +200,122 @@ fn pacing_step_and_plan_obey_wait_priorities() {
         }
     }
 
-    assert_eq!(plan(true, None), Planned::Send(Plan::Key));
+    // Exhaustive `decide` verification: `Part::Skipped` ALWAYS aborts without taking damage!
     assert_eq!(
-        plan(false, Some(Band { y0: 0, y1: 16 })),
-        Planned::Send(Plan::Motion)
+        decide::<()>(CaptureAction::Start, Part::Starts, Pending::Clean),
+        Decision::StartKey
     );
-    assert_eq!(plan(false, None), Planned::Empty);
+    assert_eq!(
+        decide::<()>(CaptureAction::Start, Part::Starts, dirty),
+        Decision::StartKey
+    );
+    assert_eq!(
+        decide::<()>(CaptureAction::Start, Part::Skipped, dirty),
+        Decision::Abort(Encoder::Stopped(()))
+    );
+    assert_eq!(
+        decide::<()>(CaptureAction::Start, Part::Sent, dirty),
+        Decision::Abort(Encoder::Stopped(()))
+    );
+    assert_eq!(
+        decide(CaptureAction::Continue(42u32), Part::Skipped, dirty),
+        Decision::Abort(Encoder::Running(Buffer::Home(42u32)))
+    );
+    assert_eq!(
+        decide(CaptureAction::Continue(42u32), Part::Sent, Pending::Clean),
+        Decision::Abort(Encoder::Running(Buffer::Home(42u32)))
+    );
+    assert_eq!(
+        decide(CaptureAction::Continue(42u32), Part::Starts, Pending::Clean),
+        Decision::Continue(42u32, ContinueWork::KeyClean)
+    );
+    assert_eq!(
+        decide(CaptureAction::Continue(42u32), Part::Starts, dirty),
+        Decision::Continue(42u32, ContinueWork::KeyWithDamage)
+    );
+    assert_eq!(
+        decide(CaptureAction::Continue(42u32), Part::Sent, dirty),
+        Decision::Continue(42u32, ContinueWork::Delta)
+    );
 }
 
 #[test]
-fn damage_widens_to_even_rows_and_clears_on_take() {
+fn damage_populates_16x16_activemap_coalesces_dirty_bands_and_swaps_zero_alloc() {
     let t0 = Instant::now();
-    let mut d = Damage::None;
-    d.add(17, 47, t0);
-    d.add(9, 20, t0 + Duration::from_millis(2));
-    assert_eq!(d.first(), Some(t0));
-    assert_eq!(d.take(101), Some(Band { y0: 8, y1: 48 }));
-    assert_eq!(d, Damage::None);
+    // Non-multiple-of-16 height (100 = 6*16 + 4 -> 7 MB rows) and width (96 = 6 MB cols).
+    let mut d = Damage::new(96, 100);
+    let mut slot_map = ActiveMap::new(96, 100);
+    assert_eq!(d.pending(), Pending::Clean);
+
+    // Two disjoint rects: top-left (rows 17..30 -> MB row 1) and bottom-right (rows 85..100 -> MB rows 5..7).
+    d.add_rect(5, 17, 20, 30, t0);
+    d.add_rect(80, 85, 96, 100, t0 + Duration::from_millis(2));
+    assert_eq!(d.pending(), Pending::Dirty { first: t0 });
+
+    let taken = d.take_into(&mut slot_map);
+    assert_eq!(taken, Pending::Dirty { first: t0 });
+    assert_eq!(d.pending(), Pending::Clean);
+    assert!(!slot_map.is_empty());
+    assert!(!slot_map.is_full());
+
+    // Dirty bands stay disjoint (skipping untouched middle rows 32..80!) and clamp at height.
+    let bands: Vec<Band> = slot_map.dirty_bands().collect();
+    assert_eq!(
+        bands,
+        vec![Band { y0: 16, y1: 32 }, Band { y0: 80, y1: 100 }]
+    );
+
+    // Exact 16x16 active map cells: cols=6, rows=7.
+    let m = slot_map.as_ref();
+    assert_eq!((m.cols, m.rows), (6, 7));
+    let cell = |r: usize, c: usize| m.cells[r * 6 + c];
+    // Rect 1: x in 5..20 -> cols 0..2, y in 17..30 -> row 1.
+    assert_eq!(cell(1, 0), 1);
+    assert_eq!(cell(1, 1), 1);
+    assert_eq!(cell(1, 2), 0);
+    // Untouched middle row 3 is all zero.
+    assert!(m.cells[3 * 6..4 * 6].iter().all(|&b| b == 0));
+    // Rect 2: x in 80..96 -> col 5, y in 85..100 -> rows 5..7.
+    assert_eq!(cell(5, 5), 1);
+    assert_eq!(cell(6, 5), 1);
+    assert_eq!(cell(5, 4), 0);
+
+    // Clear resets pending damage cleanly without allocating.
+    d.add_rect(0, 0, 16, 16, t0 + Duration::from_millis(3));
+    assert_eq!(
+        d.pending(),
+        Pending::Dirty {
+            first: t0 + Duration::from_millis(3)
+        }
+    );
+    d.clear();
+    assert_eq!(d.pending(), Pending::Clean);
+
+    // Full-screen damage marks `is_full()` and collapses to one band `0..height`.
+    d.add_rect(0, 0, 96, 100, t0 + Duration::from_millis(5));
+    d.take_into(&mut slot_map);
+    assert!(slot_map.is_full());
+    assert_eq!(
+        slot_map.dirty_bands().collect::<Vec<_>>(),
+        vec![Band { y0: 0, y1: 100 }]
+    );
 }
 
 #[test]
 fn hold_excludes_gate_shut_time_from_pipeline_origin() {
     let t0 = Instant::now();
     let mut hold = Hold::new();
-    let draw = t0 + Duration::from_millis(5);
-    hold.look(Audience::Nobody, Some(draw), t0 + Duration::from_millis(10));
-    hold.look(Audience::Chain, Some(draw), t0 + Duration::from_millis(30));
-    let waited = hold.take(Some(draw), t0 + Duration::from_millis(35));
+    let draw = Pending::Dirty {
+        first: t0 + Duration::from_millis(5),
+    };
+    hold.look(Audience::Nobody, draw, t0 + Duration::from_millis(10));
+    hold.look(Audience::Chain, draw, t0 + Duration::from_millis(30));
+    let waited = hold.take(draw, t0 + Duration::from_millis(35));
     assert_eq!(
         waited,
         Waited {
             gate: Duration::from_millis(20),
-            origin: draw + Duration::from_millis(20),
+            origin: t0 + Duration::from_millis(25),
         }
     );
 }

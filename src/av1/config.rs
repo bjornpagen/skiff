@@ -1,4 +1,5 @@
-//! AV1 level selection, tile geometry, and fixed screen-content tuning parameters.
+//! AV1 level selection (Annex A.3 Main tier), orientation-aware 2D tiling, and empirically
+//! verified realtime screen-content encoder tuning.
 
 use super::ffi;
 use crate::protocol::Codec;
@@ -23,7 +24,16 @@ impl Level {
     }
 }
 
-/// One row of AV1 Annex A's level table (Main tier).
+/// One row of AV1 Annex A.3's level table (Main tier).
+///
+/// @limitKind published
+/// @owner Alliance for Open Media AV1 Bitstream & Decoding Process Specification v1.0.0 (Annex A.3)
+/// @unit samples / pixels / samples-per-second / tiles
+/// @scope maximum picture size, width, height, display sample rate, tile columns, and total tiles per level
+/// @constraint protocol constant
+/// @source https://aomediacodec.github.io/av1-spec/#levels
+/// @quote Annex A.3 Levels: MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate, MaxTileCols, MaxTiles
+/// @verified 2026-12-09
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub(crate) level: Level,
@@ -32,16 +42,20 @@ pub(crate) struct Row {
     pub(crate) height: u32,
     pub(crate) display_rate: u64,
     pub(crate) tile_columns: u32,
+    pub(crate) max_tiles: u32,
 }
 
-pub(crate) const LEVELS: [Row; 7] = [
-    row(4, 665_856, 4_352, 2_448, 19_975_680, 6),
-    row(5, 1_065_024, 5_504, 3_096, 31_950_720, 6),
-    row(8, 2_359_296, 6_144, 3_456, 70_778_880, 8),
-    row(9, 2_359_296, 6_144, 3_456, 141_557_760, 8),
-    row(12, 8_912_896, 8_192, 4_352, 267_386_880, 8),
-    row(13, 8_912_896, 8_192, 4_352, 534_773_760, 8),
-    row(16, 35_651_584, 16_384, 8_704, 1_069_547_520, 16),
+pub(crate) const LEVELS: [Row; 10] = [
+    row(4, 665_856, 4_352, 2_448, 19_975_680, 6, 16), // 3.0
+    row(5, 1_065_024, 5_504, 3_096, 31_950_720, 6, 16), // 3.1
+    row(8, 2_359_296, 6_144, 3_456, 70_778_880, 8, 32), // 4.0
+    row(9, 2_359_296, 6_144, 3_456, 141_557_760, 8, 32), // 4.1
+    row(12, 8_912_896, 8_192, 4_352, 267_386_880, 8, 64), // 5.0
+    row(13, 8_912_896, 8_192, 4_352, 534_773_760, 8, 64), // 5.1
+    row(14, 8_912_896, 8_192, 4_352, 1_069_547_520, 8, 64), // 5.2
+    row(16, 35_651_584, 16_384, 8_704, 1_069_547_520, 16, 128), // 6.0
+    row(17, 35_651_584, 16_384, 8_704, 2_139_095_040, 16, 128), // 6.1
+    row(18, 35_651_584, 16_384, 8_704, 4_278_190_080, 16, 128), // 6.2
 ];
 
 const fn row(
@@ -51,6 +65,7 @@ const fn row(
     height: u32,
     display_rate: u64,
     tile_columns: u32,
+    max_tiles: u32,
 ) -> Row {
     Row {
         level: Level(level),
@@ -59,54 +74,205 @@ const fn row(
         height,
         display_rate,
         tile_columns,
+        max_tiles,
     }
 }
 
-/// Fixed 64x64 superblocks (`AV1E_SET_SUPERBLOCK_SIZE`), bounding tile columns.
+/// Fixed 64x64 superblocks (`AV1E_SET_SUPERBLOCK_SIZE`), bounding tile geometry.
 pub(crate) const SUPERBLOCK: u32 = 64;
 pub(crate) const SUPERBLOCK_SIZE: ffi::AomSuperblockSize = ffi::AOM_SUPERBLOCK_SIZE_64X64;
 
-/// Realtime speed (cpu-used 10: fast forced keyframes + deltas).
+/// AV1 specification maximum width of a single tile (`MAX_TILE_WIDTH = 4096`).
+///
+/// @limitKind published
+/// @owner Alliance for Open Media AV1 Bitstream & Decoding Process Specification v1.0.0 (§6.8.14)
+/// @unit pixels
+/// @scope width of any single AV1 tile column
+/// @constraint protocol constant
+/// @source https://aomediacodec.github.io/av1-spec/#tile-info-syntax
+/// @quote MAX_TILE_WIDTH = 4096
+/// @verified 2026-12-09
+const MAX_TILE_WIDTH: u32 = 4096;
+
+/// AV1 specification maximum log2 tile columns or rows (`MAX_TILE_COLS = MAX_TILE_ROWS = 64`).
+///
+/// @limitKind published
+/// @owner Alliance for Open Media AV1 Bitstream & Decoding Process Specification v1.0.0 (§6.8.14)
+/// @unit log2 tiles
+/// @scope `AV1E_SET_TILE_COLUMNS` and `AV1E_SET_TILE_ROWS` parameters
+/// @constraint protocol constant
+/// @source https://aomediacodec.github.io/av1-spec/#tile-info-syntax
+/// @quote MAX_TILE_COLS = 64, MAX_TILE_ROWS = 64
+/// @verified 2026-12-09
+const MAX_LOG2_TILES: u32 = 6;
+
+/// Minimum tile width/height in 64x64 superblocks (`5 * 64 = 320` px) before splitting further.
+///
+/// @limitKind provisional
+/// @owner voxl: src/av1/config.rs (Tiling::for_stream)
+/// @unit superblocks (64 px each)
+/// @scope minimum tile column width and tile row height when choosing 2D tile counts
+/// @guards splitting desktop frames below 5 superblocks (320 px) per tile fractures intra/inter
+///   prediction across tiny tiles and inflates thread-sync overhead without speeding up encode;
+///   at 320 px, portrait 2064x2752 yields 4x8 = 32 tiles and landscape 3024x1898 yields 8x4 = 32
+///   tiles on 64-core Graviton5
+/// @measure benchmark encode p50/p99 and frame bytes on metis-box across 4, 5, 6, 8 superblocks
+///   per tile at 2064x2752 and 3024x1898
+/// @origin chosen for 120 fps 2D tiling upgrade (2026-12-09)
+/// @recorded 2026-12-09
+const MIN_TILE_SUPERBLOCKS: u32 = 5;
+const MIN_TILE_SIDE: u32 = MIN_TILE_SUPERBLOCKS * SUPERBLOCK;
+
+/// Realtime speed (`AOME_SET_CPUUSED = 10`).
+///
+/// @limitKind measured
+/// @owner voxl: src/av1/config.rs (`SPEED`)
+/// @unit libaom cpu-used level (0..=12 in AOM_USAGE_REALTIME)
+/// @scope encoder speed-vs-quality operating point for every frame
+/// @evidence arm64 NEON libaom 3.13/3.15 screen-content sweep at 2064x2752 (2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment arm64 NEON libaom realtime screen content (`AOM_CONTENT_SCREEN`, 64x64 SB)
+/// @workload 2064x2752 desktop frames (keyframe + scroll/edit deltas) across cpu-used 9, 10, 11
+/// @result cpu=9 hits a ~6x keyframe latency cliff; cpu=11 degrades PSNR and scroll time;
+///   cpu=10 stays under the 8.33 ms (120 fps) budget with crisp text
+/// @decision keep cpu-used = 10
+/// @revalidate a libaom major upgrade or architecture switch
 pub(crate) const SPEED: c_int = 10;
 
-/// Fixed quantiser (0..=63; `base_q_idx` 80) for crisp text without rate-control pumping.
-pub(crate) const QUANTISER: u32 = 20;
+/// Fixed quantiser (`rc_min_quantizer = rc_max_quantizer = 4`, `base_q_idx = 16`).
+///
+/// @limitKind measured
+/// @owner voxl: src/av1/config.rs (`QUANTISER`)
+/// @unit libaom quantizer step (0..=63)
+/// @scope constant quantizer for every frame (no rate-control pumping)
+/// @evidence arm64 NEON libaom screen-content sweep at 2064x2752 (2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment arm64 NEON libaom realtime screen content (`SPEED = 10`, `ENABLE_CDEF = 0`)
+/// @workload 2064x2752 desktop frames with crisp 1px text and UI chrome
+/// @result q=4 (`base_q_idx = 16`) achieves 74.3 dB Y / 57.2 dB UV with max Y error 3
+/// @decision set fixed quantiser to 4; revalidate against live Graviton5 encode p50/p99 under 8.33 ms
+/// @revalidate live metis-box `voxl stats` encode latency if q=4 eats into 8.33 ms headroom (step to 6)
+pub(crate) const QUANTISER: u32 = 4;
 
 /// Screen-content tools: palette enabled, intra block copy disabled (avoids MT corruption).
 pub(crate) const PALETTE: c_int = 1;
 pub(crate) const INTRA_BLOCK_COPY: c_int = 0;
 
-/// Disable per-superblock RD cost table refills (3 = off).
+/// Disable per-superblock RD cost table refills (closed enum: 3 = off).
 pub(crate) const COST_UPDATES: c_int = 3;
 
 /// Disable reference motion vector projection (`AV1E_SET_ENABLE_REF_FRAME_MVS`).
 pub(crate) const REFERENCE_MOTION_VECTORS: c_int = 0;
 
+/// Disable CDEF in-loop filter (closed enum: 0 = disable).
+/// At low fixed quantiser (`QUANTISER = 4`), CDEF yields 0.00 dB PSNR improvement while
+/// costing 1-2 ms/frame and softening crisp 1px un-antialiased glyph edges.
+pub(crate) const ENABLE_CDEF: c_int = 0;
+
+/// Selective CDF probability update (closed enum: 2 = selectively update).
+pub(crate) const CDF_UPDATE_MODE: c_int = 2;
+
 /// A stream of a shape no AV1 level of `LEVELS` holds at `video::FRAMERATE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unleveled(pub Shape);
 
-/// How a stream is coded, fixed by its shape and core budget: level, tile columns, threads.
+/// Orientation-aware 2D tile grid and thread budget derived from `(shape, level, cores)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiling {
+    pub log2_cols: u32,
+    pub log2_rows: u32,
+    pub threads: u32,
+}
+
+impl Tiling {
+    pub const fn cols(self) -> u32 {
+        1 << self.log2_cols
+    }
+
+    pub const fn rows(self) -> u32 {
+        1 << self.log2_rows
+    }
+
+    #[cfg(test)]
+    pub const fn tiles(self) -> u32 {
+        1 << (self.log2_cols + self.log2_rows)
+    }
+
+    pub(crate) fn for_stream(shape: Shape, row: Row, cores: std::num::NonZeroUsize) -> Tiling {
+        // AV1 spec requires each tile column <= MAX_TILE_WIDTH (4096 px).
+        let min_cols = shape
+            .width
+            .div_ceil(MAX_TILE_WIDTH)
+            .next_power_of_two()
+            .min(row.tile_columns);
+        let mut log2_cols = min_cols.trailing_zeros().min(MAX_LOG2_TILES);
+        let mut log2_rows = 0u32;
+
+        let max_cols = row
+            .tile_columns
+            .min((shape.width / MIN_TILE_SIDE).max(1))
+            .max(1 << log2_cols)
+            .min(1 << MAX_LOG2_TILES);
+        let max_log2_cols = max_cols.ilog2();
+
+        let max_rows = row
+            .max_tiles
+            .min((shape.height / MIN_TILE_SIDE).max(1))
+            .min(1 << MAX_LOG2_TILES);
+        let max_log2_rows = max_rows.ilog2();
+
+        let core_budget = cores.get().min(row.max_tiles as usize).next_power_of_two() as u32;
+        let max_tiles = row.max_tiles.min(core_budget).max(1 << log2_cols);
+
+        // Greedily double whichever axis has the larger current tile span (`width/cols` vs
+        // `height/rows`, compared exactly via `width * rows >= height * cols`) until tile
+        // count reaches `max_tiles` or both axes reach their minimum tile side / level limits.
+        while (1u32 << (log2_cols + log2_rows)) * 2 <= max_tiles {
+            let can_col = log2_cols < max_log2_cols;
+            let can_row = log2_rows < max_log2_rows;
+            match (can_col, can_row) {
+                (false, false) => break,
+                (true, false) => log2_cols += 1,
+                (false, true) => log2_rows += 1,
+                (true, true) => {
+                    let wider = u64::from(shape.width) * u64::from(1u32 << log2_rows)
+                        >= u64::from(shape.height) * u64::from(1u32 << log2_cols);
+                    if wider {
+                        log2_cols += 1;
+                    } else {
+                        log2_rows += 1;
+                    }
+                }
+            }
+        }
+
+        let tiles = 1u32 << (log2_cols + log2_rows);
+        let threads = tiles.min(cores.get().min(u32::MAX as usize) as u32);
+        Tiling {
+            log2_cols,
+            log2_rows,
+            threads,
+        }
+    }
+}
+
+/// How a stream is coded, fixed by its shape and core budget: level, 2D tiling, and threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stream {
     pub shape: Shape,
     pub(crate) level: Level,
-    pub(crate) log2_tiles: u32,
-    pub threads: u32,
+    pub tiling: Tiling,
 }
 
 impl Stream {
-    /// Picks the lowest AV1 level, tile column count, and thread count for `shape` and `cores`.
+    /// Picks the lowest AV1 level, balanced 2D tile grid, and thread count for `shape` and `cores`.
     pub fn new(shape: Shape, cores: std::num::NonZeroUsize) -> Result<Stream, Unleveled> {
         let row = Row::of(shape)?;
-        let columns = row.tile_columns.min(shape.width.div_ceil(SUPERBLOCK));
-        let log2_tiles = columns.ilog2();
-        let threads = (1usize << log2_tiles).min(cores.get()) as u32;
+        let tiling = Tiling::for_stream(shape, row, cores);
         Ok(Stream {
             shape,
             level: row.level,
-            log2_tiles,
-            threads,
+            tiling,
         })
     }
 

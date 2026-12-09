@@ -6,7 +6,7 @@ use super::xvfb::{self, Framebuffer, ShmBuf};
 use crate::convert::{Rows, I420};
 use crate::seat::Waitable;
 use crate::video::capture::Capture;
-use crate::video::{Band, Damage};
+use crate::video::{ActiveMap, Band, Damage, Pending};
 use std::os::fd::AsFd;
 use std::time::Instant;
 use x11rb::connection::{Connection, RequestConnection};
@@ -90,7 +90,7 @@ impl Capturer {
             fb,
             offset,
             _damage: damage,
-            damage: Damage::None,
+            damage: Damage::new(width, height),
             rows: Rows::new(convert_threads)?,
         })
     }
@@ -138,7 +138,7 @@ impl Capture for Capturer {
                 let (top, bot) = on_screen(e.area.y, e.area.height, self.height);
                 let (left, right) = on_screen(e.area.x, e.area.width, self.width);
                 if bot > top && right > left {
-                    self.damage.add(top, bot, Instant::now());
+                    self.damage.add_rect(left, top, right, bot, Instant::now());
                 }
             }
         }
@@ -149,12 +149,16 @@ impl Capture for Capturer {
         self.resize_pending
     }
 
-    fn damage(&mut self) -> &mut Damage {
-        &mut self.damage
+    fn pending(&self) -> Pending {
+        self.damage.pending()
     }
 
-    fn take_damage(&mut self) -> Option<Band> {
-        self.damage.take(self.height)
+    fn clear_damage(&mut self) {
+        self.damage.clear();
+    }
+
+    fn take_damage_into(&mut self, dst: &mut ActiveMap) -> Pending {
+        self.damage.take_into(dst)
     }
 
     fn full(&self) -> Band {

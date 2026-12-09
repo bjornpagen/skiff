@@ -3,9 +3,9 @@
 //! `Arenas` and `ARENA_BYTES` are completely gone: libaom writes into one reused `Vec<u8>`
 //! and `Desk::deliver_frame` frames it straight into the lane's recycled spare buffer.
 
-use super::pacing::Plan;
+use super::damage::ActiveMap;
 use super::stats::pipe_us;
-use crate::av1;
+use crate::av1::{self, FrameCoding};
 use crate::convert::I420;
 use crate::protocol::Coding;
 use crate::seat::Desk;
@@ -13,18 +13,43 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-/// One captured I420 frame handed from the capture loop to the encode thread.
+/// Recycled picture + active-map buffers passed back and forth between the capture and
+/// encode threads with zero per-frame heap allocations.
+pub(crate) struct FrameSlot {
+    pub i420: I420,
+    pub active_map: ActiveMap,
+}
+
+impl FrameSlot {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Self {
+            i420: I420::new(width as usize, height as usize),
+            active_map: ActiveMap::new(width, height),
+        }
+    }
+}
+
+/// Frame type handed from the capture loop to the encode thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FramePlan {
+    /// Forced keyframe over the entire picture (active map disabled).
+    Key,
+    /// Inter-predicted delta (uses `slot.active_map` unless the entire picture changed).
+    Delta,
+}
+
+/// One captured frame slot handed from the capture loop to the encode thread.
 pub(crate) struct Job {
-    pub buf: Box<I420>,
+    pub slot: Box<FrameSlot>,
     pub version: u32,
-    pub frame: Plan,
+    pub plan: FramePlan,
     pub origin: Instant,
 }
 
 /// Running encode thread handle; dropping closes `job_tx` and joins the thread cleanly.
 pub(crate) struct Stream {
     pub job_tx: mpsc::SyncSender<Job>,
-    pub ret_rx: mpsc::Receiver<Box<I420>>,
+    pub ret_rx: mpsc::Receiver<Box<FrameSlot>>,
     _encode: Stopped,
 }
 
@@ -73,7 +98,7 @@ impl Stream {
     /// Spawns the encode thread for `coded`; libaom initializes lazily on the first job.
     pub(crate) fn start(desk: &Arc<Desk>, coded: av1::Stream) -> Result<Self, String> {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-        let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<I420>>(1);
+        let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<FrameSlot>>(1);
         let desk = desk.clone();
         let encode = encoder_thread(desk.clone(), move || {
             if let Err(e) = encode_frames(coded, job_rx, ret_tx, &desk) {
@@ -100,9 +125,14 @@ impl Coder {
         Ok((Self { enc, out }, Coding::Key))
     }
 
-    fn code(&mut self, buf: &I420, coding: Coding) -> Result<Coding, av1::Failed> {
+    fn code(&mut self, slot: &FrameSlot, plan: FramePlan) -> Result<Coding, av1::Failed> {
         self.out.clear();
-        self.enc.encode(&planes(buf), coding, &mut self.out)
+        let coding = match plan {
+            FramePlan::Key => FrameCoding::Key,
+            FramePlan::Delta if slot.active_map.is_full() => FrameCoding::DeltaFull,
+            FramePlan::Delta => FrameCoding::DeltaActive(slot.active_map.as_ref()),
+        };
+        self.enc.encode(&planes(&slot.i420), coding, &mut self.out)
     }
 }
 
@@ -119,7 +149,7 @@ fn planes(buf: &I420) -> av1::Planes<'_> {
 fn encode_frames(
     coded: av1::Stream,
     rx: mpsc::Receiver<Job>,
-    ret: mpsc::SyncSender<Box<I420>>,
+    ret: mpsc::SyncSender<Box<FrameSlot>>,
     desk: &Desk,
 ) -> Result<(), av1::Failed> {
     let Ok(first) = rx.recv() else {
@@ -127,19 +157,19 @@ fn encode_frames(
     };
     log::info!("streaming");
 
-    let home = |buf: Box<I420>| {
-        if ret.send(buf).is_ok() {
+    let home = |slot: Box<FrameSlot>| {
+        if ret.send(slot).is_ok() {
             desk.wake();
         }
     };
 
     let t0 = Instant::now();
-    let (mut coder, first_coding) = Coder::start(coded, &first.buf)?;
+    let (mut coder, first_coding) = Coder::start(coded, &first.slot.i420)?;
 
     let deliver = |job: Job, coding: Coding, av1_bytes: &[u8], t0: Instant| {
         let coded_in = t0.elapsed();
         let elapsed = job.origin.elapsed();
-        let was_key = job.frame == Plan::Key;
+        let was_key = job.plan == FramePlan::Key;
         let delivered_len = desk
             .deliver_frame(job.version, coding, pipe_us(elapsed), av1_bytes, was_key)
             .unwrap_or(av1_bytes.len());
@@ -153,7 +183,7 @@ fn encode_frames(
         if was_key {
             desk.stats.keyframes.fetch_add(1, Ordering::Relaxed);
         }
-        home(job.buf);
+        home(job.slot);
         desk.stats.send.took(job.origin.elapsed());
     };
 
@@ -161,11 +191,7 @@ fn encode_frames(
 
     while let Ok(job) = rx.recv() {
         let t0 = Instant::now();
-        let wanted = match job.frame {
-            Plan::Key => Coding::Key,
-            Plan::Motion => Coding::Delta,
-        };
-        let coding = coder.code(&job.buf, wanted)?;
+        let coding = coder.code(&job.slot, job.plan)?;
         deliver(job, coding, &coder.out, t0);
     }
     Ok(())

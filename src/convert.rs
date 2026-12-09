@@ -1,21 +1,66 @@
-//! The I420 picture the encoder codes, and the conversion of captured BGRX frames to it
-//! with libyuv, split across threads by row bands.
+//! Unified pixel color representation, I420 picture storage, and parallel BGRX -> I420
+//! conversion through libyuv, split across threads by row bands.
+
+/// Closed color representation shared by `I420` initialization, `libyuv` conversion, and
+/// `av1::color` CICP sequence-header signaling. Changing the pipeline's color space updates
+/// this single enum and forces exhaustive updates across every consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSpace {
+    /// 8-bit sRGB primaries & transfer, BT.601 matrix, full range `[0..=255]` (`libyuv::ARGBToJ420`).
+    /// Preserves all 256 gray levels 1:1 (`#000000 -> Y=0`, `#ffffff -> Y=255`, neutral UV=128)
+    /// and uses libyuv's NEON DotProd / I8MM / SVE2 / AVX2 kernels (present in Ubuntu 26.04's
+    /// `libyuv-dev 0.0.1922`, which does not yet ship `ARGBToI420Matrix` / `kArgbF709Constants`).
+    SrgbFullBt601,
+}
+
+/// The pipeline's one color space.
+pub const COLOR: ColorSpace = ColorSpace::SrgbFullBt601;
+
+impl ColorSpace {
+    /// Neutral black luma sample for uninitialized picture storage.
+    pub const fn black_y(self) -> u8 {
+        match self {
+            ColorSpace::SrgbFullBt601 => 0,
+        }
+    }
+
+    /// Neutral achromatic chroma sample (`Cb = Cr = 128`).
+    pub const fn neutral_uv(self) -> u8 {
+        match self {
+            ColorSpace::SrgbFullBt601 => 128,
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 extern "C" {
-    fn ARGBToI420(
+    fn ARGBToJ420(
         src_argb: *const u8,
         src_stride_argb: i32,
-        dst_y: *mut u8,
-        dst_stride_y: i32,
-        dst_u: *mut u8,
-        dst_stride_u: i32,
-        dst_v: *mut u8,
-        dst_stride_v: i32,
+        dst_yj: *mut u8,
+        dst_stride_yj: i32,
+        dst_uj: *mut u8,
+        dst_stride_uj: i32,
+        dst_vj: *mut u8,
+        dst_stride_vj: i32,
         width: i32,
         height: i32,
     ) -> i32;
 }
+
+/// Minimum pixel rows per conversion worker band before fanning out to additional threads.
+///
+/// @limitKind provisional
+/// @owner voxl: src/convert.rs (Rows::convert)
+/// @unit pixel rows
+/// @scope one dirty band split across the persistent conversion workers
+/// @guards waking worker threads over `mpsc::sync_channel` for sub-64-row bands (e.g. a
+///   single blinking terminal line) costs more synchronization latency than converting inline
+/// @measure benchmark `Rows::convert` on metis-box across 16, 32, 64, 128 row bands on 8 workers
+/// @origin carried from the initial `Rows::convert` implementation (8a2e301)
+/// @recorded 2026-12-09
+#[cfg(target_os = "linux")]
+const MIN_ROWS_PER_WORKER: usize = 64;
 
 pub struct I420 {
     pub width: usize,
@@ -30,11 +75,12 @@ impl I420 {
         let ch = height.div_ceil(2);
         I420 {
             width,
-            y: vec![16; width * height],
-            u: vec![128; cw * ch],
-            v: vec![128; cw * ch],
+            y: vec![COLOR.black_y(); width * height],
+            u: vec![COLOR.neutral_uv(); cw * ch],
+            v: vec![COLOR.neutral_uv(); cw * ch],
         }
     }
+
     pub fn stride_uv(&self) -> usize {
         self.width.div_ceil(2)
     }
@@ -90,19 +136,21 @@ impl Band {
             a,
             b,
         } = self;
-        unsafe {
-            ARGBToI420(
-                src.add(a * src_stride),
-                src_stride as i32,
-                y.add(a * w),
-                w as i32,
-                u.add((a / 2) * suv),
-                suv as i32,
-                v.add((a / 2) * suv),
-                suv as i32,
-                w as i32,
-                (b - a) as i32,
-            );
+        match COLOR {
+            ColorSpace::SrgbFullBt601 => unsafe {
+                ARGBToJ420(
+                    src.add(a * src_stride),
+                    src_stride as i32,
+                    y.add(a * w),
+                    w as i32,
+                    u.add((a / 2) * suv),
+                    suv as i32,
+                    v.add((a / 2) * suv),
+                    suv as i32,
+                    w as i32,
+                    (b - a) as i32,
+                );
+            },
         }
     }
 }
@@ -133,8 +181,8 @@ impl Rows {
         Ok(Rows { workers })
     }
 
-    /// Converts rows [y0, y1) (even-aligned) of `src` into `dst`, in bands of at least 64
-    /// rows over the threads, each band's edges even for 4:2:0. A worker gone is the error.
+    /// Converts rows `[y0, y1)` (even-aligned) of `src` into `dst`, in bands of at least
+    /// `MIN_ROWS_PER_WORKER` rows over the threads, each band's edges even for 4:2:0.
     pub fn convert(
         &self,
         src: &[u8],
@@ -147,7 +195,7 @@ impl Rows {
         if rows == 0 {
             return Ok(());
         }
-        let n = (self.workers.len() + 1).clamp(1, (rows / 64).max(1));
+        let n = (self.workers.len() + 1).clamp(1, (rows / MIN_ROWS_PER_WORKER).max(1));
         let chunk = (rows.div_ceil(n) + 1) & !1;
         let (y, u, v) = (dst.y.as_mut_ptr(), dst.u.as_mut_ptr(), dst.v.as_mut_ptr());
         let (w, suv) = (dst.width, dst.stride_uv());

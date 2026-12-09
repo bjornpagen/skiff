@@ -1,14 +1,26 @@
 //! Safe libaom `AomCodecCtx` RAII wrapper and control configuration.
 
-use super::color::{MATRIX, PRIMARIES, RANGE, TRANSFER};
+use super::color::cicp;
 use super::config::{
-    Shape, Stream, COST_UPDATES, INTRA_BLOCK_COPY, PALETTE, QUANTISER, REFERENCE_MOTION_VECTORS,
-    SPEED, SUPERBLOCK_SIZE,
+    Shape, Stream, CDF_UPDATE_MODE, COST_UPDATES, ENABLE_CDEF, INTRA_BLOCK_COPY, PALETTE,
+    QUANTISER, REFERENCE_MOTION_VECTORS, SPEED, SUPERBLOCK_SIZE,
 };
-use super::encoder::{Failed, Planes};
+use super::encoder::{Failed, FrameCoding, Planes};
 use super::ffi;
 use crate::protocol::Coding;
 use std::ffi::c_int;
+
+/// 16x16 macroblock grid granularity expected by libaom's `aom_active_map_t`.
+///
+/// @limitKind published
+/// @owner libaom (`aom/aomcx.h`, `struct aom_active_map`)
+/// @unit pixels
+/// @scope side length of each active-map cell passed to `AOME_SET_ACTIVEMAP`
+/// @constraint protocol constant
+/// @source https://aomedia.googlesource.com/aom/+/refs/tags/v3.13.1/aom/aomcx.h
+/// @quote specify an on (1) or off (0) each 16x16 region within a frame
+/// @verified 2026-12-09
+pub const ACTIVE_MAP_BLOCK: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Out {
@@ -54,8 +66,20 @@ impl Context {
         })
     }
 
+    fn set_active_map(&mut self, map: &mut ffi::AomActiveMap) -> Result<(), Failed> {
+        // SAFETY: `AOME_SET_ACTIVEMAP` copies from `aom_active_map_t *` synchronously.
+        ok("active map", unsafe {
+            ffi::aom_codec_control(
+                &mut self.0,
+                ffi::AOME_SET_ACTIVEMAP as c_int,
+                map as *mut ffi::AomActiveMap,
+            )
+        })
+    }
+
     pub(crate) fn open(stream: &Stream) -> Result<Context, Failed> {
         let shape = stream.shape;
+        let color = cicp();
         // SAFETY: C calls on stack structs owned by this function, every result checked.
         unsafe {
             let iface = ffi::aom_codec_av1_cx();
@@ -70,7 +94,7 @@ impl Context {
                 num: 1,
                 den: crate::video::FRAMERATE as c_int,
             };
-            cfg.g_threads = stream.threads;
+            cfg.g_threads = stream.tiling.threads;
             cfg.g_lag_in_frames = 0;
             cfg.rc_dropframe_thresh = 0;
             cfg.rc_min_quantizer = QUANTISER;
@@ -125,18 +149,28 @@ impl Context {
                 ffi::AV1E_SET_ENABLE_REF_FRAME_MVS,
                 REFERENCE_MOTION_VECTORS,
             )?;
+            e.control("cdef", ffi::AV1E_SET_ENABLE_CDEF, ENABLE_CDEF)?;
+            e.control(
+                "cdf update mode",
+                ffi::AV1E_SET_CDF_UPDATE_MODE,
+                CDF_UPDATE_MODE,
+            )?;
             e.control(
                 "primaries",
                 ffi::AV1E_SET_COLOR_PRIMARIES,
-                PRIMARIES as c_int,
+                color.primaries as c_int,
             )?;
             e.control(
                 "transfer",
                 ffi::AV1E_SET_TRANSFER_CHARACTERISTICS,
-                TRANSFER as c_int,
+                color.transfer as c_int,
             )?;
-            e.control("matrix", ffi::AV1E_SET_MATRIX_COEFFICIENTS, MATRIX as c_int)?;
-            e.control("range", ffi::AV1E_SET_COLOR_RANGE, RANGE as c_int)?;
+            e.control(
+                "matrix",
+                ffi::AV1E_SET_MATRIX_COEFFICIENTS,
+                color.matrix as c_int,
+            )?;
+            e.control("range", ffi::AV1E_SET_COLOR_RANGE, color.range as c_int)?;
             e.control(
                 "superblock",
                 ffi::AV1E_SET_SUPERBLOCK_SIZE,
@@ -146,7 +180,12 @@ impl Context {
             e.control(
                 "tile columns",
                 ffi::AV1E_SET_TILE_COLUMNS,
-                stream.log2_tiles as c_int,
+                stream.tiling.log2_cols as c_int,
+            )?;
+            e.control(
+                "tile rows",
+                ffi::AV1E_SET_TILE_ROWS,
+                stream.tiling.log2_rows as c_int,
             )?;
             Ok(e)
         }
@@ -156,13 +195,52 @@ impl Context {
         &mut self,
         (shape, frame): (Shape, i64),
         p: &Planes<'_>,
-        coding: Coding,
+        coding: FrameCoding<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Coding, Failed> {
-        let flags = match coding {
-            Coding::Key => ffi::AOM_EFLAG_FORCE_KF as ffi::AomEncFrameFlags,
-            Coding::Delta => 0,
+        let mb_rows = shape.height.div_ceil(ACTIVE_MAP_BLOCK);
+        let mb_cols = shape.width.div_ceil(ACTIVE_MAP_BLOCK);
+        let (expected, flags, mut active_map) = match coding {
+            FrameCoding::Key => (
+                Coding::Key,
+                ffi::AOM_EFLAG_FORCE_KF as ffi::AomEncFrameFlags,
+                ffi::AomActiveMap {
+                    active_map: std::ptr::null_mut(),
+                    rows: mb_rows,
+                    cols: mb_cols,
+                },
+            ),
+            FrameCoding::DeltaFull => (
+                Coding::Delta,
+                0,
+                ffi::AomActiveMap {
+                    active_map: std::ptr::null_mut(),
+                    rows: mb_rows,
+                    cols: mb_cols,
+                },
+            ),
+            FrameCoding::DeltaActive(map) => {
+                if map.rows != mb_rows
+                    || map.cols != mb_cols
+                    || map.cells.len() != (mb_rows as usize) * (mb_cols as usize)
+                {
+                    return Err(broken("active map dimensions match stream shape"));
+                }
+                (
+                    Coding::Delta,
+                    0,
+                    ffi::AomActiveMap {
+                        active_map: map.cells.as_ptr() as *mut u8,
+                        rows: map.rows,
+                        cols: map.cols,
+                    },
+                )
+            }
         };
+        // Set or clear libaom's active map explicitly on every frame so stale map state
+        // from a partial delta can never carry over into a keyframe or full-frame delta.
+        self.set_active_map(&mut active_map)?;
+
         let mut got = Out::Nothing;
         // SAFETY: `img` points into `p`'s planes only during `aom_codec_encode`.
         unsafe {
@@ -207,7 +285,7 @@ impl Context {
         }
         match got {
             Out::Nothing => Err(broken("a frame for the picture")),
-            Out::One(one) if one == coding => Ok(one),
+            Out::One(one) if one == expected => Ok(one),
             Out::One(_) => Err(broken("a frame coded as asked")),
             Out::More => Err(broken("one frame for the picture")),
         }

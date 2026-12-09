@@ -305,6 +305,37 @@ private struct ReferenceDaemonInputState {
         #expect(bottomRight.x == UInt32(desk.width * 256 - 1))
         #expect(bottomRight.y == UInt32(desk.height * 256 - 1))
     }
+
+    @Test func pencilHoverThroughContactDragAndLiftMaintainsButtonBalance() throws {
+        let desk = try Desk(width: 2064, height: 2752)
+        let fit = try Fit(desk, in: WindowSize(width: 1032, height: 1376), pixelsPerPoint: 2)
+        var pointer = Pointer()
+        var daemon = ReferenceDaemonInputState()
+
+        // Apple Pencil Pro hovers into place before touching down.
+        let hoverStart = try Place(x: 300, y: 400)
+        let hoverUps = pointer.move(to: hoverStart, on: fit.surface, of: desk)
+        try daemon.apply(hoverUps)
+        #expect(daemon.heldButtons.isEmpty)
+        #expect(daemon.lastPoint == Pointer.point(for: hoverStart, on: fit.surface, of: desk))
+
+        // Touch down at exact hovered point, drag, lift, then resume hovering.
+        try daemon.apply(pointer.pencilBegan(at: hoverStart, on: fit.surface, of: desk))
+        #expect(daemon.heldButtons == [.primary])
+
+        let dragEnd = try Place(x: 420, y: 520)
+        try daemon.apply(pointer.pencilMoved(to: dragEnd, on: fit.surface, of: desk))
+        #expect(daemon.heldButtons == [.primary])
+        #expect(daemon.lastPoint == Pointer.point(for: dragEnd, on: fit.surface, of: desk))
+
+        try daemon.apply(pointer.pencilEnded(at: dragEnd, on: fit.surface, of: desk))
+        #expect(daemon.heldButtons.isEmpty)
+
+        let hoverAfter = try Place(x: 450, y: 540)
+        try daemon.apply(pointer.move(to: hoverAfter, on: fit.surface, of: desk))
+        #expect(daemon.heldButtons.isEmpty)
+        #expect(daemon.lastPoint == Pointer.point(for: hoverAfter, on: fit.surface, of: desk))
+    }
 }
 
 @Suite struct ClipboardTests {

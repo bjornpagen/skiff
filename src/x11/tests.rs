@@ -4,7 +4,7 @@
 use super::clipboard::{build_selection, canonical_mime, filter_targets};
 use super::keys::{is_modifier, lock_masks, plan_key, x_keycode, KeyStroke};
 use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, PX_PER_NOTCH};
-use super::screen::fit;
+use super::screen::{fit, ModeSpec};
 use super::text::{plan_text_commit, tap_strokes, unicode_to_keysym, TextStep};
 use crate::keys::KeyUsage;
 use crate::protocol::{
@@ -65,6 +65,27 @@ fn screen_fit_clamps_and_aligns_any_display_wish_without_refusal() {
 
     let min_wish = DisplayWish::new(1, 1, 30).unwrap();
     assert_eq!(fit(min_wish, (1920, 1080)), (8, 2));
+}
+
+#[test]
+fn mode_spec_computes_exact_120hz_dot_clock_and_rejects_stale_60hz_modes() {
+    for (w, h) in [(2064, 2752), (3024, 1898), (3840, 3840)] {
+        let mode_120 = ModeSpec::for_size(w, h, 120);
+        assert_eq!(mode_120.htotal, w + 3);
+        assert_eq!(mode_120.vtotal, h + 3);
+        // Exact 120.00 Hz with zero remainder.
+        assert_eq!(
+            u64::from(mode_120.dot_clock),
+            u64::from(mode_120.htotal) * u64::from(mode_120.vtotal) * 120
+        );
+        assert!(mode_120.matches_mode(w, h, mode_120.htotal, mode_120.vtotal, mode_120.dot_clock));
+        // An existing 59.85 Hz mode of the exact same (w, h) does NOT match.
+        assert!(!mode_120.matches_mode(w, h, w + 3, h + 3, w * h * 60));
+        // A 60.00 Hz mode of the same (w, h) does NOT match.
+        let mode_60 = ModeSpec::for_size(w, h, 60);
+        assert!(!mode_120.matches_mode(w, h, mode_60.htotal, mode_60.vtotal, mode_60.dot_clock));
+        assert_eq!(mode_120.name(120), format!("voxl-{w}x{h}@120"));
+    }
 }
 
 #[test]

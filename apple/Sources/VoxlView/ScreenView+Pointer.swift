@@ -37,9 +37,12 @@
         }
 
         func installRecognizers() {
-            let indirectOnly = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+            let hoverTouchTypes = [
+                NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
+                NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            ]
             let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
-            hover.allowedTouchTypes = indirectOnly
+            hover.allowedTouchTypes = hoverTouchTypes
 
             let scrollRecognizers = makeScrollRecognizers()
 
@@ -129,9 +132,11 @@
                 handleIndirectMouse(touches, event, stamp)
             } else if let pencil = pencilTouch(in: touches) {
                 let at = pencil.location(in: self)
+                pressing = .at(at)
                 withPoint(at: at, stamp) { place, surface, desk in
                     pointer.pencilBegan(at: place, on: surface, of: desk)
                 }
+                drawCursor()
             }
         }
 
@@ -140,9 +145,11 @@
                 handleIndirectMouse(touches, event)
             } else if let pencil = pencilTouch(in: touches) {
                 let at = pencil.location(in: self)
+                pressing = .at(at)
                 withPoint(at: at) { place, surface, desk in
                     pointer.pencilMoved(to: place, on: surface, of: desk)
                 }
+                drawCursor()
             }
         }
 
@@ -157,9 +164,11 @@
                 drawCursor()
             } else if let pencil = pencilTouch(in: touches) {
                 let at = pencil.location(in: self)
+                pressing = .away
                 withPoint(at: at) { place, surface, desk in
                     pointer.pencilEnded(at: place, on: surface, of: desk)
                 }
+                drawCursor()
             }
         }
 
@@ -169,7 +178,9 @@
                 say(pointer.releaseAllButtons())
                 drawCursor()
             } else if pencilTouch(in: touches) != nil {
+                pressing = .away
                 say(pointer.releaseAllButtons())
+                drawCursor()
             }
         }
 
