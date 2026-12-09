@@ -53,6 +53,7 @@ impl ScrollAccumulator {
         self.rem_y = 0;
     }
 
+    #[cfg(test)]
     pub fn remainders(&self) -> (i64, i64) {
         (self.rem_x, self.rem_y)
     }

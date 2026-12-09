@@ -174,8 +174,8 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             let size = chunk.size as usize;
             if offset + size <= d.maxsize as usize && size >= 2 {
                 let bytes = std::slice::from_raw_parts(d.data.cast::<u8>().add(offset), size);
-                for pair in bytes.chunks_exact(2) {
-                    state.pending.push(i16::from_ne_bytes([pair[0], pair[1]]));
+                for &pair in bytes.as_chunks::<2>().0 {
+                    state.pending.push(i16::from_ne_bytes(pair));
                 }
             }
         }

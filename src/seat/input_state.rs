@@ -59,22 +59,27 @@ impl InputState {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn is_focused(&self) -> bool {
         self.focused
     }
 
+    #[cfg(test)]
     pub fn held_keys(&self) -> &HashSet<KeyUsage> {
         &self.held_keys
     }
 
+    #[cfg(test)]
     pub fn is_button_held(&self, button: Button) -> bool {
         self.held_buttons & button_bit(button) != 0
     }
 
+    #[cfg(test)]
     pub fn is_lock_active(&self, lock: Lock) -> bool {
         self.locked & lock_bit(lock) != 0
     }
 
+    #[cfg(test)]
     pub fn is_scroll_active(&self) -> bool {
         self.scroll_active
     }
