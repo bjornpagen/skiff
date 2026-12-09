@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROTO_DIR="$ROOT/proto"
+
+(cd "$PROTO_DIR" && buf lint)
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# Copy committed generated dirs into TMP, regenerate in place, and verify zero diff.
+mkdir -p "$TMP/src/proto" "$TMP/apple/Sources/VoxlWire/Generated" "$TMP/web/src/gen"
+cp -R "$ROOT/src/proto/." "$TMP/src/proto/"
+cp -R "$ROOT/apple/Sources/VoxlWire/Generated/." "$TMP/apple/Sources/VoxlWire/Generated/"
+cp -R "$ROOT/web/src/gen/." "$TMP/web/src/gen/"
+
+"$PROTO_DIR/generate"
+
+diff -ru "$TMP/src/proto" "$ROOT/src/proto"
+diff -ru "$TMP/apple/Sources/VoxlWire/Generated" "$ROOT/apple/Sources/VoxlWire/Generated"
+diff -ru "$TMP/web/src/gen" "$ROOT/web/src/gen"
+
+echo "proto/check: ok"

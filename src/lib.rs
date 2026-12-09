@@ -25,11 +25,19 @@ mod histogram;
 mod hub;
 #[cfg(target_os = "linux")]
 mod input;
+pub mod keys;
 mod logging;
 #[cfg(target_os = "linux")]
 mod mic;
 #[cfg(any(target_os = "linux", test))]
 mod open;
+#[allow(
+    clippy::all,
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+pub(crate) mod proto;
+pub mod protocol;
 mod relay;
 #[cfg(target_os = "linux")]
 mod screen;

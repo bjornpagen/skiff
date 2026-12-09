@@ -17,6 +17,7 @@
 		"patches/**",
 		"apple/App/**",
 		"apple/Smoke/**",
-		"apple/.build/**"
+		"apple/.build/**",
+		"web/src/gen/**"
 	]
 }

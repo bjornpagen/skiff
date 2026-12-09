@@ -156,6 +156,10 @@ fn bundle_web(out: &std::path::Path) {
             "--target=es2022",
             "--minify",
             "--log-level=warning",
+            "--alias:@bufbuild/protobuf=./web/src/gen/runtime/index.mjs",
+            "--alias:@bufbuild/protobuf/codegenv2=./web/src/gen/runtime/codegenv2.mjs",
+            "--alias:@bufbuild/protobuf/wire=./web/src/gen/runtime/wire.mjs",
+            "--alias:@bufbuild/protobuf/wkt=./web/src/gen/runtime/wkt.mjs",
         ])
         .arg(format!("--outdir={}", out.join("web").display()))
         .status()

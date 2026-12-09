@@ -1,0 +1,610 @@
+edition = "2023";
+
+package voxl;
+
+import "buf/validate/validate.proto";
+
+option features.enum_type = CLOSED;
+
+// ---------------------------------------------------------------------------
+// Local control socket (internal to the `voxl` binary): first message on every
+// connection to `$RUNTIME/control`. `voxl attach` writes Opening.join before
+// splicing stdin/stdout, so remote viewers speak pure Down/Up from byte 0.
+
+message Opening {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    Join join = 1;                  // a session: its control stream follows (`voxl attach`)
+    StatsQuery stats = 2;           // `voxl stats`
+    ScreenshotQuery screenshot = 3; // `voxl screenshot`
+    Link open = 4;                  // `voxl open`
+  }
+}
+message Join {}
+message StatsQuery {}
+message ScreenshotQuery {}
+
+// A local query's one answer.
+message Answer {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    string stats_json = 1 [(buf.validate.field).string.min_len = 1];
+    bytes png = 2 [(buf.validate.field).bytes.min_len = 1];
+    Told told = 3;                  // `voxl open`: exit 0 or 1
+    Failure failed = 4;             // query failed on the daemon
+  }
+}
+enum Told {
+  TOLD_VIEWER = 1;
+  TOLD_NOBODY = 2;
+}
+
+// ---------------------------------------------------------------------------
+// The control stream, daemon to viewer. Open is first, always, and only once.
+
+message Down {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    Open open = 1;
+    LaneAttached lane_attached = 2;
+    Cursor cursor = 3;
+    Selection selection = 4;
+    Link link = 5;
+    Ended ended = 6;
+    AudioPacket audio = 7;          // desktop audio Opus frame (never blocked by video gate)
+    AudioStatus audio_status = 8;   // desktop audio stream status
+    AudioStatus mic_status = 9;     // microphone sink status
+  }
+}
+
+message Open {
+  bytes capability = 1 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
+  // WebCodecs codec string of the stream's maximum profile/level: av01.<profile>.<level><tier>.<depth>.
+  string codec = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string.pattern = "^av01\\.[0-2]\\.[0-9]{2}[MH]\\.(08|10|12)$"
+  ];
+  // SHA-256 of proto/voxl.proto: a viewer built from another schema ends without retrying.
+  bytes schema = 3 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
+}
+
+message LaneAttached {}
+
+message Cursor {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    CursorHidden hidden = 1;
+    CursorImage image = 2;
+  }
+}
+message CursorHidden {}
+
+// The desktop's cursor image in picture pixels: premultiplied BGRA8 (four bytes per pixel:
+// B, G, R, A — native to CoreGraphics 32BGRA, Wayland LE ARGB8888, and XFixes ARGB32),
+// row-major, and its hot spot inside the image.
+message CursorImage {
+  option (buf.validate.message).cel = {
+    id: "cursor.pixels"
+    message: "bgra holds width * height pixels"
+    expression: "size(this.bgra) == int(this.width) * int(this.height) * 4"
+  };
+  option (buf.validate.message).cel = {
+    id: "cursor.hot"
+    message: "the hot spot is inside the image"
+    expression: "this.hot_x < this.width && this.hot_y < this.height"
+  };
+  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 512}];
+  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 512}];
+  uint32 hot_x = 3 [(buf.validate.field).required = true];
+  uint32 hot_y = 4 [(buf.validate.field).required = true];
+  bytes bgra = 5 [(buf.validate.field).required = true];
+}
+
+// The clipboard, both ways: every representation offered by its owner, keyed by canonical
+// bare lowercase MIME type (type/subtype, no parameters). Sent whole when the clipboard
+// changes. Total payload across representations is capped at 16 MiB at the boundary.
+message Selection {
+  option (buf.validate.message).cel = {
+    id: "selection.unique"
+    message: "each MIME type once"
+    expression: "this.representations.map(r, r.mime).unique()"
+  };
+  repeated Representation representations = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 32}];
+}
+message Representation {
+  option (buf.validate.message).cel = {
+    id: "representation.text"
+    message: "a text/ type carries UTF-8 text, any other type carries bytes"
+    expression: "this.mime.startsWith('text/') == has(this.text)"
+  };
+  string mime = 1 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).string = {
+      max_len: 255
+      pattern: "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
+    }
+  ];
+  oneof content {
+    option (buf.validate.oneof).required = true;
+    string text = 2 [(buf.validate.field).string = {min_len: 1, max_bytes: 16777216}];
+    bytes data = 3 [(buf.validate.field).bytes = {min_len: 1, max_len: 16777216}];
+  }
+}
+
+// A web link the desktop opened (`voxl open`): the viewer opens it in the system's handler, never in itself.
+// Must be an http or https URI with a non-empty host (host checked at the boundary).
+message Link {
+  option (buf.validate.message).cel = {
+    id: "link.scheme"
+    message: "http or https"
+    expression: "this.url.startsWith('https://') || this.url.startsWith('http://')"
+  };
+  string url = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {uri: true, max_len: 8192}];
+}
+
+// Why the daemon ended this session. The daemon flushes this message and closes the stream.
+message Ended {
+  oneof why {
+    option (buf.validate.oneof).required = true;
+    Displaced displaced = 1;  // another session took the seat: never retried
+    Refused refused = 2;      // the viewer sent what the schema or state machine refuses
+  }
+}
+message Displaced {}
+message Refused {
+  string detail = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_len: 1024}];
+}
+
+// ---------------------------------------------------------------------------
+// First-class Opus 48 kHz audio (desktop playback on Down, microphone on Up).
+// Travels on the control stream so video's 1-frame Took gate never stalls audio.
+
+enum AudioChannels {
+  AUDIO_CHANNELS_MONO = 1;
+  AUDIO_CHANNELS_STEREO = 2;
+}
+
+// One Opus packet at 48 kHz (RFC 6716).
+// `samples` is restricted to the 6 standard 48 kHz Opus frame durations:
+// 2.5 ms (120), 5 ms (240), 10 ms (480), 20 ms (960), 40 ms (1920), 60 ms (2880).
+message AudioPacket {
+  uint64 pts_us = 1 [(buf.validate.field).required = true];
+  uint32 samples = 2 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).uint32 = {in: [120, 240, 480, 960, 1920, 2880]}
+  ];
+  AudioChannels channels = 3 [(buf.validate.field).required = true];
+  bytes opus = 4 [(buf.validate.field).required = true, (buf.validate.field).bytes = {min_len: 1, max_len: 4096}];
+}
+
+message AudioOff {}
+message AudioOn {}
+
+message AudioWish {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    AudioOff off = 1;
+    AudioOn on = 2;
+  }
+}
+
+message MicWish {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    AudioOff off = 1;
+    AudioOn on = 2;
+  }
+}
+
+message AudioStatus {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    AudioOff off = 1;
+    AudioOn active = 2;
+    Failure unavailable = 3;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The control stream, viewer to daemon. A viewer sends nothing before reading Open.
+
+message Up {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    PointerFrame pointer = 1;
+    KeyboardEnter keyboard_enter = 2;
+    Key key = 3;
+    Leave leave = 4;
+    TextCommit text_commit = 5;
+    TextDelete text_delete = 6;
+    Selection selection = 7;
+    DisplayWish display = 8;
+    Watch watch = 9;
+    Unwatch unwatch = 10;
+    Took took = 11;
+    AudioWish audio = 12;
+    MicWish mic = 13;
+    AudioPacket mic_packet = 14;
+  }
+}
+
+// What the pointer did at one moment (wl_pointer.frame), applied in field order:
+// motion, then button state changes, then scroll.
+message PointerFrame {
+  option (buf.validate.message).cel = {
+    id: "pointer.something"
+    message: "a frame changes something"
+    expression: "has(this.at) || size(this.buttons) > 0 || has(this.scroll)"
+  };
+  option (buf.validate.message).cel = {
+    id: "pointer.buttons.unique"
+    message: "each button once per frame"
+    expression: "this.buttons.map(b, b.button).unique()"
+  };
+  Point at = 1;                                                               // absent: no motion
+  repeated ButtonChange buttons = 2 [(buf.validate.field).repeated.max_items = 5];
+  Scroll scroll = 3;                                                          // absent: no scroll
+}
+
+// Position in 1/256ths of a picture pixel (Wayland wl_fixed_t precision, picture-pixel space).
+// The desktop clamps to its current display bounds if a resize raced in flight.
+message Point {
+  uint32 x = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 16777216];
+  uint32 y = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 16777216];
+}
+
+message ButtonChange {
+  Button button = 1 [(buf.validate.field).required = true];
+  ButtonState state = 2 [(buf.validate.field).required = true];
+}
+
+// USB HID button usage page (0x09) numbers: what the pointer hardware reports.
+enum Button {
+  BUTTON_PRIMARY = 1;
+  BUTTON_SECONDARY = 2;
+  BUTTON_TERTIARY = 3;
+  BUTTON_BACK = 4;
+  BUTTON_FORWARD = 5;
+}
+
+// wl_pointer.button_state values.
+enum ButtonState {
+  BUTTON_STATE_RELEASED = 0;
+  BUTTON_STATE_PRESSED = 1;
+}
+
+// Scroll input, distinguishing continuous pixel surfaces (trackpad, touch) from discrete
+// mouse wheels. Positive values scroll content down and right (the viewer applies its
+// platform's natural-scrolling direction before sending).
+message Scroll {
+  oneof kind {
+    option (buf.validate.oneof).required = true;
+    ContinuousScroll continuous = 1;
+    DiscreteScroll discrete = 2;
+  }
+}
+
+// Continuous scroll in 1/256ths of a picture pixel (wl_fixed_t precision).
+// When the viewer's platform reports gesture phases (Quartz/UIKit trackpad & touch),
+// `phase` is set; ENDED and CANCELLED may carry zero delta (Wayland wl_pointer.axis_stop,
+// Quartz kCGScrollPhaseEnded/Cancelled). Browser WheelEvents leave `phase` unset.
+message ContinuousScroll {
+  option (buf.validate.message).cel = {
+    id: "scroll.continuous.something"
+    message: "non-terminal continuous scroll must move"
+    expression: "(this.dx != 0 || this.dy != 0) || (has(this.phase) && (this.phase == 3 || this.phase == 4))"
+  };
+  sint32 dx = 1 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -16777216, lte: 16777216}];
+  sint32 dy = 2 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -16777216, lte: 16777216}];
+  ScrollPhase phase = 3;  // optional
+}
+
+enum ScrollPhase {
+  SCROLL_PHASE_BEGAN = 1;
+  SCROLL_PHASE_CHANGED = 2;
+  SCROLL_PHASE_ENDED = 3;
+  SCROLL_PHASE_CANCELLED = 4;
+}
+
+// Discrete wheel scroll in 1/120ths of a logical wheel detent (Wayland wl_pointer.axis_value120,
+// libei ei_scroll.scroll_discrete, Linux REL_WHEEL_HI_RES).
+message DiscreteScroll {
+  option (buf.validate.message).cel = {
+    id: "scroll.discrete.something"
+    message: "a discrete scroll must move"
+    expression: "this.dx_120 != 0 || this.dy_120 != 0"
+  };
+  sint32 dx_120 = 1 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -120000, lte: 120000}];
+  sint32 dy_120 = 2 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -120000, lte: 120000}];
+}
+
+// The viewer gained keyboard focus (wl_keyboard.enter): keys already held and lock states on.
+// Sent before the first Key after session start or after Leave.
+message KeyboardEnter {
+  repeated KeyUsage pressed = 1 [(buf.validate.field).repeated = {unique: true, max_items: 16}];
+  repeated Lock locked = 2 [(buf.validate.field).repeated.unique = true];
+}
+enum Lock {
+  LOCK_CAPS = 1;
+  LOCK_NUM = 2;
+}
+
+// A physical key event (wl_keyboard.key shape, USB HID usage name). The desktop's keymap decides what it types.
+message Key {
+  KeyUsage usage = 1 [(buf.validate.field).required = true];
+  KeyState state = 2 [(buf.validate.field).required = true];
+}
+
+// wl_keyboard.key_state values (version 10): REPEATED is viewer-driven key repeat.
+enum KeyState {
+  KEY_STATE_RELEASED = 0;
+  KEY_STATE_PRESSED = 1;
+  KEY_STATE_REPEATED = 2;
+}
+
+// The viewer lost focus (wl_keyboard.leave + pointer leave): every held key and button is released.
+message Leave {}
+
+// Settled text that is not a physical key (on-screen keyboard, dictation, keyboard extensions).
+// Never carries pre-edit/composing text or NUL bytes.
+message TextCommit {
+  option (buf.validate.message).cel = {
+    id: "text_commit.no_nul"
+    message: "committed text must not contain NUL"
+    expression: "!this.text.contains('\\u0000')"
+  };
+  string text = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_bytes: 4096}];
+}
+
+// Editing steps (characters/code points) to delete before and after the insertion point.
+message TextDelete {
+  option (buf.validate.message).cel = {
+    id: "delete.something"
+    message: "a deletion deletes at least one unit"
+    expression: "this.before + this.after > 0u"
+  };
+  uint32 before = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 1024];
+  uint32 after = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 1024];
+}
+
+// The display geometry the viewer wishes for: its window's physical device pixels and backing
+// scale factor in 1/120ths (Wayland wp_fractional_scale_v1 unit: 120 = 1x, 240 = 2x, 360 = 3x).
+// Always a wish, never refused for size or alignment: each desktop takes the nearest it can
+// produce, and the decoded keyframe's size is the truth.
+message DisplayWish {
+  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 16384}];
+  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 16384}];
+  uint32 scale_120 = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 30, lte: 1200}];
+}
+
+// The picture is wanted, the viewer holding what it says. A viewer whose decoder was lost
+// sends Watch(HoldsNothing) without reopening the lane.
+message Watch {
+  Holds holds = 1 [(buf.validate.field).required = true];
+}
+message Unwatch {}
+
+message Holds {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    HoldsNothing nothing = 1;
+    uint32 through = 2;  // version of the newest frame decoded cleanly
+  }
+}
+message HoldsNothing {}
+
+// The viewer is done with this frame version: decoded and handed on, or discarded while
+// waiting for a recovery keyframe after Watch(HoldsNothing).
+message Took {
+  uint32 version = 1 [(buf.validate.field).required = true];
+}
+
+// ---------------------------------------------------------------------------
+// The lane: one opening from the viewer, then video frames from the daemon, one way.
+
+message LaneOpening {
+  bytes capability = 1 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
+  Holds holds = 2 [(buf.validate.field).required = true];
+}
+
+message Frame {
+  uint32 version = 1 [(buf.validate.field).required = true];
+  Coding coding = 2 [(buf.validate.field).required = true];
+  // Capture to lane send in microseconds.
+  uint32 pipe_us = 3 [(buf.validate.field).required = true];
+  // One AV1 temporal unit (starts with temporal delimiter OBU).
+  bytes av1 = 4 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+}
+enum Coding {
+  CODING_KEY = 1;
+  CODING_DELTA = 2;
+}
+
+// ---------------------------------------------------------------------------
+// The page's WebSocket to its relay: multiplexing control and lane over one socket.
+
+message FromPage {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    Up up = 1;
+    LaneOpening open_lane = 2;
+  }
+}
+message ToPage {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    Down down = 1;
+    Frame frame = 2;
+    LaneEnded lane_ended = 3;
+    RelayEnded ended = 4;
+  }
+}
+message LaneEnded {}
+message RelayEnded {
+  oneof why {
+    option (buf.validate.oneof).required = true;
+    NoDoor no_door = 1;           // ssh has no master connection to ride: open the door first
+    Failure ssh = 2;              // ssh failed to start or exited
+    Failure control_ended = 3;    // the control stream ended unexpectedly without Ended
+    Failure lane_refused = 4;     // the lane socket refused or failed during LaneOpening write
+    Failure malformed = 5;        // framing or envelope violation on the relay's inspected fields
+  }
+}
+message NoDoor {}
+message Failure {
+  string detail = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_len: 1024}];
+}
+
+// ---------------------------------------------------------------------------
+// USB HID Keyboard/Keypad usage page (0x07), matching UIKey.keyCode directly.
+// Exactly the 144 usages in 0x04..0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
+// (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1) that have both a W3C KeyboardEvent.code
+// and a Linux evdev code (a superset of every macOS Quartz virtual key code on page 0x07;
+// zero duplicate DOM, evdev, or Mac codes).
+// Named after W3C KeyboardEvent.code in UPPER_SNAKE_CASE under KEY_USAGE_.
+enum KeyUsage {
+  KEY_USAGE_KEY_A = 0x04;
+  KEY_USAGE_KEY_B = 0x05;
+  KEY_USAGE_KEY_C = 0x06;
+  KEY_USAGE_KEY_D = 0x07;
+  KEY_USAGE_KEY_E = 0x08;
+  KEY_USAGE_KEY_F = 0x09;
+  KEY_USAGE_KEY_G = 0x0A;
+  KEY_USAGE_KEY_H = 0x0B;
+  KEY_USAGE_KEY_I = 0x0C;
+  KEY_USAGE_KEY_J = 0x0D;
+  KEY_USAGE_KEY_K = 0x0E;
+  KEY_USAGE_KEY_L = 0x0F;
+  KEY_USAGE_KEY_M = 0x10;
+  KEY_USAGE_KEY_N = 0x11;
+  KEY_USAGE_KEY_O = 0x12;
+  KEY_USAGE_KEY_P = 0x13;
+  KEY_USAGE_KEY_Q = 0x14;
+  KEY_USAGE_KEY_R = 0x15;
+  KEY_USAGE_KEY_S = 0x16;
+  KEY_USAGE_KEY_T = 0x17;
+  KEY_USAGE_KEY_U = 0x18;
+  KEY_USAGE_KEY_V = 0x19;
+  KEY_USAGE_KEY_W = 0x1A;
+  KEY_USAGE_KEY_X = 0x1B;
+  KEY_USAGE_KEY_Y = 0x1C;
+  KEY_USAGE_KEY_Z = 0x1D;
+  KEY_USAGE_DIGIT1 = 0x1E;
+  KEY_USAGE_DIGIT2 = 0x1F;
+  KEY_USAGE_DIGIT3 = 0x20;
+  KEY_USAGE_DIGIT4 = 0x21;
+  KEY_USAGE_DIGIT5 = 0x22;
+  KEY_USAGE_DIGIT6 = 0x23;
+  KEY_USAGE_DIGIT7 = 0x24;
+  KEY_USAGE_DIGIT8 = 0x25;
+  KEY_USAGE_DIGIT9 = 0x26;
+  KEY_USAGE_DIGIT0 = 0x27;
+  KEY_USAGE_ENTER = 0x28;
+  KEY_USAGE_ESCAPE = 0x29;
+  KEY_USAGE_BACKSPACE = 0x2A;
+  KEY_USAGE_TAB = 0x2B;
+  KEY_USAGE_SPACE = 0x2C;
+  KEY_USAGE_MINUS = 0x2D;
+  KEY_USAGE_EQUAL = 0x2E;
+  KEY_USAGE_BRACKET_LEFT = 0x2F;
+  KEY_USAGE_BRACKET_RIGHT = 0x30;
+  KEY_USAGE_BACKSLASH = 0x31;
+  KEY_USAGE_SEMICOLON = 0x33;
+  KEY_USAGE_QUOTE = 0x34;
+  KEY_USAGE_BACKQUOTE = 0x35;
+  KEY_USAGE_COMMA = 0x36;
+  KEY_USAGE_PERIOD = 0x37;
+  KEY_USAGE_SLASH = 0x38;
+  KEY_USAGE_CAPS_LOCK = 0x39;
+  KEY_USAGE_F1 = 0x3A;
+  KEY_USAGE_F2 = 0x3B;
+  KEY_USAGE_F3 = 0x3C;
+  KEY_USAGE_F4 = 0x3D;
+  KEY_USAGE_F5 = 0x3E;
+  KEY_USAGE_F6 = 0x3F;
+  KEY_USAGE_F7 = 0x40;
+  KEY_USAGE_F8 = 0x41;
+  KEY_USAGE_F9 = 0x42;
+  KEY_USAGE_F10 = 0x43;
+  KEY_USAGE_F11 = 0x44;
+  KEY_USAGE_F12 = 0x45;
+  KEY_USAGE_PRINT_SCREEN = 0x46;
+  KEY_USAGE_SCROLL_LOCK = 0x47;
+  KEY_USAGE_PAUSE = 0x48;
+  KEY_USAGE_INSERT = 0x49;
+  KEY_USAGE_HOME = 0x4A;
+  KEY_USAGE_PAGE_UP = 0x4B;
+  KEY_USAGE_DELETE = 0x4C;
+  KEY_USAGE_END = 0x4D;
+  KEY_USAGE_PAGE_DOWN = 0x4E;
+  KEY_USAGE_ARROW_RIGHT = 0x4F;
+  KEY_USAGE_ARROW_LEFT = 0x50;
+  KEY_USAGE_ARROW_DOWN = 0x51;
+  KEY_USAGE_ARROW_UP = 0x52;
+  KEY_USAGE_NUM_LOCK = 0x53;
+  KEY_USAGE_NUMPAD_DIVIDE = 0x54;
+  KEY_USAGE_NUMPAD_MULTIPLY = 0x55;
+  KEY_USAGE_NUMPAD_SUBTRACT = 0x56;
+  KEY_USAGE_NUMPAD_ADD = 0x57;
+  KEY_USAGE_NUMPAD_ENTER = 0x58;
+  KEY_USAGE_NUMPAD1 = 0x59;
+  KEY_USAGE_NUMPAD2 = 0x5A;
+  KEY_USAGE_NUMPAD3 = 0x5B;
+  KEY_USAGE_NUMPAD4 = 0x5C;
+  KEY_USAGE_NUMPAD5 = 0x5D;
+  KEY_USAGE_NUMPAD6 = 0x5E;
+  KEY_USAGE_NUMPAD7 = 0x5F;
+  KEY_USAGE_NUMPAD8 = 0x60;
+  KEY_USAGE_NUMPAD9 = 0x61;
+  KEY_USAGE_NUMPAD0 = 0x62;
+  KEY_USAGE_NUMPAD_DECIMAL = 0x63;
+  KEY_USAGE_INTL_BACKSLASH = 0x64;
+  KEY_USAGE_CONTEXT_MENU = 0x65;
+  KEY_USAGE_POWER = 0x66;
+  KEY_USAGE_NUMPAD_EQUAL = 0x67;
+  KEY_USAGE_F13 = 0x68;
+  KEY_USAGE_F14 = 0x69;
+  KEY_USAGE_F15 = 0x6A;
+  KEY_USAGE_F16 = 0x6B;
+  KEY_USAGE_F17 = 0x6C;
+  KEY_USAGE_F18 = 0x6D;
+  KEY_USAGE_F19 = 0x6E;
+  KEY_USAGE_F20 = 0x6F;
+  KEY_USAGE_F21 = 0x70;
+  KEY_USAGE_F22 = 0x71;
+  KEY_USAGE_F23 = 0x72;
+  KEY_USAGE_F24 = 0x73;
+  KEY_USAGE_OPEN = 0x74;
+  KEY_USAGE_HELP = 0x75;
+  KEY_USAGE_SELECT = 0x77;
+  KEY_USAGE_AGAIN = 0x79;
+  KEY_USAGE_UNDO = 0x7A;
+  KEY_USAGE_CUT = 0x7B;
+  KEY_USAGE_COPY = 0x7C;
+  KEY_USAGE_PASTE = 0x7D;
+  KEY_USAGE_FIND = 0x7E;
+  KEY_USAGE_AUDIO_VOLUME_MUTE = 0x7F;
+  KEY_USAGE_AUDIO_VOLUME_UP = 0x80;
+  KEY_USAGE_AUDIO_VOLUME_DOWN = 0x81;
+  KEY_USAGE_NUMPAD_COMMA = 0x85;
+  KEY_USAGE_INTL_RO = 0x87;
+  KEY_USAGE_KANA_MODE = 0x88;
+  KEY_USAGE_INTL_YEN = 0x89;
+  KEY_USAGE_CONVERT = 0x8A;
+  KEY_USAGE_NON_CONVERT = 0x8B;
+  KEY_USAGE_LANG1 = 0x90;
+  KEY_USAGE_LANG2 = 0x91;
+  KEY_USAGE_LANG3 = 0x92;
+  KEY_USAGE_LANG4 = 0x93;
+  KEY_USAGE_LANG5 = 0x94;
+  KEY_USAGE_NUMPAD_PAREN_LEFT = 0xB6;
+  KEY_USAGE_NUMPAD_PAREN_RIGHT = 0xB7;
+  KEY_USAGE_CONTROL_LEFT = 0xE0;
+  KEY_USAGE_SHIFT_LEFT = 0xE1;
+  KEY_USAGE_ALT_LEFT = 0xE2;
+  KEY_USAGE_META_LEFT = 0xE3;
+  KEY_USAGE_CONTROL_RIGHT = 0xE4;
+  KEY_USAGE_SHIFT_RIGHT = 0xE5;
+  KEY_USAGE_ALT_RIGHT = 0xE6;
+  KEY_USAGE_META_RIGHT = 0xE7;
+}

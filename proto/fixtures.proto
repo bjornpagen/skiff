@@ -1,0 +1,169 @@
+edition = "2023";
+
+package voxl.fixtures;
+
+import "buf/validate/validate.proto";
+import "voxl.proto";
+
+option features.enum_type = CLOSED;
+
+// ---------------------------------------------------------------------------
+// Physical key bijection table (apple/Fixtures/keys.binpb).
+// Transcribed from Chromium ui/events/keycodes/dom/dom_code_data.inc at
+// commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1.
+
+message KeyTable {
+  repeated KeyRow rows = 1 [(buf.validate.field).repeated = {min_items: 144, max_items: 144}];
+}
+
+message KeyRow {
+  voxl.KeyUsage usage = 1 [(buf.validate.field).required = true];
+  string dom_code = 2 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
+  uint32 evdev = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 247}];
+  // Absent when macOS has no virtual key code (e.g. PrintScreen, F21..F24).
+  // NEVER use 0 for absent: 0x00 is kVK_ANSI_A (KeyA)!
+  uint32 mac_virtual_key = 4 [(buf.validate.field).uint32.lte = 0x7F];
+}
+
+// ---------------------------------------------------------------------------
+// Wire boundary conformance vectors (apple/Fixtures/wire.binpb).
+
+message WireCases {
+  repeated WireCase cases = 1;
+}
+
+enum MessageKind {
+  MESSAGE_KIND_OPENING = 1;
+  MESSAGE_KIND_ANSWER = 2;
+  MESSAGE_KIND_DOWN = 3;
+  MESSAGE_KIND_UP = 4;
+  MESSAGE_KIND_LANE_OPENING = 5;
+  MESSAGE_KIND_FRAME = 6;
+  MESSAGE_KIND_FROM_PAGE = 7;
+  MESSAGE_KIND_TO_PAGE = 8;
+}
+
+enum RefusalRule {
+  REFUSAL_RULE_TRUNCATED = 1;
+  REFUSAL_RULE_OVERLONG_VARINT = 2;
+  REFUSAL_RULE_OVER_MAX_MESSAGE = 3;
+  REFUSAL_RULE_WIRE_DECODE = 4;
+  REFUSAL_RULE_UNKNOWN_FIELD = 5;
+  REFUSAL_RULE_MISSING_ONEOF = 6;
+  REFUSAL_RULE_MISSING_REQUIRED = 7;
+  REFUSAL_RULE_OUT_OF_RANGE = 8;
+  REFUSAL_RULE_INVALID_LENGTH = 9;
+  REFUSAL_RULE_INVALID_PATTERN = 10;
+  REFUSAL_RULE_DUPLICATE_ITEM = 11;
+  REFUSAL_RULE_CURSOR_PIXELS = 12;
+  REFUSAL_RULE_CURSOR_HOT = 13;
+  REFUSAL_RULE_SELECTION_UNIQUE = 14;
+  REFUSAL_RULE_SELECTION_TOO_LARGE = 15;
+  REFUSAL_RULE_REPRESENTATION_TEXT = 16;
+  REFUSAL_RULE_LINK_SCHEME = 17;
+  REFUSAL_RULE_LINK_URI = 18;
+  REFUSAL_RULE_LINK_WITHOUT_HOST = 19;
+  REFUSAL_RULE_POINTER_EMPTY = 20;
+  REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 21;
+  REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY = 22;
+  REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 23;
+  REFUSAL_RULE_TEXT_COMMIT_NUL = 24;
+  REFUSAL_RULE_TEXT_DELETE_EMPTY = 25;
+  REFUSAL_RULE_AUDIO_SAMPLES = 26;
+}
+
+message WireMessage {
+  MessageKind kind = 1 [(buf.validate.field).required = true];
+  bytes payload = 2 [(buf.validate.field).required = true];
+}
+
+message WireCase {
+  string name = 1 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
+  oneof input {
+    option (buf.validate.oneof).required = true;
+    WireMessage message = 2;
+    bytes framed = 3;
+  }
+  oneof verdict {
+    option (buf.validate.oneof).required = true;
+    bytes canonical = 4;
+    RefusalRule refused = 5;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded AV1 streams (apple/Fixtures/av1.binpb).
+
+message Av1Clip {
+  repeated Av1Stream streams = 1 [(buf.validate.field).repeated.min_items = 1];
+}
+
+message Av1Stream {
+  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.gte = 1];
+  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.gte = 1];
+  string codec = 3 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
+  uint32 level = 4 [(buf.validate.field).required = true];
+  bytes sequence_header = 5 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+  bytes av1c = 6 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+  bytes key = 7 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+  bytes delta = 8 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+}
+
+// ---------------------------------------------------------------------------
+// Shared viewer Session state-machine traces (apple/Fixtures/sessions.binpb).
+
+message SessionTraces {
+  repeated SessionTrace traces = 1;
+}
+
+message SessionTrace {
+  string name = 1 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
+  bool initial_watch = 2 [(buf.validate.field).required = true];
+  bool initial_audio = 3 [(buf.validate.field).required = true];
+  repeated SessionStep steps = 4;
+}
+
+message SessionStep {
+  SessionEvent event = 1 [(buf.validate.field).required = true];
+  repeated SessionAction actions = 2;
+}
+
+message SessionEvent {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    voxl.Down down = 1;
+    string control_ended = 2;
+    LaneConnected lane_connected = 3;
+    string lane_refused = 4;
+    string lane_unattached = 5;
+    voxl.Frame frame = 6;
+    string lane_ended = 7;
+    uint32 decoded = 8;
+    uint32 decoder_lost = 9;
+    string decoder_failed = 10;
+    voxl.Up say = 11;
+    bool wants_video = 12;
+    bool wants_audio = 13;
+    SessionClose close = 14;
+  }
+}
+message LaneConnected {}
+message SessionClose {}
+
+message SessionAction {
+  oneof is {
+    option (buf.validate.oneof).required = true;
+    ConnectLane connect_lane = 1;
+    voxl.LaneOpening attach_lane = 2;
+    voxl.Up send = 3;
+    voxl.Frame decode = 4;
+    voxl.AudioPacket play = 5;
+    voxl.AudioStatus audio_status = 6;
+    voxl.AudioStatus mic_status = 7;
+    voxl.Cursor cursor = 8;
+    voxl.Selection selection = 9;
+    voxl.Link link = 10;
+    string end = 11;
+  }
+}
+message ConnectLane {}

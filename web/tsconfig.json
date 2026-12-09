@@ -2,10 +2,14 @@
 	// The page (main thread). Type-check all three (no packages needed):
 	//   tsc -p web && tsc -p web/tsconfig.worker.json && tsc -p web/tsconfig.worklet.json
 	"extends": "./tsconfig.base.json",
-	"compilerOptions": { "lib": ["ES2022", "DOM", "DOM.Iterable"] },
+	"compilerOptions": {
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
+		"allowImportingTsExtensions": true
+	},
 	"include": [
 		"src/client",
 		"src/protocol.ts",
+		"src/wire",
 		"src/wire.json",
 		"src/types/dom-extra.d.ts"
 	]

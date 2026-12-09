@@ -1,0 +1,410 @@
+import Foundation
+import Testing
+
+@testable import VoxlWire
+
+private let fixturesDirectory = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent() // VoxlWireTests
+    .deletingLastPathComponent() // Tests
+    .deletingLastPathComponent() // apple
+    .appendingPathComponent("Fixtures", isDirectory: true)
+
+private func loadFixture(_ name: String) throws -> Data {
+    try Data(contentsOf: fixturesDirectory.appendingPathComponent(name))
+}
+
+private func refusalRule(for error: ProtocolError) -> Voxl_Fixtures_RefusalRule {
+    switch error {
+    case .truncated: return .truncated
+    case .overlongVarint: return .overlongVarint
+    case .overMaxMessage: return .overMaxMessage
+    case .wireDecode: return .wireDecode
+    case .unknownField: return .unknownField
+    case .missingOneof: return .missingOneof
+    case .missingRequired: return .missingRequired
+    case .outOfRange: return .outOfRange
+    case .invalidLength: return .invalidLength
+    case .invalidPattern: return .invalidPattern
+    case .duplicateItem: return .duplicateItem
+    case .cursorPixels: return .cursorPixels
+    case .cursorHot: return .cursorHot
+    case .selectionUnique: return .selectionUnique
+    case .selectionTooLarge: return .selectionTooLarge
+    case .representationText: return .representationText
+    case .linkScheme: return .linkScheme
+    case .linkURI: return .linkUri
+    case .linkWithoutHost: return .linkWithoutHost
+    case .pointerEmpty: return .pointerEmpty
+    case .pointerButtonsUnique: return .pointerButtonsUnique
+    case .continuousScrollEmpty: return .continuousScrollEmpty
+    case .discreteScrollEmpty: return .discreteScrollEmpty
+    case .textCommitNul: return .textCommitNul
+    case .textDeleteEmpty: return .textDeleteEmpty
+    case .audioSamples: return .audioSamples
+    }
+}
+
+private func roundTripMessage(
+    kind: Voxl_Fixtures_MessageKind,
+    payload: Data
+) throws(ProtocolError) -> Data {
+    func check<M: WireMessage>(_ type: M.Type) throws(ProtocolError) -> Data {
+        let decoded = try M.decode(payload)
+        let reencoded = decoded.encode()
+        let redecoded = try M.decode(reencoded)
+        guard redecoded == decoded else {
+            throw .wireDecode("re-decoded value differed from original decoded value")
+        }
+        return reencoded
+    }
+
+    switch kind {
+    case .opening: return try check(Opening.self)
+    case .answer: return try check(Answer.self)
+    case .down: return try check(Down.self)
+    case .up: return try check(Up.self)
+    case .laneOpening: return try check(LaneOpening.self)
+    case .frame: return try check(Frame.self)
+    case .fromPage: return try check(FromPage.self)
+    case .toPage: return try check(ToPage.self)
+    }
+}
+
+@Suite struct VoxlWireTests {
+    @Test func keysFixtureMatchesBijection144() throws {
+        let data = try loadFixture("keys.binpb")
+        let table = try decodeFixtureProto(Voxl_Fixtures_KeyTable.self, from: data)
+        #expect(!hasUnknownFields(table))
+        #expect(table.rows.count == 144)
+        #expect(KeyUsage.allCases.count == 144)
+
+        // KeyA must explicitly carry macVirtualKey == 0 (never conflated with nil).
+        #expect(KeyUsage.keyA.macVirtualKey == 0)
+        #expect(KeyUsage.fromMacVirtualKey(0) == .keyA)
+
+        var seenHIDs = Set<UInt32>()
+        var seenEvdevs = Set<UInt16>()
+        var seenDOMs = Set<String>()
+        var seenMacVKs = Set<UInt16>()
+        var previousHID: UInt32 = 0
+
+        for (index, row) in table.rows.enumerated() {
+            #expect(!hasUnknownFields(row), "row \(index) has unknown fields")
+            #expect(row.hasUsage, "row \(index) missing usage")
+            #expect(row.hasDomCode, "row \(index) missing dom_code")
+            #expect(row.hasEvdev, "row \(index) missing evdev")
+
+            let hid = UInt32(row.usage.rawValue)
+            let key = try #require(KeyUsage.fromHID(hid), "missing KeyUsage for HID \(hid)")
+            #expect(KeyUsage.allCases[index] == key)
+            #expect(key.hid == hid)
+            #expect(hid > previousHID, "keys not ascending at \(key)")
+            previousHID = hid
+            #expect(seenHIDs.insert(hid).inserted)
+
+            #expect(key.domCode == row.domCode)
+            #expect(KeyUsage.fromDOMCode(row.domCode) == key)
+            #expect(seenDOMs.insert(row.domCode).inserted)
+
+            let evdev = try #require(UInt16(exactly: row.evdev))
+            #expect(key.evdev == evdev)
+            #expect(KeyUsage.fromEvdev(evdev) == key)
+            #expect(seenEvdevs.insert(evdev).inserted)
+
+            if row.hasMacVirtualKey {
+                let vk = try #require(UInt16(exactly: row.macVirtualKey))
+                #expect(key.macVirtualKey == vk, "\(key) macVirtualKey mismatch")
+                #expect(KeyUsage.fromMacVirtualKey(vk) == key, "\(key) fromMacVirtualKey mismatch")
+                #expect(seenMacVKs.insert(vk).inserted)
+            } else {
+                #expect(key.macVirtualKey == nil, "\(key) should have nil macVirtualKey")
+            }
+        }
+
+        // Verify gaps and out-of-range lookups return nil.
+        #expect(KeyUsage.fromHID(0x00) == nil)
+        #expect(KeyUsage.fromHID(0x32) == nil)
+        #expect(KeyUsage.fromHID(0xFF) == nil)
+        #expect(KeyUsage.fromHID(0x1000) == nil)
+        #expect(KeyUsage.fromEvdev(0) == nil)
+        #expect(KeyUsage.fromEvdev(255) == nil)
+        #expect(KeyUsage.fromEvdev(999) == nil)
+        #expect(KeyUsage.fromMacVirtualKey(0x80) == nil)
+        #expect(KeyUsage.fromDOMCode("") == nil)
+        #expect(KeyUsage.fromDOMCode("NoSuchKey") == nil)
+    }
+
+    @Test func av1FixtureDecodesCleanly() throws {
+        let data = try loadFixture("av1.binpb")
+        let clip = try decodeFixtureProto(Voxl_Fixtures_Av1Clip.self, from: data)
+        #expect(!hasUnknownFields(clip))
+        #expect(clip.streams.count == 6)
+
+        let temporalDelimiter = Data([0x12, 0x00])
+        for (index, stream) in clip.streams.enumerated() {
+            #expect(!hasUnknownFields(stream), "stream \(index) has unknown fields")
+            #expect(stream.hasWidth && stream.width >= 1)
+            #expect(stream.hasHeight && stream.height >= 1)
+            #expect(stream.hasCodec)
+            #expect(stream.hasLevel)
+            #expect(stream.hasSequenceHeader && !stream.sequenceHeader.isEmpty)
+            #expect(stream.hasAv1C && !stream.av1C.isEmpty)
+            #expect(stream.hasKey && !stream.key.isEmpty)
+            #expect(stream.hasDelta && !stream.delta.isEmpty)
+
+            let codec = try Codec(stream.codec)
+            #expect(codec.rawValue == stream.codec)
+            #expect(stream.key.starts(with: temporalDelimiter))
+            #expect(stream.delta.starts(with: temporalDelimiter))
+
+            let keyFrame = try Frame(version: 1, coding: .key, pipeUs: 100, av1: stream.key)
+            #expect(try Frame.decode(keyFrame.encode()) == keyFrame)
+            let deltaFrame = try Frame(version: 2, coding: .delta, pipeUs: 120, av1: stream.delta)
+            #expect(try Frame.decode(deltaFrame.encode()) == deltaFrame)
+        }
+    }
+
+    @Test func wireFixtureConformanceAll181CasesAnd26Rules() throws {
+        let data = try loadFixture("wire.binpb")
+        let suite = try decodeFixtureProto(Voxl_Fixtures_WireCases.self, from: data)
+        #expect(!hasUnknownFields(suite))
+        #expect(suite.cases.count == 181)
+
+        var seenNames = Set<String>()
+        var rulesSeen = Set<Voxl_Fixtures_RefusalRule>()
+        var validCount = 0
+        var refusedCount = 0
+
+        for wireCase in suite.cases {
+            #expect(!hasUnknownFields(wireCase))
+            #expect(wireCase.hasName)
+            let name = wireCase.name
+            #expect(seenNames.insert(name).inserted, "duplicate case name: \(name)")
+
+            let input = try #require(wireCase.input, "\(name): missing input")
+            let verdict = try #require(wireCase.verdict, "\(name): missing verdict")
+
+            switch (input, verdict) {
+            case (.message(let msg), .canonical(let want)):
+                #expect(!hasUnknownFields(msg), "\(name): WireMessage has unknown fields")
+                #expect(msg.hasKind && msg.hasPayload, "\(name): incomplete WireMessage")
+                validCount += 1
+
+                let got = try roundTripMessage(kind: msg.kind, payload: msg.payload)
+                #expect(got == want, "\(name): canonical mismatch")
+
+                // Idempotence: canonical bytes decode and re-encode identically.
+                let again = try roundTripMessage(kind: msg.kind, payload: got)
+                #expect(again == got, "\(name): not idempotent")
+
+            case (.message(let msg), .refused(let wantRule)):
+                #expect(!hasUnknownFields(msg), "\(name): WireMessage has unknown fields")
+                #expect(msg.hasKind && msg.hasPayload, "\(name): incomplete WireMessage")
+                refusedCount += 1
+                rulesSeen.insert(wantRule)
+
+                do {
+                    _ = try roundTripMessage(kind: msg.kind, payload: msg.payload)
+                    Issue.record("\(name): expected refusal \(wantRule), but decoded cleanly")
+                } catch {
+                    #expect(
+                        refusalRule(for: error) == wantRule,
+                        "\(name): expected \(wantRule), got \(error)"
+                    )
+                }
+
+            case (.framed(let framed), .canonical(let want)):
+                validCount += 1
+                let unframed = try unframeExact(framed)
+                #expect(unframed == want, "\(name): unframed payload mismatch")
+                let reframed = try frameBytes(want)
+                #expect(reframed == framed, "\(name): re-framed bytes mismatch")
+
+                // Verify streaming Framer yields the exact same payload 1 byte at a time.
+                var framer = Framer()
+                var collected: [Data] = []
+                for byte in framed {
+                    framer.push([byte])
+                    while let frame = try framer.nextFrame() {
+                        collected.append(frame)
+                    }
+                }
+                try framer.finish()
+                #expect(collected == [want], "\(name): streaming framer mismatch")
+
+            case (.framed(let framed), .refused(let wantRule)):
+                refusedCount += 1
+                rulesSeen.insert(wantRule)
+
+                do {
+                    _ = try decodeFramedSlice(framed)
+                    Issue.record("\(name): expected framed refusal \(wantRule), but decoded cleanly")
+                } catch {
+                    #expect(
+                        refusalRule(for: error) == wantRule,
+                        "\(name): expected framed \(wantRule), got \(error)"
+                    )
+                }
+            }
+        }
+
+        #expect(validCount == 89)
+        #expect(refusedCount == 92)
+        #expect(rulesSeen.count == 26)
+        for rule in Voxl_Fixtures_RefusalRule.allCases {
+            #expect(rulesSeen.contains(rule), "wire.binpb missing coverage for \(rule)")
+        }
+    }
+
+    @Test func streamingFramerArbitraryChunkingAndErrors() throws {
+        let messages: [Data] = [
+            Opening.join.encode(),
+            Opening.stats.encode(),
+            Opening.open(try Link("https://example.com/a?x=1")).encode(),
+            Data(repeating: 0xAB, count: 300),
+        ]
+        var stream = Data()
+        for msg in messages {
+            try writeFramedBytes(msg, into: &stream)
+        }
+
+        var framer = Framer()
+        var decoded: [Data] = []
+        for byte in stream {
+            framer.push([byte])
+            while let frame = try framer.nextFrame() {
+                decoded.append(frame)
+            }
+        }
+        try framer.finish()
+        #expect(framer.isEmpty)
+        #expect(decoded == messages)
+
+        // Partial frame at EOF returns .truncated.
+        var partial = Framer()
+        partial.push([0x05, 0x01, 0x02])
+        #expect(try partial.nextFrame() == nil)
+        #expect(throws: ProtocolError.truncated) {
+            try partial.finish()
+        }
+
+        // Overlong varint fails immediately without waiting for more bytes.
+        var overlong = Framer()
+        overlong.push([UInt8](repeating: 0x80, count: 10))
+        #expect(throws: ProtocolError.overlongVarint) {
+            _ = try overlong.nextFrame()
+        }
+
+        // Over-max message fails immediately as soon as varint completes.
+        var huge = Framer()
+        var header = Data()
+        encodeVarint(UInt64(maxMessage + 1), into: &header)
+        huge.push(header)
+        #expect(throws: ProtocolError.overMaxMessage(length: UInt64(maxMessage + 1))) {
+            _ = try huge.nextFrame()
+        }
+
+        // Trailing bytes rejected by unframeExact.
+        let extra = Data([0x01, 0xAA, 0xBB])
+        #expect(throws: ProtocolError.wireDecode("trailing bytes after frame")) {
+            _ = try unframeExact(extra)
+        }
+
+        // Sliced Data with non-zero startIndex works cleanly.
+        let prefixed = Data([0xFF, 0xFF]) + stream
+        let slice = prefixed.dropFirst(2)
+        let (firstMsg, rest) = try Opening.decodeFramed(slice)
+        #expect(firstMsg == .join)
+        #expect(!rest.isEmpty)
+    }
+
+    @Test func capabilityRedactionAndSchemaDigestAndURIEdges() throws {
+        let cap = try Capability(bytes: [UInt8](repeating: 0xDE, count: 32))
+        #expect(String(describing: cap) == "Capability([REDACTED])")
+        #expect(String(reflecting: cap) == "Capability([REDACTED])")
+        #expect(!String(reflecting: cap).lowercased().contains("de"))
+        #expect(cap == (try Capability(bytes: [UInt8](repeating: 0xDE, count: 32))))
+        #expect(cap != (try Capability(bytes: [UInt8](repeating: 0xDF, count: 32))))
+        #expect(Capability.mint().bytes.count == 32)
+
+        #expect(SchemaDigest.current.isCurrent)
+        let other = try SchemaDigest(bytes: [UInt8](repeating: 0, count: 32))
+        #expect(!other.isCurrent)
+
+        // RFC 6874 IPv6 zone ID and IPv4-mapped IPv6 addresses.
+        _ = try Link("http://[fe80::1%25en0]:8080/ok")
+        _ = try Link("http://[::ffff:192.0.2.1]/path")
+        _ = try Link("https://[1:2:3:4:5:6:7::]/")
+        _ = try Link("https://[::]/")
+
+        // Rejected IPv6 / percent-UTF-8 edge cases.
+        #expect(throws: ProtocolError.linkURI) {
+            _ = try Link("https://[1:2:3:4:5:6:7:8::]/")
+        }
+        #expect(throws: ProtocolError.linkURI) {
+            _ = try Link("https://[::ffff:192.0.2.999]/")
+        }
+        #expect(throws: ProtocolError.linkURI) {
+            _ = try Link("https://exa%ffmple.com/")
+        }
+        #expect(throws: ProtocolError.linkURI) {
+            _ = try Link("https://example.com/café")
+        }
+    }
+
+    @Test func wireTypeMismatchesAndNestedUnknownsAndCompaction() throws {
+        // Known enum field (Answer.told = field 3) sent with wrong wire type (length-delimited) -> wireDecode.
+        #expect(throws: ProtocolError.self) {
+            _ = try Answer.decode(Data([0x1A, 0x01, 0x01]))
+        }
+        do {
+            _ = try Answer.decode(Data([0x1A, 0x01, 0x01]))
+            Issue.record("expected wireDecode")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Known oneof submessage field (Down.open = field 1) sent with wrong wire type (varint) -> wireDecode.
+        do {
+            _ = try Down.decode(Data([0x08, 0x01]))
+            Issue.record("expected wireDecode")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Framer compaction across >4 KiB of streamed frames.
+        var framer = Framer()
+        let chunk = Data(repeating: 0x42, count: 600)
+        var wire = Data()
+        for _ in 0..<12 {
+            try writeFramedBytes(chunk, into: &wire)
+        }
+        framer.push(wire)
+        var count = 0
+        while let frame = try framer.nextFrame() {
+            #expect(frame == chunk)
+            count += 1
+        }
+        #expect(count == 12)
+        try framer.finish()
+
+        // Domain constructor boundary checks (Unicode scalar count vs UTF-8 byte count).
+        let emoji1024 = String(repeating: "🎉", count: 1024) // 1024 scalars, 4096 UTF-8 bytes
+        #expect(try Failure(emoji1024).detail == emoji1024)
+        #expect(try TextCommit(emoji1024).text == emoji1024)
+        let emoji1025 = String(repeating: "🎉", count: 1025)
+        #expect(throws: ProtocolError.invalidLength("detail")) {
+            _ = try Failure(emoji1025)
+        }
+        #expect(throws: ProtocolError.invalidLength("text_commit.text")) {
+            _ = try TextCommit(emoji1025)
+        }
+        #expect(throws: ProtocolError.textCommitNul) {
+            _ = try TextCommit("ok\u{0000}bad")
+        }
+        #expect(throws: ProtocolError.audioSamples(500)) {
+            _ = try AudioSamples(samples: 500)
+        }
+        #expect(AudioSamples.allCases.map(\.count) == [120, 240, 480, 960, 1920, 2880])
+    }
+}

@@ -10,7 +10,7 @@
 		"browser": true,
 		"es2022": true
 	},
-	"ignorePatterns": ["target/**", "node_modules/**"],
+	"ignorePatterns": ["target/**", "node_modules/**", "web/src/gen/**"],
 	"rules": {
 		"typescript/no-non-null-assertion": "error",
 		"typescript/no-explicit-any": "error",
@@ -19,6 +19,35 @@
 			{
 				"assertionStyle": "never"
 			}
+		],
+		"eslint/no-restricted-imports": [
+			"error",
+			{
+				"patterns": [
+					{
+						"group": [
+							"**/gen/**",
+							"**/gen/*",
+							"./gen/*",
+							"../gen/*",
+							"../../gen/*"
+						],
+						"message": "Import wire types and codecs from web/src/wire instead of generated files."
+					}
+				]
+			}
 		]
-	}
+	},
+	"overrides": [
+		{
+			"files": [
+				"web/src/wire/**/*.ts",
+				"web/src/wire.test.ts",
+				"web/src/protocol*.ts"
+			],
+			"rules": {
+				"eslint/no-restricted-imports": "off"
+			}
+		}
+	]
 }
