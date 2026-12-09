@@ -164,16 +164,22 @@ public final class UnixStream: FramedByteStream, @unchecked Sendable {
 
     private func send(_ data: Data) throws(StreamFault) {
         guard !data.isEmpty else { return }
-        try data.withUnsafeBytes { raw throws(StreamFault) in
-            guard let base = raw.baseAddress else { return }
+        let fault: StreamFault? = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
             var sent = 0
             while sent < raw.count {
                 let remaining = raw.count - sent
-                sent += try checked {
-                    Darwin.send(descriptor, base.advanced(by: sent), remaining, 0)
+                do throws(StreamFault) {
+                    sent += try checked {
+                        Darwin.send(descriptor, base.advanced(by: sent), remaining, 0)
+                    }
+                } catch {
+                    return error
                 }
             }
+            return nil
         }
+        if let fault { throw fault }
     }
 }
 
