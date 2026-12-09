@@ -99,9 +99,23 @@ struct Worker {
     done: std::sync::mpsc::Receiver<()>,
 }
 
-/// Rows `a..b` of a BGRX picture at `src` (`src_stride` bytes a row) into an I420 one of
-/// width `w` (chroma rows `suv` bytes): raw pointers, valid while `Rows::convert`, which
-/// holds the two pictures borrowed, waits for every band it handed out.
+/// Minimum sub-rect width in pixels before fanning out conversion rows across workers.
+///
+/// @limitKind provisional
+/// @owner voxl: src/convert.rs (`Rows::convert`)
+/// @unit pixels
+/// @scope horizontal width of one dirty band before waking worker threads
+/// @guards waking worker threads over `mpsc::sync_channel` for narrow bands (e.g. a
+///   vertical scrollbar or cursor column) costs more synchronization latency than converting inline
+/// @measure benchmark `Rows::convert` on metis-box across 64, 128, 256, 512 px sub-rect widths
+/// @origin added with `[x0..x1)` sub-rect conversion (2026-12-09)
+/// @recorded 2026-12-09
+#[cfg(target_os = "linux")]
+const MIN_WIDTH_FOR_WORKERS: usize = 256;
+
+/// Rows `a..b`, columns `x0..x1` of a BGRX picture at `src` (`src_stride` bytes a row) into
+/// an I420 one of width `w` (chroma rows `suv` bytes): raw pointers, valid while
+/// `Rows::convert`, which holds the two pictures borrowed, waits for every band it handed out.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct Band {
@@ -112,6 +126,8 @@ struct Band {
     v: *mut u8,
     w: usize,
     suv: usize,
+    x0: usize,
+    x1: usize,
     a: usize,
     b: usize,
 }
@@ -123,7 +139,7 @@ unsafe impl Send for Band {}
 
 #[cfg(target_os = "linux")]
 impl Band {
-    /// SAFETY: the pointers are valid for the band's rows, which nothing else writes.
+    /// SAFETY: the pointers are valid for the band's rows/columns, which nothing else writes.
     unsafe fn run(self) {
         let Band {
             src,
@@ -133,21 +149,23 @@ impl Band {
             v,
             w,
             suv,
+            x0,
+            x1,
             a,
             b,
         } = self;
         match COLOR {
             ColorSpace::SrgbFullBt601 => unsafe {
                 ARGBToJ420(
-                    src.add(a * src_stride),
+                    src.add(a * src_stride + x0 * 4),
                     src_stride as i32,
-                    y.add(a * w),
+                    y.add(a * w + x0),
                     w as i32,
-                    u.add((a / 2) * suv),
+                    u.add((a / 2) * suv + (x0 / 2)),
                     suv as i32,
-                    v.add((a / 2) * suv),
+                    v.add((a / 2) * suv + (x0 / 2)),
                     suv as i32,
-                    w as i32,
+                    (x1 - x0) as i32,
                     (b - a) as i32,
                 );
             },
@@ -181,21 +199,31 @@ impl Rows {
         Ok(Rows { workers })
     }
 
-    /// Converts rows `[y0, y1)` (even-aligned) of `src` into `dst`, in bands of at least
-    /// `MIN_ROWS_PER_WORKER` rows over the threads, each band's edges even for 4:2:0.
+    /// Converts pixels `[x0, x1) x [y0, y1)` (`x0` and `y0` even-aligned for 4:2:0) of `src`
+    /// into `dst`, fanning out across workers when the band is wide and tall enough to amortize
+    /// channel wakes.
     pub fn convert(
         &self,
         src: &[u8],
         src_stride: usize,
         dst: &mut I420,
+        x0: usize,
         y0: usize,
+        x1: usize,
         y1: usize,
     ) -> Result<(), String> {
-        let rows = y1 - y0;
-        if rows == 0 {
+        let rows = y1.saturating_sub(y0);
+        let cols = x1.saturating_sub(x0);
+        if rows == 0 || cols == 0 {
             return Ok(());
         }
-        let n = (self.workers.len() + 1).clamp(1, (rows / MIN_ROWS_PER_WORKER).max(1));
+        debug_assert!(x0 & 1 == 0 && y0 & 1 == 0);
+        let max_workers = if cols >= MIN_WIDTH_FOR_WORKERS {
+            (rows / MIN_ROWS_PER_WORKER).max(1)
+        } else {
+            1
+        };
+        let n = (self.workers.len() + 1).clamp(1, max_workers);
         let chunk = (rows.div_ceil(n) + 1) & !1;
         let (y, u, v) = (dst.y.as_mut_ptr(), dst.u.as_mut_ptr(), dst.v.as_mut_ptr());
         let (w, suv) = (dst.width, dst.stride_uv());
@@ -207,6 +235,8 @@ impl Rows {
             v,
             w,
             suv,
+            x0,
+            x1,
             a,
             b,
         };

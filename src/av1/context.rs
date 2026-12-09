@@ -2,8 +2,9 @@
 
 use super::color::cicp;
 use super::config::{
-    Shape, Stream, CDF_UPDATE_MODE, COST_UPDATES, ENABLE_CDEF, INTRA_BLOCK_COPY, PALETTE,
-    QUANTISER, REFERENCE_MOTION_VECTORS, SPEED, SUPERBLOCK_SIZE,
+    Shape, Stream, CDF_UPDATE_MODE, COST_UPDATES, ENABLE_CDEF, INTRA_BLOCK_COPY,
+    LOOPFILTER_CONTROL, PALETTE, QUANTISER, REFERENCE_MOTION_VECTORS, ROW_MT, SPEED,
+    SUPERBLOCK_SIZE,
 };
 use super::encoder::{Failed, FrameCoding, Planes};
 use super::ffi;
@@ -151,6 +152,11 @@ impl Context {
             )?;
             e.control("cdef", ffi::AV1E_SET_ENABLE_CDEF, ENABLE_CDEF)?;
             e.control(
+                "loop filter",
+                ffi::AV1E_SET_LOOPFILTER_CONTROL,
+                LOOPFILTER_CONTROL,
+            )?;
+            e.control(
                 "cdf update mode",
                 ffi::AV1E_SET_CDF_UPDATE_MODE,
                 CDF_UPDATE_MODE,
@@ -176,7 +182,7 @@ impl Context {
                 ffi::AV1E_SET_SUPERBLOCK_SIZE,
                 SUPERBLOCK_SIZE as c_int,
             )?;
-            e.control("row threads", ffi::AV1E_SET_ROW_MT, 1)?;
+            e.control("row threads", ffi::AV1E_SET_ROW_MT, ROW_MT)?;
             e.control(
                 "tile columns",
                 ffi::AV1E_SET_TILE_COLUMNS,

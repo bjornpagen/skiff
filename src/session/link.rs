@@ -243,7 +243,7 @@ pub(crate) mod tests {
         }
     }
 
-    const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+    const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / crate::video::FRAMERATE as u64);
 
     fn any_path(rng: &mut Xorshift, now: Instant) -> Simulated {
         let rate = 20_000u64 << rng.below(11);

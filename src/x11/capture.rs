@@ -163,7 +163,9 @@ impl Capture for Capturer {
 
     fn full(&self) -> Band {
         Band {
+            x0: 0,
             y0: 0,
+            x1: self.width,
             y1: self.height,
         }
     }
@@ -180,8 +182,16 @@ impl Capture for Capturer {
         Ok(())
     }
 
-    fn convert(&self, dst: &mut I420, y0: usize, y1: usize) -> Result<(), String> {
-        self.rows.convert(self.pixels(), self.stride, dst, y0, y1)
+    fn convert(&self, dst: &mut I420, band: Band) -> Result<(), String> {
+        self.rows.convert(
+            self.pixels(),
+            self.stride,
+            dst,
+            band.x0 as usize,
+            band.y0 as usize,
+            band.x1 as usize,
+            band.y1 as usize,
+        )
     }
 }
 

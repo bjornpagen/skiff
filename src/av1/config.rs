@@ -169,6 +169,63 @@ pub(crate) const REFERENCE_MOTION_VECTORS: c_int = 0;
 /// costing 1-2 ms/frame and softening crisp 1px un-antialiased glyph edges.
 pub(crate) const ENABLE_CDEF: c_int = 0;
 
+/// Disable AV1 deblocking loop filter (`AV1E_SET_LOOPFILTER_CONTROL = 0`).
+///
+/// @limitKind measured
+/// @owner voxl: src/av1/config.rs (`LOOPFILTER_CONTROL`)
+/// @unit libaom loop-filter mode (0 = off, 1 = all frames, 2 = ref only, 3 = high motion)
+/// @scope deblocking filter applied to every encoded desktop frame
+/// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 sweep across 2752x2064, 2064x2752,
+///   and 3024x1898 desktop workloads (2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment AWS r9gd.16xlarge (64-core Neoverse-V3), Ubuntu 26.04, libaom 3.13.1,
+///   `SPEED = 10`, `QUANTISER = 4`, `ENABLE_CDEF = 0`
+/// @workload tiny 32x32 deltas, 1200x1000 & 1400x1100 window drags (over flat teal and over
+///   dense syntax-highlighted text), and full-screen scrolling
+/// @result disabling loopfilter saves 3.7-10 ms/frame (tiny 6.0->3.6 ms, scroll 24.8->14.8 ms),
+///   raises UV PSNR by +4.3 dB (54.6->58.9 dB; Y 74.1 dB, max err 4) by stopping deblocking
+///   blur on 1px crisp text, and shrinks scroll frames 2.1-3.9x (13.6->3.7 KB) because the
+///   reconstructed reference frame stays sharp for inter motion prediction
+/// @decision set AV1E_SET_LOOPFILTER_CONTROL = 0
+/// @revalidate if QUANTISER is raised above 16 where block boundaries become visible
+pub(crate) const LOOPFILTER_CONTROL: c_int = 0;
+
+/// Disable row-based multithreading (`AV1E_SET_ROW_MT = 0`) in favor of lock-free tile-MT.
+///
+/// @limitKind measured
+/// @owner voxl: src/av1/config.rs (`ROW_MT`)
+/// @unit boolean control (0 = tile-MT only, 1 = row-MT + tile-MT)
+/// @scope libaom per-frame thread synchronization across the 2D tile grid
+/// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 `getrusage` + latency sweep (2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment AWS r9gd.16xlarge (64-core Neoverse-V3, 2 NUMA nodes), libaom 3.13.1
+/// @workload 24-frame 1400x1100 window drag at 2752x2064 on 32 tiles (8x4)
+/// @result because `Tiling::for_stream` keeps `threads <= tiles` (typically 2 tiles/thread),
+///   `ROW_MT = 0` eliminates per-superblock-row mutex/condvar contention, cutting voluntary
+///   context switches 17.4x (16,251 -> 932) and saving 1-4 ms/frame
+/// @decision set AV1E_SET_ROW_MT = 0
+/// @revalidate if tiling ever assigns fewer tiles than encoder threads
+pub(crate) const ROW_MT: c_int = 0;
+
+/// Upper bound on libaom encoder threads (`g_threads`) across the 2D tile grid.
+///
+/// @limitKind measured
+/// @owner voxl: src/av1/config.rs (`MAX_ENCODE_THREADS`)
+/// @unit worker threads (caller + workers)
+/// @scope `cfg.g_threads` for one `av1::Stream`
+/// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 thread sweep at 8, 12, 16, 24, 32, 64
+///   threads under load 293-388 (2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment AWS r9gd.16xlarge (64-core Neoverse-V3, 2 NUMA nodes x 32 cores), libaom 3.13.1
+/// @workload 2752x2064, 2064x2752, and 3024x1898 keyframes, tiny deltas, window drags, and scroll
+/// @result on 32 tiles (`8x4` / `4x8`), 16 threads (2 tiles/thread for lock-free work stealing)
+///   beats 32 and 64 threads on tiny deltas (2.9-3.1 ms vs 3.6-4.0 ms) and drag p50/p95 across
+///   all three resolutions (6.6-8.5 ms vs 9.4-12.9 ms) while halving involuntary preemptions
+///   (261 vs 594) and fitting within one 32-core NUMA node's L3 cache
+/// @decision cap encoder threads at 16 while keeping 32-tile grids on 64-core hosts
+/// @revalidate on single-NUMA hardware or a libaom major upgrade
+pub(crate) const MAX_ENCODE_THREADS: u32 = 16;
+
 /// Selective CDF probability update (closed enum: 2 = selectively update).
 pub(crate) const CDF_UPDATE_MODE: c_int = 2;
 
@@ -247,7 +304,9 @@ impl Tiling {
         }
 
         let tiles = 1u32 << (log2_cols + log2_rows);
-        let threads = tiles.min(cores.get().min(u32::MAX as usize) as u32);
+        let threads = tiles
+            .min(cores.get().min(u32::MAX as usize) as u32)
+            .min(MAX_ENCODE_THREADS);
         Tiling {
             log2_cols,
             log2_rows,

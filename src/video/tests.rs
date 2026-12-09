@@ -1,9 +1,9 @@
 //! Tests for video damage, 16x16 active maps, pacing, commit decision (no damage loss on
 //! `Part::Skipped`), gate-hold accounting, direct-to-lane encoding, cursor packing, and resize.
 
-use super::capture::{rebuilds_for, Resize};
+use super::capture::{rebuilds_for, Resize, Slots};
 use super::cursor::cursor_from_argb32;
-use super::damage::{ActiveMap, Band, Damage, Pending};
+use super::damage::{ActiveMap, Band, Damage, Pending, RowSpans, SlotSync};
 use super::encode::{FramePlan, FrameSlot, Job, Stopped, Stream};
 use super::pacing::{
     decide, step, Buffer, CaptureAction, ContinueWork, Decision, Encoder, Hold, Look, On, Step,
@@ -36,7 +36,7 @@ fn make_job(
     version: u32,
     rng: &mut Xorshift,
 ) -> Job {
-    let mut slot = FrameSlot::new(w, h);
+    let mut slot = FrameSlot::new(0, w, h);
     for p in &mut slot.i420.y {
         *p = rng.below(256) as u8;
     }
@@ -258,11 +258,24 @@ fn damage_populates_16x16_activemap_coalesces_dirty_bands_and_swaps_zero_alloc()
     assert!(!slot_map.is_empty());
     assert!(!slot_map.is_full());
 
-    // Dirty bands stay disjoint (skipping untouched middle rows 32..80!) and clamp at height.
+    // Dirty bands stay tight horizontally and vertically, skipping untouched middle rows 32..80.
     let bands: Vec<Band> = slot_map.dirty_bands().collect();
     assert_eq!(
         bands,
-        vec![Band { y0: 16, y1: 32 }, Band { y0: 80, y1: 100 }]
+        vec![
+            Band {
+                x0: 0,
+                y0: 16,
+                x1: 32,
+                y1: 32,
+            },
+            Band {
+                x0: 80,
+                y0: 80,
+                x1: 96,
+                y1: 100,
+            },
+        ]
     );
 
     // Exact 16x16 active map cells: cols=6, rows=7.
@@ -291,14 +304,99 @@ fn damage_populates_16x16_activemap_coalesces_dirty_bands_and_swaps_zero_alloc()
     d.clear();
     assert_eq!(d.pending(), Pending::Clean);
 
-    // Full-screen damage marks `is_full()` and collapses to one band `0..height`.
+    // Full-screen damage marks `is_full()` and collapses to one band `0..width x 0..height`.
     d.add_rect(0, 0, 96, 100, t0 + Duration::from_millis(5));
     d.take_into(&mut slot_map);
     assert!(slot_map.is_full());
     assert_eq!(
         slot_map.dirty_bands().collect::<Vec<_>>(),
-        vec![Band { y0: 0, y1: 100 }]
+        vec![Band {
+            x0: 0,
+            y0: 0,
+            x1: 96,
+            y1: 100,
+        }]
     );
+}
+
+#[test]
+fn ping_pong_slot_sync_keeps_both_i420_buffers_exact_under_random_overlap_and_clean_keys() {
+    let (w, h) = (128u32, 96u32);
+    let mut rng = Xorshift::new(0x0123_4567_89AB_CDEF);
+    // Simulated desktop framebuffer (1 byte per pixel) and two slot copies.
+    let mut desktop = vec![7u8; (w * h) as usize];
+    let mut slot_buf = [desktop.clone(), vec![0u8; (w * h) as usize]];
+    let mut sync = SlotSync::after_start(w, h);
+    let mut slots: Slots<usize> = Slots::One(1);
+    let mut at_encoder: Vec<usize> = vec![0];
+
+    let apply_bands = |dst: &mut [u8], src: &[u8], spans: &RowSpans| {
+        for b in spans.bands() {
+            assert_eq!(b.x0 % 2, 0);
+            assert_eq!(b.y0 % 2, 0);
+            for y in b.y0..b.y1 {
+                let row = (y * w) as usize;
+                dst[row + b.x0 as usize..row + b.x1 as usize]
+                    .copy_from_slice(&src[row + b.x0 as usize..row + b.x1 as usize]);
+            }
+        }
+    };
+
+    for step_i in 0..500 {
+        // Randomly finish 0, 1, or 2 encoder slots (even out of order) to exercise LIFO & Away.
+        while !at_encoder.is_empty() && rng.below(3) != 0 {
+            let idx = (rng.next() as usize) % at_encoder.len();
+            let done = at_encoder.remove(idx);
+            slots = slots.give_back(done);
+        }
+
+        let (maybe, rest) = slots.take_one();
+        let Some(id) = maybe else {
+            // Both slots busy at encoder -> return one.
+            let done = at_encoder.remove(0);
+            slots = rest.give_back(done);
+            continue;
+        };
+
+        // 15% chance of abort before consuming damage: must preserve slot ownership untouched.
+        if rng.below(7) == 0 {
+            slots = rest.restore(id);
+            continue;
+        }
+
+        if rng.below(5) == 0 {
+            // Clean resync keyframe: no desktop change, flush any stale spans on `id`.
+            let stale = sync.prepare_clean(id);
+            apply_bands(&mut slot_buf[id], &desktop, stale);
+            sync.converted(id);
+        } else {
+            // Paint 1..=3 random dirty rectangles onto desktop.
+            let mut map = ActiveMap::new(w, h);
+            let rects = rng.range(1, 4);
+            for _ in 0..rects {
+                let x0 = rng.below(u64::from(w)) as u32;
+                let y0 = rng.below(u64::from(h)) as u32;
+                let x1 = (x0 + 1 + rng.below(40) as u32).min(w);
+                let y1 = (y0 + 1 + rng.below(30) as u32).min(h);
+                let val = ((step_i + 13) & 0xFF) as u8;
+                for y in y0..y1 {
+                    let row = (y * w) as usize;
+                    desktop[row + x0 as usize..row + x1 as usize].fill(val);
+                }
+                map.mark_rect(x0, y0, x1, y1);
+            }
+            let spans = sync.prepare_delta(id, map.row_spans());
+            apply_bands(&mut slot_buf[id], &desktop, spans);
+            sync.converted(id);
+        }
+
+        assert_eq!(
+            slot_buf[id], desktop,
+            "slot {id} diverged from desktop at step {step_i}"
+        );
+        slots = rest;
+        at_encoder.push(id);
+    }
 }
 
 #[test]

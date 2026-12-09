@@ -13,16 +13,30 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+/// Number of ping-pong frame slots shared between the capture and encode threads.
+///
+/// @limitKind derived
+/// @owner voxl: src/video/encode.rs (`SLOT_COUNT`)
+/// @unit recycled frame slots
+/// @scope capture-to-encode pipeline depth (`1` encoding + `1` converting/ready)
+/// @derivation 1 slot serializes BGRX -> I420 conversion with libaom encode; 2 slots overlap
+///   conversion of frame N+1 with encoding of frame N while bounding queued depth to at most 1
+/// @recorded 2026-12-09
+pub(crate) const SLOT_COUNT: usize = 2;
+
 /// Recycled picture + active-map buffers passed back and forth between the capture and
 /// encode threads with zero per-frame heap allocations.
 pub(crate) struct FrameSlot {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub id: usize,
     pub i420: I420,
     pub active_map: ActiveMap,
 }
 
 impl FrameSlot {
-    pub(crate) fn new(width: u32, height: u32) -> Self {
+    pub(crate) fn new(id: usize, width: u32, height: u32) -> Self {
         Self {
+            id,
             i420: I420::new(width as usize, height as usize),
             active_map: ActiveMap::new(width, height),
         }
@@ -98,7 +112,7 @@ impl Stream {
     /// Spawns the encode thread for `coded`; libaom initializes lazily on the first job.
     pub(crate) fn start(desk: &Arc<Desk>, coded: av1::Stream) -> Result<Self, String> {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
-        let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<FrameSlot>>(1);
+        let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<FrameSlot>>(SLOT_COUNT);
         let desk = desk.clone();
         let encode = encoder_thread(desk.clone(), move || {
             if let Err(e) = encode_frames(coded, job_rx, ret_tx, &desk) {

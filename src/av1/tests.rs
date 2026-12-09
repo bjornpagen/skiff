@@ -1,7 +1,7 @@
 //! Tests for AV1 level selection, 2D tiling, codec strings, temporal unit delimiting,
 //! full-range CICP signaling, and real libaom encode/decode ActiveMap round-trips.
 
-use super::config::{Row, LEVELS};
+use super::config::{Row, LEVELS, MAX_ENCODE_THREADS};
 use super::{
     undelimited, Encoder, FrameCoding, Level, Planes, Shape, Stream, Undelimited, Unleveled,
     TEMPORAL_DELIMITER,
@@ -81,7 +81,7 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
     let cores_64 = NonZeroUsize::new(64).unwrap();
     let cores_8 = NonZeroUsize::new(8).unwrap();
 
-    // Portrait iPad Pro 13" M5 @ 120 fps -> Level 5.2 (14), 4x8 = 32 tiles / 32 threads on 64 cores.
+    // Portrait iPad Pro 13" M5 @ 120 fps -> Level 5.2 (14), 4x8 = 32 tiles / 16 threads on 64 cores.
     let ipad_portrait = Stream::new(
         Shape {
             width: 2064,
@@ -98,10 +98,10 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
             ipad_portrait.tiling.rows(),
             ipad_portrait.tiling.threads
         ),
-        (4, 8, 32)
+        (4, 8, 16)
     );
 
-    // Landscape MacBook Pro @ 120 fps -> Level 5.2 (14), 8x4 = 32 tiles / 32 threads on 64 cores.
+    // Landscape MacBook Pro @ 120 fps -> Level 5.2 (14), 8x4 = 32 tiles / 16 threads on 64 cores.
     let mbp = Stream::new(
         Shape {
             width: 3024,
@@ -113,7 +113,7 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
     assert_eq!(mbp.codec(), "av01.0.14M.08");
     assert_eq!(
         (mbp.tiling.cols(), mbp.tiling.rows(), mbp.tiling.threads),
-        (8, 4, 32)
+        (8, 4, 16)
     );
 
     // Same landscape size on 8 cores -> balanced 4x2 = 8 tiles / 8 threads.
@@ -134,7 +134,7 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
         (4, 2, 8)
     );
 
-    // Xvfb 3840x3840 max framebuffer @ 120 fps -> Level 6.1 (17), 8x8 = 64 tiles / 64 threads.
+    // Xvfb 3840x3840 max framebuffer @ 120 fps -> Level 6.1 (17), 8x8 = 64 tiles / 16 threads.
     let xvfb_max = Stream::new(
         Shape {
             width: 3840,
@@ -150,7 +150,7 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
             xvfb_max.tiling.rows(),
             xvfb_max.tiling.threads
         ),
-        (8, 8, 64)
+        (8, 8, 16)
     );
 
     // Known Annex A level assignments at 120 fps.
@@ -191,7 +191,9 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
                     );
                     assert_eq!(
                         stream.tiling.threads as usize,
-                        (tiles as usize).min(cores.get())
+                        (tiles as usize)
+                            .min(cores.get())
+                            .min(MAX_ENCODE_THREADS as usize)
                     );
                     row
                 }
