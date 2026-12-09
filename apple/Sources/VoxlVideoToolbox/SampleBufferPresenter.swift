@@ -34,18 +34,18 @@ public final class SampleBufferPresenter: @unchecked Sendable {
         }
     }
 
-    /// Explicit session-ID-tagged presentation lifecycle phase replacing ad-hoc boolean +
-    /// optional geometry flags.
+    /// Explicit session-ID-tagged presentation lifecycle phase carrying `alwaysNotify` directly
+    /// so no separate boolean can drift out of sync with the active session.
     public enum Phase: Equatable, Sendable {
         case idle
-        case awaitingFirstFrame(sessionID: UInt64)
-        case presenting(sessionID: UInt64, desk: Desk)
+        case awaitingFirstFrame(sessionID: UInt64, alwaysNotify: Bool)
+        case presenting(sessionID: UInt64, desk: Desk, alwaysNotify: Bool)
 
         public var sessionID: UInt64? {
             switch self {
             case .idle: nil
-            case .awaitingFirstFrame(let id): id
-            case .presenting(let id, _): id
+            case .awaitingFirstFrame(let id, _): id
+            case .presenting(let id, _, _): id
             }
         }
 
@@ -54,26 +54,25 @@ public final class SampleBufferPresenter: @unchecked Sendable {
         public mutating func present(
             sessionID: UInt64,
             desk: Desk,
-            pipeUs: UInt32,
-            alwaysNotify: Bool
+            pipeUs: UInt32
         ) -> FrameNotice? {
             switch self {
             case .idle:
                 return nil
-            case .awaitingFirstFrame(let activeID):
+            case .awaitingFirstFrame(let activeID, let alwaysNotify):
                 guard activeID == sessionID else { return nil }
-                self = .presenting(sessionID: activeID, desk: desk)
+                self = .presenting(sessionID: activeID, desk: desk, alwaysNotify: alwaysNotify)
                 return FrameNotice(
                     sessionID: activeID,
                     desk: desk,
                     isFirstFrame: true,
                     sizeChanged: true,
                     pipeUs: pipeUs)
-            case .presenting(let activeID, let currentDesk):
+            case .presenting(let activeID, let currentDesk, let alwaysNotify):
                 guard activeID == sessionID else { return nil }
                 let sizeChanged = currentDesk != desk
                 if sizeChanged {
-                    self = .presenting(sessionID: activeID, desk: desk)
+                    self = .presenting(sessionID: activeID, desk: desk, alwaysNotify: alwaysNotify)
                 }
                 guard sizeChanged || alwaysNotify else { return nil }
                 return FrameNotice(
@@ -90,10 +89,21 @@ public final class SampleBufferPresenter: @unchecked Sendable {
         let buffer: CMSampleBuffer
     }
 
+    private struct FormatKey: Equatable, Sendable {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+    }
+
+    private struct CachedFormat: @unchecked Sendable {
+        let key: FormatKey
+        let description: CMVideoFormatDescription
+    }
+
     private struct State: Sendable {
         var phase: Phase = .idle
-        var alwaysNotify = false
         var lastSample: SendableSample?
+        var cachedFormat: CachedFormat?
     }
 
     private let renderer: AVSampleBufferVideoRenderer
@@ -118,8 +128,7 @@ public final class SampleBufferPresenter: @unchecked Sendable {
     /// frames from any prior session are dropped.
     public func beginSession(id: UInt64, alwaysNotify: Bool) {
         state.withLock {
-            $0.phase = .awaitingFirstFrame(sessionID: id)
-            $0.alwaysNotify = alwaysNotify
+            $0.phase = .awaitingFirstFrame(sessionID: id, alwaysNotify: alwaysNotify)
         }
     }
 
@@ -134,17 +143,25 @@ public final class SampleBufferPresenter: @unchecked Sendable {
     }
 
     /// Enqueues a decoded `CVImageBuffer` directly onto `AVSampleBufferVideoRenderer` off the
-    /// main thread, recovering automatically via `flush()` when required.
+    /// main thread, serializing session verification, enqueue, and phase update so a prior
+    /// session can never enqueue over a newer session.
     public func present(
         _ picture: VideoToolboxAV1Decoder.Picture,
         sessionID: UInt64
     ) throws(DecoderFault) {
-        let isActiveSession = state.withLock { $0.phase.sessionID == sessionID }
-        guard isActiveSession else { return }
-
         let image = picture.image
         let width = CVPixelBufferGetWidth(image)
         let height = CVPixelBufferGetHeight(image)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(image)
+        let formatKey = FormatKey(width: width, height: height, pixelFormat: pixelFormat)
+
+        let (isActive, cachedDesc): (Bool, CMVideoFormatDescription?) = state.withLock { state in
+            guard state.phase.sessionID == sessionID else { return (false, nil) }
+            let desc = state.cachedFormat?.key == formatKey ? state.cachedFormat?.description : nil
+            return (true, desc)
+        }
+        guard isActive else { return }
+
         let desk: Desk
         do throws(NotASize) {
             desk = try Desk(width: width, height: height)
@@ -152,18 +169,31 @@ public final class SampleBufferPresenter: @unchecked Sendable {
             throw DecoderFault("a picture of \(width) x \(height) is no desktop's")
         }
 
-        let sample = try Self.makeSampleBuffer(from: image)
-        try enqueue(sample)
-        let boxedSample = SendableSample(buffer: sample)
+        let formatDesc: CMVideoFormatDescription
+        if let cachedDesc {
+            formatDesc = cachedDesc
+        } else {
+            do {
+                formatDesc = try CMVideoFormatDescription(imageBuffer: image)
+            } catch {
+                throw DecoderFault("a picture's format could not be described: \(error)")
+            }
+        }
 
-        let (accepted, notice): (Bool, FrameNotice?) = state.withLock { state in
+        let sample = try Self.makeSampleBuffer(from: image, formatDescription: formatDesc)
+        let boxedSample = SendableSample(buffer: sample)
+        let boxedFormat = CachedFormat(key: formatKey, description: formatDesc)
+
+        let (accepted, notice): (Bool, FrameNotice?) = try state.withLock {
+            state throws(DecoderFault) -> (Bool, FrameNotice?) in
             guard state.phase.sessionID == sessionID else { return (false, nil) }
+            try enqueueLocked(sample)
+            state.cachedFormat = boxedFormat
             state.lastSample = boxedSample
             let notice = state.phase.present(
                 sessionID: sessionID,
                 desk: desk,
-                pipeUs: picture.pipeUs,
-                alwaysNotify: state.alwaysNotify)
+                pipeUs: picture.pipeUs)
             return (true, notice)
         }
         if accepted {
@@ -178,12 +208,13 @@ public final class SampleBufferPresenter: @unchecked Sendable {
     /// display layer while backgrounded or inactive.
     public func restoreIfNeeded() {
         guard renderer.requiresFlushToResumeDecoding || renderer.status == .failed else { return }
-        let sample = state.withLock { $0.lastSample?.buffer }
-        guard let sample else { return }
-        _ = try? enqueue(sample)
+        state.withLock { state in
+            guard let sample = state.lastSample?.buffer else { return }
+            _ = try? enqueueLocked(sample)
+        }
     }
 
-    private func enqueue(_ sample: CMSampleBuffer) throws(DecoderFault) {
+    private func enqueueLocked(_ sample: CMSampleBuffer) throws(DecoderFault) {
         if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
             renderer.flush()
         }
@@ -194,14 +225,15 @@ public final class SampleBufferPresenter: @unchecked Sendable {
         }
     }
 
-    private static func makeSampleBuffer(from image: CVImageBuffer) throws(DecoderFault)
-        -> CMSampleBuffer
-    {
+    private static func makeSampleBuffer(
+        from image: CVImageBuffer,
+        formatDescription: CMVideoFormatDescription
+    ) throws(DecoderFault) -> CMSampleBuffer {
         let sample: CMSampleBuffer
         do {
             sample = try CMSampleBuffer(
                 imageBuffer: image,
-                formatDescription: try CMVideoFormatDescription(imageBuffer: image),
+                formatDescription: formatDescription,
                 sampleTiming: CMSampleTimingInfo(
                     duration: .invalid,
                     presentationTimeStamp: .invalid,

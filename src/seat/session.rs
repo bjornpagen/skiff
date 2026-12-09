@@ -13,7 +13,7 @@ pub struct Session {
     pub control: ControlSink,
     /// Dropped on displacement to stop the old control reader immediately without aborting
     /// the old control writer (which flushes `Down::Ended(Displaced)` before closing).
-    pub cancel: Option<oneshot::Sender<()>>,
+    pub cancel: oneshot::Sender<()>,
     pub capability: Capability,
     pub link: Link,
     pub audio: AudioWish,
@@ -30,7 +30,7 @@ impl Session {
         Self {
             token,
             control,
-            cancel: Some(cancel),
+            cancel,
             capability,
             link: Link::new(),
             audio: AudioWish::Off,
@@ -40,22 +40,22 @@ impl Session {
 
     /// Displaces this session: enqueues `Down::Ended(Displaced)`, closes `control` so the
     /// writer flushes and exits cleanly, and drops `cancel` so the old reader stops at once.
-    pub fn displace(mut self) {
+    pub fn displace(self) {
         self.control.close_with(Down::Ended(Ended::Displaced));
-        drop(self.cancel.take());
+        drop(self.cancel);
     }
 
     /// Refuses this session: enqueues `Down::Ended(Refused(detail))`, closes `control` so
     /// the writer flushes and exits cleanly, and drops `cancel`.
-    pub fn refuse(mut self, detail: Failure) {
+    pub fn refuse(self, detail: Failure) {
         self.control.close_with(Down::Ended(Ended::Refused(detail)));
-        drop(self.cancel.take());
+        drop(self.cancel);
     }
 
     /// Clean disconnect: closes `control` and drops `cancel`.
-    pub fn close(mut self) {
+    pub fn close(self) {
         self.control.close();
-        drop(self.cancel.take());
+        drop(self.cancel);
     }
 
     pub fn stats(&self, now: Instant) -> serde_json::Value {

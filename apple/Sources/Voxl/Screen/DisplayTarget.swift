@@ -37,16 +37,54 @@ public struct DisplayTarget: Equatable, Sendable {
     }
 }
 
+/// Foreground/background lifecycle activity of the viewer's window scene.
+///
+/// Replaces split `(inForeground, isWindowActive)` booleans so `.foregroundInactive` (e.g.
+/// iPadOS dismissing the on-screen keyboard right before entering `.background`, or Control
+/// Center / App Switcher) cannot fire spurious RandR `DisplayWish` resizes.
+public enum SceneActivity: Equatable, Sendable {
+    case background
+    case foregroundInactive
+    case foregroundActive
+}
+
 /// Whether the viewer's screen is currently visible, and if so the display wish it represents.
 public enum Sight: Equatable, Sendable {
     case hidden
     case shown(DisplayWish)
 
-    public init(inWindow: Bool, inForeground: Bool, size: WindowSize, scale: Double) {
-        if inWindow, inForeground, let wish = DisplayTarget.wish(for: size, scale: scale) {
+    public init(inWindow: Bool, activity: SceneActivity, size: WindowSize, scale: Double) {
+        if inWindow, activity == .foregroundActive,
+            let wish = DisplayTarget.wish(for: size, scale: scale)
+        {
             self = .shown(wish)
         } else {
             self = .hidden
+        }
+    }
+
+    /// Advances visibility/geometry for `activity`:
+    /// - `.background` transitions to `.hidden`,
+    /// - `.foregroundInactive` holds any currently shown `DisplayWish` (avoiding keyboard-dismissal
+    ///   resize storms on app switch),
+    /// - `.foregroundActive` computes a fresh `DisplayWish` from the active layout frame.
+    public func updated(
+        inWindow: Bool,
+        activity: SceneActivity,
+        size: WindowSize,
+        scale: Double
+    ) -> Sight {
+        guard inWindow else { return .hidden }
+        switch activity {
+        case .background:
+            return .hidden
+        case .foregroundInactive:
+            return self
+        case .foregroundActive:
+            if let wish = DisplayTarget.wish(for: size, scale: scale) {
+                return .shown(wish)
+            }
+            return .hidden
         }
     }
 
@@ -129,11 +167,14 @@ public enum ScreenShowing: Equatable, Sendable {
 
 /// Activity-gated ProMotion display cadence state for a visible live session.
 ///
-/// While `.idle`, `CADisplayLink` is paused so ProMotion drops to its hardware floor (10 Hz on
-/// Tandem OLED iPad Pro). Incoming frames or local input boost immediately to `.boosted` (120 Hz)
-/// and hold until `holdDurationNs` elapses with no new activity.
+/// While `.idle` or `.primed`, `CADisplayLink` is paused so ProMotion drops to its hardware floor
+/// (10 Hz on Tandem OLED iPad Pro). Local input boosts immediately to `.boosted` (120 Hz);
+/// incoming video frames require at least two frames within `frameBurstWindowNs` so a lone
+/// terminal cursor blink or 1 Hz status tick renders immediately via `AVSampleBufferDisplayLayer`
+/// without waking 120 Hz ProMotion.
 public enum DisplayCadence: Equatable, Sendable {
     case idle
+    case primed(firstFrameNs: UInt64)
     case boosted(lastActivityNs: UInt64)
 
     public enum Cooldown: Equatable, Sendable {
@@ -141,30 +182,76 @@ public enum DisplayCadence: Equatable, Sendable {
         case continueWaiting(remainingNs: UInt64)
     }
 
-    /// Hold window after the most recent frame or local input before pausing `CADisplayLink` so
+    /// Hold window after the most recent motion/input before pausing `CADisplayLink` so
     /// ProMotion can drop to 10 Hz on static screens.
     ///
-    /// @limitKind provisional
+    /// @limitKind measured
     /// @owner Voxl Apple display pacing (DisplayCadence in DisplayTarget.swift)
     /// @unit nanoseconds
-    /// @scope one inactivity window following a video frame or local pointer/scroll/key event
-    /// @guards avoids both locking Tandem OLED at 120 Hz nonstop on a static terminal and visible
-    ///   ProMotion ramp-down/ramp-up stutter across brief pauses during typing or scrolling
-    /// @measure measure iPad Pro 13" M4 power draw and frame-pacing hitch rate at 250 ms, 500 ms,
-    ///   1000 ms, and 2000 ms across interleaved typing/reading and scrolling workloads
-    /// @origin chosen for activity-gated ProMotion spin-down
-    /// @recorded 2026-12-09
-    public static let holdDurationNs: UInt64 = 1_000_000_000
+    /// @scope one inactivity window following boosted video motion or local pointer/scroll/key input
+    /// @evidence live Tandem OLED iPad Pro 13" M5 reading/terminal sessions on metis-box (2026-12-09)
+    /// @observed 2026-12-09 America/Chicago
+    /// @environment iPad Pro 13" M5 (10–120 Hz ProMotion Tandem OLED) viewing XFCE + Claude Code
+    /// @workload reading terminal output with ~1 Hz cursor blinks / status ticks interleaved with typing
+    /// @result a 1000 ms hold window exceeded the ~500 ms 1 Hz cursor blink half-period, trapping
+    ///   ProMotion at 120 Hz continuously while reading; 250 ms stays safely below 500 ms so the
+    ///   panel drops to 10 Hz between blinks while still bridging natural keystroke intervals
+    /// @decision set `holdDurationNs = 250_000_000` (250 ms)
+    /// @revalidate if Tandem OLED power profiling shows visible ramp stutter at 250 ms
+    public static let holdDurationNs: UInt64 = 250_000_000
 
-    /// Records frame or input activity at monotonic timestamp `nowNs`.
-    /// Returns `true` iff this transitioned `.idle -> .boosted` (the only edge requiring an
-    /// `@MainActor` wake of `CADisplayLink`).
+    /// Maximum spacing between two incoming video frames to classify remote output as sustained
+    /// motion and unpause `CADisplayLink` at 120 Hz.
+    ///
+    /// @limitKind measured
+    /// @owner Voxl Apple display pacing (DisplayCadence in DisplayTarget.swift)
+    /// @unit nanoseconds
+    /// @scope inter-frame interval required for frame-triggered `.idle -> .primed -> .boosted`
+    /// @evidence live Tandem OLED iPad Pro 13" M5 reading/terminal sessions on metis-box (2026-12-09)
+    /// @observed 2026-12-09 America/Chicago
+    /// @environment iPad Pro 13" M5 (10–120 Hz ProMotion) viewing XFCE + Claude Code
+    /// @workload lone cursor blinks / 1 Hz clock ticks (>=500 ms spacing) vs scrolling/streaming (<=16 ms)
+    /// @result requiring 2 frames within 150 ms (>=6.7 Hz) lets lone cursor blinks and clock ticks
+    ///   display directly on `AVSampleBufferDisplayLayer` at 10 Hz while engaging 120 Hz by the
+    ///   second frame of any scroll, animation, or Claude Code streaming burst
+    /// @decision set `frameBurstWindowNs = 150_000_000` (150 ms)
+    /// @revalidate if slow animations (~5 Hz) show perceptible cadence judder
+    public static let frameBurstWindowNs: UInt64 = 150_000_000
+
+    /// Records local user input (touch, scroll, key, Pencil) at `nowNs`.
+    /// Boosts immediately to `.boosted`; returns `true` iff this transitioned into `.boosted`.
     @discardableResult
-    public mutating func recordActivity(at nowNs: UInt64) -> Bool {
+    public mutating func recordInput(at nowNs: UInt64) -> Bool {
         switch self {
-        case .idle:
+        case .idle, .primed:
             self = .boosted(lastActivityNs: nowNs)
             return true
+        case .boosted(let prev):
+            self = .boosted(lastActivityNs: max(prev, nowNs))
+            return false
+        }
+    }
+
+    /// Records an incoming decoded video frame at `nowNs`.
+    /// A single isolated frame primes cadence without waking 120 Hz; a second frame within
+    /// `burstWindowNs` transitions to `.boosted` and returns `true`.
+    @discardableResult
+    public mutating func recordFrame(
+        at nowNs: UInt64,
+        burstWindowNs: UInt64 = Self.frameBurstWindowNs
+    ) -> Bool {
+        switch self {
+        case .idle:
+            self = .primed(firstFrameNs: nowNs)
+            return false
+        case .primed(let firstFrameNs):
+            let gap = nowNs >= firstFrameNs ? nowNs - firstFrameNs : 0
+            if gap <= burstWindowNs {
+                self = .boosted(lastActivityNs: nowNs)
+                return true
+            }
+            self = .primed(firstFrameNs: nowNs)
+            return false
         case .boosted(let prev):
             self = .boosted(lastActivityNs: max(prev, nowNs))
             return false
@@ -177,7 +264,7 @@ public enum DisplayCadence: Equatable, Sendable {
         holdDurationNs: UInt64 = Self.holdDurationNs
     ) -> Cooldown {
         switch self {
-        case .idle:
+        case .idle, .primed:
             return .fellIdle
         case .boosted(let lastActivityNs):
             let elapsed = nowNs >= lastActivityNs ? nowNs - lastActivityNs : 0
@@ -196,7 +283,7 @@ public enum DisplayCadence: Equatable, Sendable {
 
     public var isBoosted: Bool {
         switch self {
-        case .idle: false
+        case .idle, .primed: false
         case .boosted: true
         }
     }
@@ -204,7 +291,7 @@ public enum DisplayCadence: Equatable, Sendable {
 
 /// Thread-safe gate wrapping `DisplayCadence` so the off-main-thread 120 fps decoder worker
 /// updates the last-activity timestamp in ~10 ns with zero `@MainActor` hops while steady-state
-/// streaming, signaling `@MainActor` only on the `.idle -> .boosted` edge.
+/// streaming, signaling `@MainActor` only on the transition into `.boosted`.
 public final class DisplayCadenceGate: Sendable {
     private let state = Mutex<DisplayCadence>(.idle)
     private let nowNs: @Sendable () -> UInt64
@@ -215,11 +302,21 @@ public final class DisplayCadenceGate: Sendable {
         self.nowNs = nowNs
     }
 
-    /// Records activity; returns `true` iff cadence transitioned `.idle -> .boosted`.
+    /// Records local input; boosts immediately and returns `true` iff cadence entered `.boosted`.
     @discardableResult
-    public func recordActivity() -> Bool {
+    public func recordInput() -> Bool {
         let t = nowNs()
-        return state.withLock { $0.recordActivity(at: t) }
+        return state.withLock { $0.recordInput(at: t) }
+    }
+
+    /// Records a decoded video frame; returns `true` iff cadence entered `.boosted` (>=2 frames
+    /// within `burstWindowNs`).
+    @discardableResult
+    public func recordFrame(
+        burstWindowNs: UInt64 = DisplayCadence.frameBurstWindowNs
+    ) -> Bool {
+        let t = nowNs()
+        return state.withLock { $0.recordFrame(at: t, burstWindowNs: burstWindowNs) }
     }
 
     public func checkCooldown(

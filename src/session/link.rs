@@ -8,8 +8,23 @@ use crate::protocol::Coding;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Response-time threshold beyond the path's own fastest RTT (100 ms).
-pub const RESPONSE: Duration = Duration::from_millis(100);
+/// Response-time threshold beyond the path's own fastest RTT (120 ms).
+///
+/// @limitKind measured
+/// @owner voxl: src/session/link.rs (`RESPONSE`)
+/// @unit milliseconds
+/// @scope extra ACK slack above the lane's measured fastest RTT before `Outstanding::gate` reports `Gate::Late`
+/// @evidence live metis-box `voxl stats` over iPad Pro 13" M5 Wi-Fi (`ipdp` -> `us-east-2`, 2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment iPad Pro 13" M5 on 802.11 Wi-Fi with power-save mode (PSM), QUIC via device-gate to Ohio r9gd.16xlarge
+/// @workload interactive terminal and Claude Code sessions over Wi-Fi
+/// @result a single 802.11 100 TU DTIM beacon interval is 102.4 ms, causing 6 false-positive
+///   `Gate::Late` stalls at the previous 100 ms threshold on an uncongested link
+/// @decision raise `RESPONSE` from 100 ms to 120 ms (~17.6 ms headroom above one 102.4 ms DTIM
+///   beacon) while still catching true congestion or radio holes promptly
+/// @revalidate if live `voxl stats` on Wi-Fi still logs spurious `gate_wait` stalls or if a
+///   multi-DTIM power-save mode is observed
+pub const RESPONSE: Duration = Duration::from_millis(120);
 
 /// Whether the lane accepts another video capture now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]

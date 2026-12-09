@@ -22,13 +22,19 @@ pub const MAX_DISCRETE: usize = 64;
 /// Maximum 10 ms desktop audio packets queued on the control stream before dropping oldest.
 pub const MAX_AUDIO_PACKETS: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkState {
+    Open,
+    Closing,
+    Overflowed,
+}
+
 struct Inner {
     discrete: VecDeque<Down>,
     cursor: Option<Cursor>,
     selection: Option<Selection>,
     audio: VecDeque<AudioPacket>,
-    closed: bool,
-    overflowed: bool,
+    state: SinkState,
 }
 
 struct Shared {
@@ -55,8 +61,7 @@ pub fn channel() -> (ControlSink, ControlReceiver) {
             cursor: None,
             selection: None,
             audio: VecDeque::with_capacity(MAX_AUDIO_PACKETS),
-            closed: false,
-            overflowed: false,
+            state: SinkState::Open,
         }),
         notify: Notify::new(),
     });
@@ -74,7 +79,7 @@ impl ControlSink {
     /// Returns `false` if the sink is already closed or overflowed.
     pub fn send(&self, msg: Down) -> bool {
         let mut g = self.shared.inner.lock();
-        if g.closed {
+        if g.state != SinkState::Open {
             return false;
         }
         match msg {
@@ -97,8 +102,7 @@ impl ControlSink {
             | Down::AudioStatus(_)
             | Down::MicStatus(_)) => {
                 if g.discrete.len() >= MAX_DISCRETE {
-                    g.overflowed = true;
-                    g.closed = true;
+                    g.state = SinkState::Overflowed;
                     drop(g);
                     self.shared.notify.notify_one();
                     return false;
@@ -115,14 +119,14 @@ impl ControlSink {
     /// closes the sink so the writer flushes it and terminates cleanly.
     pub fn close_with(&self, msg: Down) {
         let mut g = self.shared.inner.lock();
-        if g.closed {
+        if g.state != SinkState::Open {
             return;
         }
         if g.discrete.len() >= MAX_DISCRETE {
             g.discrete.pop_front();
         }
         g.discrete.push_back(msg);
-        g.closed = true;
+        g.state = SinkState::Closing;
         drop(g);
         self.shared.notify.notify_one();
     }
@@ -130,14 +134,16 @@ impl ControlSink {
     /// Marks the sink closed so the writer drains any remaining discrete messages and exits.
     pub fn close(&self) {
         let mut g = self.shared.inner.lock();
-        g.closed = true;
+        if g.state == SinkState::Open {
+            g.state = SinkState::Closing;
+        }
         drop(g);
         self.shared.notify.notify_one();
     }
 
     #[cfg(test)]
     pub fn is_overflowed(&self) -> bool {
-        self.shared.inner.lock().overflowed
+        self.shared.inner.lock().state == SinkState::Overflowed
     }
 }
 
@@ -149,13 +155,13 @@ impl ControlReceiver {
             let notified = self.shared.notify.notified();
             {
                 let mut g = self.shared.inner.lock();
-                if g.overflowed {
+                if g.state == SinkState::Overflowed {
                     return None;
                 }
                 if let Some(msg) = g.discrete.pop_front() {
                     return Some(msg);
                 }
-                if g.closed {
+                if g.state == SinkState::Closing {
                     return None;
                 }
                 if let Some(pkt) = g.audio.pop_front() {

@@ -27,7 +27,10 @@ public final class AudioSessionCoordinator: Sendable {
     private struct State: Sendable {
         var playerRunning = false
         var micRunning = false
-        var mode: AudioSessionMode = .inactive
+
+        var mode: AudioSessionMode {
+            AudioSessionMode(playerRunning: playerRunning, micRunning: micRunning)
+        }
     }
 
     /// Shared production coordinator driving `AVAudioSession.sharedInstance()` on iOS/iPadOS.
@@ -52,7 +55,6 @@ public final class AudioSessionCoordinator: Sendable {
                 try applyMode(next)
             }
             state.playerRunning = true
-            state.mode = next
         }
     }
 
@@ -60,11 +62,11 @@ public final class AudioSessionCoordinator: Sendable {
     /// is also inactive.
     public func deactivatePlayer() {
         state.withLock { state in
-            let next = AudioSessionMode(playerRunning: false, micRunning: state.micRunning)
+            let prev = state.mode
             state.playerRunning = false
-            if next != state.mode {
+            let next = state.mode
+            if next != prev {
                 try? applyMode(next)
-                state.mode = next
             }
         }
     }
@@ -77,7 +79,6 @@ public final class AudioSessionCoordinator: Sendable {
                 try applyMode(next)
             }
             state.micRunning = true
-            state.mode = next
         }
     }
 
@@ -85,11 +86,11 @@ public final class AudioSessionCoordinator: Sendable {
     /// deactivates `AVAudioSession` completely (`.inactive`) otherwise.
     public func deactivateMic() {
         state.withLock { state in
-            let next = AudioSessionMode(playerRunning: state.playerRunning, micRunning: false)
+            let prev = state.mode
             state.micRunning = false
-            if next != state.mode {
+            let next = state.mode
+            if next != prev {
                 try? applyMode(next)
-                state.mode = next
             }
         }
     }

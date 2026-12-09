@@ -90,7 +90,9 @@ pub fn inspect_frame(bytes: &[u8]) -> Result<u32, ProtocolError> {
                 require_wire_type(wire_type, 0)?;
                 let (v, next) = read_varint(rest)?;
                 rest = next;
-                version = Some(v as u32);
+                let v = u32::try_from(v)
+                    .map_err(|_| ProtocolError::WireDecode("frame.version exceeds u32".into()))?;
+                version = Some(v);
             }
             2 => {
                 require_wire_type(wire_type, 0)?;
@@ -106,7 +108,9 @@ pub fn inspect_frame(bytes: &[u8]) -> Result<u32, ProtocolError> {
                 require_wire_type(wire_type, 0)?;
                 let (v, next) = read_varint(rest)?;
                 rest = next;
-                pipe_us = Some(v as u32);
+                let v = u32::try_from(v)
+                    .map_err(|_| ProtocolError::WireDecode("frame.pipe_us exceeds u32".into()))?;
+                pipe_us = Some(v);
             }
             4 => {
                 require_wire_type(wire_type, 2)?;
@@ -172,7 +176,9 @@ fn inspect_took(bytes: &[u8]) -> Result<u32, ProtocolError> {
                 require_wire_type(wire_type, 0)?;
                 let (v, next) = read_varint(rest)?;
                 rest = next;
-                version = Some(v as u32);
+                let v = u32::try_from(v)
+                    .map_err(|_| ProtocolError::WireDecode("took.version exceeds u32".into()))?;
+                version = Some(v);
             }
             0 | 2.. => return Err(ProtocolError::UnknownField),
         }
@@ -260,14 +266,17 @@ fn read_varint(input: &[u8]) -> Result<(u64, &[u8]), ProtocolError> {
             .ok_or_else(|| ProtocolError::WireDecode("truncated varint".into()))?;
         value |= u64::from(byte & 0x7F) << (i * 7);
         if byte < 0x80 {
+            if i > 0 && byte == 0 {
+                return Err(ProtocolError::OverlongVarint);
+            }
             return Ok((value, &input[i + 1..]));
         }
     }
     let &tenth = input
         .get(9)
         .ok_or_else(|| ProtocolError::WireDecode("truncated varint".into()))?;
-    if tenth > 0x01 {
-        return Err(ProtocolError::WireDecode("varint overflow".into()));
+    if tenth != 0x01 {
+        return Err(ProtocolError::OverlongVarint);
     }
     value |= u64::from(tenth) << 63;
     Ok((value, &input[10..]))

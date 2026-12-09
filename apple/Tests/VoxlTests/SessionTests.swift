@@ -421,6 +421,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             session.handle(.down(.open(open))) == [
                 .attachLane(LaneOpening(capability: open.capability, holds: .nothing)),
                 .send(.watch(Watch(holds: .nothing))),
+                .opened(open),
             ])
         #expect(session.expecting == .firstKey)
         #expect(session.handle(.down(.laneAttached)) == [])
@@ -558,5 +559,60 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
         #expect(staleDeltasDrained > 50)
         #expect(reconnects > 50)
         #expect(audioPlayed > 100)
+    }
+
+    @Test func laneEndedWhileDecodingDrainsInFlightFrameBeforeReconnecting() throws {
+        let open = try testOpen()
+        // 1. Confirmed lane ends during decode -> drains, sends Took(v), then reconnects with Holds.through(v).
+        do {
+            var (session, _) = Session.begin(watch: true, audio: false)
+            _ = session.handle(.laneConnected)
+            _ = session.handle(.down(.open(open)))
+            _ = session.handle(.down(.laneAttached))
+            let f1 = try testFrame(1, .key)
+            #expect(session.handle(.frame(f1)) == [.decode(f1)])
+            #expect(session.handle(.laneEnded("reset during decode")) == [])
+            #expect(
+                session.handle(.decoded(1)) == [
+                    .send(.took(Took(version: 1))),
+                    .connectLane,
+                ])
+            #expect(
+                session.handle(.laneConnected) == [
+                    .attachLane(LaneOpening(capability: open.capability, holds: .through(1)))
+                ])
+        }
+
+        // 2. Confirmed lane ends during decode and decoder reports lost -> reconnects with Holds.nothing.
+        do {
+            var (session, _) = Session.begin(watch: true, audio: false)
+            _ = session.handle(.laneConnected)
+            _ = session.handle(.down(.open(open)))
+            _ = session.handle(.down(.laneAttached))
+            let f1 = try testFrame(1, .key)
+            _ = session.handle(.frame(f1))
+            #expect(session.handle(.laneEnded("reset")) == [])
+            #expect(
+                session.handle(.decoderLost(1)) == [
+                    .send(.took(Took(version: 1))),
+                    .send(.watch(Watch(holds: .nothing))),
+                    .connectLane,
+                ])
+            #expect(
+                session.handle(.laneConnected) == [
+                    .attachLane(LaneOpening(capability: open.capability, holds: .nothing))
+                ])
+        }
+
+        // 3. Unconfirmed lane ending while decoding terminates immediately with .laneEnded.
+        do {
+            var (session, _) = Session.begin(watch: true, audio: false)
+            _ = session.handle(.laneConnected)
+            _ = session.handle(.down(.open(open)))
+            let f1 = try testFrame(1, .key)
+            _ = session.handle(.frame(f1))
+            #expect(session.handle(.laneEnded("unconfirmed reset")) == [.end(.laneEnded("unconfirmed reset"))])
+            #expect(session.ended)
+        }
     }
 }

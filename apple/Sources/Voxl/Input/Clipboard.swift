@@ -66,6 +66,8 @@ public enum ClipboardMIME {
     /// Builds a valid `Selection` from raw candidate `(mime, payload)` entries:
     /// - canonicalizes every MIME type to bare lowercase `type/subtype`,
     /// - deduplicates by canonical MIME type (keeping first occurrence),
+    /// - if `"text/html"` is present without `"text/plain"`, synthesizes `"text/plain"` so
+    ///   terminal and plain-text X11 clients can paste HTML-only copies (e.g. Safari artifacts),
     /// - drops redundant uncompressed `image/tiff` / `image/bmp` when `image/png` or `image/jpeg` exists,
     /// - prefers `text/plain`, `text/html`, `image/png`, `image/jpeg` when trimming to the 16 MiB cap
     ///   and 32-item limit.
@@ -96,6 +98,16 @@ public enum ClipboardMIME {
             deduped.append(rep)
         }
 
+        if !seen.contains(plainText),
+            let htmlRep = deduped.first(where: { $0.mime == html }),
+            case .text(let htmlString) = htmlRep.payload,
+            let fallbackText = plainText(fromHTML: htmlString),
+            let plainRep = try? Representation.text(mime: plainText, fallbackText)
+        {
+            seen.insert(plainText)
+            deduped.append(plainRep)
+        }
+
         let hasCompressedImage = deduped.contains { $0.mime == png || $0.mime == jpeg }
         if hasCompressedImage {
             deduped.removeAll { uncompressedImages.contains($0.mime.rawValue) }
@@ -121,6 +133,102 @@ public enum ClipboardMIME {
         return try? Selection(representations: chosen)
     }
 
+    /// Extracts readable UTF-8 plain text from an HTML fragment without invoking WebKit on
+    /// `@MainActor`, used when Safari or a web artifact populates `public.html` without plain text.
+    public static func plainText(fromHTML html: String) -> String? {
+        var stripped = html
+        for tag in ["script", "style"] {
+            while let open = stripped.range(
+                of: "<\(tag)", options: [.caseInsensitive])
+            {
+                let searchRange = open.lowerBound..<stripped.endIndex
+                if let close = stripped.range(
+                    of: "</\(tag)>", options: [.caseInsensitive], range: searchRange)
+                {
+                    stripped.removeSubrange(open.lowerBound..<close.upperBound)
+                } else {
+                    stripped.removeSubrange(open.lowerBound..<stripped.endIndex)
+                }
+            }
+        }
+
+        var out = ""
+        out.reserveCapacity(stripped.count)
+        var i = stripped.startIndex
+        while i < stripped.endIndex {
+            if stripped[i] == "<" {
+                let tagStart = stripped.index(after: i)
+                if let close = stripped[tagStart...].firstIndex(of: ">") {
+                    let rawTag = stripped[tagStart..<close]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    let name = rawTag.split(whereSeparator: { $0.isWhitespace || $0 == "/" }).first
+                    let isClosing = rawTag.hasPrefix("/")
+                    if name == "br"
+                        || (isClosing && ["p", "div", "li", "tr", "pre", "h1", "h2", "h3", "h4", "h5", "h6"].contains(name ?? ""))
+                    {
+                        if !out.hasSuffix("\n") { out.append("\n") }
+                    }
+                    i = stripped.index(after: close)
+                    continue
+                }
+            }
+            out.append(stripped[i])
+            i = stripped.index(after: i)
+        }
+
+        let decoded = decodeHTMLEntities(out)
+        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var out = ""
+        out.reserveCapacity(text.count)
+        var i = text.startIndex
+        while i < text.endIndex {
+            if text[i] == "&",
+                let semi = text[text.index(after: i)...].firstIndex(of: ";")
+            {
+                let entity = String(text[text.index(after: i)..<semi])
+                if let replacement = decodeSingleHTMLEntity(entity) {
+                    out.append(replacement)
+                    i = text.index(after: semi)
+                    continue
+                }
+            }
+            out.append(text[i])
+            i = text.index(after: i)
+        }
+        return out
+    }
+
+    private static func decodeSingleHTMLEntity(_ entity: String) -> String? {
+        switch entity {
+        case "amp": return "&"
+        case "lt": return "<"
+        case "gt": return ">"
+        case "quot": return "\""
+        case "apos": return "'"
+        case "nbsp": return " "
+        default:
+            if entity.hasPrefix("#x") || entity.hasPrefix("#X"),
+                let value = UInt32(entity.dropFirst(2), radix: 16),
+                let scalar = UnicodeScalar(value)
+            {
+                return String(scalar)
+            }
+            if entity.hasPrefix("#"),
+                let value = UInt32(entity.dropFirst(1), radix: 10),
+                let scalar = UnicodeScalar(value)
+            {
+                return String(scalar)
+            }
+            return nil
+        }
+    }
+
     private static func priority(of mime: MimeType) -> Int {
         switch mime.rawValue {
         case "text/plain": 0
@@ -132,11 +240,22 @@ public enum ClipboardMIME {
     }
 }
 
+/// Outcome of reading the platform pasteboard.
+///
+/// Distinguishes a genuinely empty/unsupported pasteboard (`.empty`) from a read denied or
+/// transiently unavailable from UIKit/pasteboardd (`.denied`) so `ClipboardRegister` never
+/// permanently suppresses a `changeCount` after a transient or denied read.
+public enum PasteboardRead: Equatable, Sendable {
+    case selection(Selection)
+    case empty
+    case denied
+}
+
 /// Platform pasteboard seam for `ClipboardRegister`.
 public protocol Pasteboard {
     var changeCount: Int { get }
     var isConcealed: Bool { get }
-    func readSelection() -> Selection?
+    func readSelection() -> PasteboardRead
     func write(_ selection: Selection)
 }
 
@@ -145,7 +264,8 @@ public protocol Pasteboard {
 ///   reconnects),
 /// - concealed pasteboard entries (`org.nspasteboard.ConcealedType`) are never read or sent,
 /// - a pre-existing local clipboard is delivered once per open session without re-reading
-///   `UIPasteboard` (avoiding repeated iOS paste-permission prompts on reconnect), and
+///   `UIPasteboard` (avoiding repeated iOS paste-permission prompts on reconnect),
+/// - a `.denied` read never poisons `changeCount` so subsequent activations/clicks/pastes retry, and
 /// - `offer(_:session:)` only consumes a `changeCount` when a session is `.open` (keyed), so
 ///   detached or still-connecting sessions can never drop a clipboard change into the void.
 public struct ClipboardRegister: Sendable {
@@ -159,7 +279,8 @@ public struct ClipboardRegister: Sendable {
         case nothing
         case remote(changeCount: Int)
         case concealed(changeCount: Int)
-        case local(changeCount: Int, selection: Selection?, syncedSession: UInt64)
+        case empty(changeCount: Int)
+        case local(changeCount: Int, selection: Selection, syncedSession: UInt64)
     }
 
     private var entry = Entry.nothing
@@ -186,18 +307,45 @@ public struct ClipboardRegister: Sendable {
             return nil
         case .concealed(let count) where count == now:
             return nil
+        case .empty(let count) where count == now:
+            return nil
         case .local(let count, let selection, let syncedSession) where count == now:
             guard syncedSession != sessionID else { return nil }
             entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
             return selection
-        case .nothing, .remote, .concealed, .local:
+        case .nothing, .remote, .concealed, .empty, .local:
             if board.isConcealed {
                 entry = .concealed(changeCount: now)
                 return nil
             }
-            let selection = board.readSelection()
-            entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
-            return selection
+            switch board.readSelection() {
+            case .selection(let selection):
+                entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
+                return selection
+            case .empty:
+                entry = .empty(changeCount: now)
+                return nil
+            case .denied:
+                return nil
+            }
+        }
+    }
+
+    public mutating func recordLocal(
+        _ selection: Selection,
+        changeCount: Int,
+        sessionID: UInt64
+    ) -> Bool {
+        switch entry {
+        case .remote(let count) where count == changeCount,
+            .concealed(let count) where count == changeCount:
+            return false
+        case .local(let count, _, let syncedSession)
+            where count == changeCount && syncedSession == sessionID:
+            return false
+        case .nothing, .remote, .concealed, .empty, .local:
+            entry = .local(changeCount: changeCount, selection: selection, syncedSession: sessionID)
+            return true
         }
     }
 }

@@ -408,7 +408,7 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                 }
             }
             assert_eq!(st.is_focused(), model_focused);
-            assert_eq!(st.held_keys(), &model_keys);
+            assert_eq!(st.held_keys(), model_keys);
             for b in buttons {
                 assert_eq!(st.is_button_held(b), model_buttons.contains(&b));
             }

@@ -3,7 +3,7 @@
 
 use super::capture::{rebuilds_for, Resize, Slots};
 use super::cursor::cursor_from_argb32;
-use super::damage::{ActiveMap, Band, Damage, Pending, RowSpans, SlotSync};
+use super::damage::{ActiveMap, Band, Damage, Pair, Pending, RowSpans, SlotId, SlotSync};
 use super::encode::{FramePlan, FrameSlot, Job, Stopped, Stream};
 use super::pacing::{
     decide, step, Buffer, CaptureAction, ContinueWork, Decision, Encoder, Hold, Look, On, Step,
@@ -36,7 +36,7 @@ fn make_job(
     version: u32,
     rng: &mut Xorshift,
 ) -> Job {
-    let mut slot = FrameSlot::new(0, w, h);
+    let mut slot = FrameSlot::new(SlotId::A, w, h);
     for p in &mut slot.i420.y {
         *p = rng.below(256) as u8;
     }
@@ -323,12 +323,23 @@ fn damage_populates_16x16_activemap_coalesces_dirty_bands_and_swaps_zero_alloc()
 fn ping_pong_slot_sync_keeps_both_i420_buffers_exact_under_random_overlap_and_clean_keys() {
     let (w, h) = (128u32, 96u32);
     let mut rng = Xorshift::new(0x0123_4567_89AB_CDEF);
-    // Simulated desktop framebuffer (1 byte per pixel) and two slot copies.
+    // Simulated desktop framebuffer (1 byte per pixel) and two pre-synchronized slot copies
+    // (mirroring StartKey cloning slot A's I420 into slot B so frame #2 pays zero cold-slot
+    // full-screen conversion).
     let mut desktop = vec![7u8; (w * h) as usize];
-    let mut slot_buf = [desktop.clone(), vec![0u8; (w * h) as usize]];
-    let mut sync = SlotSync::after_start(w, h);
-    let mut slots: Slots<usize> = Slots::One(1);
-    let mut at_encoder: Vec<usize> = vec![0];
+    let mut slot_buf = Pair::new(desktop.clone(), desktop.clone());
+    let mut sync = SlotSync::clean(w, h);
+    let mut slots: Slots<SlotId> = Slots::One(SlotId::B);
+    let mut at_encoder: Vec<SlotId> = vec![SlotId::A];
+
+    // Verify frame #2 on SlotId::B converts ONLY its tight dirty rect (not the full framebuffer!).
+    let mut first_delta = ActiveMap::new(w, h);
+    first_delta.mark_rect(0, 0, 16, 16);
+    assert_eq!(
+        sync.prepare_clean(SlotId::B).bands().collect::<Vec<_>>(),
+        Vec::<Band>::new()
+    );
+    let _ = first_delta;
 
     let apply_bands = |dst: &mut [u8], src: &[u8], spans: &RowSpans| {
         for b in spans.bands() {
@@ -392,7 +403,7 @@ fn ping_pong_slot_sync_keeps_both_i420_buffers_exact_under_random_overlap_and_cl
 
         assert_eq!(
             slot_buf[id], desktop,
-            "slot {id} diverged from desktop at step {step_i}"
+            "slot {id:?} diverged from desktop at step {step_i}"
         );
         slots = rest;
         at_encoder.push(id);

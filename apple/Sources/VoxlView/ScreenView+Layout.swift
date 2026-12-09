@@ -40,7 +40,7 @@
             if micWanted {
                 say([.mic(.on)])
             }
-            offerClipboard()
+            offerClipboard(allowAsyncImage: true)
         }
 
         func notifyEvent(_ event: ViewerEvent, sessionID: UInt64) {
@@ -74,7 +74,10 @@
                 pictureLayer.opacity = Self.dimmedOpacity
                 CATransaction.commit()
             case .live:
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 pictureLayer.opacity = 1
+                CATransaction.commit()
             }
         }
 
@@ -109,17 +112,44 @@
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
-        func offerClipboard() {
-            guard window?.windowScene?.activationState == .foregroundActive else { return }
+        func offerClipboard(allowAsyncImage: Bool = false) {
+            guard sceneActivity == .foregroundActive,
+                window?.windowScene?.activationState == .foregroundActive,
+                case .open(let active) = running
+            else { return }
+            let board = DevicePasteboard()
+            let count = board.changeCount
             if let selection = Self.clipboardRegister.offer(
-                DevicePasteboard(), session: running.clipboardSessionState)
+                board, session: running.clipboardSessionState)
             {
                 say([.selection(selection)])
+                return
+            }
+            guard allowAsyncImage, !board.isConcealed, board.needsAsyncImageTranscode,
+                let image = board.snapshotImage()
+            else { return }
+            let sessionID = active.id
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let png = image.pngData(), !png.isEmpty,
+                    let selection = ClipboardMIME.buildSelection(from: [("image/png", .bytes(png))])
+                else { return }
+                await MainActor.run { [weak self] in
+                    guard let self,
+                        case .open(let current) = self.running,
+                        current.id == sessionID,
+                        DevicePasteboard().changeCount == count
+                    else { return }
+                    if Self.clipboardRegister.recordLocal(
+                        selection, changeCount: count, sessionID: sessionID)
+                    {
+                        self.say([.selection(selection)])
+                    }
+                }
             }
         }
 
         @objc func pasteboardChanged(_ notification: Notification) {
-            Task { [weak self] in self?.offerClipboard() }
+            Task { [weak self] in self?.offerClipboard(allowAsyncImage: true) }
         }
     }
 #endif

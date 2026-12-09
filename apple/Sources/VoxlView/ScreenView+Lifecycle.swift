@@ -5,9 +5,9 @@
 
     extension ScreenView {
         func see() {
-            let next = Sight(
+            let next = sight.updated(
                 inWindow: window != nil,
-                inForeground: inForeground,
+                activity: sceneActivity,
                 size: WindowSize(width: room.layoutFrame.width, height: room.layoutFrame.height),
                 scale: traitCollection.displayScale)
             let was = sight
@@ -46,7 +46,7 @@
         private var canBoostPace: Bool {
             guard paceLink != nil,
                 currentPace == .full,
-                isWindowActive,
+                sceneActivity == .foregroundActive,
                 window?.windowScene?.screen != nil,
                 running.activeSession != nil,
                 case .shown = sight
@@ -56,7 +56,7 @@
 
         func boostPace() {
             guard canBoostPace else { return }
-            _ = cadence.recordActivity()
+            _ = cadence.recordInput()
             applyBoostedPace()
         }
 
@@ -170,21 +170,17 @@
             if let scene = window?.windowScene {
                 switch scene.activationState {
                 case .foregroundActive:
-                    inForeground = true
-                    isWindowActive = true
+                    sceneActivity = .foregroundActive
                 case .foregroundInactive:
-                    inForeground = true
-                    isWindowActive = false
+                    sceneActivity = .foregroundInactive
                 case .background, .unattached:
-                    inForeground = false
-                    isWindowActive = false
+                    sceneActivity = .background
                 @unknown default:
-                    inForeground = false
-                    isWindowActive = false
+                    sceneActivity = .background
                 }
                 takeKeys()
             } else {
-                isWindowActive = false
+                sceneActivity = .background
             }
             see()
         }
@@ -225,32 +221,33 @@
 
         @objc private func sceneLeft(_ notification: Notification) {
             guard isOurs(notification) else { return }
-            inForeground = false
-            isWindowActive = false
+            sceneActivity = .background
             see()
         }
 
         @objc private func sceneCame(_ notification: Notification) {
             guard isOurs(notification) else { return }
-            inForeground = true
+            sceneActivity = .foregroundInactive
             see()
         }
 
         @objc private func sceneActive(_ notification: Notification) {
             guard isOurs(notification) else { return }
-            inForeground = true
-            isWindowActive = true
+            sceneActivity = .foregroundActive
+            takeKeys()
             see()
             if case .shown = sight {
                 presenter.restoreIfNeeded()
                 boostPace()
             }
-            offerClipboard()
+            offerClipboard(allowAsyncImage: true)
         }
 
         @objc private func sceneLostFocus(_ notification: Notification) {
             guard isOurs(notification) else { return }
-            isWindowActive = false
+            if sceneActivity == .foregroundActive {
+                sceneActivity = .foregroundInactive
+            }
             suspendPace()
             keyBar.stopRepeating()
             releaseFocus()

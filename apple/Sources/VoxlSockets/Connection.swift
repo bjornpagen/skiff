@@ -5,6 +5,10 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
     case asleep
     case reaching
     case on(Mount, Session, Shown)
+    /// Session kept warm during a short background grace window (`Up.unwatch` already sent);
+    /// returning to foreground resumes immediately with zero reconnect, while expiry, screen
+    /// lock, or a remote drop transitions straight to `.asleep` without background reconnects.
+    case resting(Mount, Session, Shown)
     case stuck(Stuck)
 
     public enum Shown: Equatable, Sendable {
@@ -14,6 +18,10 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
 
     public enum Event: Sendable {
         case front
+        /// App moved into background with screen still unlocked: keep an `.on` session warm
+        /// in `.resting` until grace expires or screen locks (`.background` / `.sleep`).
+        case enteredBackground
+        /// Teardown trigger: background grace expired or device locked -> `.asleep`.
         case background
         case changed
         case asked
@@ -31,17 +39,55 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
         case connect(Mount)
     }
 
+    /// Whether directory/network wake signals (`NWPathMonitor` + folder `DispatchSource`) can
+    /// advance this connection state. False while `.asleep`, `.on`, or `.resting`.
+    public var needsSignals: Bool {
+        switch self {
+        case .reaching, .stuck: true
+        case .asleep, .on, .resting: false
+        }
+    }
+
+    /// The session currently held alive (foreground `.on` or background grace `.resting`).
+    public var heldSession: Session? {
+        switch self {
+        case .on(_, let session, _), .resting(_, let session, _): session
+        case .asleep, .reaching, .stuck: nil
+        }
+    }
+
     public mutating func step(_ event: Event) -> Effect {
         switch (self, event) {
         case (.asleep, .front):
             return reach()
-        case (.asleep, .background), (.asleep, .changed), (.asleep, .asked),
-            (.asleep, .looked), (.asleep, .unread), (.asleep, .opened),
+        case (.asleep, .enteredBackground), (.asleep, .background), (.asleep, .changed),
+            (.asleep, .asked), (.asleep, .looked), (.asleep, .unread), (.asleep, .opened),
             (.asleep, .refused), (.asleep, .live), (.asleep, .ended):
             return .nothing
 
-        case (.reaching, .background), (.on, .background), (.stuck, .background):
+        case (.reaching, .enteredBackground), (.stuck, .enteredBackground),
+            (.reaching, .background), (.on, .background), (.resting, .background),
+            (.stuck, .background):
             self = .asleep
+            return .nothing
+
+        case (.on(let mount, let session, let shown), .enteredBackground):
+            self = .resting(mount, session, shown)
+            return .nothing
+
+        case (.resting(let mount, let session, let shown), .front):
+            self = .on(mount, session, shown)
+            return .nothing
+        case (.resting(let mount, let session, .notYet), .live(let id)) where id == session.id:
+            self = .resting(mount, session, .live)
+            return .nothing
+        case (.resting(_, let session, _), .ended(let id, _)) where id == session.id:
+            // Never reconnect in the background; sleep cleanly until foregrounded.
+            self = .asleep
+            return .nothing
+        case (.resting, .enteredBackground), (.resting, .changed), (.resting, .asked),
+            (.resting, .looked), (.resting, .unread), (.resting, .opened),
+            (.resting, .refused), (.resting, .live), (.resting, .ended):
             return .nothing
 
         case (.reaching, .looked(let mounts)):

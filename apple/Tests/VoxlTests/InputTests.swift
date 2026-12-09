@@ -387,11 +387,85 @@ private struct ReferenceDaemonInputState {
         #expect(daemon.heldButtons.isEmpty)
         #expect(daemon.lastPoint == Pointer.point(for: middleAt, on: fit.surface, of: desk))
 
-        // Repeated click at the exact same point still emits valid press + release frames.
+        // 3. Repeated click at the exact same point still emits valid press + release frames.
         let repeatMiddle = pointer.click(.tertiary, at: middleAt, on: fit.surface, of: desk)
         #expect(repeatMiddle.count == 2)
         try daemon.apply(repeatMiddle)
         #expect(daemon.heldButtons.isEmpty)
+    }
+
+    @Test func indirectMouseChordAndDiscreteScrollFractionalRemainder() throws {
+        let desk = try Desk(width: 2064, height: 2752)
+        let fit = try Fit(desk, in: WindowSize(width: 1032, height: 1376), pixelsPerPoint: 2)
+        var pointer = Pointer()
+        var daemon = ReferenceDaemonInputState()
+
+        // Holding primary + secondary simultaneously, then releasing primary keeps secondary held.
+        let at = try Place(x: 400, y: 500)
+        try daemon.apply(
+            pointer.mouse(
+                at: at, holding: Button.down(inMouseMask: 0b11), on: fit.surface, of: desk))
+        #expect(daemon.heldButtons == [.primary, .secondary])
+        try daemon.apply(
+            pointer.mouse(
+                at: at, holding: Button.down(inMouseMask: 0b10), on: fit.surface, of: desk))
+        #expect(daemon.heldButtons == [.secondary])
+        try daemon.apply(
+            pointer.mouse(
+                at: at, holding: Button.down(inMouseMask: 0b00), on: fit.surface, of: desk))
+        #expect(daemon.heldButtons.isEmpty)
+
+        // Sub-detent discrete wheel delta (0.01 pt) must NOT spike to 120 detent; accumulating
+        // 10 * 2.0 pt = 20.0 pt produces exactly 120 detent units total.
+        #expect(
+            pointer.discreteScrollPoints(
+                dx: 0, dy: 0.01, ended: false, at: nil, on: fit.surface, of: desk
+            ).isEmpty)
+        _ = pointer.discreteScrollPoints(
+            dx: 0, dy: 0, ended: true, at: nil, on: fit.surface, of: desk)
+
+        var totalDy120: Int32 = 0
+        for i in 0..<10 {
+            let ups = pointer.discreteScrollPoints(
+                dx: 0, dy: 2.0, ended: i == 9, at: nil, on: fit.surface, of: desk)
+            try daemon.apply(ups)
+            for up in ups {
+                if case .pointer(let pf) = up, case .discrete(let ds) = pf.scroll {
+                    totalDy120 += ds.dy120
+                }
+            }
+        }
+        #expect(totalDy120 == 120)
+    }
+
+    @Test func hardwareBackspacePressRepeatReleaseAndSessionReset() throws {
+        var keyboard = Keyboard()
+        var daemon = ReferenceDaemonInputState()
+
+        // Hardware Backspace HID 0x2A enters keyboard focus, presses, repeats, and releases cleanly.
+        let down = keyboard.pressHID(0x2A, modifiers: [], locks: [], unmodified: "\u{08}")
+        #expect(
+            down == [
+                .keyboardEnter(try KeyboardEnter(pressed: [], locked: [])),
+                .key(Key(usage: .backspace, state: .pressed)),
+            ])
+        try daemon.apply(down)
+        #expect(keyboard.systemSaidDown(usage: .backspace).isEmpty)
+        let rep = keyboard.systemSaidDown(usage: .backspace)
+        #expect(rep == [.key(Key(usage: .backspace, state: .repeated))])
+        try daemon.apply(rep)
+        let up = keyboard.releaseHID(0x2A, modifiers: [])
+        #expect(up == [.key(Key(usage: .backspace, state: .released))])
+        try daemon.apply(up)
+
+        // Resetting on session end ensures the next fresh daemon session gets KeyboardEnter first!
+        _ = keyboard.leave()
+        var freshDaemon = ReferenceDaemonInputState()
+        let nextDown = keyboard.pressHID(0x2A, modifiers: [], locks: [], unmodified: "\u{08}")
+        #expect(nextDown.first == .keyboardEnter(try KeyboardEnter(pressed: [], locked: [])))
+        try freshDaemon.apply(nextDown)
+        try freshDaemon.apply(keyboard.releaseHID(0x2A, modifiers: []))
+        #expect(freshDaemon.heldKeys.isEmpty)
     }
 }
 
@@ -421,6 +495,18 @@ private struct ReferenceDaemonInputState {
         #expect(sel.representations.map(\.mime.rawValue) == ["text/plain", "image/png"])
         #expect(sel.representations[0].payload == .text("first"))
 
+        // Safari HTML-only artifact copy (text/html with no text/plain) synthesizes text/plain
+        // so X11 terminals (xfce4-terminal / Claude Code) receive UTF8_STRING!
+        let htmlOnly = try #require(
+            ClipboardMIME.buildSelection(from: [
+                (
+                    "text/html",
+                    .text("<style>.x{color:red}</style><div>Hello &amp; <b>world</b></div><p>Line &lt;2&gt;</p>")
+                )
+            ]))
+        #expect(htmlOnly.representations.map(\.mime.rawValue) == ["text/plain", "text/html"])
+        #expect(htmlOnly.representations[0].payload == .text("Hello & world\nLine <2>"))
+
         // Enforces 16 MiB total cap across representations.
         let tenMiB = Data(repeating: 0xAA, count: 10 << 20)
         let sevenMiB = Data(repeating: 0xBB, count: 7 << 20)
@@ -434,21 +520,23 @@ private struct ReferenceDaemonInputState {
         #expect(capped.representations.map(\.mime.rawValue) == ["text/plain", "image/png"])
     }
 
-    @Test func clipboardRegisterSyncsOnlyWhenOpenHandlesReconnectAndNeverEchoesRemote() throws {
+    @Test func clipboardRegisterSyncsOnlyWhenOpenHandlesDeniedRetryReconnectAndNeverEchoesRemote()
+        throws
+    {
         final class FakeBoard: Pasteboard {
             var changeCount = 0
             var isConcealed = false
-            var current: Selection?
+            var result: PasteboardRead = .empty
             var readCount = 0
             var writeAdvancesCount = true
 
-            func readSelection() -> Selection? {
+            func readSelection() -> PasteboardRead {
                 readCount += 1
-                return current
+                return result
             }
 
             func write(_ selection: Selection) {
-                current = selection
+                result = .selection(selection)
                 isConcealed = false
                 if writeAdvancesCount {
                     changeCount += 1
@@ -468,7 +556,7 @@ private struct ReferenceDaemonInputState {
 
         var register = ClipboardRegister()
         let board = FakeBoard()
-        board.current = sel1
+        board.result = .selection(sel1)
         board.changeCount = 10
 
         // 1. Detached & connecting sessions MUST NEVER read or consume changeCount!
@@ -491,44 +579,63 @@ private struct ReferenceDaemonInputState {
         #expect(register.offer(board, session: .open(2)) == nil)
         #expect(board.readCount == 1)
 
-        // 4. Background -> copy new text -> return -> new session connecting -> open:
-        //    detached & connecting never eat the new changeCount; .open(3) syncs sel2!
-        board.current = sel2
+        // 4. Denied / transient read on new Safari artifact copy MUST NOT poison changeCount!
+        board.result = .denied
         board.changeCount = 11
+        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(board.readCount == 2)
+        // Once UIKit / user grants access (same changeCount = 11!), next offer succeeds!
+        board.result = .selection(sel2)
+        #expect(register.offer(board, session: .open(2)) == sel2)
+        #expect(board.readCount == 3)
+        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(board.readCount == 3)
+
+        // 5. Genuinely empty pasteboard caches .empty(changeCount) and does not re-scan.
+        board.result = .empty
+        board.changeCount = 12
+        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(board.readCount == 4)
+
+        // 6. Background -> copy new text -> return -> new session connecting -> open:
+        //    detached & connecting never eat the new changeCount; .open(3) syncs sel2!
+        board.result = .selection(sel2)
+        board.changeCount = 13
         #expect(register.offer(board, session: .detached) == nil)
         #expect(register.offer(board, session: .connecting(3)) == nil)
-        #expect(board.readCount == 1)
+        #expect(board.readCount == 4)
         #expect(register.offer(board, session: .open(3)) == sel2)
-        #expect(board.readCount == 2)
+        #expect(board.readCount == 5)
         #expect(register.offer(board, session: .open(3)) == nil)
-        #expect(board.readCount == 2)
+        #expect(board.readCount == 5)
 
-        // 5. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
+        // 7. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
         register.take(fromDesktop, into: board)
-        #expect(board.changeCount == 12)
+        #expect(board.changeCount == 14)
         #expect(register.offer(board, session: .open(3)) == nil)
         #expect(register.offer(board, session: .open(4)) == nil)
-        #expect(board.readCount == 2)
+        #expect(board.readCount == 5)
 
-        // 6. Concealed entry (password manager) is never read or sent on current OR new sessions.
-        board.changeCount = 13
+        // 8. Concealed entry (password manager) is never read or sent on current OR new sessions.
+        board.changeCount = 15
         board.isConcealed = true
         #expect(register.offer(board, session: .open(4)) == nil)
         #expect(register.offer(board, session: .open(5)) == nil)
-        #expect(board.readCount == 2)
+        #expect(board.readCount == 5)
 
-        // 7. Subsequent non-concealed copy syncs cleanly again.
-        board.current = sel1
+        // 9. Subsequent non-concealed copy syncs cleanly again.
+        board.result = .selection(sel1)
         board.isConcealed = false
-        board.changeCount = 14
+        board.changeCount = 16
         #expect(register.offer(board, session: .open(5)) == sel1)
-        #expect(board.readCount == 3)
+        #expect(board.readCount == 6)
 
-        // 8. A no-op write (unsupported MIME that does not advance changeCount) does not mark
+        // 10. A no-op write (unsupported MIME that does not advance changeCount) does not mark
         //    the current local count as remote.
         board.writeAdvancesCount = false
         register.take(fromDesktop, into: board)
         #expect(register.offer(board, session: .open(6)) == sel1)
-        #expect(board.readCount == 3)
+        #expect(board.readCount == 6)
     }
 }

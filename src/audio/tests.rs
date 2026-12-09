@@ -177,12 +177,12 @@ fn audio_controller_wish_and_mic_state_transitions() {
     };
     let mut ctrl = AudioController::new(backend, sink.clone());
 
-    assert_eq!(*ctrl.desktop_status(), AudioStatus::Off);
-    assert_eq!(*ctrl.mic_status(), AudioStatus::Off);
+    assert_eq!(ctrl.desktop_status(), AudioStatus::Off);
+    assert_eq!(ctrl.mic_status(), AudioStatus::Off);
 
     // Turn desktop audio on -> active + packet forwarded.
     ctrl.handle(AudioCommand::SetAudio(AudioWish::On));
-    assert_eq!(*ctrl.desktop_status(), AudioStatus::Active);
+    assert_eq!(ctrl.desktop_status(), AudioStatus::Active);
     assert_eq!(sink.packets.lock().len(), 1);
     assert_eq!(
         sink.audio_statuses.lock().as_slice(),
@@ -208,14 +208,14 @@ fn audio_controller_wish_and_mic_state_transitions() {
 
     // Turn mic on -> decodes MicPacket into jitter buffer.
     ctrl.handle(AudioCommand::SetMic(MicWish::On));
-    assert_eq!(*ctrl.mic_status(), AudioStatus::Active);
+    assert_eq!(ctrl.mic_status(), AudioStatus::Active);
     ctrl.handle(AudioCommand::MicPacket(mic_pkt));
     assert_eq!(ctrl.jitter().lock().len(), MIC_MONO_SAMPLES);
 
     // SessionEnded tears down both and clears jitter buffer.
     ctrl.handle(AudioCommand::SessionEnded);
-    assert_eq!(*ctrl.desktop_status(), AudioStatus::Off);
-    assert_eq!(*ctrl.mic_status(), AudioStatus::Off);
+    assert_eq!(ctrl.desktop_status(), AudioStatus::Off);
+    assert_eq!(ctrl.mic_status(), AudioStatus::Off);
     assert!(ctrl.jitter().lock().is_empty());
 }
 

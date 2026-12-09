@@ -73,7 +73,8 @@ public struct Session: Equatable, Sendable {
             switch state {
             case .unkeyed(.asking), .keyed(_, _, .asking):
                 throw .laneRefused(detail)
-            case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding), .ended:
+            case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding),
+                .keyed(_, _, .drainingDecoding), .ended:
                 break
             }
 
@@ -81,7 +82,7 @@ public struct Session: Equatable, Sendable {
             switch state {
             case .keyed(_, _, .open), .keyed(_, _, .decoding):
                 throw .laneUnattached(detail)
-            case .unkeyed, .keyed(_, _, .asking), .ended:
+            case .unkeyed, .keyed(_, _, .asking), .keyed(_, _, .drainingDecoding), .ended:
                 break
             }
 
@@ -92,26 +93,51 @@ public struct Session: Equatable, Sendable {
             try handleLaneEnded(detail, &actions)
 
         case .decoded(let version):
-            guard case .keyed(let cap, _, .decoding(let standing, version: let expected)) = state,
-                version == expected
-            else { return }
-            state = .keyed(
-                capability: cap,
-                expecting: .any(UInt64(version)),
-                lane: .open(standing: standing))
-            actions.append(.send(.took(Took(version: version))))
+            switch state {
+            case .keyed(let cap, _, .decoding(let standing, version: let expected))
+                where version == expected:
+                state = .keyed(
+                    capability: cap,
+                    expecting: .any(version),
+                    lane: .open(standing: standing))
+                actions.append(.send(.took(Took(version: version))))
+            case .keyed(let cap, _, .drainingDecoding(version: let expected))
+                where version == expected:
+                state = .keyed(
+                    capability: cap,
+                    expecting: .any(version),
+                    lane: .asking)
+                actions.append(.send(.took(Took(version: version))))
+                actions.append(.connectLane)
+            default:
+                break
+            }
 
         case .decoderLost(let version):
-            guard case .keyed(let cap, _, .decoding(let standing, version: let expected)) = state,
-                version == expected
-            else { return }
-            state = .keyed(
-                capability: cap,
-                expecting: .resyncKey,
-                lane: .open(standing: standing))
-            actions.append(.send(.took(Took(version: version))))
-            if watching {
-                actions.append(.send(.watch(Watch(holds: .nothing))))
+            switch state {
+            case .keyed(let cap, _, .decoding(let standing, version: let expected))
+                where version == expected:
+                state = .keyed(
+                    capability: cap,
+                    expecting: .resyncKey,
+                    lane: .open(standing: standing))
+                actions.append(.send(.took(Took(version: version))))
+                if watching {
+                    actions.append(.send(.watch(Watch(holds: .nothing))))
+                }
+            case .keyed(let cap, _, .drainingDecoding(version: let expected))
+                where version == expected:
+                state = .keyed(
+                    capability: cap,
+                    expecting: .firstKey,
+                    lane: .asking)
+                actions.append(.send(.took(Took(version: version))))
+                if watching {
+                    actions.append(.send(.watch(Watch(holds: .nothing))))
+                }
+                actions.append(.connectLane)
+            default:
+                break
             }
 
         case .decoderFailed(let detail):
@@ -159,6 +185,7 @@ public struct Session: Equatable, Sendable {
             if wantsAudio {
                 actions.append(.send(.audio(.on)))
             }
+            actions.append(.opened(open))
         case (.unkeyed, _):
             throw .beforeOpen
         case (.keyed, .open):
@@ -194,7 +221,8 @@ public struct Session: Equatable, Sendable {
                 expecting: expecting,
                 lane: .open(standing: .unconfirmed))
             actions.append(.attachLane(LaneOpening(capability: cap, holds: expecting.holds)))
-        case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding), .ended:
+        case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding),
+            .keyed(_, _, .drainingDecoding), .ended:
             break
         }
     }
@@ -216,14 +244,21 @@ public struct Session: Equatable, Sendable {
     }
 
     private mutating func handleLaneEnded(_ detail: String, _ actions: inout [Action]) throws(End) {
-        guard case .keyed(let cap, let expecting, .open(let standing)) = state else { return }
-        switch standing {
-        case .unconfirmed:
+        guard case .keyed(let cap, let expecting, let lane) = state else { return }
+        switch lane {
+        case .open(standing: .unconfirmed), .decoding(standing: .unconfirmed, _):
             throw .laneEnded(detail)
-        case .attached:
+        case .open(standing: .attached):
             let nextExpecting: Expecting = expecting == .resyncKey ? .firstKey : expecting
             state = .keyed(capability: cap, expecting: nextExpecting, lane: .asking)
             actions.append(.connectLane)
+        case .decoding(standing: .attached, version: let version):
+            state = .keyed(
+                capability: cap,
+                expecting: expecting,
+                lane: .drainingDecoding(version: version))
+        case .asking, .drainingDecoding:
+            break
         }
     }
 }

@@ -66,14 +66,31 @@ private enum Build {
 }
 
 private struct DeskView: View {
+    /// Background grace window keeping the already-unwatched (`Up.unwatch`) session warm across
+    /// brief app switches (e.g. jumping to Safari to copy from an HTML artifact), bounded above by
+    /// UIKit's background-task expiration and cut short immediately when the device locks.
+    ///
+    /// @limitKind provisional
+    /// @owner VoxlApp (DeskView background grace window in VoxlApp.swift)
+    /// @unit seconds
+    /// @scope one unlocked background stay before tearing down both Unix sockets to `.asleep`
+    /// @guards avoids both reconnect/keyframe/.stale flash on <30 s Safari switches and overnight
+    ///   idle socket/radio retention when the user leaves the app
+    /// @measure record distribution of Safari-artifact round-trip background durations on ipdp
+    /// @origin chosen within UIKit's ~30 s beginBackgroundTask budget (2026-12-09)
+    /// @recorded 2026-12-09
+    private static let backgroundGraceSeconds: UInt64 = 30
+
     let folder: String
     let mounter: URL?
     @State private var connection = Connection<SocketTransport>.asleep
+    @State private var graceTask: Task<Void, Never>?
+    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
 
     private var activeSession: SessionAttachment? {
-        guard case .on(_, let transport, _) = connection else { return nil }
+        guard let transport = connection.heldSession else { return nil }
         let id = transport.id
         return SessionAttachment(
             id: id,
@@ -92,7 +109,7 @@ private struct DeskView: View {
                 .ignoresSafeArea()
 
             switch connection {
-            case .asleep, .on:
+            case .asleep, .on, .resting:
                 EmptyView()
             case .reaching:
                 Reaching()
@@ -103,24 +120,67 @@ private struct DeskView: View {
         .onChange(of: phase, initial: true) { _, now in
             switch now {
             case .active:
+                cancelBackgroundGrace()
                 happen(.front)
             case .background:
-                happen(.background)
+                beginBackgroundGrace()
             case .inactive:
                 break
             @unknown default:
                 break
             }
         }
-        .task(id: phase == .active) {
-            guard phase == .active else { return }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: UIApplication.protectedDataWillBecomeUnavailableNotification)
+        ) { _ in
+            // Screen locked: tear down sockets immediately for true zero overnight power.
+            sleepNow()
+        }
+        .task(id: phase == .active && connection.needsSignals) {
+            guard phase == .active, connection.needsSignals else { return }
             for await _ in Signals.of(folder: folder) { happen(.changed) }
+        }
+    }
+
+    private func beginBackgroundGrace() {
+        cancelBackgroundGrace()
+        happen(.enteredBackground)
+        guard case .resting = connection else { return }
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "voxl.background-grace") {
+            Task { @MainActor in
+                sleepNow()
+            }
+        }
+        backgroundTaskID = taskID
+        graceTask = Task {
+            try? await Task.sleep(for: .seconds(Self.backgroundGraceSeconds))
+            guard !Task.isCancelled else { return }
+            sleepNow()
+        }
+    }
+
+    private func sleepNow() {
+        cancelBackgroundGrace()
+        happen(.background)
+    }
+
+    private func cancelBackgroundGrace() {
+        graceTask?.cancel()
+        graceTask = nil
+        if backgroundTaskID != .invalid {
+            let id = backgroundTaskID
+            backgroundTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 
     private func happen(_ event: Connection<SocketTransport>.Event) {
         var effect = connection.step(event)
         while true {
+            if case .asleep = connection {
+                cancelBackgroundGrace()
+            }
             switch effect {
             case .nothing:
                 return

@@ -17,15 +17,19 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
         var scratch: [Float] = []
         var stereoScratch: [Float] = []
         var muted = false
+    }
+
+    private struct EngineState {
+        let engine = AVAudioEngine()
+        var sourceNode: AVAudioSourceNode?
         var running = false
     }
 
     /// 32,768 Float32 samples (~341 ms stereo at 48 kHz) bounds worst-case jitter latency.
     private let ring = AudioRingBuffer(minimumCapacity: 32_768)
     private let state = Mutex(DecoderState())
-    private let engine = AVAudioEngine()
+    private let engineState = Mutex(EngineState())
     private let session: AudioSessionCoordinator
-    private var sourceNode: AVAudioSourceNode?
 
     public init(session: AudioSessionCoordinator = .shared) {
         self.session = session
@@ -45,70 +49,71 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
 
     /// Starts the `AVAudioEngine` playback graph if not already running.
     public func start() throws {
-        let alreadyRunning = state.withLock { $0.running }
-        if alreadyRunning { return }
+        try engineState.withLock { eng in
+            if eng.running { return }
 
-        try session.activatePlayer()
-        var started = false
-        defer {
-            if !started {
-                session.deactivatePlayer()
+            try session.activatePlayer()
+            var started = false
+            defer {
+                if !started {
+                    session.deactivatePlayer()
+                }
             }
-        }
 
-        let renderFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: OpusFormat.sampleRate,
-            channels: 2,
-            interleaved: false)
-        guard let format = renderFormat else {
-            throw OpusCodecError.emptyOutput
-        }
+            let renderFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: OpusFormat.sampleRate,
+                channels: 2,
+                interleaved: false)
+            guard let format = renderFormat else {
+                throw OpusCodecError.emptyOutput
+            }
 
-        let ringBuffer = ring
-        let node = AVAudioSourceNode(format: format) {
-            _, _, frameCount, audioBufferList -> OSStatus in
-            let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard buffers.count >= 2,
-                let leftRaw = buffers[0].mData,
-                let rightRaw = buffers[1].mData
-            else {
+            let ringBuffer = ring
+            let node = AVAudioSourceNode(format: format) {
+                _, _, frameCount, audioBufferList -> OSStatus in
+                let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                guard buffers.count >= 2,
+                    let leftRaw = buffers[0].mData,
+                    let rightRaw = buffers[1].mData
+                else {
+                    return noErr
+                }
+                let left = leftRaw.assumingMemoryBound(to: Float.self)
+                let right = rightRaw.assumingMemoryBound(to: Float.self)
+                ringBuffer.readDeinterleavedStereo(
+                    left: left,
+                    right: right,
+                    frameCount: Int(frameCount))
                 return noErr
             }
-            let left = leftRaw.assumingMemoryBound(to: Float.self)
-            let right = rightRaw.assumingMemoryBound(to: Float.self)
-            ringBuffer.readDeinterleavedStereo(
-                left: left,
-                right: right,
-                frameCount: Int(frameCount))
-            return noErr
-        }
 
-        if let existing = sourceNode {
-            engine.detach(existing)
+            if let existing = eng.sourceNode {
+                eng.engine.detach(existing)
+            }
+            eng.sourceNode = node
+            eng.engine.attach(node)
+            eng.engine.connect(node, to: eng.engine.mainMixerNode, format: format)
+            eng.engine.prepare()
+            try eng.engine.start()
+            eng.running = true
+            started = true
         }
-        sourceNode = node
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        engine.prepare()
-        try engine.start()
-        state.withLock { $0.running = true }
-        started = true
     }
 
     /// Stops playback, resets buffered audio, and releases the shared `AVAudioSession` if idle.
     public func stop() {
-        let wasRunning = state.withLock { state -> Bool in
-            let prev = state.running
-            state.running = false
+        let wasRunning = engineState.withLock { eng -> Bool in
+            let prev = eng.running
+            eng.running = false
+            if prev {
+                eng.engine.stop()
+            }
+            if let node = eng.sourceNode {
+                eng.engine.detach(node)
+                eng.sourceNode = nil
+            }
             return prev
-        }
-        if wasRunning {
-            engine.stop()
-        }
-        if let node = sourceNode {
-            engine.detach(node)
-            sourceNode = nil
         }
         ring.reset()
         if wasRunning {
@@ -124,7 +129,7 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
         let muted = state.withLock { $0.muted }
         guard !muted else { return }
 
-        let isRunning = state.withLock { $0.running }
+        let isRunning = engineState.withLock { $0.running }
         if !isRunning {
             do {
                 try start()

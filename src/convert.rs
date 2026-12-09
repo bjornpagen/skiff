@@ -62,6 +62,7 @@ extern "C" {
 #[cfg(target_os = "linux")]
 const MIN_ROWS_PER_WORKER: usize = 64;
 
+#[derive(Clone)]
 pub struct I420 {
     pub width: usize,
     pub y: Vec<u8>,

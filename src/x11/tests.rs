@@ -184,6 +184,34 @@ fn x11_key_planning_and_lock_masks() {
     assert_eq!(lock_masks(&[Lock::Caps]), (0x12, 0x02));
     assert_eq!(lock_masks(&[Lock::Num]), (0x12, 0x10));
     assert_eq!(lock_masks(&[Lock::Caps, Lock::Num]), (0x12, 0x12));
+
+    // Backspace (`HID 0x2A -> evdev 14 -> X11 keycode 22`) and Delete (`evdev 111 -> X11 119`).
+    assert_eq!(KeyUsage::Backspace.hid(), 0x2A);
+    assert_eq!(KeyUsage::Backspace.evdev(), 14);
+    assert_eq!(x_keycode(KeyUsage::Backspace), 22);
+    assert_eq!(x_keycode(KeyUsage::Delete), 119);
+    assert_eq!(
+        plan_key(Key {
+            usage: KeyUsage::Backspace,
+            state: KeyState::Pressed,
+        }),
+        vec![KeyStroke::Press(22)]
+    );
+    assert_eq!(
+        plan_key(Key {
+            usage: KeyUsage::Backspace,
+            state: KeyState::Repeated,
+        }),
+        vec![KeyStroke::Release(22), KeyStroke::Press(22)]
+    );
+    assert_eq!(
+        tap_strokes(x_keycode(KeyUsage::Backspace), false),
+        [KeyStroke::Press(22), KeyStroke::Release(22)]
+    );
+    assert_eq!(
+        tap_strokes(x_keycode(KeyUsage::Backspace), true),
+        [KeyStroke::Release(22), KeyStroke::Press(22)]
+    );
 }
 
 #[test]
@@ -297,6 +325,24 @@ fn owned_selections_tracks_clipboard_and_primary_independently() {
     assert!(!owned.holds_clipboard(&sel_b));
     assert_eq!(owned.get(SelectionSlot::Clipboard), None);
     assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_b));
+
+    // Safari HTML artifact selection carrying both text/plain and text/html populates BOTH
+    // CLIPBOARD and PRIMARY so Ctrl+Shift+V and middle-click both paste plain text.
+    let artifact = build_selection(vec![
+        (
+            MimeType::parse("text/plain").unwrap(),
+            b"artifact snippet".to_vec(),
+        ),
+        (
+            MimeType::parse("text/html").unwrap(),
+            b"<p>artifact snippet</p>".to_vec(),
+        ),
+    ])
+    .unwrap();
+    owned.set_both(artifact.clone());
+    assert!(owned.holds_clipboard(&artifact));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&artifact));
+    assert_eq!(owned.get(SelectionSlot::Primary), Some(&artifact));
 }
 
 /// Builds a synthetic US-QWERTY X11 `GetKeyboardMapping` table (`min_kc = 8`, `per = 4`)

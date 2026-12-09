@@ -50,20 +50,6 @@ impl RowSpans {
         }
     }
 
-    /// Marks every macroblock row across the entire picture width.
-    pub fn full(width: u32, height: u32) -> Self {
-        let cols = width.div_ceil(ACTIVE_MAP_BLOCK) as u16;
-        let rows = height.div_ceil(ACTIVE_MAP_BLOCK) as usize;
-        let any = cols > 0 && rows > 0;
-        Self {
-            width,
-            height,
-            cols,
-            spans: vec![if any { (0, cols) } else { (0, 0) }; rows],
-            any,
-        }
-    }
-
     pub fn clear(&mut self) {
         if self.any {
             self.spans.fill((0, 0));
@@ -123,39 +109,87 @@ impl RowSpans {
     }
 }
 
+/// Branded identity of one of the two ping-pong `FrameSlot`s (eliminates out-of-bounds
+/// slot indices and `1 - id` arithmetic by construction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotId {
+    A,
+    B,
+}
+
+impl SlotId {
+    pub const fn other(self) -> Self {
+        match self {
+            SlotId::A => SlotId::B,
+            SlotId::B => SlotId::A,
+        }
+    }
+}
+
+/// Pair of values indexed exclusively by [`SlotId`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+impl<T> Pair<T> {
+    pub const fn new(a: T, b: T) -> Self {
+        Self { a, b }
+    }
+}
+
+impl<T> std::ops::Index<SlotId> for Pair<T> {
+    type Output = T;
+
+    fn index(&self, id: SlotId) -> &T {
+        match id {
+            SlotId::A => &self.a,
+            SlotId::B => &self.b,
+        }
+    }
+}
+
+impl<T> std::ops::IndexMut<SlotId> for Pair<T> {
+    fn index_mut(&mut self, id: SlotId) -> &mut T {
+        match id {
+            SlotId::A => &mut self.a,
+            SlotId::B => &mut self.b,
+        }
+    }
+}
+
 /// Tracks which macroblock spans each of the two ping-pong `FrameSlot`s missed while the
 /// other slot captured, keeping every slot's `I420` buffer pixel-identical to the desktop
 /// while its `ActiveMap` carries strictly the single-frame delta.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotSync {
-    stale: [RowSpans; 2],
+    stale: Pair<RowSpans>,
 }
 
 impl SlotSync {
-    /// After `StartKey` fills slot 0 completely, slot 0 is current and slot 1 starts full-stale.
-    pub fn after_start(width: u32, height: u32) -> Self {
+    /// Both slots start fully synchronized with the initial keyframe's `I420` image, so the
+    /// second frame never pays a cold-slot full-framebuffer grab and conversion.
+    pub fn clean(width: u32, height: u32) -> Self {
         Self {
-            stale: [RowSpans::new(width, height), RowSpans::full(width, height)],
+            stale: Pair::new(RowSpans::new(width, height), RowSpans::new(width, height)),
         }
     }
 
-    /// Unions `delta` into slot `id`'s conversion spans and marks `delta` stale for `1 - id`.
-    pub fn prepare_delta(&mut self, id: usize, delta: &RowSpans) -> &RowSpans {
-        debug_assert!(id < 2);
+    /// Unions `delta` into slot `id`'s conversion spans and marks `delta` stale for `id.other()`.
+    pub fn prepare_delta(&mut self, id: SlotId, delta: &RowSpans) -> &RowSpans {
         self.stale[id].merge_from(delta);
-        self.stale[1 - id].merge_from(delta);
+        self.stale[id.other()].merge_from(delta);
         &self.stale[id]
     }
 
     /// Returns any stale spans slot `id` must flush before a clean resync keyframe.
-    pub fn prepare_clean(&self, id: usize) -> &RowSpans {
-        debug_assert!(id < 2);
+    pub fn prepare_clean(&self, id: SlotId) -> &RowSpans {
         &self.stale[id]
     }
 
     /// Marks slot `id`'s `I420` buffer fully synchronized with the desktop framebuffer.
-    pub fn converted(&mut self, id: usize) {
-        debug_assert!(id < 2);
+    pub fn converted(&mut self, id: SlotId) {
         self.stale[id].clear();
     }
 }

@@ -134,7 +134,26 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
         (4, 2, 8)
     );
 
-    // Xvfb 3840x3840 max framebuffer @ 120 fps -> Level 6.1 (17), 8x8 = 64 tiles / 16 threads.
+    // Portrait iPad Pro 13" M5 + on-screen keyboard @ 120 fps -> Level 5.1 (13), 4x8 = 32 tiles / 16 threads.
+    let ipad_keyboard = Stream::new(
+        Shape {
+            width: 2064,
+            height: 2070,
+        },
+        cores_64,
+    )
+    .unwrap();
+    assert_eq!(ipad_keyboard.codec(), "av01.0.13M.08");
+    assert_eq!(
+        (
+            ipad_keyboard.tiling.cols(),
+            ipad_keyboard.tiling.rows(),
+            ipad_keyboard.tiling.threads
+        ),
+        (4, 8, 16)
+    );
+
+    // Xvfb 3840x3840 max framebuffer @ 120 fps -> Level 6.1 (17), 8x4 = 32 tiles / 16 threads.
     let xvfb_max = Stream::new(
         Shape {
             width: 3840,
@@ -150,7 +169,7 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
             xvfb_max.tiling.rows(),
             xvfb_max.tiling.threads
         ),
-        (8, 8, 16)
+        (8, 4, 16)
     );
 
     // Known Annex A level assignments at 120 fps.

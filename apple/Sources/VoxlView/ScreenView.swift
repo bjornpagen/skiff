@@ -67,15 +67,14 @@
         var running = Running.detached
         var sight = Sight.hidden
         var showing = ScreenShowing.nothing(.open)
-        var inForeground = false
-        var isWindowActive = false
+        var sceneActivity = SceneActivity.background
 
         let pictureLayer = AVSampleBufferDisplayLayer()
         let cadence = DisplayCadenceGate()
         private(set) lazy var presenter = SampleBufferPresenter(
             displayLayer: pictureLayer,
             onActivity: { [weak self, cadence] in
-                if cadence.recordActivity() {
+                if cadence.recordFrame() {
                     Task { @MainActor [weak self] in
                         self?.syncPaceFromActivity()
                     }
@@ -197,12 +196,18 @@
             mark()
         }
 
+        private func resetInputState() {
+            _ = keyboard.leave()
+            _ = pointer.leave()
+            keyBar.stopRepeating()
+        }
+
         private func stopCurrentSession(notifyEnd: Bool) {
             micCapture.stop()
             audioPlayer.stop()
             micWanted = false
             updateAudioControls()
-            keyBar.stopRepeating()
+            resetInputState()
             switch running {
             case .detached:
                 break
@@ -222,6 +227,7 @@
         }
 
         func begin(_ attachment: SessionAttachment, initialDisplay: DisplayWish) {
+            resetInputState()
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
             let sessionID = attachment.id
             running = .connecting(
@@ -280,7 +286,7 @@
             audioPlayer.stop()
             micWanted = false
             updateAudioControls()
-            keyBar.stopRepeating()
+            resetInputState()
             rest()
             mark()
             suspendPace()

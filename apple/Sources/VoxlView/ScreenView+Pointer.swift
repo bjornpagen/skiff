@@ -23,7 +23,7 @@
             _ stamp: Stamp = .untimed,
             _ action: (Surface, Desk) -> [Up]
         ) {
-            guard case .live(let desk, .at(let fit)) = showing else { return }
+            guard case .open = running, case .live(let desk, .at(let fit)) = showing else { return }
             boostPace()
             say(action(fit.surface, desk), stamp)
         }
@@ -133,6 +133,9 @@
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             takeKeys()
             boostPace()
+            // O(1) changeCount check catches Split View / Stage Manager / Universal Clipboard
+            // copies from Safari the instant the user touches Voxl.
+            offerClipboard()
             let stamp: Stamp = event.map { .event(.pointer, $0.timestamp) } ?? .untimed
             if indirectTouch(in: touches) != nil {
                 handleIndirectMouse(touches, event, stamp)
@@ -162,10 +165,15 @@
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
             if let touch = indirectTouch(in: touches) {
                 let at = touch.location(in: self)
-                pressing = .away
-                hovering = .at(at)
+                let remaining = Button.down(inMouseMask: event?.buttonMask.rawValue ?? 0)
+                if remaining.isEmpty {
+                    pressing = .away
+                    hovering = .at(at)
+                } else {
+                    pressing = .at(at)
+                }
                 withPoint(at: at) { place, surface, desk in
-                    pointer.mouse(at: place, holding: [], on: surface, of: desk)
+                    pointer.mouse(at: place, holding: remaining, on: surface, of: desk)
                 }
                 drawCursor()
             } else if let pencil = pencilTouch(in: touches) {
@@ -179,6 +187,11 @@
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard case .open = running else {
+                pressing = .away
+                drawCursor()
+                return
+            }
             if indirectTouch(in: touches) != nil {
                 pressing = .away
                 say(pointer.releaseAllButtons())

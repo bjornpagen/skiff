@@ -76,33 +76,31 @@
         var smartInsertDeleteType = UITextSmartInsertDeleteType.no
         var inlinePredictionType = UITextInlinePredictionType.no
 
-        private var length: Int { keyboard.composing.utf16.count }
+        private var length: Int { keyboard.documentUTF16Length }
 
-        private func offset(of position: UITextPosition) -> Int {
-            guard let position = position as? Position else {
-                preconditionFailure("a position of another document: \(position)")
-            }
-            return position.offset
+        private func offset(of position: UITextPosition) -> Int? {
+            (position as? Position)?.offset
         }
 
-        private func span(of range: UITextRange) -> Range<Int> {
-            guard let span = range as? Span else {
-                preconditionFailure("a range of another document: \(range)")
-            }
+        private func span(of range: UITextRange) -> Range<Int>? {
+            guard let span = range as? Span,
+                span.from >= 0,
+                span.to >= span.from,
+                span.to <= length
+            else { return nil }
             return span.from..<span.to
         }
 
         func text(in range: UITextRange) -> String? {
-            let units = Array(keyboard.composing.utf16)
-            let span = span(of: range)
-            guard span.upperBound <= units.count else { return nil }
-            return String(decoding: units[span], as: UTF16.self)
+            guard let span = span(of: range) else { return nil }
+            return keyboard.documentSubstring(in: span)
         }
 
         func replace(_ range: UITextRange, withText text: String) {
-            let span = span(of: range)
-            guard span.upperBound <= length else { return }
-            if let typed = keyboard.replace(span, with: text) { type(typed) }
+            guard let span = span(of: range) else { return }
+            for typed in keyboard.replaceDocumentRange(span, with: text) {
+                type(typed)
+            }
         }
 
         var selectedTextRange: UITextRange? {
@@ -110,7 +108,9 @@
             set {}
         }
 
-        var markedTextRange: UITextRange? { length == 0 ? nil : Span(0, length) }
+        var markedTextRange: UITextRange? {
+            keyboard.markedUTF16Range.map { Span($0.lowerBound, $0.upperBound) }
+        }
         var markedTextStyle: [NSAttributedString.Key: Any]?
 
         func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
@@ -127,12 +127,15 @@
         func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition)
             -> UITextRange?
         {
-            let (from, to) = (offset(of: fromPosition), offset(of: toPosition))
+            guard let from = offset(of: fromPosition), let to = offset(of: toPosition) else {
+                return nil
+            }
             return Span(min(from, to), max(from, to))
         }
 
         func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
-            let at = self.offset(of: position) + offset
+            guard let base = self.offset(of: position) else { return nil }
+            let at = base + offset
             return (0...length).contains(at) ? Position(at) : nil
         }
 
@@ -151,12 +154,15 @@
         }
 
         func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
-            let (one, two) = (offset(of: position), offset(of: other))
+            guard let one = offset(of: position), let two = offset(of: other) else {
+                return .orderedSame
+            }
             return one < two ? .orderedAscending : one > two ? .orderedDescending : .orderedSame
         }
 
         func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
-            offset(of: toPosition) - offset(of: from)
+            guard let start = offset(of: from), let end = offset(of: toPosition) else { return 0 }
+            return end - start
         }
 
         weak var inputDelegate: (any UITextInputDelegate)?
@@ -171,7 +177,7 @@
         func characterRange(
             byExtending position: UITextPosition, in direction: UITextLayoutDirection
         ) -> UITextRange? {
-            let at = offset(of: position)
+            guard let at = offset(of: position) else { return nil }
             return forward(direction) ? Span(at, length) : Span(0, at)
         }
 

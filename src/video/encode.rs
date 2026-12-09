@@ -3,7 +3,7 @@
 //! `Arenas` and `ARENA_BYTES` are completely gone: libaom writes into one reused `Vec<u8>`
 //! and `Desk::deliver_frame` frames it straight into the lane's recycled spare buffer.
 
-use super::damage::ActiveMap;
+use super::damage::{ActiveMap, SlotId};
 use super::stats::pipe_us;
 use crate::av1::{self, FrameCoding};
 use crate::convert::I420;
@@ -28,16 +28,25 @@ pub(crate) const SLOT_COUNT: usize = 2;
 /// encode threads with zero per-frame heap allocations.
 pub(crate) struct FrameSlot {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub id: usize,
+    pub id: SlotId,
     pub i420: I420,
     pub active_map: ActiveMap,
 }
 
 impl FrameSlot {
-    pub(crate) fn new(id: usize, width: u32, height: u32) -> Self {
+    pub(crate) fn new(id: SlotId, width: u32, height: u32) -> Self {
         Self {
             id,
             i420: I420::new(width as usize, height as usize),
+            active_map: ActiveMap::new(width, height),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clone_i420_as(id: SlotId, src: &I420, width: u32, height: u32) -> Self {
+        Self {
+            id,
+            i420: src.clone(),
             active_map: ActiveMap::new(width, height),
         }
     }
@@ -184,21 +193,23 @@ fn encode_frames(
         let coded_in = t0.elapsed();
         let elapsed = job.origin.elapsed();
         let was_key = job.plan == FramePlan::Key;
-        let delivered_len = desk
-            .deliver_frame(job.version, coding, pipe_us(elapsed), av1_bytes, was_key)
-            .unwrap_or(av1_bytes.len());
-
         desk.stats.encode.took(coded_in);
-        desk.stats.encoded.fetch_add(1, Ordering::Relaxed);
-        desk.stats
-            .bytes
-            .fetch_add(delivered_len as u64, Ordering::Relaxed);
-        desk.stats.update_bytes.size(coding, delivered_len as u64);
-        if was_key {
-            desk.stats.keyframes.fetch_add(1, Ordering::Relaxed);
+        if let Some(delivered_len) =
+            desk.deliver_frame(job.version, coding, pipe_us(elapsed), av1_bytes, was_key)
+        {
+            desk.stats.encoded.fetch_add(1, Ordering::Relaxed);
+            desk.stats
+                .bytes
+                .fetch_add(delivered_len as u64, Ordering::Relaxed);
+            desk.stats.update_bytes.size(coding, delivered_len as u64);
+            if was_key {
+                desk.stats.keyframes.fetch_add(1, Ordering::Relaxed);
+            }
+            home(job.slot);
+            desk.stats.send.took(job.origin.elapsed());
+        } else {
+            home(job.slot);
         }
-        home(job.slot);
-        desk.stats.send.took(job.origin.elapsed());
     };
 
     deliver(first, first_coding, &coder.out, t0);

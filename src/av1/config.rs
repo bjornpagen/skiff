@@ -106,21 +106,25 @@ const MAX_TILE_WIDTH: u32 = 4096;
 /// @verified 2026-12-09
 const MAX_LOG2_TILES: u32 = 6;
 
-/// Minimum tile width/height in 64x64 superblocks (`5 * 64 = 320` px) before splitting further.
+/// Minimum tile width/height in 64x64 superblocks (`4 * 64 = 256` px) before splitting further.
 ///
-/// @limitKind provisional
+/// @limitKind measured
 /// @owner voxl: src/av1/config.rs (Tiling::for_stream)
 /// @unit superblocks (64 px each)
 /// @scope minimum tile column width and tile row height when choosing 2D tile counts
-/// @guards splitting desktop frames below 5 superblocks (320 px) per tile fractures intra/inter
-///   prediction across tiny tiles and inflates thread-sync overhead without speeding up encode;
-///   at 320 px, portrait 2064x2752 yields 4x8 = 32 tiles and landscape 3024x1898 yields 8x4 = 32
-///   tiles on 64-core Graviton5
-/// @measure benchmark encode p50/p99 and frame bytes on metis-box across 4, 5, 6, 8 superblocks
-///   per tile at 2064x2752 and 3024x1898
-/// @origin chosen for 120 fps 2D tiling upgrade (2026-12-09)
-/// @recorded 2026-12-09
-const MIN_TILE_SUPERBLOCKS: u32 = 5;
+/// @evidence live metis-box `voxl stats` on iPad Pro 13" M5 portrait + keyboard (2064x2070, 2026-12-09)
+/// @observed 2026-12-09 America/Chicago
+/// @environment AWS r9gd.16xlarge (64-core Neoverse-V3), Ubuntu 26.04, libaom 3.13.1,
+///   `SPEED = 10`, `QUANTISER = 4`, `ROW_MT = 0`, `MAX_ENCODE_THREADS = 16`
+/// @workload interactive terminal/Claude Code sessions at 2064x2070 (iPadOS on-screen keyboard open)
+/// @result at 5 superblocks (320 px), `2064 / 320 = 6` and `2070 / 320 = 6` both floored to 4,
+///   limiting 2064x2070 to 4x4 = 16 tiles (1 tile/thread) and producing a 3.6% >8.33 ms encode
+///   tail (`p99 = 17.41 ms`) when hot text tiles straggled; lowering to 4 superblocks (256 px,
+///   4 full 64x64 superblocks) allows 8 divisions along 2064/2070 px -> 4x8 = 32 tiles (2 tiles
+///   per thread on 16 threads) for lock-free tile-MT work stealing
+/// @decision set `MIN_TILE_SUPERBLOCKS = 4` (256 px) paired with `MAX_TILES_FOR_THREADS = 32`
+/// @revalidate if libaom upgrades or typical viewport sizes drop below 2048 px
+const MIN_TILE_SUPERBLOCKS: u32 = 4;
 const MIN_TILE_SIDE: u32 = MIN_TILE_SUPERBLOCKS * SUPERBLOCK;
 
 /// Realtime speed (`AOME_SET_CPUUSED = 10`).
@@ -226,6 +230,18 @@ pub(crate) const ROW_MT: c_int = 0;
 /// @revalidate on single-NUMA hardware or a libaom major upgrade
 pub(crate) const MAX_ENCODE_THREADS: u32 = 16;
 
+/// Target upper bound on total 2D tiles (`2 * MAX_ENCODE_THREADS = 32`, 2 tiles/thread).
+///
+/// @limitKind derived
+/// @owner voxl: src/av1/config.rs (`MAX_TILES_FOR_THREADS`)
+/// @unit tiles
+/// @scope maximum total tiles selected by `Tiling::for_stream` (when level `MAX_TILE_WIDTH` permits)
+/// @derivation `MAX_ENCODE_THREADS * 2`: provides 2 tiles per worker thread for lock-free
+///   tile-MT work stealing (`ROW_MT = 0`) without over-splitting 2064x2070 or 2064x2752 into
+///   64 tiny tiles (4 tiles/thread) once `MIN_TILE_SUPERBLOCKS = 4`
+/// @from MAX_ENCODE_THREADS
+const MAX_TILES_FOR_THREADS: u32 = MAX_ENCODE_THREADS * 2;
+
 /// Selective CDF probability update (closed enum: 2 = selectively update).
 pub(crate) const CDF_UPDATE_MODE: c_int = 2;
 
@@ -278,7 +294,11 @@ impl Tiling {
             .min(1 << MAX_LOG2_TILES);
         let max_log2_rows = max_rows.ilog2();
 
-        let core_budget = cores.get().min(row.max_tiles as usize).next_power_of_two() as u32;
+        let core_budget = cores
+            .get()
+            .min(MAX_TILES_FOR_THREADS as usize)
+            .min(row.max_tiles as usize)
+            .next_power_of_two() as u32;
         let max_tiles = row.max_tiles.min(core_budget).max(1 << log2_cols);
 
         // Greedily double whichever axis has the larger current tile span (`width/cols` vs

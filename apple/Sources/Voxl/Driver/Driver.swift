@@ -25,6 +25,22 @@ public enum Driver {
         case close
     }
 
+    private struct OpenLane {
+        let stream: any ByteStream
+        let reader: MessageReader
+        var reading = false
+
+        init(stream: any ByteStream) {
+            self.stream = stream
+            self.reader = MessageReader(stream: stream)
+        }
+    }
+
+    private enum DisplaySync {
+        case waitingForOpen(DisplayWish?)
+        case open(lastSent: DisplayWish?)
+    }
+
     public static func run(
         over transport: any Transport,
         video: any VideoDecoder,
@@ -47,17 +63,12 @@ public enum Driver {
                 mail.put(.close, from: .elsewhere)
             }
 
-            var currentLane: (any ByteStream)?
-            var laneReader: MessageReader?
-            var isKeyed = false
+            var lane: OpenLane?
             var decoderReady = false
-            var pendingDisplay = initialDisplay
-            var lastSentDisplay: DisplayWish?
-            var pendingOpened: Open?
+            var displaySync = DisplaySync.waitingForOpen(initialDisplay)
 
             var (session, actions) = Session.begin(watch: watch, audio: wantsAudio)
             var readingControl = false
-            var readingLane = false
 
             func startControlRead() {
                 guard !readingControl else { return }
@@ -72,9 +83,12 @@ public enum Driver {
             }
 
             func startLaneReadIfReady() {
-                guard !readingLane, decoderReady, session.readyForLaneFrame, let reader = laneReader
+                guard decoderReady, session.readyForLaneFrame, var activeLane = lane,
+                    !activeLane.reading
                 else { return }
-                readingLane = true
+                activeLane.reading = true
+                lane = activeLane
+                let reader = activeLane.reader
                 group.addTask {
                     switch await reader.next() {
                     case .message(let payload): mail.put(.laneMessage(payload), from: .elsewhere)
@@ -85,22 +99,47 @@ public enum Driver {
             }
 
             func finish(_ end: End) async -> End {
-                if let lane = currentLane { await lane.close() }
+                if let activeLane = lane { await activeLane.stream.close() }
                 await control.close()
                 group.cancelAll()
                 return end
             }
 
+            func writeControl(_ up: Up) async {
+                do {
+                    try await control.write(try up.encodeFramed())
+                } catch let error as StreamFault {
+                    mail.put(.controlEnded("writing: \(error.why)"), from: .control)
+                } catch {
+                    mail.put(.controlEnded("encoding: \(error)"), from: .control)
+                }
+            }
+
             while true {
                 for action in actions {
                     switch action {
-                    case .connectLane:
-                        if let old = currentLane {
-                            await old.close()
-                            currentLane = nil
-                            laneReader = nil
+                    case .opened(let open):
+                        if case .waitingForOpen(let pending) = displaySync {
+                            displaySync = .open(lastSent: pending)
+                            if let wish = pending {
+                                await writeControl(.display(wish))
+                            }
                         }
-                        readingLane = false
+                        group.addTask {
+                            do throws(DecoderFault) {
+                                try await video.configure(codec: open.codec)
+                                mail.put(.decoderConfigured, from: .elsewhere)
+                            } catch {
+                                mail.put(.decoderFailed(error.why), from: .elsewhere)
+                            }
+                        }
+                        await viewer.opened(open)
+
+                    case .connectLane:
+                        if let old = lane {
+                            await old.stream.close()
+                            lane = nil
+                        }
                         group.addTask {
                             do throws(StreamFault) {
                                 mail.put(.laneConnected(try await transport.openLane()), from: .elsewhere)
@@ -110,12 +149,12 @@ public enum Driver {
                         }
 
                     case .attachLane(let opening):
-                        guard let stream = currentLane else {
+                        guard let activeLane = lane else {
                             mail.put(.laneUnattached("no lane is open"), from: .elsewhere)
                             continue
                         }
                         do {
-                            try await stream.write(try opening.encodeFramed())
+                            try await activeLane.stream.write(try opening.encodeFramed())
                         } catch let error as StreamFault {
                             mail.put(.laneUnattached(error.why), from: .elsewhere)
                         } catch {
@@ -123,13 +162,7 @@ public enum Driver {
                         }
 
                     case .send(let up):
-                        do {
-                            try await control.write(try up.encodeFramed())
-                        } catch let error as StreamFault {
-                            mail.put(.controlEnded("writing: \(error.why)"), from: .control)
-                        } catch {
-                            mail.put(.controlEnded("encoding: \(error)"), from: .control)
-                        }
+                        await writeControl(up)
 
                     case .decode(let frame):
                         group.addTask {
@@ -153,11 +186,6 @@ public enum Driver {
                     }
                 }
 
-                if let open = pendingOpened {
-                    pendingOpened = nil
-                    await viewer.opened(open)
-                }
-
                 startControlRead()
                 startLaneReadIfReady()
 
@@ -169,22 +197,6 @@ public enum Driver {
                         return await finish(.controlMalformed(error))
                     }
                     actions = session.handle(.down(down))
-                    if case .open(let open) = down, !session.ended {
-                        isKeyed = true
-                        pendingOpened = open
-                        if let wish = pendingDisplay, wish != lastSentDisplay {
-                            lastSentDisplay = wish
-                            actions += session.handle(.say(.display(wish)))
-                        }
-                        group.addTask {
-                            do throws(DecoderFault) {
-                                try await video.configure(codec: open.codec)
-                                mail.put(.decoderConfigured, from: .elsewhere)
-                            } catch {
-                                mail.put(.decoderFailed(error.why), from: .elsewhere)
-                            }
-                        }
-                    }
 
                 case .controlEnded(let how):
                     readingControl = false
@@ -195,17 +207,15 @@ public enum Driver {
                     return await finish(.controlMalformed(error))
 
                 case .laneConnected(let stream):
-                    if let old = currentLane { await old.close() }
-                    currentLane = stream
-                    laneReader = MessageReader(stream: stream)
-                    readingLane = false
+                    if let old = lane { await old.stream.close() }
+                    lane = OpenLane(stream: stream)
                     actions = session.handle(.laneConnected)
 
                 case .laneRefused(let why): actions = session.handle(.laneRefused(why))
                 case .laneUnattached(let why): actions = session.handle(.laneUnattached(why))
 
                 case .laneMessage(let payload):
-                    readingLane = false
+                    lane?.reading = false
                     let frame: Frame
                     do throws(ProtocolError) { frame = try Frame.decode(payload) } catch {
                         return await finish(.laneMalformed(error))
@@ -213,11 +223,11 @@ public enum Driver {
                     actions = session.handle(.frame(frame))
 
                 case .laneEnded(let how):
-                    readingLane = false
+                    lane?.reading = false
                     actions = session.handle(.laneEnded(how))
 
                 case .laneMalformed(let error):
-                    readingLane = false
+                    lane?.reading = false
                     return await finish(.laneMalformed(error))
 
                 case .decoderConfigured:
@@ -233,12 +243,17 @@ public enum Driver {
                     case .say(let up):
                         actions = session.handle(.say(up))
                     case .display(let wish):
-                        pendingDisplay = wish
-                        if isKeyed, wish != lastSentDisplay {
-                            lastSentDisplay = wish
-                            actions = session.handle(.say(.display(wish)))
-                        } else {
+                        switch displaySync {
+                        case .waitingForOpen:
+                            displaySync = .waitingForOpen(wish)
                             actions = []
+                        case .open(let lastSent):
+                            if wish != lastSent {
+                                displaySync = .open(lastSent: wish)
+                                actions = session.handle(.say(.display(wish)))
+                            } else {
+                                actions = []
+                            }
                         }
                     case .wantsVideo(let on): actions = session.handle(.wantsVideo(on))
                     case .wantsAudio(let on): actions = session.handle(.wantsAudio(on))

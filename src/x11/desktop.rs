@@ -85,10 +85,7 @@ pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String
         desk,
         owned: OwnedSelections::new(),
         atom_cache: HashMap::new(),
-        pending_fetches: VecDeque::new(),
-        active_fetch: None,
-        fetched_items: Vec::new(),
-        incr: None,
+        fetch: ClipFetch::Idle,
         last_published: None,
     };
 
@@ -105,6 +102,22 @@ pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String
     Ok(ClipboardHandle { tx, wake })
 }
 
+enum TransferMode {
+    Direct,
+    Incr(Vec<u8>),
+}
+
+enum ClipFetch {
+    Idle,
+    AwaitingTargets,
+    Fetching {
+        active: MimeType,
+        mode: TransferMode,
+        pending: VecDeque<(u32, MimeType)>,
+        fetched: Vec<(MimeType, Vec<u8>)>,
+    },
+}
+
 struct Desktop {
     conn: RustConnection,
     win: u32,
@@ -112,10 +125,7 @@ struct Desktop {
     desk: Arc<Desk>,
     owned: OwnedSelections,
     atom_cache: HashMap<String, u32>,
-    pending_fetches: VecDeque<(u32, MimeType)>,
-    active_fetch: Option<(u32, MimeType)>,
-    fetched_items: Vec<(MimeType, Vec<u8>)>,
-    incr: Option<Vec<u8>>,
+    fetch: ClipFetch,
     last_published: Option<Selection>,
 }
 
@@ -158,10 +168,7 @@ impl Desktop {
         }
         self.last_published = Some(selection.clone());
         self.owned.set_both(selection);
-        self.pending_fetches.clear();
-        self.active_fetch = None;
-        self.fetched_items.clear();
-        self.incr = None;
+        self.fetch = ClipFetch::Idle;
         self.conn
             .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME)?;
         self.conn
@@ -175,10 +182,7 @@ impl Desktop {
             publish_cursor(&self.conn, &self.desk)?;
         } else if let Event::XfixesSelectionNotify(e) = ev {
             if e.owner != self.win && e.owner != x11rb::NONE {
-                self.pending_fetches.clear();
-                self.active_fetch = None;
-                self.fetched_items.clear();
-                self.incr = None;
+                self.fetch = ClipFetch::AwaitingTargets;
                 self.conn.convert_selection(
                     self.win,
                     self.atoms.clipboard,
@@ -209,9 +213,13 @@ impl Desktop {
         e: xproto::SelectionNotifyEvent,
     ) -> Result<(), ConnectionError> {
         if e.property == x11rb::NONE {
-            if self.active_fetch.is_some() {
-                self.active_fetch = None;
-                self.fetch_next_or_publish()?;
+            match std::mem::replace(&mut self.fetch, ClipFetch::Idle) {
+                ClipFetch::Idle | ClipFetch::AwaitingTargets => {}
+                ClipFetch::Fetching {
+                    pending, fetched, ..
+                } => {
+                    self.advance_fetch(pending, fetched)?;
+                }
             }
             return Ok(());
         }
@@ -230,6 +238,9 @@ impl Desktop {
             return Ok(());
         };
         if e.target == self.atoms.targets {
+            if !matches!(self.fetch, ClipFetch::AwaitingTargets) {
+                return Ok(());
+            }
             let offered: Vec<(u32, String)> = r
                 .value32()
                 .map(|it| {
@@ -237,25 +248,35 @@ impl Desktop {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.pending_fetches = filter_targets(&offered).into();
-            self.fetched_items.clear();
-            self.fetch_next_or_publish()?;
+            self.advance_fetch(filter_targets(&offered).into(), Vec::new())?;
         } else if r.type_ == self.atoms.incr {
-            self.incr = Some(Vec::new());
-        } else {
-            if let Some((_, mime)) = self.active_fetch.take() {
-                self.fetched_items.push((mime, r.value));
+            if let ClipFetch::Fetching { mode, .. } = &mut self.fetch {
+                *mode = TransferMode::Incr(Vec::new());
             }
-            self.fetch_next_or_publish()?;
+        } else if let ClipFetch::Fetching {
+            active,
+            pending,
+            mut fetched,
+            ..
+        } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
+        {
+            fetched.push((active, r.value));
+            self.advance_fetch(pending, fetched)?;
         }
         self.conn.flush()?;
         Ok(())
     }
 
     fn on_incr_chunk(&mut self) -> Result<(), ConnectionError> {
-        let Some(buf) = self.incr.as_mut() else {
+        if !matches!(
+            self.fetch,
+            ClipFetch::Fetching {
+                mode: TransferMode::Incr(_),
+                ..
+            }
+        ) {
             return Ok(());
-        };
+        }
         let reply = self
             .conn
             .get_property(
@@ -269,22 +290,42 @@ impl Desktop {
             .reply();
         if let Some(r) = said(reply) {
             if r.value.is_empty() {
-                let data = self.incr.take().unwrap_or_default();
-                if let Some((_, mime)) = self.active_fetch.take() {
-                    self.fetched_items.push((mime, data));
+                if let ClipFetch::Fetching {
+                    active,
+                    mode: TransferMode::Incr(data),
+                    pending,
+                    mut fetched,
+                } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
+                {
+                    fetched.push((active, data));
+                    self.advance_fetch(pending, fetched)?;
                 }
-                self.fetch_next_or_publish()?;
-            } else if buf.len().saturating_add(r.value.len()) <= MAX_SELECTION_BYTES {
-                buf.extend_from_slice(&r.value);
+            } else if let ClipFetch::Fetching {
+                mode: TransferMode::Incr(buf),
+                ..
+            } = &mut self.fetch
+            {
+                if buf.len().saturating_add(r.value.len()) <= MAX_SELECTION_BYTES {
+                    buf.extend_from_slice(&r.value);
+                }
             }
         }
         self.conn.flush()?;
         Ok(())
     }
 
-    fn fetch_next_or_publish(&mut self) -> Result<(), ConnectionError> {
-        if let Some((atom, mime)) = self.pending_fetches.pop_front() {
-            self.active_fetch = Some((atom, mime));
+    fn advance_fetch(
+        &mut self,
+        mut pending: VecDeque<(u32, MimeType)>,
+        fetched: Vec<(MimeType, Vec<u8>)>,
+    ) -> Result<(), ConnectionError> {
+        if let Some((atom, mime)) = pending.pop_front() {
+            self.fetch = ClipFetch::Fetching {
+                active: mime,
+                mode: TransferMode::Direct,
+                pending,
+                fetched,
+            };
             self.conn.convert_selection(
                 self.win,
                 self.atoms.clipboard,
@@ -294,8 +335,8 @@ impl Desktop {
             )?;
             return Ok(());
         }
-        let items = std::mem::take(&mut self.fetched_items);
-        if let Some(selection) = build_selection(items) {
+        self.fetch = ClipFetch::Idle;
+        if let Some(selection) = build_selection(fetched) {
             if self.last_published.as_ref() != Some(&selection)
                 && self.desk.set_selection(selection.clone())
             {

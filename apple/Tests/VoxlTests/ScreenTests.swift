@@ -56,16 +56,33 @@ import Testing
         #expect(DisplayTarget.wish(for: WindowSize(width: 0, height: 100), scale: 2.0) == nil)
         #expect(DisplayTarget.wish(for: WindowSize(width: 100, height: .nan), scale: 2.0) == nil)
 
-        // Sight visibility transitions.
+        // Sight visibility transitions + SceneActivity gating (keyboard dismissal during
+        // .foregroundInactive holds last shown DisplayWish without firing RandR resizes!).
         let hidden = Sight.hidden
         let shown1 = Sight(
-            inWindow: true, inForeground: true, size: WindowSize(width: 1194, height: 834), scale: 2.0)
+            inWindow: true, activity: .foregroundActive, size: WindowSize(width: 1194, height: 834),
+            scale: 2.0)
         let shown2 = Sight(
-            inWindow: true, inForeground: true, size: WindowSize(width: 1000, height: 600), scale: 1.5)
+            inWindow: true, activity: .foregroundActive, size: WindowSize(width: 1000, height: 600),
+            scale: 1.5)
         #expect(hidden.inputs(becoming: shown1) == [.display(wish1), .wantsVideo(true)])
         #expect(shown1.inputs(becoming: shown1).isEmpty)
         #expect(shown1.inputs(becoming: shown2) == [.display(wish2)])
         #expect(shown2.inputs(becoming: .hidden) == [.say(.leave), .wantsVideo(false)])
+
+        // During .foregroundInactive (e.g. iPadOS dismissing keyboard right before .background),
+        // updated(...) preserves the prior DisplayWish and emits ZERO DisplayWish inputs!
+        let heldDuringKeyboardDismiss = shown1.updated(
+            inWindow: true, activity: .foregroundInactive,
+            size: WindowSize(width: 1032, height: 1376), scale: 2.0)
+        #expect(heldDuringKeyboardDismiss == shown1)
+        #expect(shown1.inputs(becoming: heldDuringKeyboardDismiss).isEmpty)
+
+        // Entering .background transitions cleanly to .hidden.
+        let backgrounded = heldDuringKeyboardDismiss.updated(
+            inWindow: true, activity: .background,
+            size: WindowSize(width: 1032, height: 1376), scale: 2.0)
+        #expect(backgrounded == .hidden)
     }
 
     @Test func cursorImageDrawsWithinBoundsAndCreatesBGRA8CGImage() throws {
@@ -90,15 +107,41 @@ import Testing
         #endif
     }
 
-    @Test func onScreenKeyboardComposesSettlesAndDeletes() {
+    @Test func onScreenKeyboardVirtualAnchorComposesSettlesAndDeletes() {
         var osk = OnScreenKeyboard()
+        // Empty composing still exposes the 1-char virtual anchor (" ") so UITextInput /
+        // RTIInputSystemSession / Wispr Flow always see non-empty documentContextBeforeInput!
+        #expect(osk.documentText == " ")
+        #expect(osk.documentUTF16Length == 1)
+        #expect(osk.markedUTF16Range == nil)
+        #expect(osk.documentSubstring(in: 0..<1) == " ")
         #expect(osk.deleteBackward() == .delete(before: 1, after: 0))
+
+        // Deleting the virtual anchor via UITextInput.replace(0..<1, withText: "") also emits
+        // backward delete!
+        #expect(osk.replaceDocumentRange(0..<1, with: "") == [.delete(before: 1, after: 0)])
+        #expect(osk.replaceDocumentRange(0..<1, with: " ") == [])
+        #expect(osk.replaceDocumentRange(0..<1, with: " hi") == [.commit("hi")])
+        #expect(
+            osk.replaceDocumentRange(0..<1, with: "x")
+                == [.delete(before: 1, after: 0), .commit("x")])
+
         osk.compose("hel")
         #expect(osk.composing == "hel")
+        #expect(osk.documentText == " hel")
+        #expect(osk.documentUTF16Length == 4)
+        #expect(osk.markedUTF16Range == 1..<4)
+        #expect(osk.documentSubstring(in: 1..<4) == "hel")
         #expect(osk.deleteBackward() == nil)
         #expect(osk.composing == "he")
         #expect(osk.replace(1..<2, with: "i") == .commit("hi"))
         #expect(osk.composing.isEmpty)
+        #expect(osk.documentUTF16Length == 1)
+
+        osk.compose("abc")
+        #expect(osk.replaceDocumentRange(2..<4, with: "z") == [.commit("az")])
+        #expect(osk.composing.isEmpty)
+
         osk.compose("world")
         #expect(osk.settle() == .commit("world"))
         #expect(osk.insert("") == nil)
@@ -136,39 +179,56 @@ import Testing
         #expect(showing == .stale(desk, .at(fit)))
     }
 
-    @Test func displayCadenceBoostsOnlyOnIdleEdgeAndDropsToIdleAfterHoldDuration() {
+    @Test func displayCadenceIgnoresLoneCursorBlinksBoostsImmediatelyOnInputAndDropsAfter250ms() {
         let now = Mutex<UInt64>(10_000_000_000)
         let gate = DisplayCadenceGate(nowNs: { now.withLock { $0 } })
 
+        #expect(DisplayCadence.holdDurationNs == 250_000_000)
+        #expect(DisplayCadence.frameBurstWindowNs == 150_000_000)
         #expect(!gate.isBoosted)
-        // First frame/input transitions .idle -> .boosted (returns true -> single @MainActor wake).
-        #expect(gate.recordActivity())
+
+        // Lone cursor blinks / 1 Hz status ticks (500 ms apart > 150 ms burst window) MUST NOT
+        // wake 120 Hz ProMotion!
+        for _ in 0..<5 {
+            #expect(!gate.recordFrame())
+            #expect(!gate.isBoosted)
+            now.withLock { $0 += 500_000_000 }
+        }
+
+        // Two frames within 150 ms (e.g. 16 ms apart = real motion) wake 120 Hz on the 2nd frame.
+        #expect(!gate.recordFrame())
+        #expect(!gate.isBoosted)
+        now.withLock { $0 += 16_000_000 }
+        #expect(gate.recordFrame())
         #expect(gate.isBoosted)
 
         // Sustained 120 fps frames while .boosted all return false (zero @MainActor hops).
         for _ in 0..<120 {
             now.withLock { $0 += 8_333_333 }
-            #expect(!gate.recordActivity())
+            #expect(!gate.recordFrame())
         }
         #expect(gate.isBoosted)
 
-        // Half a hold window after last frame: still boosted, returns exact remaining wait.
+        // Half a hold window (125 ms) after last frame: still boosted, returns exact remaining wait.
         now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
         #expect(gate.checkCooldown() == .continueWaiting(remainingNs: DisplayCadence.holdDurationNs / 2))
         #expect(gate.isBoosted)
 
-        // Once the full hold window elapses with no new activity, transitions cleanly to .idle.
+        // Once the full 250 ms hold window elapses with no new activity, transitions cleanly to .idle.
         now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
         #expect(gate.checkCooldown() == .fellIdle)
         #expect(!gate.isBoosted)
 
-        // Next frame wakes immediately on .idle -> .boosted edge.
+        // Local user input boosts IMMEDIATELY from .idle (and from .primed) without waiting for 2 frames.
         now.withLock { $0 += 50_000_000 }
-        #expect(gate.recordActivity())
+        #expect(gate.recordInput())
         #expect(gate.isBoosted)
 
         // Focus loss / hide suspends immediately to .idle.
         gate.suspend()
         #expect(!gate.isBoosted)
+        #expect(!gate.recordFrame())
+        #expect(gate.recordInput())
+        #expect(gate.isBoosted)
     }
 }

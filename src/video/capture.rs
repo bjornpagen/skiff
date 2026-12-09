@@ -2,7 +2,7 @@
 //! platform capture/resize seams.
 
 #[cfg(target_os = "linux")]
-use super::damage::{ActiveMap, Band, Pending, SlotSync};
+use super::damage::{ActiveMap, Band, Pending, SlotId, SlotSync};
 #[cfg(target_os = "linux")]
 use super::encode::{FramePlan, FrameSlot, Job, Stream};
 #[cfg(target_os = "linux")]
@@ -51,6 +51,7 @@ impl<B> Slots<B> {
     }
 
     /// Restores a home slot whose capture was aborted or deferred.
+    #[cfg(test)]
     pub fn restore(self, slot: B) -> Self {
         match self {
             Slots::Zero => Slots::One(slot),
@@ -66,6 +67,28 @@ impl<B> Slots<B> {
             Slots::One(a) => (Some(a), Slots::Zero),
             Slots::Two(a, b) => (Some(a), Slots::One(b)),
         }
+    }
+
+    /// Whether at least one frame slot is currently home.
+    #[cfg(target_os = "linux")]
+    pub fn has_home(&self) -> bool {
+        !matches!(self, Slots::Zero)
+    }
+
+    /// Returns a freshly encoded slot to the head of the home pool in place.
+    #[cfg(target_os = "linux")]
+    pub fn give_back_in_place(&mut self, slot: B) {
+        let prev = std::mem::replace(self, Slots::Zero);
+        *self = prev.give_back(slot);
+    }
+
+    /// Takes the head home slot in place, if one is currently home.
+    #[cfg(target_os = "linux")]
+    pub fn take_home(&mut self) -> Option<B> {
+        let prev = std::mem::replace(self, Slots::Zero);
+        let (taken, rest) = prev.take_one();
+        *self = rest;
+        taken
     }
 }
 
@@ -198,20 +221,17 @@ enum Pipeline {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_pipeline(
-    kept: Encoder<(), Box<FrameSlot>>,
-    rest: Option<(Slots<Box<FrameSlot>>, SlotSync)>,
-) -> Pipeline {
-    match (kept, rest) {
-        (Encoder::Stopped(()), None) => Pipeline::Stopped,
-        (Encoder::Running(Buffer::Home(slot)), Some((slots, sync))) => Pipeline::Running {
-            slots: slots.restore(slot),
-            sync,
-        },
-        (Encoder::Running(Buffer::Away), Some((slots, sync))) => Pipeline::Running { slots, sync },
-        (Encoder::Stopped(()), Some(_))
-        | (Encoder::Running(Buffer::Home(_) | Buffer::Away), None) => {
-            unreachable!("encoder view and pipeline state stay in lockstep")
+impl Pipeline {
+    fn encoder_view(&self) -> Encoder<(), ()> {
+        match self {
+            Pipeline::Stopped => Encoder::Stopped(()),
+            Pipeline::Running { slots, .. } => {
+                if slots.has_home() {
+                    Encoder::Running(Buffer::Home(()))
+                } else {
+                    Encoder::Running(Buffer::Away)
+                }
+            }
         }
     }
 }
@@ -262,13 +282,9 @@ pub(crate) fn capture_loop(
         loop {
             match stream.ret_rx.try_recv() {
                 Ok(slot) => {
-                    pipeline = match pipeline {
-                        Pipeline::Running { slots, sync } => Pipeline::Running {
-                            slots: slots.give_back(slot),
-                            sync,
-                        },
-                        Pipeline::Stopped => unreachable!("slots exist only once running"),
-                    };
+                    if let Pipeline::Running { slots, .. } = &mut pipeline {
+                        slots.give_back_in_place(slot);
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Err("encoder gone".into()),
@@ -293,71 +309,56 @@ pub(crate) fn capture_loop(
             captured,
             min_interval,
         };
-        let (enc_view, rest_pipeline) = match pipeline {
-            Pipeline::Stopped => (Encoder::Stopped(()), None),
-            Pipeline::Running { slots, sync } => match slots.take_one() {
-                (Some(slot), rest) => (Encoder::Running(Buffer::Home(slot)), Some((rest, sync))),
-                (None, rest) => (Encoder::Running(Buffer::Away), Some((rest, sync))),
-            },
-        };
-        let action = match step(look, enc_view) {
-            Step::Wait(wait, kept) => {
-                pipeline = restore_pipeline(kept, rest_pipeline);
+        let action = match step(look, pipeline.encoder_view()) {
+            Step::Wait(wait, _) => {
                 wait_for(wait, cap, &desk)?;
                 continue;
             }
             Step::Start(()) => CaptureAction::Start,
-            Step::Capture(slot) => CaptureAction::Continue(slot),
+            Step::Capture(()) => CaptureAction::Continue(()),
         };
 
         // Commit viewer participation BEFORE consuming damage or hold timers so
         // `Part::Skipped` never discards accumulated dirty rows.
         let part = desk.plan(gate, chain.head);
-        let (slot, plan, waited, t0, t1) = match decide(action, part, pending) {
-            Decision::Abort(kept) => {
-                pipeline = restore_pipeline(kept, rest_pipeline);
-                continue;
-            }
-            Decision::StartKey => {
+        let (slot, plan, waited, t0, t1) = match (&mut pipeline, decide(action, part, pending)) {
+            (_, Decision::Abort(_)) => continue,
+            (_, Decision::StartKey) => {
                 let t0 = Instant::now();
                 let waited = hold.take(cap.pending(), t0);
                 cap.clear_damage();
                 let full = cap.full();
                 cap.grab(full)?;
                 let t1 = Instant::now();
-                let mut slot0 = Box::new(FrameSlot::new(0, w, h));
-                cap.convert(&mut slot0.i420, full)?;
-                let slot1 = Box::new(FrameSlot::new(1, w, h));
+                let mut slot_a = Box::new(FrameSlot::new(SlotId::A, w, h));
+                cap.convert(&mut slot_a.i420, full)?;
+                let slot_b = Box::new(FrameSlot::clone_i420_as(SlotId::B, &slot_a.i420, w, h));
                 pipeline = Pipeline::Running {
-                    slots: Slots::One(slot1),
-                    sync: SlotSync::after_start(w, h),
+                    slots: Slots::One(slot_b),
+                    sync: SlotSync::clean(w, h),
                 };
-                (slot0, FramePlan::Key, waited, t0, t1)
+                (slot_a, FramePlan::Key, waited, t0, t1)
             }
-            Decision::Continue(mut slot, ContinueWork::KeyClean) => {
-                let Some((rest, mut sync)) = rest_pipeline else {
-                    unreachable!("Continue implies running pipeline");
+            (Pipeline::Running { slots, sync }, Decision::Continue((), work)) => {
+                let Some(mut slot) = slots.take_home() else {
+                    continue;
                 };
-                let (waited, t0, t1) = flush_clean_slot(cap, &mut hold, &mut slot, &mut sync)?;
-                pipeline = Pipeline::Running { slots: rest, sync };
-                (slot, FramePlan::Key, waited, t0, t1)
+                match work {
+                    ContinueWork::KeyClean => {
+                        let (waited, t0, t1) = flush_clean_slot(cap, &mut hold, &mut slot, sync)?;
+                        (slot, FramePlan::Key, waited, t0, t1)
+                    }
+                    ContinueWork::KeyWithDamage => {
+                        let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, sync)?;
+                        (slot, FramePlan::Key, waited, t0, t1)
+                    }
+                    ContinueWork::Delta => {
+                        let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, sync)?;
+                        (slot, FramePlan::Delta, waited, t0, t1)
+                    }
+                }
             }
-            Decision::Continue(mut slot, ContinueWork::KeyWithDamage) => {
-                let Some((rest, mut sync)) = rest_pipeline else {
-                    unreachable!("Continue implies running pipeline");
-                };
-                let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, &mut sync)?;
-                pipeline = Pipeline::Running { slots: rest, sync };
-                (slot, FramePlan::Key, waited, t0, t1)
-            }
-            Decision::Continue(mut slot, ContinueWork::Delta) => {
-                let Some((rest, mut sync)) = rest_pipeline else {
-                    unreachable!("Continue implies running pipeline");
-                };
-                let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, &mut sync)?;
-                pipeline = Pipeline::Running { slots: rest, sync };
-                (slot, FramePlan::Delta, waited, t0, t1)
-            }
+            (Pipeline::Stopped, Decision::Continue(..)) => continue,
         };
 
         counted(&desk.stats, waited, [t0, t1, Instant::now()]);

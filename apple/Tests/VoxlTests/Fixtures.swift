@@ -93,6 +93,7 @@ enum SessionTracesEncoder {
         var out = Data()
         appendBytesField(1, encodeEvent(event), into: &out)
         for action in actions {
+            if case .opened = action { continue }
             appendBytesField(2, encodeAction(action), into: &out)
         }
         return out
@@ -136,6 +137,8 @@ enum SessionTracesEncoder {
     private static func encodeAction(_ action: Action) -> Data {
         var out = Data()
         switch action {
+        case .opened:
+            return out
         case .connectLane:
             appendBytesField(1, Data(), into: &out)
         case .attachLane(let opening):

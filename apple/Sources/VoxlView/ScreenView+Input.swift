@@ -31,8 +31,14 @@
         }
 
         func releaseFocus() {
+            let hadPointer = !pointer.heldButtons.isEmpty
             _ = pointer.leave()
-            say(keyboard.leave())
+            let ups = keyboard.leave()
+            if case .open = running {
+                if hadPointer || !ups.isEmpty {
+                    say(ups)
+                }
+            }
         }
 
         func takeKeys() {
@@ -128,6 +134,7 @@
 
         func struck(_ struck: KeyBar.Struck) {
             boostPace()
+            guard case .open = running else { return }
             switch struck {
             case .down(let usage):
                 say(keyboard.press(usage: usage))
@@ -142,6 +149,7 @@
 
         func type(_ typed: Typed) {
             boostPace()
+            guard case .open = running else { return }
             if keyboard.controlLatch.isActive {
                 offerClipboard()
             }
@@ -175,21 +183,23 @@
 
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             boostPace()
-            for (key, at) in sortedKeys(in: presses) {
-                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
-                let modifiers = Self.modifierFamilies(key.modifierFlags)
-                if let usage = KeyUsage.fromHID(hid),
-                    (usage == .keyV || usage == .insert),
-                    !modifiers.isDisjoint(with: [.control, .meta, .shift])
-                {
-                    offerClipboard()
+            if case .open = running {
+                for (key, at) in sortedKeys(in: presses) {
+                    guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                    let modifiers = Self.modifierFamilies(key.modifierFlags)
+                    if let usage = KeyUsage.fromHID(hid),
+                        (usage == .keyV || usage == .insert),
+                        !modifiers.isDisjoint(with: [.control, .meta, .shift])
+                    {
+                        offerClipboard()
+                    }
+                    let ups = keyboard.pressHID(
+                        hid,
+                        modifiers: modifiers,
+                        locks: Self.locks(key.modifierFlags),
+                        unmodified: key.charactersIgnoringModifiers)
+                    say(ups, .event(.key, at))
                 }
-                let ups = keyboard.pressHID(
-                    hid,
-                    modifiers: modifiers,
-                    locks: Self.locks(key.modifierFlags),
-                    unmodified: key.charactersIgnoringModifiers)
-                say(ups, .event(.key, at))
             }
             switch measuring {
             case .off:
@@ -203,20 +213,24 @@
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             boostPace()
-            for (key, _) in sortedKeys(in: presses) {
-                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
-                say(
-                    keyboard.releaseHID(
-                        hid,
-                        modifiers: Self.modifierFamilies(key.modifierFlags)))
+            if case .open = running {
+                for (key, _) in sortedKeys(in: presses) {
+                    guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                    say(
+                        keyboard.releaseHID(
+                            hid,
+                            modifiers: Self.modifierFamilies(key.modifierFlags)))
+                }
             }
             super.pressesEnded(presses, with: event)
         }
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            for (key, _) in sortedKeys(in: presses) {
-                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
-                say(keyboard.releaseHID(hid))
+            if case .open = running {
+                for (key, _) in sortedKeys(in: presses) {
+                    guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                    say(keyboard.releaseHID(hid))
+                }
             }
             super.pressesCancelled(presses, with: event)
         }
@@ -238,7 +252,8 @@
         }
 
         @objc private func systemSaidDown(_ command: UIKeyCommand) {
-            guard let raw = command.propertyList as? Int,
+            guard case .open = running,
+                let raw = command.propertyList as? Int,
                 let hid = UInt32(exactly: raw),
                 let usage = KeyUsage.fromHID(hid)
             else { return }

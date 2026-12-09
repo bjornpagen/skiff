@@ -60,18 +60,48 @@ pub enum AudioCommand {
     SessionEnded,
 }
 
+enum DesktopState {
+    Off,
+    Active { _stream: Box<dyn AudioSource> },
+    Unavailable(Failure),
+}
+
+impl DesktopState {
+    fn status(&self) -> AudioStatus {
+        match self {
+            DesktopState::Off => AudioStatus::Off,
+            DesktopState::Active { .. } => AudioStatus::Active,
+            DesktopState::Unavailable(f) => AudioStatus::Unavailable(f.clone()),
+        }
+    }
+}
+
+enum MicState {
+    Off,
+    Active {
+        _stream: Box<dyn MicSink>,
+        decoder: OpusDecoder,
+    },
+    Unavailable(Failure),
+}
+
+impl MicState {
+    fn status(&self) -> AudioStatus {
+        match self {
+            MicState::Off => AudioStatus::Off,
+            MicState::Active { .. } => AudioStatus::Active,
+            MicState::Unavailable(f) => AudioStatus::Unavailable(f.clone()),
+        }
+    }
+}
+
 /// State machine coordinating desktop audio capture and virtual microphone playback.
 pub struct AudioController<B: AudioBackend, S: AudioSink> {
     backend: B,
     sink: Arc<S>,
-    desktop_wish: AudioWish,
-    desktop_status: AudioStatus,
-    desktop_stream: Option<Box<dyn AudioSource>>,
-    mic_wish: MicWish,
-    mic_status: AudioStatus,
-    mic_stream: Option<Box<dyn MicSink>>,
+    desktop: DesktopState,
+    mic: MicState,
     jitter: Arc<Mutex<JitterBuffer>>,
-    decoder: Option<OpusDecoder>,
     decode_buf: Vec<i16>,
 }
 
@@ -80,24 +110,19 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
         Self {
             backend,
             sink,
-            desktop_wish: AudioWish::Off,
-            desktop_status: AudioStatus::Off,
-            desktop_stream: None,
-            mic_wish: MicWish::Off,
-            mic_status: AudioStatus::Off,
-            mic_stream: None,
+            desktop: DesktopState::Off,
+            mic: MicState::Off,
             jitter: Arc::new(Mutex::new(JitterBuffer::new())),
-            decoder: None,
             decode_buf: vec![0i16; DECODED_MAX_SAMPLES],
         }
     }
 
-    pub fn desktop_status(&self) -> &AudioStatus {
-        &self.desktop_status
+    pub fn desktop_status(&self) -> AudioStatus {
+        self.desktop.status()
     }
 
-    pub fn mic_status(&self) -> &AudioStatus {
-        &self.mic_status
+    pub fn mic_status(&self) -> AudioStatus {
+        self.mic.status()
     }
 
     pub fn jitter(&self) -> &Arc<Mutex<JitterBuffer>> {
@@ -115,15 +140,13 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     }
 
     fn set_audio(&mut self, wish: AudioWish) {
-        self.desktop_wish = wish;
         match wish {
             AudioWish::Off => {
-                self.desktop_stream = None;
-                self.desktop_status = AudioStatus::Off;
+                self.desktop = DesktopState::Off;
                 self.sink.on_audio_status(AudioStatus::Off);
             }
             AudioWish::On => {
-                if self.desktop_stream.is_some() {
+                if matches!(self.desktop, DesktopState::Active { .. }) {
                     self.sink.on_audio_status(AudioStatus::Active);
                     return;
                 }
@@ -132,15 +155,14 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                     Arc::new(move |pkt| sink.on_audio_packet(pkt));
                 match self.backend.start_desktop(cb) {
                     Ok(stream) => {
-                        self.desktop_stream = Some(stream);
-                        self.desktop_status = AudioStatus::Active;
+                        self.desktop = DesktopState::Active { _stream: stream };
                         self.sink.on_audio_status(AudioStatus::Active);
                     }
                     Err(e) => {
                         log::warn!("desktop audio unavailable: {e}");
-                        let status = AudioStatus::Unavailable(failure_detail(&e));
-                        self.desktop_status = status.clone();
-                        self.sink.on_audio_status(status);
+                        let failure = failure_detail(&e);
+                        self.desktop = DesktopState::Unavailable(failure.clone());
+                        self.sink.on_audio_status(AudioStatus::Unavailable(failure));
                     }
                 }
             }
@@ -148,10 +170,9 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     }
 
     fn set_mic(&mut self, wish: MicWish) {
-        self.mic_wish = wish;
         match wish {
             MicWish::Off => {
-                self.mic_stream = None;
+                self.mic = MicState::Off;
                 let stats = self.jitter.lock().reset();
                 if stats.dropped_samples > 0 || stats.underruns > 0 {
                     log::info!(
@@ -160,38 +181,37 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                         stats.underruns
                     );
                 }
-                self.mic_status = AudioStatus::Off;
                 self.sink.on_mic_status(AudioStatus::Off);
             }
             MicWish::On => {
-                if self.mic_stream.is_some() {
+                if matches!(self.mic, MicState::Active { .. }) {
                     self.sink.on_mic_status(AudioStatus::Active);
                     return;
                 }
-                if self.decoder.is_none() {
-                    match OpusDecoder::new(MIC_CHANNELS) {
-                        Ok(dec) => self.decoder = Some(dec),
-                        Err(e) => {
-                            log::warn!("microphone opus decoder unavailable: {e}");
-                            let status = AudioStatus::Unavailable(failure_detail(&e));
-                            self.mic_status = status.clone();
-                            self.sink.on_mic_status(status);
-                            return;
-                        }
+                let decoder = match OpusDecoder::new(MIC_CHANNELS) {
+                    Ok(dec) => dec,
+                    Err(e) => {
+                        log::warn!("microphone opus decoder unavailable: {e}");
+                        let failure = failure_detail(&e);
+                        self.mic = MicState::Unavailable(failure.clone());
+                        self.sink.on_mic_status(AudioStatus::Unavailable(failure));
+                        return;
                     }
-                }
+                };
                 self.jitter.lock().reset();
                 match self.backend.start_mic(self.jitter.clone()) {
                     Ok(stream) => {
-                        self.mic_stream = Some(stream);
-                        self.mic_status = AudioStatus::Active;
+                        self.mic = MicState::Active {
+                            _stream: stream,
+                            decoder,
+                        };
                         self.sink.on_mic_status(AudioStatus::Active);
                     }
                     Err(e) => {
                         log::warn!("microphone unavailable: {e}");
-                        let status = AudioStatus::Unavailable(failure_detail(&e));
-                        self.mic_status = status.clone();
-                        self.sink.on_mic_status(status);
+                        let failure = failure_detail(&e);
+                        self.mic = MicState::Unavailable(failure.clone());
+                        self.sink.on_mic_status(AudioStatus::Unavailable(failure));
                     }
                 }
             }
@@ -199,25 +219,18 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     }
 
     fn push_mic_packet(&mut self, pkt: AudioPacket) {
-        if self.mic_wish != MicWish::On || self.mic_stream.is_none() {
-            return;
-        }
-        let Some(dec) = self.decoder.as_mut() else {
+        let MicState::Active { decoder, .. } = &mut self.mic else {
             return;
         };
-        match dec.decode_i16(pkt.opus(), &mut self.decode_buf) {
+        match decoder.decode_i16(pkt.opus(), &mut self.decode_buf) {
             Ok(samples) => self.jitter.lock().push(&self.decode_buf[..samples]),
             Err(e) => log::warn!("microphone packet refused by opus decoder: {e}"),
         }
     }
 
     fn stop_all(&mut self) {
-        self.desktop_wish = AudioWish::Off;
-        self.desktop_stream = None;
-        self.desktop_status = AudioStatus::Off;
-        self.mic_wish = MicWish::Off;
-        self.mic_stream = None;
-        self.mic_status = AudioStatus::Off;
+        self.desktop = DesktopState::Off;
+        self.mic = MicState::Off;
         self.jitter.lock().reset();
     }
 }

@@ -4,8 +4,6 @@
     import VoxlWire
 
     extension ScreenView {
-        private static let discretePointsPerDetent: Double = 20.0
-
         func makeScrollRecognizers() -> [UIGestureRecognizer] {
             let continuous = UIPanGestureRecognizer(
                 target: self, action: #selector(continuousScrolled(_:)))
@@ -64,21 +62,20 @@
         }
 
         @objc private func discreteScrolled(_ pan: UIPanGestureRecognizer) {
-            guard pan.state == .began || pan.state == .changed || pan.state == .ended else { return }
+            guard pan.state == .began || pan.state == .changed || pan.state == .ended
+                || pan.state == .cancelled
+            else { return }
             let delta = consumeTranslation(of: pan)
-            let dx120 = Self.toDetent120(-delta.x)
-            let dy120 = Self.toDetent120(-delta.y)
-            guard dx120 != 0 || dy120 != 0 else { return }
+            let ended = pan.state == .ended || pan.state == .cancelled
             withLiveDesktop(.event(.scroll, Stopwatch.began())) { surface, desk in
-                pointer.discreteScroll(dx120: dx120, dy120: dy120, at: nil, on: surface, of: desk)
+                pointer.discreteScrollPoints(
+                    dx: -Double(delta.x),
+                    dy: -Double(delta.y),
+                    ended: ended,
+                    at: nil,
+                    on: surface,
+                    of: desk)
             }
-        }
-
-        private static func toDetent120(_ points: CGFloat) -> Int32 {
-            guard points != 0, points.isFinite else { return 0 }
-            let scaled = roundHalfUp((Double(points) / discretePointsPerDetent) * 120.0)
-            if scaled == 0 { return points > 0 ? 120 : -120 }
-            return Int32(max(Double(DiscreteScroll.min), min(Double(DiscreteScroll.max), scaled)))
         }
     }
 #endif

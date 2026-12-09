@@ -11,6 +11,9 @@ enum SessionLaneState: Equatable, Sendable {
     case open(standing: LaneStanding)
     /// Lane is open and the video decoder is decoding `version`.
     case decoding(standing: LaneStanding, version: UInt32)
+    /// Confirmed lane ended while the video decoder was still decoding `version`; reconnects
+    /// once `decoded(version)` or `decoderLost(version)` completes.
+    case drainingDecoding(version: UInt32)
 
     func confirmed() throws(End) -> SessionLaneState {
         switch self {
@@ -18,7 +21,8 @@ enum SessionLaneState: Equatable, Sendable {
             .open(standing: .attached)
         case .decoding(standing: .unconfirmed, version: let version):
             .decoding(standing: .attached, version: version)
-        case .asking, .open(standing: .attached), .decoding(standing: .attached, _):
+        case .asking, .open(standing: .attached), .decoding(standing: .attached, _),
+            .drainingDecoding:
             throw .unexpectedLaneAttached
         }
     }

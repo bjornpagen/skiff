@@ -1513,6 +1513,40 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
         ws::failure(&long).detail().chars().count(),
         Failure::MAX_LEN
     );
+
+    // Reject non-canonical (overlong) varints and >u32::MAX values in inspect_frame / parse_from_page.
+    // Overlong varint for frame.version = 1 (`0x81, 0x00`).
+    let mut overlong_frame = vec![1 << 3, 0x81, 0x00];
+    append_varint_field(2, 1, &mut overlong_frame);
+    append_varint_field(3, 50, &mut overlong_frame);
+    append_len_field(4, &[0x12, 0x00], &mut overlong_frame);
+    assert_eq!(
+        envelope::inspect_frame(&overlong_frame),
+        Err(crate::protocol::ProtocolError::OverlongVarint)
+    );
+
+    // Overflowing u32 frame.version (`u64::from(u32::MAX) + 1`).
+    let mut overflow_frame = Vec::new();
+    append_varint_field(1, u64::from(u32::MAX) + 1, &mut overflow_frame);
+    append_varint_field(2, 1, &mut overflow_frame);
+    append_varint_field(3, 50, &mut overflow_frame);
+    append_len_field(4, &[0x12, 0x00], &mut overflow_frame);
+    assert!(matches!(
+        envelope::inspect_frame(&overflow_frame),
+        Err(crate::protocol::ProtocolError::WireDecode(_))
+    ));
+
+    // Overflowing u32 took.version inside FromPage -> Up -> Took.
+    let mut overflow_took = Vec::new();
+    append_varint_field(1, u64::from(u32::MAX) + 1, &mut overflow_took);
+    let mut up_took = Vec::new();
+    append_len_field(11, &overflow_took, &mut up_took);
+    let mut from_page_took = Vec::new();
+    append_len_field(1, &up_took, &mut from_page_took);
+    assert!(matches!(
+        envelope::parse_from_page(&from_page_took),
+        Err(crate::protocol::ProtocolError::WireDecode(_))
+    ));
 }
 
 // ---------------------------------------------------------------------------

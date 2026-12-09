@@ -21,10 +21,14 @@ extension Button {
 /// Maintains ONE `heldButtons` set so concurrent sources can never violate the daemon's
 /// strict `InputState` button balance, and maps all coordinates into 1/256th picture pixels.
 public struct Pointer: Sendable {
+    public static let discretePointsPerDetent: Double = 20.0
+
     public private(set) var heldButtons: Set<Button> = []
     private var lastPoint: Point?
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
+    private var discreteRemainderX: Double = 0
+    private var discreteRemainderY: Double = 0
 
     public init() {}
 
@@ -210,10 +214,39 @@ public struct Pointer: Sendable {
         return [.pointer(frame)]
     }
 
+    /// Accumulates fractional point deltas from discrete mouse wheels into exact 1/120th detent
+    /// units (`DiscreteScroll`), preventing tiny sub-point deltas from spiking to a full 120 detent.
+    public mutating func discreteScrollPoints(
+        dx: Double,
+        dy: Double,
+        ended: Bool = false,
+        at place: Place?,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        let scaledX = dx.isFinite ? discreteRemainderX + (dx / Self.discretePointsPerDetent) * 120.0 : 0
+        let scaledY = dy.isFinite ? discreteRemainderY + (dy / Self.discretePointsPerDetent) * 120.0 : 0
+        let intX = Int32(
+            max(Double(DiscreteScroll.min), min(Double(DiscreteScroll.max), scaledX.rounded(.towardZero))))
+        let intY = Int32(
+            max(Double(DiscreteScroll.min), min(Double(DiscreteScroll.max), scaledY.rounded(.towardZero))))
+        if ended {
+            discreteRemainderX = 0
+            discreteRemainderY = 0
+        } else {
+            discreteRemainderX = scaledX - Double(intX)
+            discreteRemainderY = scaledY - Double(intY)
+        }
+        guard intX != 0 || intY != 0 else { return [] }
+        return discreteScroll(dx120: intX, dy120: intY, at: place, on: surface, of: desk)
+    }
+
     /// Releases all currently held buttons without sending `Leave` (preserves held keyboard keys).
     public mutating func releaseAllButtons() -> [Up] {
         scrollRemainderX = 0
         scrollRemainderY = 0
+        discreteRemainderX = 0
+        discreteRemainderY = 0
         let changes = reconcileButtons(to: [])
         guard let frame = try? PointerFrame(buttons: changes) else { return [] }
         return [.pointer(frame)]
@@ -225,6 +258,8 @@ public struct Pointer: Sendable {
         lastPoint = nil
         scrollRemainderX = 0
         scrollRemainderY = 0
+        discreteRemainderX = 0
+        discreteRemainderY = 0
         return [.leave]
     }
 

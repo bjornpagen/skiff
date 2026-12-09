@@ -50,12 +50,16 @@ public actor VideoToolboxAV1Decoder: VideoDecoder {
             let specification =
                 [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true]
                 as CFDictionary
+            let imageBufferAttributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            ]
             var session: VTDecompressionSession?
             status = VTDecompressionSessionCreate(
                 allocator: kCFAllocatorDefault,
                 formatDescription: format,
                 decoderSpecification: specification,
-                imageBufferAttributes: nil,
+                imageBufferAttributes: imageBufferAttributes as CFDictionary,
                 outputCallback: nil,
                 decompressionSessionOut: &session)
             guard status == noErr, let session else {

@@ -14,7 +14,7 @@ use buffa::{Enumeration as _, Message as _, MessageField};
 
 fn encode_key_usage(k: KeyUsage) -> pb::KeyUsage {
     // Every KeyUsage discriminant equals its proto enum number (verified by src/keys.rs tests).
-    pb::KeyUsage::from_i32(k.hid() as i32).unwrap_or(pb::KeyUsage::KEY_USAGE_KEY_A)
+    pb::KeyUsage::from_i32(k.hid() as i32).expect("every KeyUsage HID exists in pb::KeyUsage")
 }
 
 fn encode_told(v: Told) -> pb::Told {

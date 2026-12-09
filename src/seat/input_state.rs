@@ -43,14 +43,23 @@ const fn lock_bit(lock: Lock) -> u8 {
     }
 }
 
+/// Keyboard focus state: held keys and lock bitmask exist only while focused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum KeyboardFocus {
+    #[default]
+    Unfocused,
+    Focused {
+        held_keys: HashSet<KeyUsage>,
+        locked: u8,
+    },
+}
+
 /// Per-session synchronous model of keyboard focus, held keys, held buttons, locks, and
 /// continuous scroll gesture phase.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputState {
-    focused: bool,
-    held_keys: HashSet<KeyUsage>,
+    keyboard: KeyboardFocus,
     held_buttons: u8,
-    locked: u8,
     scroll_active: bool,
 }
 
@@ -61,12 +70,15 @@ impl InputState {
 
     #[cfg(test)]
     pub fn is_focused(&self) -> bool {
-        self.focused
+        matches!(self.keyboard, KeyboardFocus::Focused { .. })
     }
 
     #[cfg(test)]
-    pub fn held_keys(&self) -> &HashSet<KeyUsage> {
-        &self.held_keys
+    pub fn held_keys(&self) -> HashSet<KeyUsage> {
+        match &self.keyboard {
+            KeyboardFocus::Unfocused => HashSet::new(),
+            KeyboardFocus::Focused { held_keys, .. } => held_keys.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -76,7 +88,10 @@ impl InputState {
 
     #[cfg(test)]
     pub fn is_lock_active(&self, lock: Lock) -> bool {
-        self.locked & lock_bit(lock) != 0
+        match self.keyboard {
+            KeyboardFocus::Unfocused => false,
+            KeyboardFocus::Focused { locked, .. } => locked & lock_bit(lock) != 0,
+        }
     }
 
     #[cfg(test)]
@@ -86,38 +101,37 @@ impl InputState {
 
     /// Validates and applies `KeyboardEnter`. Refuses if already focused.
     pub fn on_keyboard_enter(&mut self, enter: &KeyboardEnter) -> Result<(), InputRefused> {
-        if self.focused {
+        if matches!(self.keyboard, KeyboardFocus::Focused { .. }) {
             return Err(InputRefused("keyboard already entered"));
         }
-        self.focused = true;
-        self.held_keys.clear();
-        self.held_keys.extend(enter.pressed().iter().copied());
-        self.locked = enter
+        let held_keys = enter.pressed().iter().copied().collect();
+        let locked = enter
             .locked()
             .iter()
             .fold(0u8, |mask, &lock| mask | lock_bit(lock));
+        self.keyboard = KeyboardFocus::Focused { held_keys, locked };
         Ok(())
     }
 
     /// Validates and applies a physical `Key` transition.
     pub fn on_key(&mut self, key: Key) -> Result<(), InputRefused> {
-        if !self.focused {
+        let KeyboardFocus::Focused { held_keys, .. } = &mut self.keyboard else {
             return Err(InputRefused("key before keyboard_enter"));
-        }
+        };
         match key.state {
             KeyState::Pressed => {
-                if self.held_keys.contains(&key.usage) {
+                if held_keys.contains(&key.usage) {
                     return Err(InputRefused("key already held"));
                 }
-                self.held_keys.insert(key.usage);
+                held_keys.insert(key.usage);
             }
             KeyState::Repeated => {
-                if !self.held_keys.contains(&key.usage) {
+                if !held_keys.contains(&key.usage) {
                     return Err(InputRefused("repeat of unheld key"));
                 }
             }
             KeyState::Released => {
-                if !self.held_keys.remove(&key.usage) {
+                if !held_keys.remove(&key.usage) {
                     return Err(InputRefused("release of unheld key"));
                 }
             }
@@ -170,10 +184,8 @@ impl InputState {
 
     /// Clears all tracked state (matching synchronous backend `ReleaseAll`).
     pub fn reset(&mut self) {
-        self.focused = false;
-        self.held_keys.clear();
+        self.keyboard = KeyboardFocus::Unfocused;
         self.held_buttons = 0;
-        self.locked = 0;
         self.scroll_active = false;
     }
 }

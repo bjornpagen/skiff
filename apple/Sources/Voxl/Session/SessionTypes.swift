@@ -12,13 +12,13 @@ public enum Expecting: Equatable, Hashable, Sendable {
     /// until a recovery keyframe arrives.
     case resyncKey
     /// Cleanly holding the decoded stream through this frame version.
-    case any(UInt64)
+    case any(UInt32)
 
     /// The `Holds` value matching this expectation.
     public var holds: Holds {
         switch self {
         case .firstKey, .resyncKey: .nothing
-        case .any(let version): .through(UInt32(truncatingIfNeeded: version))
+        case .any(let version): .through(version)
         }
     }
 }
@@ -41,8 +41,9 @@ public enum Event: Equatable, Sendable {
     case close
 }
 
-/// Outputs emitted by the pure `Session` state machine (1-to-1 with `voxl.fixtures.SessionAction`).
+/// Outputs emitted by the pure `Session` state machine.
 public enum Action: Equatable, Sendable {
+    case opened(Open)
     case connectLane
     case attachLane(LaneOpening)
     case send(Up)

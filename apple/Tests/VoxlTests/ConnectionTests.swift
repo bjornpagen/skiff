@@ -124,11 +124,51 @@ private struct World {
         var stuckWorld = World(served: [], listening: [])
         _ = stuckWorld.happen(.front)
         #expect(stuckWorld.hold == .stuck(.nothing))
+        #expect(stuckWorld.hold.needsSignals)
         #expect(stuckWorld.happen(.background).isEmpty)
         #expect(stuckWorld.hold == .asleep)
+        #expect(!stuckWorld.hold.needsSignals)
         stuckWorld.served = [Self.mountA]
         stuckWorld.listening = [Self.mountA]
         #expect(stuckWorld.happen(.changed).isEmpty)
         #expect(stuckWorld.hold == .asleep)
+    }
+
+    @Test func backgroundGraceWindowResumesInstantlyNeverReconnectsInBackgroundAndScopesSignals() {
+        var world = World(served: [Self.mountA], listening: [Self.mountA])
+        #expect(!world.hold.needsSignals)
+        _ = world.happen(.front)
+        _ = world.happen(.live(1))
+        #expect(world.hold == .on(Self.mountA, Fake(id: 1), .live))
+        #expect(!world.hold.needsSignals)
+        #expect(world.hold.heldSession == Fake(id: 1))
+
+        // Brief switch to Safari -> .resting keeps session alive with zero signals!
+        #expect(world.happen(.enteredBackground).isEmpty)
+        #expect(world.hold == .resting(Self.mountA, Fake(id: 1), .live))
+        #expect(!world.hold.needsSignals)
+        #expect(world.hold.heldSession == Fake(id: 1))
+
+        // Returning within grace window resumes .on immediately with zero reconnect!
+        #expect(world.happen(.front).isEmpty)
+        #expect(world.hold == .on(Self.mountA, Fake(id: 1), .live))
+        #expect(world.sessions == 1)
+
+        // If remote drops while .resting, sleep immediately without background reconnect!
+        #expect(world.happen(.enteredBackground).isEmpty)
+        #expect(world.happen(.ended(1, .controlEnded("eof"))).isEmpty)
+        #expect(world.hold == .asleep)
+        #expect(world.hold.heldSession == nil)
+        #expect(world.sessions == 1)
+
+        // Returning after .asleep reconnects cleanly.
+        #expect(world.happen(.front) == [.look, .connect(Self.mountA)])
+        #expect(world.hold == .on(Self.mountA, Fake(id: 2), .notYet))
+
+        // Grace expiry / screen lock (.background) from .resting tears down to .asleep.
+        #expect(world.happen(.enteredBackground).isEmpty)
+        #expect(world.happen(.background).isEmpty)
+        #expect(world.hold == .asleep)
+        #expect(world.hold.heldSession == nil)
     }
 }
