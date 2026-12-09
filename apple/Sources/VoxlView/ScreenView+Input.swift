@@ -1,0 +1,230 @@
+#if canImport(UIKit)
+    import GameController
+    import UIKit
+    import Voxl
+    import VoxlWire
+
+    extension ScreenView {
+        static let keyboardUp = Control.Face(
+            symbol: "keyboard.chevron.compact.down", says: "Hide keyboard", lit: false)
+        static let keyboardDown = Control.Face(
+            symbol: "keyboard", says: "Show keyboard", lit: false)
+        static let keyBarShown = Control.Face(
+            symbol: "arrowkeys", says: "Hide keys", lit: true)
+        static let keyBarHidden = Control.Face(
+            symbol: "arrowkeys", says: "Show keys", lit: false)
+
+        private var hasHardwareKeyboard: Bool {
+            GCKeyboard.coalesced != nil
+        }
+
+        override var canBecomeFirstResponder: Bool { true }
+
+        override func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            if resigned { releaseFocus() }
+            return resigned
+        }
+
+        func releaseFocus() {
+            _ = pointer.leave()
+            say(keyboard.leave())
+        }
+
+        func takeKeys() {
+            if !entry.isFirstResponder { becomeFirstResponder() }
+        }
+
+        @objc func keyboardsChanged() {
+            let hardware = hasHardwareKeyboard
+            keyboardControl.isHidden = hardware
+            keyBarControl.isHidden = hardware
+            if hardware {
+                showKeyBar(false)
+                if entry.isFirstResponder { becomeFirstResponder() }
+            }
+        }
+
+        // MARK: Floating controls layout
+
+        func installControls() {
+            keyboardLayoutGuide.usesBottomSafeArea = false
+            addLayoutGuide(room)
+
+            waiting.configuration?.showsActivityIndicator = true
+            waiting.configuration?.imagePadding = 10
+            waiting.isUserInteractionEnabled = false
+            waiting.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(waiting)
+
+            audioControl.addTarget(self, action: #selector(toggleAudio), for: .primaryActionTriggered)
+            micControl.addTarget(self, action: #selector(toggleMic), for: .primaryActionTriggered)
+            keyboardControl.addTarget(
+                self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
+            keyBarControl.addTarget(
+                self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
+
+            controlStack.axis = .vertical
+            controlStack.spacing = UIStackView.spacingUseSystem
+            controlStack.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(controlStack)
+
+            keyBar.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(keyBar)
+            showKeyBar(false)
+            keyboardsChanged()
+            updateAudioControls()
+
+            let resting = controlStack.bottomAnchor.constraint(
+                equalTo: layoutMarginsGuide.bottomAnchor)
+            resting.priority = .defaultHigh
+
+            NSLayoutConstraint.activate([
+                waiting.centerXAnchor.constraint(equalTo: room.centerXAnchor),
+                waiting.centerYAnchor.constraint(equalTo: room.centerYAnchor),
+                room.topAnchor.constraint(equalTo: topAnchor),
+                room.leadingAnchor.constraint(equalTo: leadingAnchor),
+                room.trailingAnchor.constraint(equalTo: trailingAnchor),
+                room.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+                controlStack.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
+                controlStack.bottomAnchor.constraint(
+                    lessThanOrEqualTo: layoutMarginsGuide.bottomAnchor),
+                keyboardLayoutGuide.topAnchor.constraint(
+                    greaterThanOrEqualToSystemSpacingBelow: controlStack.bottomAnchor,
+                    multiplier: 1),
+                resting,
+                controlStack.leadingAnchor.constraint(
+                    equalToSystemSpacingAfter: keyBar.trailingAnchor, multiplier: 1),
+                keyBar.centerYAnchor.constraint(equalTo: keyBarControl.centerYAnchor),
+                keyBar.leadingAnchor.constraint(
+                    greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
+            ])
+        }
+
+        @objc private func toggleKeyboard() {
+            if !hasHardwareKeyboard, !entry.isFirstResponder {
+                entry.becomeFirstResponder()
+            } else {
+                becomeFirstResponder()
+            }
+        }
+
+        @objc private func toggleKeyBar() {
+            showKeyBar(keyBar.isHidden)
+        }
+
+        func showKeyBar(_ shown: Bool) {
+            keyBar.isHidden = !shown
+            if !shown {
+                keyboard.controlLatch = .off
+                keyBar.stopRepeating()
+            }
+            keyBarControl.face = shown ? Self.keyBarShown : Self.keyBarHidden
+        }
+
+        func struck(_ struck: KeyBar.Struck) {
+            switch struck {
+            case .down(let usage):
+                say(keyboard.press(usage: usage))
+            case .repeated(let usage):
+                say(keyboard.repeatKey(usage: usage))
+            case .up(let usage):
+                say(keyboard.release(usage: usage))
+            case .latch(let taps):
+                keyboard.controlLatch = keyboard.controlLatch.tapped(count: taps)
+            }
+        }
+
+        func type(_ typed: Typed) {
+            say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
+        }
+
+        func entryFocused(_ active: Bool) {
+            keyboardControl.face = active ? Self.keyboardUp : Self.keyboardDown
+            if !active { releaseFocus() }
+        }
+
+        // MARK: Hardware keyboard (UIKey.keyCode -> USB HID KeyUsage)
+
+        private static let uiModifiers: [(UIKeyModifierFlags, ModifierFamily)] = [
+            (.control, .control), (.shift, .shift), (.alternate, .alt), (.command, .meta),
+        ]
+
+        private static func modifierFamilies(_ flags: UIKeyModifierFlags) -> Set<ModifierFamily> {
+            Set(uiModifiers.filter { flags.contains($0.0) }.map(\.1))
+        }
+
+        private static func locks(_ flags: UIKeyModifierFlags) -> Set<Lock> {
+            flags.contains(.alphaShift) ? [.caps] : []
+        }
+
+        private func sortedKeys(in presses: Set<UIPress>) -> [(key: UIKey, at: TimeInterval)] {
+            presses.sorted { $0.timestamp < $1.timestamp }.compactMap { press in
+                press.key.map { ($0, press.timestamp) }
+            }
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            for (key, at) in sortedKeys(in: presses) {
+                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                let ups = keyboard.pressHID(
+                    hid,
+                    modifiers: Self.modifierFamilies(key.modifierFlags),
+                    locks: Self.locks(key.modifierFlags),
+                    unmodified: key.charactersIgnoringModifiers)
+                say(ups, .event(.key, at))
+            }
+            switch measuring {
+            case .off:
+                super.pressesBegan(presses, with: event)
+            case .on(let stopwatch, _, _):
+                let began = Stopwatch.began()
+                super.pressesBegan(presses, with: event)
+                stopwatch.passedOn(since: began)
+            }
+        }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            for (key, _) in sortedKeys(in: presses) {
+                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                say(
+                    keyboard.releaseHID(
+                        hid,
+                        modifiers: Self.modifierFamilies(key.modifierFlags)))
+            }
+            super.pressesEnded(presses, with: event)
+        }
+
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            for (key, _) in sortedKeys(in: presses) {
+                guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                say(keyboard.releaseHID(hid))
+            }
+            super.pressesCancelled(presses, with: event)
+        }
+
+        override var keyCommands: [UIKeyCommand]? {
+            keyboard.repeatable.map { key in
+                let flags = Self.uiModifiers.filter { key.modifiers.contains($0.1) }.map(\.0)
+                let command = UIKeyCommand(
+                    title: "",
+                    image: nil,
+                    action: #selector(systemSaidDown(_:)),
+                    input: key.input,
+                    modifierFlags: UIKeyModifierFlags(flags),
+                    propertyList: Int(key.usage.hid))
+                command.wantsPriorityOverSystemBehavior = true
+                command.repeatBehavior = .repeatable
+                return command
+            }
+        }
+
+        @objc private func systemSaidDown(_ command: UIKeyCommand) {
+            guard let raw = command.propertyList as? Int,
+                let hid = UInt32(exactly: raw),
+                let usage = KeyUsage.fromHID(hid)
+            else { return }
+            say(keyboard.systemSaidDown(usage: usage))
+        }
+    }
+#endif

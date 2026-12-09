@@ -1,83 +1,61 @@
-// The recording the device's decoder is tried on: the package's fixture av1.jsonl, six AV1
-// streams the daemon's encoder coded, from 64 x 64 to 3840 x 2160, each a keyframe and a
-// delta after it. Each is played as a session of its own, so one stream the decoder
-// refuses says nothing of the others.
 import Foundation
 import Voxl
+import VoxlWire
 
-/// One recorded stream: a line of the fixture.
-struct Recording: Decodable, Sendable {
-    let width: Int
-    let height: Int
-    /// The stream's codec, as its session's hello names it.
-    let codec: String
-    /// Its keyframe and the delta after it, in hex: an AV1 temporal unit each.
-    let key: String
-    let delta: String
+/// One recorded AV1 stream loaded from `apple/Fixtures/av1.binpb`.
+struct Recording: Sendable {
+    let width: UInt32
+    let height: UInt32
+    let codec: Codec
+    let key: Data
+    let delta: Data
 
-    /// Why the app has no recording to play.
     struct Unreadable: Error, CustomStringConvertible {
         let description: String
     }
 
-    /// The recordings the app was built with.
     static func bundled() throws(Unreadable) -> [Recording] {
-        guard let file = Bundle.main.url(forResource: "av1", withExtension: "jsonl") else {
-            throw Unreadable(description: "the app was built without its recording, av1.jsonl")
+        guard let file = Bundle.main.url(forResource: "av1", withExtension: "binpb") else {
+            throw Unreadable(description: "the app was built without its recording, av1.binpb")
         }
+        let raw: Data
         do {
-            let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
-            return try lines.map { try JSONDecoder().decode(Recording.self, from: Data($0.utf8)) }
+            raw = try Data(contentsOf: file)
         } catch {
-            throw Unreadable(description: "the recording, av1.jsonl, cannot be read: \(error)")
+            throw Unreadable(description: "the recording, av1.binpb, cannot be read: \(error)")
         }
+        return try decodeAv1Clip(raw)
     }
 
-    /// The stream's two updates, as a lane carries them. Hex that is none, or a picture
-    /// of no bytes, is a recording that cannot be read.
-    func updates() throws(Unreadable) -> [VideoUpdate] {
-        var updates: [VideoUpdate] = []
-        for (coding, hex, version) in [(Coding.key, key, 1), (.delta, delta, 2)] {
-            let digits = Array(hex.utf8)
-            guard digits.count.isMultiple(of: 2) else {
-                throw Unreadable(description: "the recording's \(width) x \(height) is not hex")
-            }
-            var picture: [UInt8] = []
-            for at in stride(from: 0, to: digits.count - 1, by: 2) {
-                guard let byte = UInt8(String(decoding: digits[at...at + 1], as: UTF8.self), radix: 16)
-                else { throw Unreadable(description: "the recording's \(width) x \(height) is not hex") }
-                picture.append(byte)
-            }
-            do {
-                updates.append(
-                    try VideoUpdate(
-                        coding: coding, version: Version(UInt32(version)),
-                        pipe: PipeTime(tenthsOfAMillisecond: 0), picture: picture))
-            } catch {
-                throw Unreadable(description: "the recording's \(width) x \(height) has no picture")
-            }
+    func frames() throws(Unreadable) -> [Frame] {
+        do {
+            return [
+                try Frame(version: 1, coding: .key, pipeUs: 0, av1: key),
+                try Frame(version: 2, coding: .delta, pipeUs: 0, av1: delta),
+            ]
+        } catch {
+            throw Unreadable(description: "recording \(width) x \(height) invalid frame: \(error)")
         }
-        return updates
     }
 }
 
-/// The far end of a session that plays one recorded stream: the session's opening, the
-/// stream's two updates on the lane, and, once the viewer took the last, the word that the
-/// recording ended.
+/// Replays one recorded AV1 stream over in-memory `VoxlWire` streams.
 actor RecordingPlayer {
-    static let ended = "the recording ended"
+    static let endedDetail = "the recording ended"
 
     private let control = Played()
     private let frames: [Frame]
-    /// What the viewer has said on the control stream, cut into its messages.
-    private var said = Framer()
+    private var incoming = Framer()
 
-    init(_ recording: Recording, updates: [VideoUpdate]) async {
-        frames = updates.enumerated().map {
-            Frame(sequence: FrameSequence(UInt32($0.offset)), message: .video($0.element))
+    init(_ recording: Recording, frames: [Frame]) async {
+        self.frames = frames
+        let open = Open(
+            capability: Daemon.capability(),
+            codec: recording.codec,
+            schema: .current)
+        if let encoded = try? Down.open(open).encodeFramed() {
+            await control.feed(encoded)
         }
-        await control.feed(Daemon.capability().framed)
-        await control.feed(Daemon.hello(codec: recording.codec, scale: 1).framed)
     }
 
     nonisolated var transport: ReplayTransport {
@@ -87,21 +65,132 @@ actor RecordingPlayer {
         }
     }
 
-    /// The viewer wrote a lane's first bytes: the lane is confirmed, and carries the
-    /// stream, from its keyframe.
     private func attached(_ lane: Played) async {
-        await control.feed(Down.attached.framed)
-        for frame in frames { await lane.feed(frame.framed) }
-    }
-
-    /// The viewer said something: once it took the last update, the recording has ended.
-    private func hear(_ bytes: [UInt8]) async {
-        said.push(bytes)
-        while let message = try? said.next() {
-            guard case .took(let sequence)? = try? Up(decoding: message),
-                sequence == frames.last?.sequence
-            else { continue }
-            await control.feed(Daemon.close(why: RecordingPlayer.ended).framed)
+        if let attached = try? Down.laneAttached.encodeFramed() {
+            await control.feed(attached)
+        }
+        for frame in frames {
+            if let encoded = try? frame.encodeFramed() {
+                await lane.feed(encoded)
+            }
         }
     }
+
+    private func hear(_ data: Data) async {
+        incoming.push(data)
+        while let payload = try? incoming.nextFrame() {
+            guard case .took(let took)? = try? Up.decode(payload),
+                took.version == frames.last?.version
+            else { continue }
+            await control.close()
+        }
+    }
+}
+
+// MARK: Minimal protobuf wire decoder for `voxl.fixtures.Av1Clip`
+
+private struct WireCursor {
+    let bytes: [UInt8]
+    var offset = 0
+
+    var isAtEnd: Bool { offset >= bytes.count }
+
+    mutating func readVarint() throws(Recording.Unreadable) -> UInt64 {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while offset < bytes.count {
+            let b = bytes[offset]
+            offset += 1
+            result |= UInt64(b & 0x7F) << shift
+            if b < 0x80 { return result }
+            shift += 7
+            if shift >= 64 {
+                throw Recording.Unreadable(description: "overflowed varint in av1.binpb")
+            }
+        }
+        throw Recording.Unreadable(description: "truncated varint in av1.binpb")
+    }
+
+    mutating func readBytes() throws(Recording.Unreadable) -> [UInt8] {
+        let len = Int(try readVarint())
+        guard len >= 0, offset + len <= bytes.count else {
+            throw Recording.Unreadable(description: "truncated length-delimited field in av1.binpb")
+        }
+        let slice = Array(bytes[offset..<(offset + len)])
+        offset += len
+        return slice
+    }
+
+    mutating func skip(wireType: UInt64) throws(Recording.Unreadable) {
+        switch wireType {
+        case 0: _ = try readVarint()
+        case 1:
+            guard offset + 8 <= bytes.count else {
+                throw Recording.Unreadable(description: "truncated 64-bit field")
+            }
+            offset += 8
+        case 2: _ = try readBytes()
+        case 5:
+            guard offset + 4 <= bytes.count else {
+                throw Recording.Unreadable(description: "truncated 32-bit field")
+            }
+            offset += 4
+        default:
+            throw Recording.Unreadable(description: "unsupported wire type \(wireType)")
+        }
+    }
+}
+
+private func decodeAv1Clip(_ data: Data) throws(Recording.Unreadable) -> [Recording] {
+    var cursor = WireCursor(bytes: Array(data))
+    var streams: [Recording] = []
+    while !cursor.isAtEnd {
+        let tag = try cursor.readVarint()
+        let field = tag >> 3
+        let wireType = tag & 7
+        if field == 1 && wireType == 2 {
+            let streamBytes = try cursor.readBytes()
+            streams.append(try decodeAv1Stream(streamBytes))
+        } else {
+            try cursor.skip(wireType: wireType)
+        }
+    }
+    guard !streams.isEmpty else {
+        throw Recording.Unreadable(description: "av1.binpb contained no streams")
+    }
+    return streams
+}
+
+private func decodeAv1Stream(_ bytes: [UInt8]) throws(Recording.Unreadable) -> Recording {
+    var cursor = WireCursor(bytes: bytes)
+    var width: UInt32?
+    var height: UInt32?
+    var codecStr: String?
+    var key: Data?
+    var delta: Data?
+
+    while !cursor.isAtEnd {
+        let tag = try cursor.readVarint()
+        let field = tag >> 3
+        let wireType = tag & 7
+        switch (field, wireType) {
+        case (1, 0): width = UInt32(truncatingIfNeeded: try cursor.readVarint())
+        case (2, 0): height = UInt32(truncatingIfNeeded: try cursor.readVarint())
+        case (3, 2): codecStr = String(decoding: try cursor.readBytes(), as: UTF8.self)
+        case (7, 2): key = Data(try cursor.readBytes())
+        case (8, 2): delta = Data(try cursor.readBytes())
+        default: try cursor.skip(wireType: wireType)
+        }
+    }
+
+    guard let width, let height, let codecStr, let key, let delta else {
+        throw Recording.Unreadable(description: "incomplete Av1Stream entry in av1.binpb")
+    }
+    let codec: Codec
+    do {
+        codec = try Codec(codecStr)
+    } catch {
+        throw Recording.Unreadable(description: "invalid codec \(codecStr): \(error)")
+    }
+    return Recording(width: width, height: height, codec: codec, key: key, delta: delta)
 }

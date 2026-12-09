@@ -1,138 +1,20 @@
-// The fixtures the tests read: apple/Fixtures, which voxl's own code writes (the Rust
-// crate's tests write wire.jsonl and av1.jsonl, and apple/Fixtures/page.mjs writes
-// page.jsonl from the page's own modules), and the page's sources under web/src.
 import Foundation
 import Testing
 
 @testable import Voxl
+@testable import VoxlWire
 
-/// The repository's root: this file is apple/Tests/VoxlTests/Fixtures.swift in it.
-let repository = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    .deletingLastPathComponent()
+let fixturesDirectory = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()  // VoxlTests
+    .deletingLastPathComponent()  // Tests
+    .deletingLastPathComponent()  // apple
+    .appendingPathComponent("Fixtures", isDirectory: true)
 
-/// A file of the repository, as text.
-func source(_ path: String) throws -> String {
-    try String(contentsOf: repository.appendingPathComponent(path), encoding: .utf8)
+func loadFixture(_ name: String) throws -> Data {
+    try Data(contentsOf: fixturesDirectory.appendingPathComponent(name))
 }
 
-/// One line of a fixture: a JSON object, read by the names of its fields. A field that is
-/// not there, or not what it is asked as, fails the test that asked.
-struct Vector: CustomStringConvertible {
-    let value: Any
-    let description: String
-
-    struct Missing: Error, CustomStringConvertible {
-        let description: String
-    }
-
-    func `as`<T>(_: T.Type = T.self) throws -> T {
-        guard let value = value as? T else {
-            throw Missing(description: "\(description): not \(T.self)")
-        }
-        return value
-    }
-
-    /// The field `name`, which is there.
-    subscript(name: String) -> Vector {
-        get throws {
-            guard let field = try self.as([String: Any].self)[name] else {
-                throw Missing(description: "\(description): no \(name)")
-            }
-            return Vector(value: field, description: "\(description).\(name)")
-        }
-    }
-
-    /// The field `name`, if it is there.
-    func field(_ name: String) throws -> Vector? {
-        try self.as([String: Any].self)[name].map {
-            Vector(value: $0, description: "\(description).\(name)")
-        }
-    }
-
-    /// What it is of several: a word, or an object of one member, whose name it is.
-    func arm() throws -> (name: String, of: Vector) {
-        if let word = value as? String { return (word, self) }
-        let members = try self.as([String: Any].self)
-        guard members.count == 1, let (name, value) = members.first else {
-            throw Missing(description: "\(description): not one of several")
-        }
-        return (name, Vector(value: value, description: "\(description).\(name)"))
-    }
-
-    var string: String { get throws { try self.as() } }
-    var bool: Bool {
-        get throws {
-            let number: NSNumber = try self.as()
-            guard CFGetTypeID(number) == CFBooleanGetTypeID() else {
-                throw Missing(description: "\(description): not a truth")
-            }
-            return number.boolValue
-        }
-    }
-    var uint32: UInt32 { get throws { UInt32(exactly: try self.as(NSNumber.self).int64Value)! } }
-    var uint16: UInt16 { get throws { UInt16(exactly: try self.as(NSNumber.self).int64Value)! } }
-    var uint8: UInt8 { get throws { UInt8(exactly: try self.as(NSNumber.self).int64Value)! } }
-    var int: Int { get throws { try self.as(NSNumber.self).intValue } }
-    var double: Double { get throws { try self.as(NSNumber.self).doubleValue } }
-    var bytes: [UInt8] { get throws { try unhex(try string) } }
-    /// A float, which a vector says by its bits in hex.
-    var float: Double {
-        get throws { Double(bitPattern: try #require(UInt64(try string, radix: 16))) }
-    }
-    /// Text, which a vector says as its UTF-8 in hex: Foundation's reader of JSON drops a
-    /// byte-order mark from a string, and a text is held to its bytes.
-    var text: String { get throws { try #require(String(validating: try bytes, as: UTF8.self)) } }
-    var list: [Vector] {
-        get throws {
-            try self.as([Any].self).enumerated().map {
-                Vector(value: $1, description: "\(description)[\($0)]")
-            }
-        }
-    }
-}
-
-/// The lines of the fixture `name`, each a vector.
-func vectors(_ name: String) throws -> [Vector] {
-    try source("apple/Fixtures/\(name)").split(separator: "\n").enumerated().map { at, line in
-        Vector(
-            value: try JSONSerialization.jsonObject(with: Data(line.utf8)),
-            description: "\(name):\(at + 1)")
-    }
-}
-
-/// The vectors of the fixture `name` whose kind is `kind`: at least one.
-func vectors(_ name: String, kind: String) throws -> [Vector] {
-    let ofKind = try vectors(name).filter { try $0["kind"].string == kind }
-    try #require(!ofKind.isEmpty, "\(name) has no vector of kind \(kind)")
-    return ofKind
-}
-
-func unhex(_ digits: String) throws -> [UInt8] {
-    let digits = Array(digits.utf8)
-    return try stride(from: 0, to: digits.count, by: 2).map { at in
-        try #require(UInt8(String(decoding: digits[at..<at + 2], as: UTF8.self), radix: 16))
-    }
-}
-
-/// Why a reader refuses bytes, as a vector says it.
-func malformed(_ why: Vector) throws -> Malformed {
-    let (name, of) = try why.arm()
-    switch name {
-    case "truncated": return .truncated
-    case "trailing": return .trailing
-    case "tag": return .tag(try of.uint8)
-    case "track": return .track(try of.uint8)
-    case "flags": return .flags(try of.uint8)
-    case "noPicture": return .noPicture
-    case "utf8": return .utf8
-    case "long": return .long(try of.int)
-    default: throw Vector.Missing(description: "\(why): no such refusal")
-    }
-}
-
-/// The tests' one generator of cases: Marsaglia's xorshift64, shifts 13, 7 and 17, as
-/// src/xorshift.rs has it. Each test seeds its own, so it draws the same cases every run.
+/// Deterministic xorshift64 PRNG for seeded property tests.
 struct Xorshift {
     private var state: UInt64
 
@@ -147,12 +29,10 @@ struct Xorshift {
         return state
     }
 
-    /// A number from 0 to `n` less one.
     mutating func below(_ n: Int) -> Int {
         Int(next() % UInt64(n))
     }
 
-    /// A number from `low` to `high` less one.
     mutating func range(_ low: Int, _ high: Int) -> Int {
         low + below(high - low)
     }
@@ -161,12 +41,160 @@ struct Xorshift {
         (0..<count).map { _ in UInt8(truncatingIfNeeded: next()) }
     }
 
+    mutating func data(_ count: Int) -> Data {
+        Data(bytes(count))
+    }
+
     mutating func pick<T>(_ of: [T]) -> T {
         of[below(of.count)]
     }
 
-    /// One time in `n`.
     mutating func once(in n: Int) -> Bool {
         below(n) == 0
+    }
+
+    mutating func double(_ low: Double, _ high: Double) -> Double {
+        low + (high - low) * Double(next() >> 11) / Double(1 << 53)
+    }
+}
+
+/// Deterministic protobuf binary encoder for `voxl.fixtures.SessionTraces` (`proto/fixtures.proto`).
+///
+/// Reuses `VoxlWire`'s canonical encoders for every embedded `voxl.*` wire message so
+/// `apple/Fixtures/sessions.binpb` is guaranteed byte-exact and has zero unknown fields.
+enum SessionTracesEncoder {
+    struct Trace {
+        let name: String
+        let initialWatch: Bool
+        let initialAudio: Bool
+        let steps: [(event: Event, actions: [Action])]
+    }
+
+    static func encode(_ traces: [Trace]) -> Data {
+        var out = Data()
+        for trace in traces {
+            appendBytesField(1, encodeTrace(trace), into: &out)
+        }
+        return out
+    }
+
+    private static func encodeTrace(_ trace: Trace) -> Data {
+        var out = Data()
+        appendStringField(1, trace.name, into: &out)
+        appendVarintField(2, trace.initialWatch ? 1 : 0, into: &out)
+        appendVarintField(3, trace.initialAudio ? 1 : 0, into: &out)
+        for step in trace.steps {
+            appendBytesField(4, encodeStep(event: step.event, actions: step.actions), into: &out)
+        }
+        return out
+    }
+
+    private static func encodeStep(event: Event, actions: [Action]) -> Data {
+        var out = Data()
+        appendBytesField(1, encodeEvent(event), into: &out)
+        for action in actions {
+            appendBytesField(2, encodeAction(action), into: &out)
+        }
+        return out
+    }
+
+    private static func encodeEvent(_ event: Event) -> Data {
+        var out = Data()
+        switch event {
+        case .down(let down):
+            appendBytesField(1, down.encode(), into: &out)
+        case .controlEnded(let detail):
+            appendStringField(2, detail, into: &out)
+        case .laneConnected:
+            appendBytesField(3, Data(), into: &out)
+        case .laneRefused(let detail):
+            appendStringField(4, detail, into: &out)
+        case .laneUnattached(let detail):
+            appendStringField(5, detail, into: &out)
+        case .frame(let frame):
+            appendBytesField(6, frame.encode(), into: &out)
+        case .laneEnded(let detail):
+            appendStringField(7, detail, into: &out)
+        case .decoded(let version):
+            appendVarintField(8, UInt64(version), into: &out)
+        case .decoderLost(let version):
+            appendVarintField(9, UInt64(version), into: &out)
+        case .decoderFailed(let detail):
+            appendStringField(10, detail, into: &out)
+        case .say(let up):
+            appendBytesField(11, up.encode(), into: &out)
+        case .wantsVideo(let on):
+            appendVarintField(12, on ? 1 : 0, into: &out)
+        case .wantsAudio(let on):
+            appendVarintField(13, on ? 1 : 0, into: &out)
+        case .close:
+            appendBytesField(14, Data(), into: &out)
+        }
+        return out
+    }
+
+    private static func encodeAction(_ action: Action) -> Data {
+        var out = Data()
+        switch action {
+        case .connectLane:
+            appendBytesField(1, Data(), into: &out)
+        case .attachLane(let opening):
+            appendBytesField(2, opening.encode(), into: &out)
+        case .send(let up):
+            appendBytesField(3, up.encode(), into: &out)
+        case .decode(let frame):
+            appendBytesField(4, frame.encode(), into: &out)
+        case .play(let packet):
+            appendBytesField(5, unwrapOneofSubmessage(Down.audio(packet).encode()), into: &out)
+        case .audioStatus(let status):
+            appendBytesField(6, unwrapOneofSubmessage(Down.audioStatus(status).encode()), into: &out)
+        case .micStatus(let status):
+            appendBytesField(7, unwrapOneofSubmessage(Down.micStatus(status).encode()), into: &out)
+        case .cursor(let cursor):
+            appendBytesField(8, unwrapOneofSubmessage(Down.cursor(cursor).encode()), into: &out)
+        case .selection(let selection):
+            appendBytesField(9, unwrapOneofSubmessage(Down.selection(selection).encode()), into: &out)
+        case .link(let link):
+            appendBytesField(10, unwrapOneofSubmessage(Down.link(link).encode()), into: &out)
+        case .end(let end):
+            appendStringField(11, end.code, into: &out)
+        }
+        return out
+    }
+
+    /// Strips the outer field tag varint + length varint from a single-field oneof wrapper
+    /// (`Down.cursor(x).encode()`, etc.) to recover the canonical submessage bytes verbatim.
+    private static func unwrapOneofSubmessage(_ wrapped: Data) -> Data {
+        let bytes = Array(wrapped)
+        var i = 0
+        // Skip outer field tag varint.
+        while i < bytes.count && bytes[i] >= 0x80 { i += 1 }
+        i += 1
+        // Read length varint.
+        var length = 0
+        var shift = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            i += 1
+            length |= Int(b & 0x7F) << shift
+            if b < 0x80 { break }
+            shift += 7
+        }
+        return Data(bytes[i..<(i + length)])
+    }
+
+    private static func appendVarintField(_ field: UInt64, _ value: UInt64, into out: inout Data) {
+        encodeVarint((field << 3) | 0, into: &out)
+        encodeVarint(value, into: &out)
+    }
+
+    private static func appendBytesField(_ field: UInt64, _ payload: Data, into out: inout Data) {
+        encodeVarint((field << 3) | 2, into: &out)
+        encodeVarint(UInt64(payload.count), into: &out)
+        out.append(payload)
+    }
+
+    private static func appendStringField(_ field: UInt64, _ value: String, into out: inout Data) {
+        appendBytesField(field, Data(value.utf8), into: &out)
     }
 }

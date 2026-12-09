@@ -1,33 +1,55 @@
-// The desktop's cursor as a viewer draws it (`render` in web/src/client/cursor.ts): the
-// stream's pictures have no cursor in them, and the viewer draws the cursor's image where
-// its own pointer is, so the pointer moves with no stream between hand and eye.
+import Foundation
+import VoxlWire
 
-extension Cursor.Image {
-    /// The bounds of a drawn cursor's longer side, in points (`MIN_CURSOR_PX` and
-    /// `MAX_CURSOR_PX` in web/src/client/cursor.ts, which a test reads that file to hold
-    /// these to): 24 is the standard pointer's size, so a desktop drawn small keeps a
-    /// pointer of the usual size.
+#if canImport(CoreGraphics)
+    import CoreGraphics
+#endif
+
+extension CursorImage {
+    /// Minimum and maximum drawn cursor longer side in points.
     public static let drawnLeast = 24.0
     public static let drawnMost = 128.0
 
-    /// A cursor's image as it is drawn: its size and its hot spot, in points.
+    /// Drawn cursor dimensions and hot spot in window points.
     public struct Drawn: Equatable, Sendable {
         public let width: Double
         public let height: Double
-        /// The point of the drawn image that is the pointer's place.
         public let hotX: Double
         public let hotY: Double
     }
 
-    /// The image as drawn where a desktop pixel is `scale` points (`Fit.scale`): at the
-    /// picture's scale, but its longer side never under `drawnLeast` nor over `drawnMost`,
-    /// each side a whole number of points and at least one.
+    /// Computes drawn cursor geometry scaled to `scale` points per picture pixel,
+    /// clamped to `[drawnLeast, drawnMost]` on the longer edge.
     public func drawn(atScale scale: Double) -> Drawn {
         let size = Double(max(width, height))
-        let by = min(max(scale, Cursor.Image.drawnLeast / size), Cursor.Image.drawnMost / size)
+        let by = min(max(scale, Self.drawnLeast / size), Self.drawnMost / size)
         return Drawn(
             width: max(1, roundHalfUp(Double(width) * by)),
             height: max(1, roundHalfUp(Double(height) * by)),
-            hotX: roundHalfUp(Double(hotX) * by), hotY: roundHalfUp(Double(hotY) * by))
+            hotX: roundHalfUp(Double(hotX) * by),
+            hotY: roundHalfUp(Double(hotY) * by))
     }
+
+    #if canImport(CoreGraphics)
+        /// Wraps premultiplied BGRA8 `bgra` pixels directly into a `CGImage` with zero
+        /// pixel-format conversion (native CoreGraphics 32BGRA little-endian premultiplied).
+        public func cgImage() -> CGImage? {
+            guard let provider = CGDataProvider(data: bgra as CFData) else { return nil }
+            let bitmapInfo = CGBitmapInfo(
+                rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue)
+            return CGImage(
+                width: Int(width),
+                height: Int(height),
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: Int(width) * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent)
+        }
+    #endif
 }

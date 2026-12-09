@@ -1,204 +1,251 @@
-// The viewer's pointer, wheel and window, as the page has them (web/src/client/pointer.ts,
-// web/src/client/resize.ts): where on the desktop the pointer is, which of the desktop's
-// buttons a button is, a scroll in desktop pixels gathered over a frame, and the desktop's
-// size the window asks for. Arithmetic is the page's, operation for operation, so each
-// command is the text the page would send.
+import VoxlWire
 
-/// The nearest whole number, as JavaScript's `Math.round` has it: of two equally near, the
-/// greater. The fraction of a number is exact, so the comparison is.
-func roundHalfUp(_ x: Double) -> Double {
-    let below = x.rounded(.down)
-    return x - below >= 0.5 ? below + 1 : below
-}
-
-/// A number that is none: not finite, or not above zero where a size must be.
-public struct NotASize: Error, Equatable, Sendable {}
-
-/// The desktop as the pictures decoded show it: its size in pixels, the size of the
-/// pictures. X's coordinates are 16-bit, so no side is over 32768.
-public struct Desk: Equatable, Sendable {
-    public let width: Int
-    public let height: Int
-
-    public static let most = 32768
-
-    public init(width: Int, height: Int) throws(NotASize) {
-        guard (1...Desk.most).contains(width), (1...Desk.most).contains(height) else {
-            throw NotASize()
-        }
-        self.width = width
-        self.height = height
+extension Button {
+    /// Decodes a UIKit/HID button mask (`UIEvent.ButtonMask.rawValue`) into `Button`s:
+    /// bit 0 = primary, bit 1 = secondary, bit 2 = tertiary, bit 3 = back, bit 4 = forward.
+    public static func down(inMouseMask mask: Int) -> Set<Button> {
+        var buttons: Set<Button> = []
+        if mask & (1 << 0) != 0 { buttons.insert(.primary) }
+        if mask & (1 << 1) != 0 { buttons.insert(.secondary) }
+        if mask & (1 << 2) != 0 { buttons.insert(.tertiary) }
+        if mask & (1 << 3) != 0 { buttons.insert(.back) }
+        if mask & (1 << 4) != 0 { buttons.insert(.forward) }
+        return buttons
     }
 }
 
-/// Where the desktop's picture is drawn in the viewer's window, in the window's own units
-/// (points): its top left corner and its size, each finite, the size above zero.
-public struct Surface: Equatable, Sendable {
-    public let left: Double
-    public let top: Double
-    public let width: Double
-    public let height: Double
-
-    public init(left: Double, top: Double, width: Double, height: Double) throws(NotASize) {
-        guard left.isFinite, top.isFinite, width.isFinite, height.isFinite, width > 0, height > 0
-        else { throw NotASize() }
-        self.left = left
-        self.top = top
-        self.width = width
-        self.height = height
-    }
-}
-
-/// A place in the viewer's window, in the window's own units: finite.
-public struct Place: Equatable, Sendable {
-    public let x: Double
-    public let y: Double
-
-    public init(x: Double, y: Double) throws(NotASize) {
-        guard x.isFinite, y.isFinite else { throw NotASize() }
-        self.x = x
-        self.y = y
-    }
-}
-
-extension PointerButton {
-    /// The desktop's button for a pointer event's button as the page numbers them (a DOM
-    /// `PointerEvent.button`: left, middle, right, back, forward), which a test holds to
-    /// `BUTTONS` in web/src/client/pointer.ts; a button the desktop has no number for (a
-    /// pen's eraser) is none.
-    public static let byPageNumber: [Int: PointerButton] = [
-        0: .left, 1: .middle, 2: .right, 3: .back, 4: .forward,
-    ]
-}
-
-/// What a wheel's distance is counted in, and how many pixels one is (`deltaMode` in
-/// web/src/client/pointer.ts: a line 40, a page 800).
-public enum WheelUnit: Double, CaseIterable, Sendable {
-    case pixel = 1
-    case line = 40
-    case page = 800
-}
-
-/// The viewer's pointer: each event is one step, and what it says to the daemon is what
-/// the step returns, in order.
+/// Unified pointer model for all 5 viewer input paths:
+/// indirect mouse/trackpad buttons, hover, continuous & discrete scroll,
+/// direct finger gestures, and Apple Pencil.
+///
+/// Maintains ONE `heldButtons` set so concurrent sources can never violate the daemon's
+/// strict `InputState` button balance, and maps all coordinates into 1/256th picture pixels.
 public struct Pointer: Sendable {
-    /// Where the desktop was last told the pointer is.
-    private var told: Told = .nowhere
-    /// The scroll gathered since the last one sent, in desktop pixels.
-    private var scroll: (dx: Double, dy: Double) = (0, 0)
-
-    private enum Told: Equatable, Sendable {
-        case nowhere
-        case at(x: Int16, y: Int16)
-    }
+    public private(set) var heldButtons: Set<Button> = []
+    private var lastPoint: Point?
+    private var scrollRemainderX: Double = 0
+    private var scrollRemainderY: Double = 0
 
     public init() {}
 
-    /// The desktop's pixel under `place` (`toDesk`): scaled by the surface, rounded, and
-    /// held inside the desktop.
-    static func desk(_ place: Place, on surface: Surface, of desk: Desk) -> (x: Int16, y: Int16) {
-        let x = roundHalfUp(((place.x - surface.left) * Double(desk.width)) / surface.width)
-        let y = roundHalfUp(((place.y - surface.top) * Double(desk.height)) / surface.height)
-        // Inside the desktop, which fits X's coordinates.
-        return (
-            Int16(max(0, min(Double(desk.width - 1), x))),
-            Int16(max(0, min(Double(desk.height - 1), y)))
-        )
+    /// Maps a point in window coordinates onto 1/256th picture-pixel coordinates, clamped
+    /// inside `[0, desk * 256 - 1]`.
+    public static func point(for place: Place, on surface: Surface, of desk: Desk) -> Point {
+        let maxX = Double(min(Int(Point.max), desk.width * 256 - 1))
+        let maxY = Double(min(Int(Point.max), desk.height * 256 - 1))
+        let scaledX = ((place.x - surface.left) * Double(desk.width) / surface.width) * 256.0
+        let scaledY = ((place.y - surface.top) * Double(desk.height) / surface.height) * 256.0
+        let x = UInt32(max(0, min(maxX, roundHalfUp(scaledX))))
+        let y = UInt32(max(0, min(maxY, roundHalfUp(scaledY))))
+        do throws(ProtocolError) {
+            return try Point(x: x, y: y)
+        } catch {
+            preconditionFailure("clamped Point(\(x), \(y)) cannot fail: \(error)")
+        }
     }
 
-    /// The pointer is at `place`: the desktop is told, if that is somewhere new.
-    public mutating func move(to place: Place, on surface: Surface, of desk: Desk) -> [Command] {
-        let (x, y) = Pointer.desk(place, on: surface, of: desk)
-        guard told != .at(x: x, y: y) else { return [] }
-        told = .at(x: x, y: y)
-        return [.move(x: x, y: y)]
-    }
-
-    /// A button went down or came up at `place`: the desktop is told where, then which.
-    public mutating func button(
-        _ button: PointerButton, _ press: Press, at place: Place, on surface: Surface, of desk: Desk
-    ) -> [Command] {
-        move(to: place, on: surface, of: desk) + [.button(button, press)]
-    }
-
-    /// The pointer's gesture was taken away (the system's): everything held is let go.
-    public func cancel() -> [Command] {
-        [.releaseAll]
-    }
-
-    /// The wheel turned at `place`, by `dx` and `dy` of `unit`: the desktop is told where,
-    /// and the scroll is gathered, in desktop pixels, for the frame's end (`frame`).
-    public mutating func wheel(
-        dx: Double, dy: Double, _ unit: WheelUnit, at place: Place, on surface: Surface,
-        of desk: Desk
-    ) -> [Command] {
-        let moved = move(to: place, on: surface, of: desk)
-        gather(dx: dx, dy: dy, unit, on: surface, of: desk)
-        return moved
-    }
-
-    /// The wheel turned where the pointer is, by `dx` and `dy` of `unit`: the scroll is
-    /// gathered, in desktop pixels, for the frame's end (`frame`).
-    mutating func gather(
-        dx: Double, dy: Double, _ unit: WheelUnit, on surface: Surface, of desk: Desk
-    ) {
-        let perPoint = unit.rawValue * (Double(desk.width) / surface.width)
-        scroll.dx += dx * perPoint
-        scroll.dy += dy * perPoint
-    }
-
-    /// A frame of the viewer's display ends: the scroll gathered is sent, once it is half
-    /// a pixel either way. What the daemon reads no scroll of (a distance not finite, or
-    /// past `Pixels.most`) is let go unsent.
-    public mutating func frame() -> [Command] {
-        // Not `magnitude < 0.5`: what is no number is not under it, and is let go.
-        if abs(scroll.dx) < 0.5, abs(scroll.dy) < 0.5 { return [] }
-        defer { scroll = (0, 0) }
-        guard let dx = try? Pixels(scroll.dx), let dy = try? Pixels(scroll.dy) else { return [] }
-        return [.scroll(dx: dx, dy: dy)]
-    }
-}
-
-/// The viewer's window, in points. One that is hidden has no size.
-public struct WindowSize: Equatable, Sendable {
-    public var width: Double
-    public var height: Double
-
-    public init(width: Double, height: Double) {
-        self.width = width
-        self.height = height
-    }
-}
-
-/// Dynamic resolution (web/src/client/resize.ts): the desktop a window wants, at the scale
-/// the session's hello said, asked when it is a size and not the one asked last. The page
-/// asks at its hello and, once a frame, when its window changed; how often a host asks is
-/// the host's.
-public struct DesktopSize: Sendable {
-    private let scale: Double
-    private var asked: Asked = .nothing
-
-    private enum Asked: Equatable, Sendable {
-        case nothing
-        case size(width: UInt32, height: UInt32)
-    }
-
-    /// As the session's hello said the scale: desktop pixels per point.
-    public init(scale: Double) {
-        self.scale = scale
-    }
-
-    /// What the daemon is told for `window`: the size it wants, rounded, if both sides are
-    /// above zero and it is not what was asked last. A side the daemon reads no size of
-    /// (past a `u32`) asks nothing.
-    public mutating func ask(for window: WindowSize) -> [Command] {
-        let width = roundHalfUp(window.width * scale)
-        let height = roundHalfUp(window.height * scale)
-        guard width > 0, height > 0, let width = UInt32(exactly: width),
-            let height = UInt32(exactly: height)
+    /// Moves the pointer to `place`, emitting a frame only when the 1/256th-pixel position changes.
+    public mutating func move(to place: Place, on surface: Surface, of desk: Desk) -> [Up] {
+        guard let at = movedPoint(for: place, on: surface, of: desk),
+            let frame = try? PointerFrame(at: at)
         else { return [] }
-        guard asked != .size(width: width, height: height) else { return [] }
-        asked = .size(width: width, height: height)
-        return [.resize(width: width, height: height)]
+        return [.pointer(frame)]
+    }
+
+    /// Updates indirect mouse/trackpad location and held button set atomically.
+    public mutating func mouse(
+        at place: Place,
+        holding target: Set<Button>,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        let at = movedPoint(for: place, on: surface, of: desk)
+        let changes = reconcileButtons(to: target)
+        guard let frame = try? PointerFrame(at: at, buttons: changes) else { return [] }
+        return [.pointer(frame)]
+    }
+
+    /// Performs a complete click (press frame followed by release frame) at `place`.
+    public mutating func click(
+        _ button: Button,
+        at place: Place,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        press(button, at: place, on: surface, of: desk)
+            + release(button, at: place, on: surface, of: desk)
+    }
+
+    /// Presses `button` at `place`. If `button` was already held by another input path,
+    /// releases it cleanly first so the daemon never sees a double-press.
+    public mutating func press(
+        _ button: Button,
+        at place: Place,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        var ups: [Up] = []
+        if heldButtons.contains(button) {
+            heldButtons.remove(button)
+            if let releaseFrame = try? PointerFrame(
+                buttons: [ButtonChange(button: button, state: .released)])
+            {
+                ups.append(.pointer(releaseFrame))
+            }
+        }
+        let at = movedPoint(for: place, on: surface, of: desk)
+        heldButtons.insert(button)
+        if let pressFrame = try? PointerFrame(
+            at: at, buttons: [ButtonChange(button: button, state: .pressed)])
+        {
+            ups.append(.pointer(pressFrame))
+        }
+        return ups
+    }
+
+    /// Releases `button` at `place`. Emits a release only if `button` is currently held.
+    public mutating func release(
+        _ button: Button,
+        at place: Place,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        let at = movedPoint(for: place, on: surface, of: desk)
+        var changes: [ButtonChange] = []
+        if heldButtons.remove(button) != nil {
+            changes.append(ButtonChange(button: button, state: .released))
+        }
+        guard let frame = try? PointerFrame(at: at, buttons: changes) else { return [] }
+        return [.pointer(frame)]
+    }
+
+    /// Starts a direct-touch drag: presses `button` at the translation-corrected `start` anchor,
+    /// then moves to `current` if it differs.
+    public mutating func slideBegan(
+        _ button: Button,
+        from start: Place,
+        to current: Place,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        press(button, at: start, on: surface, of: desk)
+            + move(to: current, on: surface, of: desk)
+    }
+
+    /// Apple Pencil contact down -> primary button press via the unified held-button model.
+    public mutating func pencilBegan(at place: Place, on surface: Surface, of desk: Desk) -> [Up] {
+        press(.primary, at: place, on: surface, of: desk)
+    }
+
+    /// Apple Pencil drag -> motion via the unified model.
+    public mutating func pencilMoved(to place: Place, on surface: Surface, of desk: Desk) -> [Up] {
+        move(to: place, on: surface, of: desk)
+    }
+
+    /// Apple Pencil lift -> primary button release via the unified model.
+    public mutating func pencilEnded(at place: Place, on surface: Surface, of desk: Desk) -> [Up] {
+        release(.primary, at: place, on: surface, of: desk)
+    }
+
+    /// Emits a continuous pixel-surface scroll (`ContinuousScroll` in 1/256th picture pixels).
+    ///
+    /// `dx` and `dy` are in window points with positive scrolling content down and right
+    /// (so callers negate pan/trackpad gesture translation when content follows fingers).
+    public mutating func continuousScroll(
+        dx: Double,
+        dy: Double,
+        phase: ScrollPhase?,
+        at place: Place?,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        let at = place.flatMap { movedPoint(for: $0, on: surface, of: desk) }
+        let isTerminal = phase == .ended || phase == .cancelled
+
+        let scaledX: Double
+        let scaledY: Double
+        if dx.isFinite && dy.isFinite {
+            let perPointX = (Double(desk.width) / surface.width) * 256.0
+            let perPointY = (Double(desk.height) / surface.height) * 256.0
+            scaledX = scrollRemainderX + dx * perPointX
+            scaledY = scrollRemainderY + dy * perPointY
+        } else {
+            scaledX = 0
+            scaledY = 0
+        }
+
+        let intX = Int32(
+            max(Double(ContinuousScroll.min), min(Double(ContinuousScroll.max), scaledX.rounded(.towardZero))))
+        let intY = Int32(
+            max(Double(ContinuousScroll.min), min(Double(ContinuousScroll.max), scaledY.rounded(.towardZero))))
+
+        if isTerminal {
+            scrollRemainderX = 0
+            scrollRemainderY = 0
+        } else {
+            scrollRemainderX = scaledX - Double(intX)
+            scrollRemainderY = scaledY - Double(intY)
+        }
+
+        let scroll: Scroll? =
+            (try? ContinuousScroll(dx: intX, dy: intY, phase: phase)).map(Scroll.continuous)
+        guard let frame = try? PointerFrame(at: at, scroll: scroll) else { return [] }
+        return [.pointer(frame)]
+    }
+
+    /// Emits a discrete wheel scroll (`DiscreteScroll` in 1/120th detent units).
+    public mutating func discreteScroll(
+        dx120: Int32,
+        dy120: Int32,
+        at place: Place?,
+        on surface: Surface,
+        of desk: Desk
+    ) -> [Up] {
+        let at = place.flatMap { movedPoint(for: $0, on: surface, of: desk) }
+        let clampedX = max(DiscreteScroll.min, min(DiscreteScroll.max, dx120))
+        let clampedY = max(DiscreteScroll.min, min(DiscreteScroll.max, dy120))
+        let scroll: Scroll? =
+            (try? DiscreteScroll(dx120: clampedX, dy120: clampedY)).map(Scroll.discrete)
+        guard let frame = try? PointerFrame(at: at, scroll: scroll) else { return [] }
+        return [.pointer(frame)]
+    }
+
+    /// Releases all currently held buttons without sending `Leave` (preserves held keyboard keys).
+    public mutating func releaseAllButtons() -> [Up] {
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+        let changes = reconcileButtons(to: [])
+        guard let frame = try? PointerFrame(buttons: changes) else { return [] }
+        return [.pointer(frame)]
+    }
+
+    /// Resets all pointer state on focus loss and emits `Up.leave`.
+    public mutating func leave() -> [Up] {
+        heldButtons.removeAll()
+        lastPoint = nil
+        scrollRemainderX = 0
+        scrollRemainderY = 0
+        return [.leave]
+    }
+
+    // MARK: Private helpers
+
+    private mutating func movedPoint(for place: Place, on surface: Surface, of desk: Desk) -> Point? {
+        let next = Self.point(for: place, on: surface, of: desk)
+        guard next != lastPoint else { return nil }
+        lastPoint = next
+        return next
+    }
+
+    private mutating func reconcileButtons(to target: Set<Button>) -> [ButtonChange] {
+        var changes: [ButtonChange] = []
+        for button in Button.allCases where heldButtons.contains(button) && !target.contains(button) {
+            changes.append(ButtonChange(button: button, state: .released))
+        }
+        for button in Button.allCases where target.contains(button) && !heldButtons.contains(button) {
+            changes.append(ButtonChange(button: button, state: .pressed))
+        }
+        heldButtons = target
+        return changes
     }
 }

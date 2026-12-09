@@ -1,348 +1,397 @@
-// The viewer's input against the page's: apple/Fixtures/page.jsonl, which
-// apple/Fixtures/page.mjs writes by driving the page's own modules (protocol.ts's `cmd`, and
-// the client's keyboard, clipboard, pointer and resize) with generated events, and which
-// `pnpm test` holds to what they say now; and the tables in web/src/keys.ts and
-// web/src/client/pointer.ts, read from those files.
 import Foundation
 import Testing
 
+#if canImport(UniformTypeIdentifiers)
+    import UniformTypeIdentifiers
+#endif
+
 @testable import Voxl
+@testable import VoxlWire
 
-/// What a step of a run says, as the fixture has it: the commands sent, as text, and what
-/// was written to the viewer's clipboard after them.
-private func said(_ step: Vector) throws -> (sent: [String], wrote: [String]) {
-    var (sent, wrote): ([String], [String]) = ([], [])
-    for entry in try step["says"].list {
-        if let text = try? entry.text {
-            sent.append(text)
-        } else {
-            wrote.append(try entry["wrote"].text)
-        }
-    }
-    return (sent, wrote)
-}
+/// Reference daemon `InputState` validator mirroring `voxl-refactor-plan.md` section 4.1.
+/// Every `Up` emitted by `Keyboard` and `Pointer` must pass without violating a single invariant.
+private struct ReferenceDaemonInputState {
+    var focused = false
+    var heldKeys: Set<KeyUsage> = []
+    var heldButtons: Set<Button> = []
+    var lastPoint: Point?
+    var commits: [String] = []
+    var deletes: [(before: UInt32, after: UInt32)] = []
 
-/// The commands among what a viewer says: a run of these says nothing else.
-private func texts(_ says: [Say]) throws -> [String] {
-    try says.map { say in
-        guard case .command(let command) = say else {
-            throw Vector.Missing(description: "\(say): no command")
-        }
-        return command.text
-    }
-}
+    mutating func apply(_ ups: [Up]) throws {
+        for up in ups {
+            // Verify wire round-trip too!
+            let decoded = try Up.decode(up.encode())
+            #expect(decoded == up)
 
-private func keyEvent(_ said: Vector) throws -> KeyEvent {
-    let flags = try said["flags"].string
-    let modifiers: [Character: Modifier] = ["c": .control, "m": .meta, "s": .shift, "a": .alt]
-    return KeyEvent(
-        code: try said["code"].string, key: try said["key"].text,
-        isRepeat: flags.contains("r"), isComposing: flags.contains("i"),
-        flags: Set(flags.compactMap { modifiers[$0] }), altGraph: flags.contains("g"))
-}
+            switch up {
+            case .keyboardEnter(let enter):
+                #expect(!focused, "KeyboardEnter while already focused")
+                focused = true
+                heldKeys = Set(enter.pressed)
 
-@Suite struct PageCommands {
-    /// Every command is written as the page's `cmd` writes it, from the same fields: a
-    /// scroll's distances to the digit `toFixed(1)` gives, at every tenth's half and either
-    /// side of it. A distance the daemon reads none of (the text's number is past its
-    /// bound, or no number) is one no scroll can be made of.
-    @Test func eachCommandIsTheTextThePageWrites() throws {
-        var seen: [String: Int] = [:]
-        for vector in try vectors("page.jsonl", kind: "command") {
-            let (name, of) = try vector["command"].arm()
-            let text = try vector["text"].text
-            seen[name, default: 0] += 1
-            let command: Command
-            switch name {
-            case "move":
-                command = .move(
-                    x: Int16(try of["x"].int), y: Int16(try of["y"].int))
-            case "button":
-                let button = try #require(PointerButton(rawValue: try of["button"].uint8))
-                command = .button(button, try of["down"].bool ? .down : .up)
-            case "key":
-                let acts: [String: KeyAct] = ["down": .down, "repeat": .repeat, "up": .up]
-                command = .key(
-                    Keysym(try of["keysym"].uint32), try #require(acts[try of["act"].string]))
-            case "clipboard": command = .clipboard(try ClipboardText(try of.text))
-            case "resize":
-                command = .resize(width: try of["w"].uint32, height: try of["h"].uint32)
-            case "releaseAll": command = .releaseAll
-            case "video": command = .video(Switch(try of.bool))
-            case "audio": command = .audio(Switch(try of.bool))
-            case "mic": command = .mic(Switch(try of.bool))
-            case "scrollPx":
-                // The page writes any number; the daemon reads one within its bound.
-                let written = text.split(separator: ",").dropFirst().map { Double($0) }
-                let read = written.map { $0.map { $0.magnitude <= Pixels.most } == true }
-                let made = [try of["dx"].float, try of["dy"].float].map { try? Pixels($0) }
-                #expect(made.map { $0 != nil } == read, "\(vector)")
-                guard let dx = made[0], let dy = made[1] else {
-                    seen["scrollPx the daemon reads none of", default: 0] += 1
-                    continue
+            case .key(let key):
+                #expect(focused, "Key before KeyboardEnter")
+                switch key.state {
+                case .pressed:
+                    #expect(!heldKeys.contains(key.usage), "double press of \(key.usage)")
+                    heldKeys.insert(key.usage)
+                case .repeated:
+                    #expect(heldKeys.contains(key.usage), "repeat of unheld \(key.usage)")
+                case .released:
+                    #expect(heldKeys.contains(key.usage), "release of unheld \(key.usage)")
+                    heldKeys.remove(key.usage)
                 }
-                command = .scroll(dx: dx, dy: dy)
-            default: throw Vector.Missing(description: "\(vector): no such command")
-            }
-            #expect(command.text == text, "\(vector)")
-        }
-        #expect(Set(seen.keys).count == 11 && seen.values.allSatisfy { $0 >= 1 }, "\(seen)")
-        #expect(seen["scrollPx", default: 0] > 400)
-        #expect(seen["scrollPx the daemon reads none of", default: 0] > 20, "\(seen)")
-    }
-}
 
-@Suite struct PageKeyboard {
-    /// The same key events, composed text, edits and losses of focus come to the same
-    /// commands, in the same order, as the page's keyboard sends for them; and the
-    /// desktop's clipboard text is the viewer's when the page writes it to its own, which
-    /// it does unless it is the text taken last. Over generated runs, under both shortcut
-    /// keys: flags that agree with the keys held and flags that do not, repeats, composing
-    /// events, keyups of keys never pressed, and the paste shortcut, which is a key like
-    /// any other where the browser's paste carries nothing.
-    @Test func theKeyboardSaysWhatThePagesSays() throws {
-        var seen: [String: Int] = [:]
-        for vector in try vectors("page.jsonl", kind: "keyboard") {
-            let shortcuts: [String: ShortcutKey] = ["command": .command, "control": .control]
-            var keyboard = Keyboard(shortcut: try #require(shortcuts[try vector["shortcut"].string]))
-            var lastRemote: String?
-            for step in try vector["steps"].list {
-                let (name, of) = try step["does"].arm()
-                var says: [Say] = []
-                var wrote: [String] = []
-                switch name {
-                case "keydown":
-                    let struck: Keys.Struck
-                    (says, struck) = keyboard.keyDown(try keyEvent(of))
-                    seen["keydown \(struck)", default: 0] += 1
-                case "keyup": says = keyboard.keyUp(try keyEvent(of))
-                case "remote":
-                    let text = try of.text
-                    if !(lastRemote?.utf16.elementsEqual(text.utf16) ?? false) {
-                        lastRemote = text
-                        wrote.append(text)
+            case .pointer(let frame):
+                if let at = frame.at { lastPoint = at }
+                for change in frame.buttons {
+                    switch change.state {
+                    case .pressed:
+                        #expect(!heldButtons.contains(change.button), "double press of \(change.button)")
+                        heldButtons.insert(change.button)
+                    case .released:
+                        #expect(heldButtons.contains(change.button), "release of unheld \(change.button)")
+                        heldButtons.remove(change.button)
                     }
-                case "composed": says = keyboard.type(try of.text)
-                case "edit":
-                    // The page reads an edit that is not composing, of a kind it knows:
-                    // text to type, or a key to tap.
-                    if try of["composing"].bool { break }
-                    let kind = try of["type"].string
-                    if kind == "insertText", let data = try? of["data"].text {
-                        says = keyboard.type(data)
-                    } else if let edit = Edit(rawValue: kind) {
-                        says = keyboard.edit(edit)
-                    }
-                case "blur": says = keyboard.releaseAll()
-                default: throw Vector.Missing(description: "\(step): no such event")
                 }
-                let stated = try said(step)
-                #expect(try texts(says) == stated.sent, "\(step)")
-                #expect(wrote == stated.wrote, "\(step)")
-                seen[name, default: 0] += 1
-                if !says.isEmpty { seen["\(name) that says", default: 0] += 1 }
-                if !wrote.isEmpty { seen["written", default: 0] += 1 }
+
+            case .leave:
+                focused = false
+                heldKeys.removeAll()
+                heldButtons.removeAll()
+
+            case .textCommit(let tc):
+                commits.append(tc.text)
+
+            case .textDelete(let td):
+                deletes.append((td.before, td.after))
+
+            case .selection, .display, .watch, .unwatch, .took, .audio, .mic, .micPacket:
+                break
             }
         }
-        let needed = [
-            "keydown pressed", "keydown nothing", "keyup that says", "remote", "written",
-            "composed that says", "edit that says", "blur",
-        ]
-        #expect(needed.allSatisfy { seen[$0, default: 0] > 20 }, "\(seen)")
     }
+}
 
-    /// The tables are web/src/keys.ts's, read from that file: every named key and its
-    /// keysym, the function keys by the file's own rule, the keys read by their code, and
-    /// the modifiers' keysyms.
-    @Test func theTablesAreKeysTs() throws {
-        let keys = try source("web/src/keys.ts")
-        func block(from start: String, to end: String) throws -> Substring {
-            let from = try #require(keys.range(of: start))
-            let to = try #require(keys.range(of: end, range: from.upperBound..<keys.endIndex))
-            return keys[from.upperBound..<to.lowerBound]
-        }
-        func number(_ digits: Substring) throws -> UInt32 {
-            try #require(
-                digits.hasPrefix("0x") ? UInt32(digits.dropFirst(2), radix: 16) : UInt32(digits))
-        }
-        // The constants the file names its keysyms by.
-        var constants: [String: UInt32] = [:]
-        for match in keys.matches(of: /(XK_[A-Z_]+) = (0x[0-9a-f]+)/) {
-            constants[String(match.1)] = try number(match.2)
-        }
-        var named: [String: UInt32] = [:]
-        for match in try block(from: "const NAMED = new Map<string, number>(", to: "})")
-            .matches(of: /(?:'(.)'|(\w+)): (0x[0-9a-f]+),/)
-        {
-            named[String(try #require(match.1 ?? match.2))] = try number(match.3)
-        }
-        let functionKeys = try #require(
-            keys.firstMatch(
-                of: /for \(let i = (\d+); i <= (\d+); i\+\+\) NAMED\.set\('F' \+ i, (0x[0-9a-f]+) \+ i\);/))
-        for i in (try number(functionKeys.1))...(try number(functionKeys.2)) {
-            named["F\(i)"] = (try number(functionKeys.3)) + i
-        }
-        #expect(named.count > 40)
-        #expect(KeyTable.named == named)
+@Suite struct UnifiedKeyboardTests {
+    @Test func keyboardEnterExcludesPressingKeyAndItsModifierFamily() throws {
+        // Pressing ShiftRight while Shift + Control are reported active:
+        // KeyboardEnter must carry ControlLeft ONLY (excluding Shift family!), then press ShiftRight.
+        var keyboard = Keyboard()
+        var daemon = ReferenceDaemonInputState()
 
-        var byCode: [String: UInt32] = [:]
-        for match in try block(from: "const BY_CODE = new Map<string, number>([", to: "]);")
-            .matches(of: /\['(\w+)', (\w+)\]/)
-        {
-            byCode[String(match.1)] = try constants[String(match.2)] ?? number(match.2)
-        }
-        #expect(byCode.count == 5)
-        #expect(KeyTable.byCode == byCode)
+        let ups = keyboard.press(
+            usage: .shiftRight,
+            modifiers: [.shift, .control],
+            locks: [.caps])
+        try daemon.apply(ups)
 
-        #expect(KeyTable.control == .init(left: try #require(constants["XK_CONTROL_L"]), right: try #require(constants["XK_CONTROL_R"])))
-        #expect(KeyTable.superKey == .init(left: try #require(constants["XK_SUPER_L"]), right: try #require(constants["XK_SUPER_R"])))
-        #expect(KeyTable.inferred(.shift).command == constants["XK_SHIFT_L"])
-        #expect(KeyTable.inferred(.alt).command == constants["XK_ALT_L"])
-
-        // The keys the page's keyboard taps for an edit (web/src/client/keyboard.ts).
-        let keyboard = try source("web/src/client/keyboard.ts")
-        var taps: [String: UInt32] = [:]
-        for match in keyboard.matches(of: /(XK_[A-Z_]+) = (0x[0-9a-f]+)/) {
-            taps[String(match.1)] = try number(match.2)
-        }
-        var edits: [String: UInt32] = [:]
-        for match in keyboard.matches(of: /\['(\w+)', \(\) => keys\.tap\((XK_[A-Z]+)\)\]/) {
-            let tap: UInt32 = try #require(taps[String(match.2)])
-            edits[String(match.1)] = tap
-        }
         #expect(
-            edits == Dictionary(uniqueKeysWithValues: Edit.allCases.map { ($0.rawValue, $0.taps.value) }))
+            ups == [
+                .keyboardEnter(try KeyboardEnter(pressed: [.controlLeft], locked: [.caps])),
+                .key(Key(usage: .shiftRight, state: .pressed)),
+            ])
+        #expect(daemon.heldKeys == [.controlLeft, .shiftRight])
+
+        // Releasing ShiftRight + dropping Control modifier cleans up synthesized ControlLeft too.
+        let rel = keyboard.release(usage: .shiftRight, modifiers: [])
+        try daemon.apply(rel)
+        #expect(daemon.heldKeys.isEmpty)
+    }
+
+    @Test func macVirtualKeyZeroMapsToKeyAAndMetaKeyUpCleansStrandedKeys() throws {
+        var keyboard = Keyboard()
+        var daemon = ReferenceDaemonInputState()
+
+        // Press CommandLeft (kVK_Command = 0x37), then KeyA (kVK_ANSI_A = 0x00!), then KeyC (0x08).
+        try daemon.apply(keyboard.pressMacVirtualKey(0x37, modifiers: [.meta]))
+        try daemon.apply(keyboard.pressMacVirtualKey(0x00, modifiers: [.meta], unmodified: "a"))
+        try daemon.apply(keyboard.pressMacVirtualKey(0x08, modifiers: [.meta], unmodified: "c"))
+        #expect(daemon.heldKeys == [.metaLeft, .keyA, .keyC])
+
+        // macOS swallows keyups for A and C while Meta is held; releasing Meta cleans them up first!
+        let up = keyboard.releaseMacVirtualKey(0x37)
+        try daemon.apply(up)
+        #expect(daemon.heldKeys.isEmpty)
+        #expect(up.last == .key(Key(usage: .metaLeft, state: .released)))
+    }
+
+    @Test func hardwareAndKeyBarShareUnifiedHeldSetAndRespectDaemonInvariants() throws {
+        var rng = Xorshift(0x5899_65CC_7537_4CC3)
+        let allUsages = KeyUsage.allCases
+        var (presses, repeats, releases, osSwallowed, textCommits, leaves) = (0, 0, 0, 0, 0, 0)
+
+        for _ in 0..<250 {
+            var keyboard = Keyboard()
+            var daemon = ReferenceDaemonInputState()
+
+            for _ in 0..<rng.range(10, 60) {
+                switch rng.below(12) {
+                case 0..<4:
+                    // Hardware or KeyBar key press (including repeats of already-held keys -> OS-swallowed keyup!).
+                    let usage = rng.pick(allUsages)
+                    if keyboard.held.contains(usage) { osSwallowed += 1 }
+                    var mods = Set<ModifierFamily>()
+                    for family in ModifierFamily.allCases where rng.once(in: 4) {
+                        mods.insert(family)
+                    }
+                    let locks: Set<Lock> = rng.once(in: 5) ? [.caps] : []
+                    try daemon.apply(
+                        keyboard.press(usage: usage, modifiers: mods, locks: locks, unmodified: "x"))
+                    presses += 1
+
+                case 4, 5:
+                    let usage =
+                        keyboard.held.isEmpty || rng.once(in: 3)
+                        ? rng.pick(allUsages)
+                        : rng.pick(Array(keyboard.held).sorted())
+                    try daemon.apply(keyboard.repeatKey(usage: usage))
+                    repeats += 1
+
+                case 6..<9:
+                    let usage =
+                        keyboard.held.isEmpty || rng.once(in: 3)
+                        ? rng.pick(allUsages)
+                        : rng.pick(Array(keyboard.held).sorted())
+                    let mods: Set<ModifierFamily>? = rng.once(in: 2) ? [] : nil
+                    try daemon.apply(keyboard.release(usage: usage, modifiers: mods))
+                    releases += 1
+
+                case 9:
+                    // KeyBar control latch tap (1 or 2).
+                    keyboard.controlLatch = keyboard.controlLatch.tapped(count: rng.once(in: 3) ? 2 : 1)
+
+                case 10:
+                    // OSK text commit or delete (including NUL bytes and large payloads).
+                    if rng.once(in: 2) {
+                        let sample = rng.pick(["hello", "c", "a\0b", String(repeating: "é", count: 2500)])
+                        try daemon.apply(keyboard.commitText(sample))
+                        textCommits += 1
+                    } else {
+                        try daemon.apply(keyboard.deleteText(before: UInt32(rng.range(1, 2200)), after: 0))
+                    }
+
+                default:
+                    try daemon.apply(keyboard.leave())
+                    #expect(daemon.heldKeys.isEmpty && !daemon.focused)
+                    leaves += 1
+                }
+            }
+            try daemon.apply(keyboard.leave())
+            #expect(daemon.heldKeys.isEmpty)
+        }
+        #expect(presses > 2000 && repeats > 500 && releases > 1000)
+        #expect(osSwallowed > 20 && textCommits > 200 && leaves > 200)
+    }
+
+    @Test func systemSaidDownEmitsRepeatOnlyAfterInitialPressWord() throws {
+        var keyboard = Keyboard()
+        var daemon = ReferenceDaemonInputState()
+
+        try daemon.apply(keyboard.press(usage: .keyA, unmodified: "a"))
+        #expect(keyboard.repeatable.map(\.usage) == [.keyA])
+        // First word corresponds to initial press -> emits nothing.
+        #expect(keyboard.systemSaidDown(usage: .keyA).isEmpty)
+        // Subsequent words emit KeyState.repeated.
+        let r1 = keyboard.systemSaidDown(usage: .keyA)
+        #expect(r1 == [.key(Key(usage: .keyA, state: .repeated))])
+        try daemon.apply(r1)
+
+        try daemon.apply(keyboard.release(usage: .keyA))
+        #expect(keyboard.repeatable.isEmpty)
+        #expect(keyboard.systemSaidDown(usage: .keyA).isEmpty)
     }
 }
 
-@Suite struct PagePointer {
-    private func place(_ said: Vector) throws -> Place {
-        try Place(x: try said["x"].float, y: try said["y"].float)
-    }
+@Suite struct UnifiedPointerTests {
+    @Test func allFivePointerPathsShareOneHeldButtonModelAndRespectDaemonInvariants() throws {
+        var rng = Xorshift(0xC2B2_AE3D_27D4_EB4F)
+        let desk = try Desk(width: 2388, height: 1668)
+        let fit = try Fit(desk, in: WindowSize(width: 1194, height: 834), pixelsPerPoint: 2)
+        var (continuousCount, discreteCount, dragCount, pencilCount) = (0, 0, 0, 0)
 
-    /// The same moves, presses, wheel turns and frames come to the same commands as the
-    /// page's pointer sends for them, on desktops and surfaces of generated sizes: the
-    /// desktop's pixel under the pointer, rounded and held inside it as the page does, told
-    /// only when it is somewhere new; the desktop's button for each of the page's, and none
-    /// for one it has no number for; and a scroll gathered over a frame, in desktop pixels,
-    /// by the wheel's unit, sent once it is half a pixel.
-    @Test func thePointerSaysWhatThePagesSays() throws {
-        var seen: [String: Int] = [:]
-        for vector in try vectors("page.jsonl", kind: "pointer") {
-            let desk = try Desk(width: try vector["desk"]["w"].int, height: try vector["desk"]["h"].int)
-            let drawn = try vector["surface"]
-            let surface = try Surface(
-                left: try drawn["left"].float, top: try drawn["top"].float,
-                width: try drawn["width"].float, height: try drawn["height"].float)
+        for _ in 0..<200 {
             var pointer = Pointer()
-            for step in try vector["steps"].list {
-                let (name, of) = try step["does"].arm()
-                let says: [Command]
-                switch name {
-                case "move": says = pointer.move(to: try place(of), on: surface, of: desk)
-                case "down", "up":
-                    let press: Press = name == "down" ? .down : .up
-                    if let button = PointerButton.byPageNumber[try of["button"].int] {
-                        says = pointer.button(button, press, at: try place(of), on: surface, of: desk)
-                    } else {
-                        says = pointer.move(to: try place(of), on: surface, of: desk)
-                        seen["a button the desktop has none for", default: 0] += 1
+            var daemon = ReferenceDaemonInputState()
+
+            for _ in 0..<40 {
+                let place = try Place(
+                    x: rng.double(-20, 1220),
+                    y: rng.double(-20, 860))
+                switch rng.below(9) {
+                case 0:
+                    try daemon.apply(pointer.move(to: place, on: fit.surface, of: desk))
+                case 1:
+                    let held = Button.down(inMouseMask: rng.below(32))
+                    try daemon.apply(pointer.mouse(at: place, holding: held, on: fit.surface, of: desk))
+                    #expect(daemon.heldButtons == held)
+                case 2:
+                    let btn = rng.pick(Button.allCases)
+                    try daemon.apply(pointer.click(btn, at: place, on: fit.surface, of: desk))
+                case 3:
+                    // 1-finger pan with translation-corrected anchor!
+                    let dx = rng.double(-25, 25)
+                    let dy = rng.double(-25, 25)
+                    let anchor = try place.before(dx: dx, dy: dy)
+                    let began = pointer.slideBegan(
+                        .primary, from: anchor, to: place, on: fit.surface, of: desk)
+                    try daemon.apply(began)
+                    // Verify press landed at the exact translation-corrected anchor!
+                    if case .pointer(let pressFrame) = began.first(where: {
+                        if case .pointer(let pf) = $0,
+                            pf.buttons.contains(where: { $0.button == .primary && $0.state == .pressed })
+                        {
+                            return true
+                        }
+                        return false
+                    }) {
+                        let expectedAnchor = Pointer.point(for: anchor, on: fit.surface, of: desk)
+                        if let at = pressFrame.at {
+                            #expect(at == expectedAnchor)
+                        }
                     }
-                case "cancel": says = pointer.cancel()
-                case "wheel":
-                    let units: [Int: WheelUnit] = [0: .pixel, 1: .line, 2: .page]
-                    says = pointer.wheel(
-                        dx: try of["dx"].float, dy: try of["dy"].float,
-                        try #require(units[try of["mode"].int]), at: try place(of), on: surface,
-                        of: desk)
-                case "frame": says = pointer.frame()
-                default: throw Vector.Missing(description: "\(step): no such event")
+                    try daemon.apply(pointer.release(.primary, at: place, on: fit.surface, of: desk))
+                    dragCount += 1
+                case 4:
+                    try daemon.apply(pointer.pencilBegan(at: place, on: fit.surface, of: desk))
+                    try daemon.apply(pointer.pencilMoved(to: place, on: fit.surface, of: desk))
+                    try daemon.apply(pointer.pencilEnded(at: place, on: fit.surface, of: desk))
+                    pencilCount += 1
+                case 5:
+                    let phase: ScrollPhase? = rng.pick([nil, .began, .changed, .ended, .cancelled])
+                    let dx = (phase == .ended || phase == .cancelled) ? 0.0 : rng.double(-40, 40)
+                    let dy = (phase == .ended || phase == .cancelled) ? 0.0 : rng.double(-40, 40)
+                    let ups = pointer.continuousScroll(
+                        dx: dx, dy: dy, phase: phase, at: rng.once(in: 2) ? place : nil,
+                        on: fit.surface, of: desk)
+                    try daemon.apply(ups)
+                    continuousCount += ups.count
+                case 6:
+                    let dx120 = Int32(rng.range(-360, 361))
+                    let dy120 = Int32(rng.range(-360, 361))
+                    let ups = pointer.discreteScroll(
+                        dx120: dx120, dy120: dy120, at: nil, on: fit.surface, of: desk)
+                    try daemon.apply(ups)
+                    discreteCount += ups.count
+                case 7:
+                    try daemon.apply(pointer.releaseAllButtons())
+                    #expect(daemon.heldButtons.isEmpty)
+                default:
+                    try daemon.apply(pointer.leave())
+                    #expect(daemon.heldButtons.isEmpty)
                 }
-                var stated = try step["says"].list.map { try $0.text }
-                // The page sends a scroll of any distance; one past the daemon's bound the
-                // daemon reads none of, and the viewer sends none.
-                if name == "frame", let scroll = stated.first,
-                    scroll.split(separator: ",").dropFirst().contains(where: {
-                        Double($0).map { $0.magnitude <= Pixels.most } != true
-                    })
-                {
-                    stated = []
-                    seen["a scroll the daemon reads none of", default: 0] += 1
-                }
-                #expect(says.map(\.text) == stated, "\(step)")
-                seen[name, default: 0] += 1
-                seen["\(name) that says \(says.count)", default: 0] += 1
+            }
+            try daemon.apply(pointer.leave())
+            #expect(daemon.heldButtons.isEmpty)
+        }
+
+        #expect(continuousCount > 500 && discreteCount > 500 && dragCount > 500 && pencilCount > 500)
+    }
+
+    @Test func pointMappingUses256thPicturePixelsClampedInsideDesk() throws {
+        let desk = try Desk(width: 2940, height: 1912)  // Retina MacBook Air (not % 8!)
+        let surface = try Surface(left: 0, top: 0, width: 1470, height: 956)
+
+        // Exact half-pixel sub-pixel precision: (0.25 pt -> 0.5 px -> 128 in 1/256th px).
+        let sub = Pointer.point(for: try Place(x: 0.25, y: 0.5), on: surface, of: desk)
+        #expect(sub.x == 128)
+        #expect(sub.y == 256)
+
+        // Clamping at edges.
+        let topLeft = Pointer.point(for: try Place(x: -50, y: -10), on: surface, of: desk)
+        #expect(topLeft.x == 0 && topLeft.y == 0)
+        let bottomRight = Pointer.point(for: try Place(x: 9999, y: 9999), on: surface, of: desk)
+        #expect(bottomRight.x == UInt32(desk.width * 256 - 1))
+        #expect(bottomRight.y == UInt32(desk.height * 256 - 1))
+    }
+}
+
+@Suite struct ClipboardTests {
+    @Test func canonicalizesUTTypeAndMimeParametersDeduplicatesAndEnforces16MiBCap() throws {
+        #expect(ClipboardMIME.canonicalize("TEXT/PLAIN; charset=utf-8") == ClipboardMIME.plainText)
+        #expect(ClipboardMIME.canonicalize("text/html;charset=UTF-8") == ClipboardMIME.html)
+        #expect(ClipboardMIME.canonicalize("not a mime") == nil)
+
+        #if canImport(UniformTypeIdentifiers)
+            #expect(ClipboardMIME.mime(for: .utf8PlainText) == ClipboardMIME.plainText)
+            #expect(ClipboardMIME.mime(for: .plainText) == ClipboardMIME.plainText)
+            #expect(ClipboardMIME.mime(for: .html) == ClipboardMIME.html)
+            #expect(ClipboardMIME.mime(for: .png) == ClipboardMIME.png)
+            #expect(ClipboardMIME.utType(for: ClipboardMIME.plainText) == .utf8PlainText)
+        #endif
+
+        // Deduplicates "text/plain" vs "text/plain;charset=utf-8", drops uncompressed BMP/TIFF when PNG present.
+        let sel = try #require(
+            ClipboardMIME.buildSelection(from: [
+                ("image/tiff", .bytes(Data(repeating: 1, count: 1000))),
+                ("text/plain;charset=utf-8", .text("first")),
+                ("text/plain", .text("duplicate")),
+                ("image/png", .bytes(Data([0x89, 0x50, 0x4E, 0x47]))),
+                ("image/bmp", .bytes(Data(repeating: 2, count: 1000))),
+            ]))
+        #expect(sel.representations.map(\.mime.rawValue) == ["text/plain", "image/png"])
+        #expect(sel.representations[0].payload == .text("first"))
+
+        // Enforces 16 MiB total cap across representations.
+        let tenMiB = Data(repeating: 0xAA, count: 10 << 20)
+        let sevenMiB = Data(repeating: 0xBB, count: 7 << 20)
+        let capped = try #require(
+            ClipboardMIME.buildSelection(from: [
+                ("text/plain", .text("keep me")),
+                ("image/png", .bytes(tenMiB)),
+                ("application/octet-stream", .bytes(sevenMiB)),
+            ]))
+        #expect(capped.totalBytes <= maxSelectionBytes)
+        #expect(capped.representations.map(\.mime.rawValue) == ["text/plain", "image/png"])
+    }
+
+    @Test func clipboardRegisterPreventsEchoAndSkipsConcealedEntries() throws {
+        final class FakeBoard: Pasteboard {
+            var changeCount = 0
+            var isConcealed = false
+            var current: Selection?
+            var readCount = 0
+
+            func readSelection() -> Selection? {
+                readCount += 1
+                return current
+            }
+
+            func write(_ selection: Selection) {
+                current = selection
+                isConcealed = false
+                changeCount += 1
             }
         }
-        let needed = [
-            "move that says 0", "move that says 1", "down that says 1", "down that says 2",
-            "wheel that says 0", "frame that says 0", "frame that says 1", "cancel",
-            "a button the desktop has none for",
-        ]
-        #expect(needed.allSatisfy { seen[$0, default: 0] > 20 }, "\(seen)")
-    }
 
-    /// The longest scroll is the daemon's (`MAX_SCROLL_PX` in src/event.rs, read from that
-    /// file).
-    @Test func theLongestScrollIsTheDaemons() throws {
-        let event = try source("src/event.rs")
-        let most = try #require(event.firstMatch(of: /const MAX_SCROLL_PX: f64 = ([0-9_.]+);/))
-        #expect(Double(most.1.filter { $0 != "_" }) == Pixels.most)
-    }
+        var register = ClipboardRegister()
+        let board = FakeBoard()
+        let sel1 = try Selection(representations: [
+            try Representation.text(mime: ClipboardMIME.plainText, "hello")
+        ])
 
-    /// The desktop's buttons are the page's, number for number (`BUTTONS` in
-    /// web/src/client/pointer.ts, read from that file).
-    @Test func theButtonsAreThePages() throws {
-        let pointer = try source("web/src/client/pointer.ts")
-        let from = try #require(pointer.range(of: "const BUTTONS = new Map(["))
-        let to = try #require(pointer.range(of: "]);", range: from.upperBound..<pointer.endIndex))
-        var buttons: [Int: UInt8] = [:]
-        for match in pointer[from.upperBound..<to.lowerBound].matches(of: /\[(\d+), (\d+)\]/) {
-            let number: UInt8 = try #require(UInt8(match.2))
-            buttons[try #require(Int(match.1))] = number
-        }
-        #expect(buttons.count == PointerButton.allCases.count)
-        #expect(PointerButton.byPageNumber.mapValues(\.rawValue) == buttons)
-    }
+        // Inbound take writes and accounts for changeCount -> no echo back on offer!
+        register.take(sel1, into: board)
+        #expect(register.offer(board) == nil)
+        #expect(board.readCount == 0)
 
-    /// The desktop's size a window asks for is the page's: the window's size at the
-    /// hello's scale, rounded as the page rounds, asked at the hello and at a frame after
-    /// the window changed, only when both sides are above zero and it is not the size
-    /// asked last; and a session that ended has asked for nothing.
-    @Test func theWindowAsksForTheDesktopThePageAsksFor() throws {
-        var seen: [String: Int] = [:]
-        for vector in try vectors("page.jsonl", kind: "resize") {
-            /// The session's ask, once its hello came.
-            var size: DesktopSize?
-            var window = WindowSize(width: 0, height: 0)
-            // The page looks at its window once a frame, after it changed.
-            var changed = false
-            for step in try vector["steps"].list {
-                let (name, of) = try step["does"].arm()
-                var says: [Command] = []
-                switch name {
-                case "window":
-                    window = WindowSize(width: try of["w"].float, height: try of["h"].float)
-                    changed = true
-                case "frame":
-                    if changed { says = size?.ask(for: window) ?? [] }
-                    changed = false
-                case "hello":
-                    var greeted = DesktopSize(scale: try of.float)
-                    says = greeted.ask(for: window)
-                    size = greeted
-                case "closed": size = nil
-                default: throw Vector.Missing(description: "\(step): no such event")
-                }
-                let stated = try step["says"].list.map { try $0.text }
-                #expect(says.map(\.text) == stated, "\(step)")
-                seen["\(name) that says \(says.count)", default: 0] += 1
-            }
-        }
-        let needed = [
-            "hello that says 0", "hello that says 1", "frame that says 0", "frame that says 1",
-            "closed that says 0",
-        ]
-        #expect(needed.allSatisfy { seen[$0, default: 0] > 10 }, "\(seen)")
+        // Concealed copy on device is never read or offered.
+        board.changeCount += 1
+        board.isConcealed = true
+        #expect(register.offer(board) == nil)
+        #expect(board.readCount == 0)
+
+        // Non-concealed copy on device is offered once.
+        let sel2 = try Selection(representations: [
+            try Representation.text(mime: ClipboardMIME.plainText, "from device")
+        ])
+        board.current = sel2
+        board.isConcealed = false
+        board.changeCount += 1
+        #expect(register.offer(board) == sel2)
+        #expect(board.readCount == 1)
+        #expect(register.offer(board) == nil)
+        #expect(board.readCount == 1)
     }
 }

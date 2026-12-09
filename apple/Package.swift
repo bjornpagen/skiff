@@ -15,15 +15,18 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.39.0"),
     ],
     targets: [
-        .target(name: "Voxl"),
+        .target(name: "Voxl", dependencies: ["VoxlWire"]),
         .target(
             name: "VoxlWire",
             dependencies: [.product(name: "SwiftProtobuf", package: "swift-protobuf")]
         ),
-        .target(name: "VoxlVideoToolbox", dependencies: ["Voxl"]),
-        .target(name: "VoxlView", dependencies: ["Voxl", "VoxlVideoToolbox"]),
-        .target(name: "VoxlSockets", dependencies: ["Voxl"]),
-        .testTarget(name: "VoxlTests", dependencies: ["Voxl", "VoxlSockets"]),
+        .target(name: "VoxlVideoToolbox", dependencies: ["Voxl", "VoxlWire"]),
+        .target(name: "VoxlView", dependencies: ["Voxl", "VoxlWire", "VoxlVideoToolbox"]),
+        .target(name: "VoxlSockets", dependencies: ["Voxl", "VoxlWire"]),
+        .testTarget(
+            name: "VoxlTests",
+            dependencies: ["Voxl", "VoxlWire", "VoxlSockets", "VoxlVideoToolbox"]
+        ),
         .testTarget(name: "VoxlWireTests", dependencies: ["VoxlWire"]),
     ],
     swiftLanguageModes: [.v6]

@@ -1,288 +1,314 @@
-// A desktop that is none, for the simulator and any device with no AV1 decoder: the far end
-// of a session is a few lines that keep what a daemon's desktop would (its size, where the
-// pointer is, what is held down), and each update it sends is that state, which a stand-in
-// for the decoder draws as a picture. So the screen, the window's size, the session's
-// hand-off and every input can be seen working, with no coded picture anywhere.
 import CoreGraphics
 import CoreText
 import CoreVideo
 import Foundation
 import Voxl
 import VoxlVideoToolbox
+import VoxlWire
 
-/// What the stand-in desktop holds, which is what its picture shows.
+/// Stand-in desktop state rendered directly into a `CVPixelBuffer` for simulator smoke testing.
 struct StandInDesktop: Codable, Equatable, Sendable {
     var width = 1280
     var height = 720
-    /// How often the desktop was asked to be another size than it was.
     var resizes = 0
-    /// Where the desktop was last told the pointer is; nothing before it was told.
     var pointer: [Int] = []
-    /// The buttons held, by X's numbers, the one pressed last, and how many presses there
-    /// have been.
-    var buttons: [UInt8] = []
-    var lastButton: [UInt8] = []
+    var buttons: [String] = []
+    var lastButton = ""
     var presses = 0
     var scrolled: [Double] = [0, 0]
-    /// The keysyms held, the one pressed last, and how many presses there have been.
-    var keys: [UInt32] = []
-    var lastKey: [UInt32] = []
+    var keys: [String] = []
+    var lastKey = ""
     var keyPresses = 0
-    /// How many repeats of a held key there have been.
     var keyRepeats = 0
-    /// What was typed, as a terminal would hold it: the line being typed (a key that types
-    /// adds its character, BackSpace takes the last away, Return ends the line), and the
-    /// line before it.
     var line = ""
     var lineBefore = ""
-    /// How often the desktop's text was copied (Control and C).
     var copies = 0
-    /// How many pictures the desktop has sent before this one.
     var picture = 0
-    /// How often the line `lose` was entered: the stand-in for the decoder then says it
-    /// lost the stream, as a decoder does whose session the system took.
     var loses = 0
 
-    /// A key went down or repeated with no Control held: what it types is typed.
-    mutating func type(_ keysym: UInt32) {
-        switch keysym {
-        case KeyTable.backspace.value:
-            if !line.isEmpty { line.removeLast() }
-        case KeyTable.enter.value:
-            lineBefore = line
-            line = ""
-        // A keysym that is a character: Latin-1's own, or one past it by its code point.
-        case 0x20...0x7E, 0xA0...0xFF:
-            if let scalar = Unicode.Scalar(keysym) { line.unicodeScalars.append(scalar) }
-        case 0x0100_0000...0x0110_FFFF:
-            if let scalar = Unicode.Scalar(keysym - 0x0100_0000) { line.unicodeScalars.append(scalar) }
-        default: break
+    mutating func commit(_ text: String) {
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" {
+                lineBefore = line
+                line = ""
+            } else {
+                line.unicodeScalars.append(scalar)
+            }
+        }
+    }
+
+    mutating func deleteBackward(_ count: UInt32) {
+        for _ in 0..<count where !line.isEmpty {
+            line.removeLast()
         }
     }
 }
 
-/// The far end of a stand-in session: it reads what the viewer says as a daemon does, and
-/// sends a picture of its desktop when that changed and the viewer took the one before, as
-/// the daemon sends a screen only to a viewer that took the last.
+/// Stand-in daemon speaking full `VoxlWire` protocol for simulator testing without a remote server.
 actor StandInDaemon {
-    static let codec = "stand-in"
+    static let codec: Codec = {
+        do throws(ProtocolError) {
+            return try Codec("av01.0.08M.08")
+        } catch {
+            preconditionFailure("valid AV1 codec failed: \(error)")
+        }
+    }()
 
     private let control = Played()
-    private var said = Framer()
+    private var incoming = Framer()
     private var desktop = StandInDesktop()
 
     private enum Sent {
-        /// The viewer took every picture sent.
         case taken
-        /// The viewer has not yet said it took the picture of this name.
-        case untaken(FrameSequence)
+        case untaken(UInt32)
     }
 
     private enum Lane {
-        /// No lane has said its first bytes.
         case none
         case attached(Played)
     }
 
-    /// The lane the viewer attached last, in place of any before.
     private var lane = Lane.none
     private var wanted = false
-    /// Whether the desktop changed since a picture of it was sent, and whether the next
-    /// begins the stream again (the first, and one of another size).
     private var changed = true
     private var keyframe = true
     private var sent = Sent.taken
-    private var next = FrameSequence(0)
+    private var nextVersion: UInt32 = 1
 
-    init(scale: Double) async {
-        await control.feed(Daemon.capability().framed)
-        await control.feed(Daemon.hello(codec: StandInDaemon.codec, scale: scale).framed)
-        await control.feed(Down.binary(StandInDaemon.cursor).framed)
+    init() async {
+        let open = Open(capability: Daemon.capability(), codec: Self.codec, schema: .current)
+        if let encoded = try? Down.open(open).encodeFramed() {
+            await control.feed(encoded)
+        }
+        if let cursor = Self.arrowCursor(), let encoded = try? Down.cursor(.image(cursor)).encodeFramed() {
+            await control.feed(encoded)
+        }
     }
 
     nonisolated var transport: ReplayTransport {
         ReplayTransport(control: ReplayedStream(played: control) { await self.hear($0) }) {
             let lane = Played()
-            return ReplayedStream(played: lane) { await self.attach(lane, saying: $0) }
+            return ReplayedStream(played: lane) { await self.attach(lane, openingBytes: $0) }
         }
     }
 
-    /// A lane said its first bytes: it is the viewer's lane now, in place of any before.
-    /// A viewer that holds anything holds the last picture sent, and goes on from it; one
-    /// that says it holds nothing is sent the desktop from a keyframe.
-    private func attach(_ lane: Played, saying opening: [UInt8]) async {
+    private func attach(_ lane: Played, openingBytes: Data) async {
         self.lane = .attached(lane)
-        if (try? Holds(decoding: opening.dropFirst(Capability.length))) == .nothing {
+        var framer = Framer()
+        framer.push(openingBytes)
+        if let payload = try? framer.nextFrame(),
+            let opening = try? LaneOpening.decode(payload),
+            opening.holds == .nothing
+        {
             keyframe = true
         }
         (changed, sent) = (true, .taken)
-        await control.feed(Down.attached.framed)
-        await send()
-    }
-
-    private func hear(_ bytes: [UInt8]) async {
-        said.push(bytes)
-        while let message = try? said.next() {
-            guard let up = try? Up(decoding: message) else { continue }
-            switch up {
-            case .text(let command): await obey(command)
-            case .took(let sequence):
-                if case .untaken(sequence) = sent { sent = .taken }
-            case .binary: break
-            }
+        if let attached = try? Down.laneAttached.encodeFramed() {
+            await control.feed(attached)
         }
         await send()
     }
 
-    /// Does what a command says, as far as a stand-in has a desktop to do it on.
-    private func obey(_ command: String) async {
-        let fields = command.split(separator: ",", omittingEmptySubsequences: false)
-        guard let first = fields.first, let word = Command.Word(rawValue: String(first)) else {
-            return
+    private func hear(_ data: Data) async {
+        incoming.push(data)
+        while let payload = try? incoming.nextFrame() {
+            guard let up = try? Up.decode(payload) else { continue }
+            await obey(up)
         }
-        let numbers = fields.dropFirst().map { Double($0) }
+        await send()
+    }
+
+    private func obey(_ up: Up) async {
         let before = desktop
-        switch (word, numbers.count) {
-        case (.move, 2):
-            if let x = numbers[0], let y = numbers[1] { desktop.pointer = [Int(x), Int(y)] }
-        case (.button, 2):
-            guard let number = numbers[0].flatMap({ UInt8(exactly: $0) }) else { break }
-            desktop.buttons.removeAll { $0 == number }
-            if numbers[1] == 1 {
-                desktop.buttons.append(number)
-                desktop.lastButton = [number]
-                desktop.presses += 1
+        switch up {
+        case .pointer(let frame):
+            if let at = frame.at {
+                desktop.pointer = [Int(at.x >> 8), Int(at.y >> 8)]
             }
-        case (.scrollPx, 2):
-            if let dx = numbers[0], let dy = numbers[1] {
-                desktop.scrolled = [desktop.scrolled[0] + dx, desktop.scrolled[1] + dy]
-            }
-        case (.key, 2):
-            guard let keysym = numbers[0].flatMap({ UInt32(exactly: $0) }) else { break }
-            let control = [KeyTable.control.left, KeyTable.control.right]
-            let chord = desktop.keys.contains(where: control.contains)
-            switch numbers[1] {
-            case 0:
-                desktop.keys.removeAll { $0 == keysym }
-            case 1:
-                if !desktop.keys.contains(keysym) { desktop.keys.append(keysym) }
-                desktop.lastKey = [keysym]
-                desktop.keyPresses += 1
-                if !chord { desktop.type(keysym) }
-            case 2:
-                desktop.keyRepeats += 1
-                if !chord { desktop.type(keysym) }
-            default: break
-            }
-            // Two lines are the stand-in's own to obey, so what cannot be made to happen
-            // here can be seen: `lose`, at which the stand-in for the decoder loses the
-            // stream, and `end`, at which the session is ended from the far side.
-            if numbers[1] == 1, keysym == KeyTable.enter.value, !chord {
-                switch desktop.lineBefore {
-                case "lose": desktop.loses += 1
-                case "end":
-                    await self.control.feed(Daemon.close(why: "the stand-in was told to end").framed)
-                default: break
+            for change in frame.buttons {
+                let name = "\(change.button)"
+                desktop.buttons.removeAll { $0 == name }
+                if change.state == .pressed {
+                    desktop.buttons.append(name)
+                    desktop.lastButton = name
+                    desktop.presses += 1
                 }
             }
-            // Control and C copy the desktop's text: the viewer is sent the clipboard.
-            if numbers[1] == 1, keysym == 0x63, chord {
-                desktop.copies += 1
-                let text = "copied from the stand-in desktop, \(desktop.copies)"
-                await self.control.feed(Down.text(#"{"t":"clip","d":"\#(text)"}"#).framed)
+            if let scroll = frame.scroll {
+                switch scroll {
+                case .continuous(let c):
+                    desktop.scrolled[0] += Double(c.dx) / 256.0
+                    desktop.scrolled[1] += Double(c.dy) / 256.0
+                case .discrete(let d):
+                    desktop.scrolled[0] += Double(d.dx120) / 120.0
+                    desktop.scrolled[1] += Double(d.dy120) / 120.0
+                }
             }
-        case (.releaseAll, 0):
+
+        case .keyboardEnter(let enter):
+            desktop.keys = enter.pressed.map(\.domCode)
+
+        case .key(let key):
+            let code = key.usage.domCode
+            let chord = desktop.keys.contains("ControlLeft") || desktop.keys.contains("ControlRight")
+            switch key.state {
+            case .released:
+                desktop.keys.removeAll { $0 == code }
+            case .pressed:
+                if !desktop.keys.contains(code) { desktop.keys.append(code) }
+                desktop.lastKey = code
+                desktop.keyPresses += 1
+                await handleKeyText(key.usage, chord: chord)
+            case .repeated:
+                desktop.keyRepeats += 1
+                await handleKeyText(key.usage, chord: chord)
+            }
+
+        case .leave:
             desktop.buttons = []
             desktop.keys = []
-        case (.video, 1):
-            wanted = numbers[0] == 1
-            // A viewer that wants the picture again is sent it, whether it changed or not.
-            if wanted { changed = true }
-        case (.resize, 2):
-            guard let width = numbers[0].flatMap({ Int(exactly: $0) }),
-                let height = numbers[1].flatMap({ Int(exactly: $0) }),
-                (try? Desk(width: width, height: height)) != nil
-            else { break }
-            if width != desktop.width || height != desktop.height {
+
+        case .textCommit(let commit):
+            desktop.commit(commit.text)
+            await checkCommandLine()
+
+        case .textDelete(let del):
+            desktop.deleteBackward(del.before)
+
+        case .display(let wish):
+            let w = Int(wish.width)
+            let h = Int(wish.height)
+            if w != desktop.width || h != desktop.height {
                 keyframe = true
                 desktop.resizes += 1
             }
-            desktop.width = width
-            desktop.height = height
-        case (.clipboard, _), (.audio, _), (.mic, _), (.move, _), (.button, _), (.scrollPx, _),
-            (.key, _), (.releaseAll, _), (.video, _), (.resize, _):
+            desktop.width = w
+            desktop.height = h
+
+        case .watch(let watch):
+            wanted = true
+            if watch.holds == .nothing { keyframe = true }
+            changed = true
+
+        case .unwatch:
+            wanted = false
+
+        case .took(let took):
+            if case .untaken(took.version) = sent { sent = .taken }
+
+        case .selection, .audio, .mic, .micPacket:
             break
         }
         if desktop != before { changed = true }
     }
 
-    /// Sends a picture of the desktop, if there is one to send and a viewer to take it.
+    private func handleKeyText(_ usage: KeyUsage, chord: Bool) async {
+        if chord, usage == .keyC {
+            desktop.copies += 1
+            let text = "copied from stand-in desktop, \(desktop.copies)"
+            if let rep = try? Representation.text(mime: ClipboardMIME.plainText, text),
+                let sel = try? Selection(representations: [rep]),
+                let encoded = try? Down.selection(sel).encodeFramed()
+            {
+                await control.feed(encoded)
+            }
+            return
+        }
+        if chord { return }
+        switch usage {
+        case .backspace:
+            desktop.deleteBackward(1)
+        case .enter, .numpadEnter:
+            desktop.commit("\n")
+            await checkCommandLine()
+        case .space:
+            desktop.commit(" ")
+        default:
+            if usage.domCode.hasPrefix("Key"), let ch = usage.domCode.last {
+                desktop.commit(ch.lowercased())
+            } else if usage.domCode.hasPrefix("Digit"), let ch = usage.domCode.last {
+                desktop.commit(String(ch))
+            }
+        }
+    }
+
+    private func checkCommandLine() async {
+        switch desktop.lineBefore {
+        case "lose":
+            desktop.loses += 1
+        case "end":
+            if let detail = try? Failure("stand-in was told to end"),
+                let encoded = try? Down.ended(.refused(detail)).encodeFramed()
+            {
+                await control.feed(encoded)
+            }
+        default:
+            break
+        }
+    }
+
     private func send() async {
         guard case .attached(let lane) = lane, wanted, changed, case .taken = sent,
             let state = try? JSONEncoder().encode(desktop),
-            let update = try? VideoUpdate(
-                coding: keyframe ? .key : .delta, version: Version(UInt32(desktop.picture)),
-                pipe: PipeTime(tenthsOfAMillisecond: 0), picture: Array(state))
+            let frame = try? Frame(
+                version: nextVersion,
+                coding: keyframe ? .key : .delta,
+                pipeUs: 0,
+                av1: state),
+            let encoded = try? frame.encodeFramed()
         else { return }
         (changed, keyframe) = (false, false)
-        sent = .untaken(next)
-        await lane.feed(Frame(sequence: next, message: .video(update)).framed)
-        next = next.next
+        sent = .untaken(nextVersion)
+        nextVersion &+= 1
         desktop.picture += 1
+        await lane.feed(encoded)
     }
 
-    /// The stand-in desktop's cursor, as the daemon sends one: an arrow, black with a
-    /// white edge, its point the hot spot.
-    private static let cursor: [UInt8] = {
+    private static func arrowCursor() -> CursorImage? {
         let rows = [
             "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ",
             "X....X      ", "X.....X     ", "X......X    ", "X.......X   ", "X........X  ",
             "X.....XXXXX ", "X..X..X     ", "X.X X..X    ", "XX  X..X    ", "X    X..X   ",
             "     X..X   ", "      X..X  ", "      X..X  ", "       XX   ",
         ]
+        // Premultiplied BGRA8.
         let pixels: [Character: [UInt8]] = [
-            "X": [255, 255, 255, 255], ".": [0, 0, 0, 255], " ": [0, 0, 0, 0],
+            "X": [255, 255, 255, 255],
+            ".": [0, 0, 0, 255],
+            " ": [0, 0, 0, 0],
         ]
-        let header: [UInt8] = [Bin.cursor.rawValue, 0, 0, 12, 0, UInt8(rows.count), 0, 0, 0, 0, 0, 0, 0, 1]
-        return header + rows.flatMap { $0.flatMap { pixels[$0, default: [0, 0, 0, 0]] } }
-    }()
+        let bgra = Data(rows.flatMap { $0.flatMap { pixels[$0] ?? [0, 0, 0, 0] } })
+        return try? CursorImage(width: 12, height: UInt32(rows.count), hotX: 0, hotY: 0, bgra: bgra)
+    }
 }
 
-/// What stands in for the decoder: an update's bytes are the stand-in desktop's state, and
-/// its picture is drawn from them, in a buffer of the kind a decoder puts out.
 actor StandInDecoder: VideoDecoder {
     private let show: @Sendable (VideoToolboxAV1Decoder.Picture) async throws(DecoderFault) -> Void
-    /// How often the stream was lost, as the desktop counted when it last was.
     private var lost = 0
 
-    init(show: @escaping @Sendable (VideoToolboxAV1Decoder.Picture) async throws(DecoderFault) -> Void) {
+    init(
+        show: @escaping @Sendable (VideoToolboxAV1Decoder.Picture) async throws(DecoderFault) -> Void
+    ) {
         self.show = show
     }
 
-    func begin(codec: String) async throws(DecoderFault) {
-        guard codec == StandInDaemon.codec else {
-            throw DecoderFault("the codec \(codec) is not the stand-in's")
-        }
-    }
+    func configure(codec: Codec) async throws(DecoderFault) {}
 
-    func decode(_ update: VideoUpdate) async throws(DecoderFault) -> Decoded {
+    func decode(_ frame: Frame) async throws(DecoderFault) -> Decoded {
         let desktop: StandInDesktop
-        do { desktop = try JSONDecoder().decode(StandInDesktop.self, from: Data(update.picture)) } catch {
-            throw DecoderFault("an update that is no stand-in desktop: \(error)")
+        do {
+            desktop = try JSONDecoder().decode(StandInDesktop.self, from: frame.av1)
+        } catch {
+            throw DecoderFault("frame is not a stand-in desktop: \(error)")
         }
-        // The desktop was told to make the decoder lose the stream: a delta is lost, once
-        // for each telling, and a keyframe is decoded as ever.
         let told = desktop.loses > lost
         lost = desktop.loses
-        if told, update.coding == .delta { return .lost }
-        let image = try StandInDecoder.picture(of: desktop, update.coding)
-        try await show(.init(image: image, version: update.version, pipe: update.pipe))
+        if told, frame.coding == .delta { return .lost }
+        let image = try Self.picture(of: desktop, frame.coding)
+        try await show(.init(image: image, version: frame.version, pipeUs: frame.pipeUs))
         return .shown
     }
 
-    /// The desktop's picture: its edge and its corners marked, so a picture cut short or
-    /// stretched shows; a grid a hundred pixels apart; what the desktop holds, in words;
-    /// and a cross where the pointer is.
     private static func picture(
         of desktop: StandInDesktop, _ coding: Coding
     ) throws(DecoderFault) -> CVPixelBuffer {
@@ -296,7 +322,7 @@ actor StandInDecoder: VideoDecoder {
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes, &made)
         guard status == kCVReturnSuccess, let buffer = made else {
-            throw DecoderFault("no buffer for a picture of \(width) x \(height) (\(status))")
+            throw DecoderFault("no buffer for \(width) x \(height) (\(status))")
         }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -307,9 +333,8 @@ actor StandInDecoder: VideoDecoder {
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                     | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { throw DecoderFault("a picture of \(width) x \(height) cannot be drawn in") }
+        else { throw DecoderFault("cannot create CGContext for \(width) x \(height)") }
 
-        // From the top left, as a desktop's pixels are counted.
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
         let (w, h) = (CGFloat(width), CGFloat(height))
@@ -323,44 +348,18 @@ actor StandInDecoder: VideoDecoder {
         for y in stride(from: 0, to: height, by: 100) {
             context.fill(CGRect(x: 0, y: CGFloat(y), width: w, height: 1))
         }
-        // The outermost pixels, white; and a colour in each corner.
-        context.setFillColor(grey(1))
-        for edge in [
-            CGRect(x: 0, y: 0, width: w, height: 2), CGRect(x: 0, y: h - 2, width: w, height: 2),
-            CGRect(x: 0, y: 0, width: 2, height: h), CGRect(x: w - 2, y: 0, width: 2, height: h),
-        ] {
-            context.fill(edge)
-        }
-        let corner = min(w, h, 40)
-        for (x, y, red, green, blue) in [
-            (0, 0, 1.0, 0.2, 0.2), (w - corner, 0, 0.2, 0.9, 0.3), (0, h - corner, 0.3, 0.5, 1.0),
-            (w - corner, h - corner, 1.0, 0.85, 0.2),
-        ] {
-            context.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
-            context.fill(CGRect(x: x, y: y, width: corner, height: corner))
-        }
 
-        let named: [UInt8: String] = [1: "left", 2: "middle", 3: "right", 8: "back", 9: "forward"]
-        let buttons = { (numbers: [UInt8]) in
-            numbers.map { named[$0] ?? "\($0)" }.joined(separator: " ")
-        }
-        let hex = { (keysym: UInt32) in "0x" + String(keysym, radix: 16) }
-        let tenths = { (pixels: Double) in String(format: "%.1f", pixels) }
         let lines = [
             "stand-in desktop  \(width) x \(height)",
             "sizes asked: \(desktop.resizes)   told to lose: \(desktop.loses)",
-            "picture \(desktop.picture), \(coding == .key ? "a keyframe" : "a delta")",
+            "picture \(desktop.picture), \(coding == .key ? "keyframe" : "delta")",
             desktop.pointer.count == 2
-                ? "pointer at \(desktop.pointer[0]), \(desktop.pointer[1])" : "pointer: not told yet",
-            "buttons held: \(buttons(desktop.buttons))   last: \(buttons(desktop.lastButton))"
-                + "   presses: \(desktop.presses)",
-            "scrolled: \(tenths(desktop.scrolled[0])), \(tenths(desktop.scrolled[1]))",
-            "keys held: \(desktop.keys.map(hex).joined(separator: " "))   presses: \(desktop.keyPresses)",
-            "last key: \(desktop.lastKey.map(hex).joined())   repeats: \(desktop.keyRepeats)"
-                + "   copies: \(desktop.copies)",
-            "typed:",
-            "  " + desktop.lineBefore,
-            "  " + desktop.line + "_",
+                ? "pointer at \(desktop.pointer[0]), \(desktop.pointer[1])" : "pointer: none",
+            "buttons: \(desktop.buttons.joined(separator: " "))  presses: \(desktop.presses)",
+            String(format: "scrolled: %.1f, %.1f", desktop.scrolled[0], desktop.scrolled[1]),
+            "keys: \(desktop.keys.joined(separator: " "))  presses: \(desktop.keyPresses)",
+            "last: \(desktop.lastKey)  repeats: \(desktop.keyRepeats)  copies: \(desktop.copies)",
+            "typed: \(desktop.lineBefore) | \(desktop.line)_",
         ]
         let size = max(14, h / 30)
         let font = CTFontCreateWithName("Menlo" as CFString, size, nil)
@@ -373,19 +372,8 @@ actor StandInDecoder: VideoDecoder {
                         NSAttributedString.Key(kCTFontAttributeName as String): font,
                         NSAttributedString.Key(kCTForegroundColorAttributeName as String): grey(0.95),
                     ]))
-            context.textPosition = CGPoint(x: corner + size, y: corner + size * 1.5 * CGFloat(at + 1))
+            context.textPosition = CGPoint(x: 40 + size, y: 40 + size * 1.5 * CGFloat(at + 1))
             CTLineDraw(line, context)
-        }
-
-        if desktop.pointer.count == 2 {
-            let (x, y) = (CGFloat(desktop.pointer[0]), CGFloat(desktop.pointer[1]))
-            let held = !desktop.buttons.isEmpty
-            context.setFillColor(
-                held ? CGColor(red: 1, green: 0.3, blue: 0.3, alpha: 1) : CGColor(red: 0.3, green: 1, blue: 0.6, alpha: 1))
-            context.fill(CGRect(x: x, y: 0, width: 1, height: h))
-            context.fill(CGRect(x: 0, y: y, width: w, height: 1))
-            let ring = size * (held ? 1.2 : 0.6)
-            context.fillEllipse(in: CGRect(x: x - ring, y: y - ring, width: ring * 2, height: ring * 2))
         }
         return buffer
     }

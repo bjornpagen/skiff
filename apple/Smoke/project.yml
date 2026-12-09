@@ -17,12 +17,13 @@ targets:
     platform: iOS
     sources:
       - path: Sources
-      # The recording the decoder is tried on: the package's own fixture.
-      - path: ../Fixtures/av1.jsonl
+      - path: ../Fixtures/av1.binpb
         buildPhase: resources
     dependencies:
       - package: Voxl
         product: Voxl
+      - package: Voxl
+        product: VoxlWire
       - package: Voxl
         product: VoxlVideoToolbox
       - package: Voxl
@@ -36,7 +37,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: voxl smoke
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        # A mouse's or trackpad's buttons arrive as the mouse's, not as a finger's.
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

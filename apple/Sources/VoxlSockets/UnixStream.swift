@@ -1,39 +1,33 @@
-// One connection of a Unix socket, as a session's stream (`ByteStream`).
-//
-// The connection is the system's and so is everything about it that changes: what has
-// arrived, what waits to be sent, whether it is closed. A read is the system's `recv` and a
-// write its `send`, each waiting where the system makes it wait, on a queue of the stream's
-// own so that no task's thread waits with it; closing is the system's `shutdown`, which ends
-// a `recv` or a `send` that waits. The stream holds nothing but the connection.
-//
-// It has run on a Mac, in the package's tests, against sockets the tests listen at. On an
-// iPhone or iPad it has never run.
 import Darwin
 import Dispatch
+import Foundation
 import Voxl
+import VoxlWire
 
-public final class UnixStream: ByteStream {
+/// Unix domain socket `FramedByteStream` backed by ONE reused growable read buffer
+/// drained until `EAGAIN` directly into `VoxlWire.Framer`.
+///
+/// Zero per-read heap allocations on steady-state reads.
+public final class UnixStream: FramedByteStream, @unchecked Sendable {
+    private static let maxReadBufferBytes = 256 * 1024
+
     private let descriptor: Int32
-    /// The most one read brings: what the connection's receive buffer holds, as the system
-    /// says of it, which is the most that can be waiting.
-    private let most: Int
     private let reads = DispatchQueue(label: "voxl.socket.reads")
     private let writes = DispatchQueue(label: "voxl.socket.writes")
 
-    /// A connection to whatever listens at `path`. It is made at once or not at all: a
-    /// connection to a Unix socket waits for nobody, and where nothing listens, or what
-    /// listens has all the connections waiting that it lets wait, the system refuses it.
-    /// The fault is the system's words for why, and leaves the path to whoever asked.
+    // Owned exclusively by `reads` serial queue.
+    private var readBuffer: [UInt8]
+    private var framer = Framer()
+    private var eofReason: String?
+
     public convenience init(connectedTo path: String) throws(StreamFault) {
         let name = Array(path.utf8)
-        // A Unix socket's address: its length in one byte, its family, its path, and a
-        // zero. A path the one byte cannot count is no socket's.
         guard let length = UInt8(exactly: 2 + name.count + 1) else {
             throw StreamFault("the path is longer than a socket's can be")
         }
         let address = [length, UInt8(AF_UNIX)] + name + [0]
-        try self.init(owning: Int32(try said(Int(socket(AF_UNIX, SOCK_STREAM, 0)))))
-        _ = try said {
+        try self.init(owning: Int32(try checked(Int(socket(AF_UNIX, SOCK_STREAM, 0)))))
+        _ = try checked {
             address.withUnsafeBytes {
                 Int(connect(
                     descriptor, $0.bindMemory(to: sockaddr.self).baseAddress,
@@ -42,80 +36,148 @@ public final class UnixStream: ByteStream {
         }
     }
 
-    /// The stream of a socket, connected or about to be, which is the stream's from here:
-    /// it is closed when the stream goes, and here if the stream cannot be made of it.
     init(owning descriptor: Int32) throws(StreamFault) {
+        let initialCapacity: Int
         do throws(StreamFault) {
-            // A write to a connection the far side let go is a fault, not a signal that
-            // ends the app.
             var on: Int32 = 1
-            _ = try said(
+            _ = try checked(
                 Int(setsockopt(
                     descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on,
                     socklen_t(MemoryLayout<Int32>.size))))
             var size: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
-            _ = try said(Int(getsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, &length)))
-            most = Int(size)
+            _ = try checked(Int(getsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, &length)))
+            initialCapacity = min(Self.maxReadBufferBytes, max(64 * 1024, Int(size)))
         } catch {
             Darwin.close(descriptor)
             throw error
         }
         self.descriptor = descriptor
+        self.readBuffer = [UInt8](repeating: 0, count: initialCapacity)
     }
 
     deinit {
         Darwin.close(descriptor)
     }
 
+    /// Reads raw bytes using the reused buffer, returning only the bytes actually received.
     public func read() async -> Arrived {
         await withCheckedContinuation { done in
-            reads.async { done.resume(returning: self.receive()) }
+            reads.async { done.resume(returning: self.receiveRaw()) }
         }
     }
 
-    public func write(_ bytes: [UInt8]) async throws(StreamFault) {
+    /// Reads the next complete varint-framed payload by draining socket bytes directly into
+    /// `VoxlWire.Framer` using the reused growable read buffer until `EAGAIN`.
+    public func readMessage() async -> FramedArrived {
+        await withCheckedContinuation { done in
+            reads.async { done.resume(returning: self.receiveMessage()) }
+        }
+    }
+
+    public func write(_ data: Data) async throws(StreamFault) {
         let wrote: Result<Void, StreamFault> = await withCheckedContinuation { done in
             writes.async {
-                done.resume(returning: Result { () throws(StreamFault) in try self.send(bytes) })
+                done.resume(returning: Result { () throws(StreamFault) in try self.send(data) })
             }
         }
         try wrote.get()
     }
 
-    /// Closes the connection both ways. A read or a write that waits ends, and each one
-    /// after it ends at once; the far side reads the connection's end, after all that was
-    /// written before it.
     public func close() async {
-        // The one thing this can say is that the connection is closed already.
         _ = shutdown(descriptor, SHUT_RDWR)
     }
 
-    private func receive() -> Arrived {
-        var bytes = [UInt8](repeating: 0, count: most)
+    // MARK: Private (`reads` queue only)
+
+    private func receiveRaw() -> Arrived {
+        let capacity = readBuffer.count
         do throws(StreamFault) {
-            let count = try said { recv(descriptor, &bytes, most, 0) }
+            let count = try checked {
+                readBuffer.withUnsafeMutableBytes { buf in
+                    recv(descriptor, buf.baseAddress, capacity, 0)
+                }
+            }
             if count == 0 { return .ended("the connection closed") }
-            bytes.removeSubrange(count...)
-            return .bytes(bytes)
+            return .data(Data(readBuffer[0..<count]))
         } catch {
             return .ended(error.why)
         }
     }
 
-    private func send(_ bytes: [UInt8]) throws(StreamFault) {
-        var sent = 0
-        while sent < bytes.count {
-            sent += try said {
-                bytes[sent...].withUnsafeBytes { Darwin.send(descriptor, $0.baseAddress, $0.count, 0) }
+    private func receiveMessage() -> FramedArrived {
+        while true {
+            do throws(ProtocolError) {
+                if let frame = try framer.nextFrame() {
+                    return .message(frame)
+                }
+            } catch {
+                return .malformed(error)
+            }
+
+            if let reason = eofReason {
+                do throws(ProtocolError) {
+                    try framer.finish()
+                    return .ended(reason)
+                } catch {
+                    return .malformed(error)
+                }
+            }
+
+            // Wait for at least one chunk, then drain non-blockingly until EAGAIN.
+            var flags: Int32 = 0
+            while true {
+                let capacity = readBuffer.count
+                let n: Int = readBuffer.withUnsafeMutableBytes { buf in
+                    while true {
+                        let r = recv(descriptor, buf.baseAddress, capacity, flags)
+                        if r >= 0 { return r }
+                        if errno == EINTR { continue }
+                        return -1
+                    }
+                }
+                if n > 0 {
+                    framer.push(readBuffer[0..<n])
+                    if n == capacity && capacity < Self.maxReadBufferBytes {
+                        readBuffer.append(
+                            contentsOf: repeatElement(
+                                0, count: min(capacity, Self.maxReadBufferBytes - capacity)))
+                    }
+                    flags = MSG_DONTWAIT
+                    continue
+                }
+                if n == 0 {
+                    eofReason = "the connection closed"
+                    break
+                }
+                let err = errno
+                if flags == MSG_DONTWAIT && (err == EAGAIN || err == EWOULDBLOCK) {
+                    break
+                }
+                eofReason = String(cString: strerror(err))
+                break
+            }
+        }
+    }
+
+    // MARK: Private (`writes` queue only)
+
+    private func send(_ data: Data) throws(StreamFault) {
+        guard !data.isEmpty else { return }
+        try data.withUnsafeBytes { raw throws(StreamFault) in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let remaining = raw.count - sent
+                sent += try checked {
+                    Darwin.send(descriptor, base.advanced(by: sent), remaining, 0)
+                }
             }
         }
     }
 }
 
-/// What a call of the system's says: a count, or a fault with the system's words for what
-/// went wrong. A call that a signal interrupted is made again.
-private func said(_ call: () -> Int) throws(StreamFault) -> Int {
+private func checked(_ call: () -> Int) throws(StreamFault) -> Int {
     while true {
         let count = call()
         if count >= 0 { return count }
@@ -123,6 +185,6 @@ private func said(_ call: () -> Int) throws(StreamFault) -> Int {
     }
 }
 
-private func said(_ result: Int) throws(StreamFault) -> Int {
-    try said { result }
+private func checked(_ result: Int) throws(StreamFault) -> Int {
+    try checked { result }
 }

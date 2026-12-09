@@ -1,136 +1,259 @@
-// The viewer's keyboard and text input, as the page has them (web/src/client/keyboard.ts):
-// key events through `Keys`, and text that arrives without usable keydowns typed as keysyms.
-// The page holds its paste shortcut back for the browser's paste; a native viewer has no
-// paste, for its clipboard is the desktop's already (`ClipboardRegister`), and its paste
-// shortcut is a key like any other. And the desktop's clipboard text on its way to the
-// viewer's (web/src/client/clipboard.ts).
+import VoxlWire
 
-/// An edit that arrives as no key (an on-screen keyboard's), by the name the page reads it
-/// by (an input event's `inputType`), and the key it taps.
-public enum Edit: String, CaseIterable, Sendable {
-    case deleteContentBackward
-    case deleteContentForward
-    case insertLineBreak
-    case insertParagraph
-
-    public var taps: Keysym {
-        switch self {
-        case .deleteContentBackward: KeyTable.backspace
-        case .deleteContentForward: KeyTable.delete
-        case .insertLineBreak, .insertParagraph: KeyTable.enter
-        }
-    }
-
-    /// The name (`key`) of the key it taps.
-    var key: String {
-        switch self {
-        case .deleteContentBackward: "Backspace"
-        case .deleteContentForward: "Delete"
-        case .insertLineBreak, .insertParagraph: "Enter"
-        }
-    }
-}
-
-/// Control as a keyboard with no Control key of its own latches it (the key bar's): for
-/// the next key only, or for every key until it is let go.
-public enum Latch: Equatable, Sendable {
-    case off
-    /// For the next key, which lets it go.
-    case next
-    /// For every key, until it is tapped again.
-    case locked
-
-    /// Tapped, the tap the `count`th in quick succession as the system counts them: a
-    /// tap latches it or lets it go, and a second in succession locks it.
-    public func tapped(count: Int) -> Latch {
-        switch (self, count) {
-        case (_, 2): .locked
-        case (.off, _): .next
-        case (.next, _), (.locked, _): .off
-        }
-    }
-
-    /// The modifiers it holds for a key.
-    var flags: Set<Modifier> {
-        switch self {
-        case .off: []
-        case .next, .locked: [.control]
-        }
-    }
-
-    /// As a key it held for leaves it.
-    var struck: Latch {
-        switch self {
-        case .next: .off
-        case .off, .locked: self
-        }
-    }
-}
-
-/// The viewer's keyboard: each event is one step, and what it says to the daemon is what
-/// the step returns, in order.
+/// Unified physical keyboard + `KeyBar` + `TextCommit`/`TextDelete` state machine.
 ///
-/// Control latched (`control`) holds for the next key struck, of whatever keyboard: a key
-/// pressed that is no modifier, a character typed, an edit. A key's flags then say Control
-/// is held, as a hardware keyboard's say it of its own Control, and the desktop is pressed
-/// Control around the key, as for any flag no key of the viewer's pressed.
+/// Funnels hardware keys (HID `UIKey.keyCode` / Quartz `KeyUsage.fromMacVirtualKey`),
+/// `KeyBar` touches, and `KeyBar` Control latch into ONE `held` set that guarantees every
+/// emitted `Up` sequence satisfies the daemon's strict `InputState` invariants.
 public struct Keyboard: Sendable {
-    private var keys: Keys
-    /// Control, as the key bar latches it.
-    public var control = Latch.off
-
-    public init(shortcut: ShortcutKey) {
-        keys = Keys(shortcut: shortcut)
+    private enum RepeatWord: Sendable {
+        case none
+        case sawInitialPress
     }
 
-    /// The `code` of a key typed as text: a key of no keyboard's, as a W3C keyboard
-    /// event names one whose physical key it cannot identify.
-    static let typedCode = "Unidentified"
-
-    private func said(_ commands: [Command]) -> [Say] {
-        commands.map(Say.command)
+    private struct TrackedRepeat: Sendable {
+        let usage: KeyUsage
+        let input: String
+        let modifiers: Set<ModifierFamily>
+        var word: RepeatWord = .none
     }
 
-    public mutating func keyDown(_ event: KeyEvent) -> (says: [Say], struck: Keys.Struck) {
-        var event = event
-        let latched = !event.isRepeat && modifier(of: event) == nil
-        if latched { event.flags.formUnion(control.flags) }
-        let (says, struck) = keys.keyDown(event)
-        if latched, struck == .pressed { control = control.struck }
-        return (said(says), struck)
+    /// Repeatable hardware key entry exported for UIKit `UIKeyCommand` registration.
+    public struct Repeatable: Equatable, Sendable {
+        public let usage: KeyUsage
+        public let input: String
+        public let modifiers: Set<ModifierFamily>
     }
 
-    public mutating func keyUp(_ event: KeyEvent) -> [Say] {
-        said(keys.keyUp(event))
-    }
+    var entered = false
+    /// Unified held physical keys across hardware keyboard and `KeyBar`.
+    public internal(set) var held: Set<KeyUsage> = []
+    /// Modifiers synthesized in `KeyboardEnter` rather than explicitly pressed.
+    private var enteredMods: Set<KeyUsage> = []
+    /// Whether the `KeyBar` Control latch pressed `.controlLeft` for the active chord.
+    private var latchedControlPressed = false
+    /// Hardware keys eligible for system-driven `UIKeyCommand` repeat delivery.
+    private var trackedRepeats: [TrackedRepeat] = []
 
-    /// Text that arrives without usable keydowns (an input method, a dead key's
-    /// composition, an on-screen keyboard), typed as keysyms, a newline as Enter.
-    public mutating func type(_ text: String) -> [Say] {
-        text.unicodeScalars.flatMap { scalar in
-            scalar == "\n"
-                ? strike("Enter", tapping: KeyTable.enter)
-                : strike(String(scalar), tapping: KeyTable.character(scalar))
+    /// Control latch state controlled by the floating `KeyBar`.
+    public var controlLatch: Latch = .off
+
+    public init() {}
+
+    /// Hardware keys currently held that UIKit can repeat via `UIKeyCommand`.
+    public var repeatable: [Repeatable] {
+        trackedRepeats.map {
+            Repeatable(usage: $0.usage, input: $0.input, modifiers: $0.modifiers)
         }
     }
 
-    public mutating func edit(_ edit: Edit) -> [Say] {
-        strike(edit.key, tapping: edit.taps)
+    /// Presses a hardware or `KeyBar` key by USB HID usage (`UIKey.keyCode`).
+    public mutating func pressHID(
+        _ hid: UInt32,
+        modifiers: Set<ModifierFamily> = [],
+        locks: Set<Lock> = [],
+        unmodified: String = ""
+    ) -> [Up] {
+        guard let usage = KeyUsage.fromHID(hid) else { return [] }
+        return press(usage: usage, modifiers: modifiers, locks: locks, unmodified: unmodified)
     }
 
-    /// A key typed as text, named `key`: a tap of its keysym, which holds no modifier; or,
-    /// with Control latched, the key down and up with Control held.
-    private mutating func strike(_ key: String, tapping keysym: Keysym) -> [Say] {
-        switch control {
-        case .off: return said(keys.tap(keysym))
-        case .next, .locked:
-            let down = keyDown(KeyEvent(code: Keyboard.typedCode, key: key)).says
-            return down + keyUp(KeyEvent(code: Keyboard.typedCode, key: key))
+    /// Presses a macOS Quartz virtual key (`kVK_*`, noting `0x00` is `KeyA`).
+    public mutating func pressMacVirtualKey(
+        _ virtualKey: UInt16,
+        modifiers: Set<ModifierFamily> = [],
+        locks: Set<Lock> = [],
+        unmodified: String = ""
+    ) -> [Up] {
+        guard let usage = KeyUsage.fromMacVirtualKey(virtualKey) else { return [] }
+        return press(usage: usage, modifiers: modifiers, locks: locks, unmodified: unmodified)
+    }
+
+    /// Presses a physical `KeyUsage` (unified entry point for hardware keys and `KeyBar`).
+    public mutating func press(
+        usage: KeyUsage,
+        modifiers: Set<ModifierFamily> = [],
+        locks: Set<Lock> = [],
+        unmodified: String = ""
+    ) -> [Up] {
+        var ups: [Up] = []
+        ensureEntered(modifiers: modifiers, locks: locks, excluding: usage, into: &ups)
+        reconcileEnteredMods(against: modifiers, excluding: usage, into: &ups)
+
+        if held.contains(usage) {
+            held.remove(usage)
+            enteredMods.remove(usage)
+            trackedRepeats.removeAll { $0.usage == usage }
+            ups.append(.key(Key(usage: usage, state: .released)))
+        }
+
+        if controlLatch.isActive, usage.modifierFamily == nil {
+            if !held.contains(.controlLeft), !held.contains(.controlRight) {
+                held.insert(.controlLeft)
+                latchedControlPressed = true
+                ups.append(.key(Key(usage: .controlLeft, state: .pressed)))
+            }
+            controlLatch = controlLatch.consumed
+        }
+
+        held.insert(usage)
+        ups.append(.key(Key(usage: usage, state: .pressed)))
+
+        if usage.modifierFamily == nil, !unmodified.isEmpty {
+            trackedRepeats.removeAll { $0.usage == usage }
+            trackedRepeats.append(
+                TrackedRepeat(usage: usage, input: unmodified, modifiers: modifiers))
+        }
+        return ups
+    }
+
+    /// Repeats a held key; presses it first if it is not currently held.
+    public mutating func repeatKey(
+        usage: KeyUsage,
+        modifiers: Set<ModifierFamily> = [],
+        locks: Set<Lock> = []
+    ) -> [Up] {
+        if !entered || !held.contains(usage) {
+            return press(usage: usage, modifiers: modifiers, locks: locks)
+        }
+        return [.key(Key(usage: usage, state: .repeated))]
+    }
+
+    /// Handles UIKit's `UIKeyCommand` callback: ignores the first word (initial press)
+    /// and emits repeats for every subsequent word while the key remains held.
+    public mutating func systemSaidDown(usage: KeyUsage) -> [Up] {
+        guard let index = trackedRepeats.firstIndex(where: { $0.usage == usage }) else {
+            return []
+        }
+        switch trackedRepeats[index].word {
+        case .none:
+            trackedRepeats[index].word = .sawInitialPress
+            return []
+        case .sawInitialPress:
+            return repeatKey(usage: usage)
         }
     }
 
-    /// Everything held is let go (the viewer's window lost its focus).
-    public mutating func releaseAll() -> [Say] {
-        said(keys.releaseAll())
+    /// Releases a hardware key by USB HID usage.
+    public mutating func releaseHID(
+        _ hid: UInt32,
+        modifiers: Set<ModifierFamily>? = nil,
+        releaseNonModifiersOnMetaUp: Bool = true
+    ) -> [Up] {
+        guard let usage = KeyUsage.fromHID(hid) else { return [] }
+        return release(
+            usage: usage,
+            modifiers: modifiers,
+            releaseNonModifiersOnMetaUp: releaseNonModifiersOnMetaUp)
+    }
+
+    /// Releases a macOS Quartz virtual key (`kVK_*`).
+    public mutating func releaseMacVirtualKey(
+        _ virtualKey: UInt16,
+        modifiers: Set<ModifierFamily>? = nil,
+        releaseNonModifiersOnMetaUp: Bool = true
+    ) -> [Up] {
+        guard let usage = KeyUsage.fromMacVirtualKey(virtualKey) else { return [] }
+        return release(
+            usage: usage,
+            modifiers: modifiers,
+            releaseNonModifiersOnMetaUp: releaseNonModifiersOnMetaUp)
+    }
+
+    /// Releases a physical `KeyUsage` (unified entry point for hardware keys and `KeyBar`).
+    public mutating func release(
+        usage: KeyUsage,
+        modifiers: Set<ModifierFamily>? = nil,
+        releaseNonModifiersOnMetaUp: Bool = true
+    ) -> [Up] {
+        guard entered else { return [] }
+        var ups: [Up] = []
+
+        if releaseNonModifiersOnMetaUp, usage == .metaLeft || usage == .metaRight {
+            let stranded = held.filter { $0.modifierFamily == nil }.sorted()
+            for key in stranded {
+                held.remove(key)
+                trackedRepeats.removeAll { $0.usage == key }
+                ups.append(.key(Key(usage: key, state: .released)))
+            }
+        }
+
+        if held.contains(usage) {
+            held.remove(usage)
+            enteredMods.remove(usage)
+            trackedRepeats.removeAll { $0.usage == usage }
+            ups.append(.key(Key(usage: usage, state: .released)))
+        } else if let family = usage.modifierFamily,
+            let synth = enteredMods.first(where: { $0.modifierFamily == family }),
+            held.contains(synth)
+        {
+            held.remove(synth)
+            enteredMods.remove(synth)
+            ups.append(.key(Key(usage: synth, state: .released)))
+        }
+
+        if latchedControlPressed, !held.contains(where: { $0.modifierFamily == nil }) {
+            latchedControlPressed = false
+            if held.remove(.controlLeft) != nil {
+                ups.append(.key(Key(usage: .controlLeft, state: .released)))
+            }
+        }
+
+        if let modifiers {
+            reconcileEnteredMods(against: modifiers, excluding: nil, into: &ups)
+        }
+        return ups
+    }
+
+    /// Loses keyboard focus: resets all held state and emits `Up.leave`.
+    public mutating func leave() -> [Up] {
+        entered = false
+        held.removeAll()
+        enteredMods.removeAll()
+        trackedRepeats.removeAll()
+        latchedControlPressed = false
+        return [.leave]
+    }
+
+    mutating func ensureEntered(
+        modifiers: Set<ModifierFamily>,
+        locks: Set<Lock>,
+        excluding: KeyUsage?,
+        into ups: inout [Up]
+    ) {
+        guard !entered else { return }
+        entered = true
+        let excludedFamily = excluding?.modifierFamily
+        let pressed: [KeyUsage] = ModifierFamily.allCases.compactMap { family in
+            guard modifiers.contains(family), family != excludedFamily else { return nil }
+            let usage = family.leftUsage
+            guard usage != excluding else { return nil }
+            return usage
+        }
+        let locked = Lock.allCases.filter { locks.contains($0) }
+        for usage in pressed {
+            held.insert(usage)
+            enteredMods.insert(usage)
+        }
+        if let enter = try? KeyboardEnter(pressed: pressed, locked: locked) {
+            ups.append(.keyboardEnter(enter))
+        }
+    }
+
+    private mutating func reconcileEnteredMods(
+        against modifiers: Set<ModifierFamily>,
+        excluding: KeyUsage?,
+        into ups: inout [Up]
+    ) {
+        let stale = enteredMods.filter { usage in
+            guard usage != excluding, let family = usage.modifierFamily else { return false }
+            return !modifiers.contains(family)
+        }.sorted()
+        for usage in stale {
+            enteredMods.remove(usage)
+            if held.remove(usage) != nil {
+                ups.append(.key(Key(usage: usage, state: .released)))
+            }
+        }
     }
 }

@@ -6,6 +6,8 @@
 	<string>$(VOXL_APP_GROUP)</string>
 	<key>VoxlMounterURL</key>
 	<string>$(VOXL_MOUNTER_URL)</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Stream microphone audio to the remote desktop when enabled.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
