@@ -16,8 +16,8 @@ pub(crate) mod ffi {
 }
 
 #[cfg(test)]
-pub use config::Level;
-pub use config::{Shape, Stream, Unleveled};
+pub use config::{Level, Unleveled};
+pub use config::{Shape, Stream};
 pub use encoder::{Encoder, Failed, Planes};
 #[cfg(test)]
 pub use obu::{undelimited, Undelimited, TEMPORAL_DELIMITER};

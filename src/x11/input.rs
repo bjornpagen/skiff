@@ -16,6 +16,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 struct Injector {
     conn: RustConnection,
@@ -34,8 +35,14 @@ struct Injector {
 impl Injector {
     fn open(display: &str, clipboard: ClipboardHandle, keymap: PathBuf) -> Result<Self, String> {
         let (conn, n) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
-        let s = &conn.setup().roots[n];
-        let root = s.root;
+        let (root, screen_w, screen_h) = {
+            let s = &conn.setup().roots[n];
+            (
+                s.root,
+                u32::from(s.width_in_pixels),
+                u32::from(s.height_in_pixels),
+            )
+        };
         let repeat_saved = repeat_off(&conn)?;
         let smooth = SmoothScroll::detect(&conn)?;
         log::info!(
@@ -48,8 +55,8 @@ impl Injector {
         Ok(Self {
             conn,
             root,
-            screen_w: u32::from(s.width_in_pixels),
-            screen_h: u32::from(s.height_in_pixels),
+            screen_w,
+            screen_h,
             repeat_saved,
             held_keys: HashSet::new(),
             held_buttons: [false; 16],

@@ -70,6 +70,7 @@ png = "0.18"
 nix = { version = "0.31", features = [
 	"fs",
 	"poll",
+	"signal",
 	"time",
 ] }
 x11rb = { version = "0.13", features = [

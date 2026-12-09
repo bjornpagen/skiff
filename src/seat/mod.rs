@@ -28,6 +28,8 @@ pub use sink::ControlReceiver;
 #[cfg(target_os = "linux")]
 pub use stats::Stats;
 pub use token::SeatToken;
-pub use viewer::{Audience, Chain, Part, Viewer};
+#[cfg(test)]
+pub use viewer::Viewer;
+pub use viewer::{Audience, Chain, Part};
 #[cfg(target_os = "linux")]
 pub use wake::{wait_any, Waitable, Wake};

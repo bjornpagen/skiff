@@ -27,7 +27,7 @@ mod xvfb;
 #[cfg(target_os = "linux")]
 pub use capture::Capturer;
 #[cfg(target_os = "linux")]
-pub use desktop::{spawn as spawn_desktop, ClipboardHandle};
+pub use desktop::spawn as spawn_desktop;
 #[cfg(target_os = "linux")]
 pub use input::spawn as spawn_input;
 #[cfg(target_os = "linux")]
