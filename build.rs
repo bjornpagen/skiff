@@ -1,8 +1,8 @@
 fn main() {
     let target = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS");
-    let include_paths = unix_libs(&target);
+    let libs = unix_libs(&target);
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // libaom's AV1 encoder: the items src/av1.rs uses and no others, in Rust's case, so the
+    // libaom's AV1 encoder: the items src/av1/ uses and no others, in Rust's case, so the
     // module that includes them needs no lint of its own allowed.
     let mut b = bindgen::Builder::default()
         .header_contents(
@@ -16,11 +16,14 @@ fn main() {
     for item in AOM_ITEMS {
         b = b.allowlist_item(item);
     }
-    for p in &include_paths {
+    for p in &libs.aom_includes {
         b = b.clang_arg(format!("-I{}", p.display()));
     }
     let aom = b.generate().expect("bindgen libaom").to_string();
     std::fs::write(out.join("aom.rs"), aom).unwrap();
+    if target == "linux" {
+        generate_pipewire(&out, &libs.pipewire_includes);
+    }
     bundle_web(&out);
     println!("cargo:rerun-if-changed=build.rs");
 }
@@ -109,27 +112,104 @@ impl bindgen::callbacks::ParseCallbacks for RustCase {
     }
 }
 
-/// libaom, libyuv, Opus and PulseAudio from pkg-config; returns libaom's include paths. The
-/// daemon runs on Linux alone; elsewhere its core is built for its tests, which code
-/// with libaom and nothing else.
-fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
+struct LibIncludes {
+    aom_includes: Vec<std::path::PathBuf>,
+    pipewire_includes: Vec<std::path::PathBuf>,
+}
+
+/// PipeWire items `src/audio/pipewire/` uses on Linux.
+const PIPEWIRE_ITEMS: &[&str] = &[
+    "pw_init",
+    "pw_properties_new",
+    "pw_thread_loop_new",
+    "pw_thread_loop_destroy",
+    "pw_thread_loop_start",
+    "pw_thread_loop_stop",
+    "pw_thread_loop_get_loop",
+    "pw_stream_new_simple",
+    "pw_stream_destroy",
+    "pw_stream_connect",
+    "pw_stream_dequeue_buffer",
+    "pw_stream_queue_buffer",
+    "pw_stream_events",
+    "pw_stream_flags",
+    "pw_stream_state",
+    "pw_buffer",
+    "spa_direction",
+    "spa_buffer",
+    "spa_data",
+    "spa_chunk",
+    "spa_pod",
+    "SPA_DIRECTION_INPUT",
+    "SPA_DIRECTION_OUTPUT",
+    "SPA_PARAM_EnumFormat",
+    "SPA_TYPE_Object",
+    "SPA_TYPE_Id",
+    "SPA_TYPE_Int",
+    "SPA_TYPE_OBJECT_Format",
+    "SPA_FORMAT_mediaType",
+    "SPA_FORMAT_mediaSubtype",
+    "SPA_FORMAT_AUDIO_format",
+    "SPA_FORMAT_AUDIO_rate",
+    "SPA_FORMAT_AUDIO_channels",
+    "SPA_MEDIA_TYPE_audio",
+    "SPA_MEDIA_SUBTYPE_raw",
+    "SPA_AUDIO_FORMAT_S16_LE",
+    "SPA_AUDIO_FORMAT_S16_BE",
+    "PW_VERSION_STREAM_EVENTS",
+];
+
+fn generate_pipewire(out: &std::path::Path, include_paths: &[std::path::PathBuf]) {
+    let mut b = bindgen::Builder::default()
+        .header_contents(
+            "pipewire_voxl.h",
+            "#include <pipewire/pipewire.h>\n\
+             #include <spa/utils/type.h>\n\
+             #include <spa/param/param.h>\n\
+             #include <spa/param/format.h>\n\
+             #include <spa/param/audio/raw.h>\n",
+        )
+        .prepend_enum_name(false)
+        .derive_debug(false)
+        .layout_tests(false);
+    for item in PIPEWIRE_ITEMS {
+        b = b.allowlist_item(item);
+    }
+    for p in include_paths {
+        b = b.clang_arg(format!("-I{}", p.display()));
+    }
+    let pw = b.generate().expect("bindgen libpipewire-0.3").to_string();
+    std::fs::write(out.join("pipewire.rs"), pw).unwrap();
+}
+
+/// Native library probing: libaom everywhere; libyuv, Opus, and PipeWire on Linux;
+/// native AudioToolbox/CoreAudio/CoreFoundation/Foundation frameworks on macOS.
+fn unix_libs(target: &str) -> LibIncludes {
     let aom = pkg_config::probe_library("aom").expect("aom");
-    let libs: &[&str] = match target {
-        "linux" => &["libyuv", "opus", "libpulse-simple"],
-        _ => &[],
-    };
-    let others: Vec<_> = libs
-        .iter()
-        .filter_map(|&l| match pkg_config::probe_library(l) {
-            // libyuv's CMake install writes no libyuv.pc, so Arch's and Debian's packages
-            // have none: link it from the default library path.
-            Err(_) if l == "libyuv" => {
-                println!("cargo:rustc-link-lib=yuv");
-                None
+    let mut others = Vec::new();
+    let mut pipewire_includes = Vec::new();
+    match target {
+        "linux" => {
+            match pkg_config::probe_library("libyuv") {
+                Ok(lib) => others.push(lib),
+                // libyuv's CMake install writes no libyuv.pc, so Arch's and Debian's packages
+                // have none: link it from the default library path.
+                Err(_) => println!("cargo:rustc-link-lib=yuv"),
             }
-            lib => Some(lib.expect(l)),
-        })
-        .collect();
+            others.push(pkg_config::probe_library("opus").expect("opus"));
+            let pw = pkg_config::probe_library("libpipewire-0.3").expect("libpipewire-0.3");
+            pipewire_includes = pw.include_paths.clone();
+            others.push(pw);
+        }
+        "macos" => {
+            println!("cargo:rustc-link-lib=framework=AudioToolbox");
+            println!("cargo:rustc-link-lib=framework=CoreAudio");
+            println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+            println!("cargo:rustc-link-lib=objc");
+        }
+        _ => {}
+    }
     // Embed library dirs so the binary runs outside the build shell.
     let dirs: Vec<_> = std::iter::once(&aom)
         .chain(others.iter())
@@ -138,7 +218,10 @@ fn unix_libs(target: &str) -> Vec<std::path::PathBuf> {
     for p in &dirs {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.display());
     }
-    aom.include_paths
+    LibIncludes {
+        aom_includes: aom.include_paths,
+        pipewire_includes,
+    }
 }
 
 /// Bundles the TypeScript web client (web/src) into OUT_DIR/web, which the server

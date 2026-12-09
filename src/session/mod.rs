@@ -1,9 +1,6 @@
-//! The daemon's sessions: one for each `voxl attach`, which is a viewer's relay come over
-//! ssh. A session is its control connection (the ssh channel: hello, input, clipboard,
-//! cursor, microphone, and the word of each video update the page took) and the lane the
-//! relay attaches to it through a tunnel, which carries video and audio one way. The daemon
-//! serves no network port: the control socket and the lane socket are unix sockets,
-//! reached only through ssh and the tunnel's end on this machine.
+//! Daemon session transport: Unix domain sockets (`$RUNTIME/control` and
+//! `$RUNTIME/lane-stream`), `voxl attach`, local queries (`Opening`/`Answer`), and
+//! single-seat control/lane handling over `crate::protocol`.
 
 pub mod attach;
 pub mod control;
@@ -15,28 +12,22 @@ pub mod sender;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "linux")]
+use crate::seat::Desk;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-/// The folder everything the daemon opens by name is in (`--runtime`): its two sockets,
-/// the microphone's FIFO and the keymap's scratch file, each by a fixed name. The host
-/// makes it at boot (a tmpfiles.d rule, setgid to the group the tunnel's user is in); the
-/// daemon and its subcommands take it only if it is a folder of this user's that nobody
-/// else may write in, so no other user can put a socket or a FIFO of theirs where these
-/// are looked for.
-#[derive(Clone, Debug, PartialEq)]
+/// Trusted runtime directory (`--runtime`) holding the daemon's sockets and keymap file.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime(PathBuf);
 
-/// Why a runtime folder is not taken.
-#[derive(Debug, PartialEq)]
+/// Why a runtime folder is refused.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Untrusted {
-    /// It cannot be looked at (missing, say), as the error says.
     Unread(String),
     NotAFolder,
-    /// Another user's: the uid that owns it.
     NotOurs(u32),
-    /// Others may write in it: its mode.
     OthersWrite(u32),
 }
 
@@ -52,12 +43,12 @@ impl std::fmt::Display for Untrusted {
 }
 
 impl Runtime {
-    /// `dir`, if it is a folder this user owns that others may not write in. Its link, if
-    /// it is one, is not followed: the folder itself is what is judged.
+    /// Validates `dir` (without following symlinks) as a directory owned by this user and
+    /// not world-writable.
     pub fn open(dir: PathBuf) -> Result<Runtime, Untrusted> {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::symlink_metadata(&dir).map_err(|e| Untrusted::Unread(e.to_string()))?;
-        // SAFETY: getuid has no failure and touches nothing.
+        // SAFETY: getuid has no failure mode and reads no memory.
         let me = unsafe { libc::getuid() };
         if !md.is_dir() {
             return Err(Untrusted::NotAFolder);
@@ -71,7 +62,6 @@ impl Runtime {
         Ok(Runtime(dir))
     }
 
-    /// The daemon's two sockets in it.
     pub fn sockets(&self) -> Sockets {
         Sockets {
             control: self.control(),
@@ -79,26 +69,16 @@ impl Runtime {
         }
     }
 
-    /// The control socket `voxl attach` and the queries connect to.
     pub fn control(&self) -> PathBuf {
         self.0.join("control")
     }
 
-    /// The FIFO PulseAudio's pipe source reads as the desktop's microphone.
-    #[cfg(target_os = "linux")]
-    pub fn mic(&self) -> PathBuf {
-        self.0.join("mic")
-    }
-
-    /// The scratch keycodes voxl has remapped, to be undone after a crash.
     pub fn keymap(&self) -> PathBuf {
         self.0.join("keymap")
     }
 }
 
-/// Writes `bytes` as the file at `path`, this user's alone (0600) whatever the umask and
-/// whatever mode a file already there had: the runtime folder's group may reach only the
-/// lane socket.
+/// Writes `bytes` to `path` with strict `0600` permissions regardless of umask or prior mode.
 pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -112,19 +92,16 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     f.write_all(bytes)
 }
 
-/// The daemon's two sockets.
-#[derive(Clone, Debug, PartialEq)]
+/// The daemon's two Unix sockets.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sockets {
-    /// `voxl attach` connects here; only this user's processes are let in.
     pub control: PathBuf,
-    /// Each connection the tunnel carries from a relay's lane socket arrives here.
     pub lane: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
-/// Binds the daemon's two sockets and serves sessions on them until the daemon ends; a
-/// socket that cannot be bound is the error, and nothing is served.
-pub async fn serve(sockets: &Sockets, daemon: Arc<control::Daemon>) -> Result<(), listen::Unbound> {
+/// Binds both Unix sockets and serves sessions and queries until the daemon exits.
+pub async fn serve(sockets: &Sockets, desk: Arc<Desk>) -> Result<(), listen::Unbound> {
     let control = listen::control(&sockets.control)?;
     let lane = listen::lane(&sockets.lane)?;
     log::info!(
@@ -132,7 +109,7 @@ pub async fn serve(sockets: &Sockets, daemon: Arc<control::Daemon>) -> Result<()
         sockets.control.display(),
         sockets.lane.display()
     );
-    tokio::spawn(lane::lanes(lane, daemon.hub.clone()));
-    control::serve(control, daemon).await;
+    tokio::spawn(lane::lanes(lane, desk.clone()));
+    control::serve(control, desk).await;
     Ok(())
 }

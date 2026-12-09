@@ -1,0 +1,229 @@
+//! X11 input injector implementing `crate::event::Inject` over XTEST, XKB, and XI2 scroll.
+
+use super::connection::sent;
+use super::desktop::ClipboardHandle;
+use super::keys::{plan_key, repeat_off, set_repeat, sync_locks, x_keycode, KeyStroke};
+use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, SmoothScroll};
+use super::text::{plan_text_commit, tap_strokes, unicode_to_keysym, ScratchKeymap, TextStep};
+use crate::event::{DesktopInput, Inject, Input};
+use crate::keys::KeyUsage;
+use crate::protocol::{
+    ButtonState, Key, KeyState, KeyboardEnter, PointerFrame, TextCommit, TextDelete,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+
+struct Injector {
+    conn: RustConnection,
+    root: u32,
+    screen_w: u32,
+    screen_h: u32,
+    repeat_saved: [u8; 32],
+    held_keys: HashSet<KeyUsage>,
+    held_buttons: [bool; 16],
+    scroll: ScrollAccumulator,
+    smooth: SmoothScroll,
+    scratch: ScratchKeymap,
+    clipboard: ClipboardHandle,
+}
+
+impl Injector {
+    fn open(display: &str, clipboard: ClipboardHandle, keymap: PathBuf) -> Result<Self, String> {
+        let (conn, n) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
+        let s = &conn.setup().roots[n];
+        let root = s.root;
+        let repeat_saved = repeat_off(&conn)?;
+        let smooth = SmoothScroll::detect(&conn)?;
+        log::info!(
+            "X11 smooth scrolling via XTEST device {} (axes {}/{})",
+            smooth.device,
+            smooth.vaxis,
+            smooth.haxis
+        );
+        let scratch = ScratchKeymap::open(&conn, keymap)?;
+        Ok(Self {
+            conn,
+            root,
+            screen_w: u32::from(s.width_in_pixels),
+            screen_h: u32::from(s.height_in_pixels),
+            repeat_saved,
+            held_keys: HashSet::new(),
+            held_buttons: [false; 16],
+            scroll: ScrollAccumulator::new(),
+            smooth,
+            scratch,
+            clipboard,
+        })
+    }
+
+    fn fake(&self, ty: u8, detail: u8, x: i16, y: i16) {
+        sent(
+            self.conn
+                .xtest_fake_input(ty, detail, x11rb::CURRENT_TIME, self.root, x, y, 0),
+        );
+    }
+
+    fn stroke(&self, s: KeyStroke) {
+        match s {
+            KeyStroke::Press(kc) => self.fake(xproto::KEY_PRESS_EVENT, kc, 0, 0),
+            KeyStroke::Release(kc) => self.fake(xproto::KEY_RELEASE_EVENT, kc, 0, 0),
+        }
+    }
+
+    fn refresh_bounds(&mut self) {
+        if let Ok(cookie) = self.conn.get_geometry(self.root) {
+            if let Ok(geom) = cookie.reply() {
+                self.screen_w = u32::from(geom.width);
+                self.screen_h = u32::from(geom.height);
+            }
+        }
+    }
+
+    fn handle_pointer(&mut self, frame: PointerFrame) {
+        if let Some(pt) = frame.at() {
+            if (pt.x() >> 8) >= self.screen_w || (pt.y() >> 8) >= self.screen_h {
+                self.refresh_bounds();
+            }
+            let (x, y) = point_to_x11(pt, self.screen_w, self.screen_h);
+            self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
+        }
+        for ch in frame.buttons() {
+            let num = x11_button(ch.button);
+            let want = ch.state == ButtonState::Pressed;
+            if self.held_buttons[usize::from(num)] == want {
+                continue;
+            }
+            self.held_buttons[usize::from(num)] = want;
+            let ty = if want {
+                xproto::BUTTON_PRESS_EVENT
+            } else {
+                xproto::BUTTON_RELEASE_EVENT
+            };
+            self.fake(ty, num, 0, 0);
+        }
+        if let Some(scroll) = frame.scroll() {
+            if let Some((hx, vy)) = self.scroll.step(scroll) {
+                self.smooth.send(&self.conn, vy, hx);
+            }
+        }
+    }
+
+    fn handle_keyboard_enter(&mut self, enter: KeyboardEnter) {
+        for &usage in enter.pressed() {
+            if self.held_keys.insert(usage) {
+                self.stroke(KeyStroke::Press(x_keycode(usage)));
+            }
+        }
+        if let Err(e) = sync_locks(&self.conn, enter.locked()) {
+            log::warn!("XKB lock sync failed: {e}");
+        }
+    }
+
+    fn handle_key(&mut self, key: Key) {
+        match key.state {
+            KeyState::Pressed => {
+                if !self.held_keys.insert(key.usage) {
+                    return;
+                }
+            }
+            KeyState::Repeated => {
+                if !self.held_keys.contains(&key.usage) {
+                    return;
+                }
+            }
+            KeyState::Released => {
+                if !self.held_keys.remove(&key.usage) {
+                    return;
+                }
+            }
+        }
+        for s in plan_key(key) {
+            self.stroke(s);
+        }
+    }
+
+    fn tap_usage(&self, usage: KeyUsage) {
+        let kc = x_keycode(usage);
+        let held = self.held_keys.contains(&usage);
+        for s in tap_strokes(kc, held) {
+            self.stroke(s);
+        }
+    }
+
+    fn handle_text_commit(&mut self, commit: TextCommit) {
+        for step in plan_text_commit(commit.as_str()) {
+            match step {
+                TextStep::Return => self.tap_usage(KeyUsage::Enter),
+                TextStep::Tab => self.tap_usage(KeyUsage::Tab),
+                TextStep::Char(c) => {
+                    let ks = unicode_to_keysym(c);
+                    if let Some(kc) = self.scratch.keycode_for(&self.conn, ks) {
+                        self.stroke(KeyStroke::Press(kc));
+                        self.stroke(KeyStroke::Release(kc));
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_text_delete(&self, delete: TextDelete) {
+        for _ in 0..delete.before() {
+            self.tap_usage(KeyUsage::Backspace);
+        }
+        for _ in 0..delete.after() {
+            self.tap_usage(KeyUsage::Delete);
+        }
+    }
+
+    fn release_all(&mut self) {
+        for usage in std::mem::take(&mut self.held_keys) {
+            self.stroke(KeyStroke::Release(x_keycode(usage)));
+        }
+        for b in 1..self.held_buttons.len() {
+            if self.held_buttons[b] {
+                self.held_buttons[b] = false;
+                self.fake(xproto::BUTTON_RELEASE_EVENT, b as u8, 0, 0);
+            }
+        }
+        self.scroll.reset();
+    }
+}
+
+impl Inject for Injector {
+    fn inject(&mut self, ev: DesktopInput) {
+        match ev {
+            DesktopInput::Pointer(frame) => self.handle_pointer(frame),
+            DesktopInput::KeyboardEnter(enter) => self.handle_keyboard_enter(enter),
+            DesktopInput::Key(key) => self.handle_key(key),
+            DesktopInput::TextCommit(commit) => self.handle_text_commit(commit),
+            DesktopInput::TextDelete(delete) => self.handle_text_delete(delete),
+            DesktopInput::Selection(sel) => self.clipboard.set_blocking(sel),
+            DesktopInput::ReleaseAll => self.release_all(),
+        }
+    }
+
+    fn flush(&mut self) {
+        sent(self.conn.flush());
+    }
+
+    fn finish(&mut self) {
+        self.release_all();
+        self.scratch.restore(&self.conn);
+        if let Err(e) = set_repeat(&self.conn, &self.repeat_saved) {
+            log::error!("key repeat restore failed: {e}");
+        }
+        if let Err(e) = self.conn.sync() {
+            log::error!("final X11 input sync failed: {e}");
+        }
+    }
+}
+
+/// Spawns the X11 input injection thread.
+pub fn spawn(display: &str, clipboard: ClipboardHandle, keymap: PathBuf) -> Result<Input, String> {
+    let inj = Injector::open(display, clipboard, keymap)?;
+    crate::event::spawn(move || inj)
+}

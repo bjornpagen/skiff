@@ -57,8 +57,6 @@ libc = "0.2"
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Screenshots (`voxl screenshot`).
-png = "0.18"
 parking_lot = "0.12"
 log = { version = "0.4", features = ["std"] }
 env_logger = "0.11"
@@ -67,16 +65,14 @@ futures-util = { version = "0.3", default-features = false, features = [
 ] }
 getrandom = "0.3"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+# Screenshots (`voxl screenshot`).
+png = "0.18"
 nix = { version = "0.31", features = [
 	"fs",
 	"poll",
-	"signal",
-	"socket",
 	"time",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = [
 	"shm",
 	"damage",
@@ -89,6 +85,13 @@ x11rb = { version = "0.13", features = [
 ] }
 
 [dev-dependencies]
+png = "0.18"
+nix = { version = "0.31", features = [
+	"fs",
+	"poll",
+	"socket",
+	"time",
+] }
 # Tests run the sessions on tokio's paused clock (`start_paused`), so time is the test's.
 tokio = { version = "1", features = ["test-util"] }
 # Tests read back the floats the daemon writes as JSON exactly, as a browser does.

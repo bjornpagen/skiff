@@ -1,0 +1,33 @@
+//! Single-seat daemon core replacing the legacy multi-client hub.
+//!
+//! At most one session holds the seat at any instant (`Seat::Empty | Seat::Taken`).
+//! Joining displaces any prior occupant, flushes `Down::Ended(Displaced)` before closing,
+//! cancels the old reader without aborting its writer, and synchronously releases all
+//! held inputs and audio before the new session begins.
+
+pub mod desk;
+mod desk_media;
+pub mod input_state;
+pub mod link;
+#[allow(clippy::module_inception)]
+pub mod seat;
+pub mod session;
+pub mod sink;
+pub mod stats;
+#[cfg(test)]
+pub(crate) mod tests;
+pub mod token;
+pub mod viewer;
+pub mod wake;
+
+pub use desk::Desk;
+#[cfg(test)]
+pub use input_state::InputRefused;
+pub use input_state::InputState;
+pub use sink::ControlReceiver;
+#[cfg(target_os = "linux")]
+pub use stats::Stats;
+pub use token::SeatToken;
+pub use viewer::{Audience, Chain, Part, Viewer};
+#[cfg(target_os = "linux")]
+pub use wake::{wait_any, Waitable, Wake};

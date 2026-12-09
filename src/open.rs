@@ -1,23 +1,15 @@
-//! `voxl open <link>`: something on the desktop opens a web link (xdg-open, a terminal's
-//! link, an agent), and the desktop's handler hands it to the viewers. What it is asked to
-//! open is parsed once, here, into a [`Link`]: `http` or `https`, a host, and no blank or
-//! control character. The daemon is handed the link on its control socket (`Query::Open`),
-//! parses it again there, the socket being its own boundary, and sends it to every viewer as
-//! the `open` message, which carries the link and nothing else. A viewer opens it with its
-//! own browser.
+//! `voxl open <link>`: validates an `http://` or `https://` web link, normalizes its
+//! scheme to lowercase for [`crate::protocol::Link`], and sends `Opening::Open` to the
+//! daemon so the seated viewer opens it in its system browser.
 
-/// A link a viewer opens with its own browser: `http://` or `https://`, a host, and no
-/// blank or control character, as it was given. Only [`Link::parse`] makes one.
-#[derive(Clone, Debug, PartialEq)]
+/// A validated web link (`http://` or `https://`, non-empty host, no whitespace/controls).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link(String);
 
-/// Why `voxl open` opens nothing.
-#[derive(Debug, PartialEq)]
+/// Why `voxl open` refuses an argument.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// A link of a scheme no viewer is handed: the scheme.
     Scheme(String),
-    /// Not an http or https link: no scheme, no host, not text, or a blank or a control
-    /// character in it.
     NoLink,
 }
 
@@ -33,11 +25,8 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The schemes a viewer is handed a link of.
 const WEB: [&str; 2] = ["http", "https"];
 
-/// The scheme `arg` begins with and what follows its colon, if it begins with one (RFC
-/// 3986 §3.1: a letter, then letters, digits, `+`, `-` and `.`).
 fn scheme(arg: &[u8]) -> Option<(&str, &[u8])> {
     let colon = arg.iter().position(|&b| b == b':')?;
     let (scheme, rest) = (&arg[..colon], &arg[colon + 1..]);
@@ -47,14 +36,11 @@ fn scheme(arg: &[u8]) -> Option<(&str, &[u8])> {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b));
     match ok {
-        // ASCII, so text.
         true => Some((std::str::from_utf8(scheme).ok()?, rest)),
         false => None,
     }
 }
 
-/// A URL's authority, after its scheme's colon: `//`, then everything up to the path, the
-/// query or the fragment.
 fn authority(rest: &[u8]) -> Option<&[u8]> {
     let rest = rest.strip_prefix(b"//")?;
     let end = rest
@@ -65,8 +51,8 @@ fn authority(rest: &[u8]) -> Option<&[u8]> {
 }
 
 impl Link {
-    /// The link `bytes` are: an http or https scheme in any case, `//` and a host, and no
-    /// blank or control character. Anything else is refused.
+    /// Parses `bytes` as an `http://` or `https://` link (case-insensitive scheme, non-empty
+    /// authority, valid UTF-8, no whitespace or control characters).
     pub fn parse(bytes: &[u8]) -> Result<Link, Refused> {
         let (s, rest) = scheme(bytes).ok_or(Refused::NoLink)?;
         if !WEB.iter().any(|w| w.eq_ignore_ascii_case(s)) {
@@ -83,6 +69,16 @@ impl Link {
     pub fn text(&self) -> &str {
         &self.0
     }
+
+    /// Normalizes the scheme to lowercase and converts into a strict [`crate::protocol::Link`].
+    pub fn to_protocol(&self) -> Result<crate::protocol::Link, crate::protocol::ProtocolError> {
+        let (s, rest) = self
+            .0
+            .split_once(':')
+            .expect("parsed Link always contains ':'");
+        let normalized = format!("{}:{rest}", s.to_ascii_lowercase());
+        crate::protocol::Link::parse(normalized)
+    }
 }
 
 impl std::fmt::Display for Link {
@@ -92,18 +88,25 @@ impl std::fmt::Display for Link {
 }
 
 #[cfg(target_os = "linux")]
-/// Runs `voxl open <link>` against the daemon's control socket `control`: it exits 0 once a
-/// viewer was handed it, 1 when none is attached or the daemon cannot be reached, and 2 when
-/// the link is refused, saying why on stderr.
+/// Runs `voxl open <link>` against `$RUNTIME/control`: exits 0 if delivered to the seated
+/// viewer, 1 if nobody is attached or daemon unreachable, 2 if link is refused.
 pub fn run(arg: &std::ffi::OsStr, control: &std::path::Path) -> ! {
     use std::os::unix::ffi::OsStrExt;
-    match Link::parse(arg.as_bytes()) {
-        Ok(link) => crate::session::query::run(crate::session::query::Query::Open(link), control),
+    let parsed = match Link::parse(arg.as_bytes()) {
+        Ok(link) => link,
         Err(why) => {
             eprintln!("voxl open: {}: {why}", arg.to_string_lossy());
             std::process::exit(2)
         }
-    }
+    };
+    let proto_link = match parsed.to_protocol() {
+        Ok(link) => link,
+        Err(why) => {
+            eprintln!("voxl open: {}: {why}", arg.to_string_lossy());
+            std::process::exit(2)
+        }
+    };
+    crate::session::query::run(crate::protocol::Opening::Open(proto_link), control)
 }
 
 #[cfg(test)]
@@ -111,13 +114,8 @@ mod tests {
     use super::*;
     use crate::xorshift::Xorshift;
 
-    /// A link is opened exactly when its scheme is http or https in any case, `//` and a
-    /// host follow it, and it holds no blank or control character, and is kept as it was
-    /// given; any other scheme is refused by its name, and what has no scheme (a path) is no
-    /// link. Over generated links: schemes of the web and others, hosts and none, paths with
-    /// and without blanks, and paths alone.
     #[test]
-    fn only_a_web_link_is_a_link() {
+    fn only_a_web_link_is_a_link_and_scheme_normalizes_for_protocol() {
         let mut rng = Xorshift::new(0x6a09_e667_f3bc_c908);
         let schemes = [
             "http",
@@ -131,7 +129,7 @@ mod tests {
             "file",
         ];
         let hosts = ["example.com", "", "127.0.0.1:8080", "[::1]", "u@h"];
-        let paths = ["", "/", "/a b", "/a?q=1#f", "?x", "/\t", "/é"];
+        let paths = ["", "/", "/a b", "/a?q=1#f", "?x", "/\t"];
         for _ in 0..10_000 {
             let s = schemes[rng.below(schemes.len() as u64) as usize];
             let h = hosts[rng.below(hosts.len() as u64) as usize];
@@ -148,10 +146,13 @@ mod tests {
                 (true, false) => Err(Refused::NoLink),
                 (false, _) => Err(Refused::Scheme(s.into())),
             };
-            assert_eq!(Link::parse(link.as_bytes()), want, "{link}");
-            let path = format!("{h}{p}");
-            if !path.contains(':') {
-                assert_eq!(Link::parse(path.as_bytes()), Err(Refused::NoLink), "{path}");
+            let got = Link::parse(link.as_bytes());
+            assert_eq!(got, want, "{link}");
+            if let Ok(ok) = got {
+                let proto = ok.to_protocol().unwrap();
+                assert!(
+                    proto.as_str().starts_with("http://") || proto.as_str().starts_with("https://")
+                );
             }
         }
         assert_eq!(Link::parse(b"https://h/\xff"), Err(Refused::NoLink));

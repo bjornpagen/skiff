@@ -1,17 +1,16 @@
 //! `--help` and `--version`: printed instead of starting the daemon.
 
 const USAGE: &str = "
-Usage: voxl [--flag=value]...
+Usage: voxl [--runtime DIR]
        voxl attach [--runtime DIR]
-       voxl stats [--runtime DIR]           the pipeline's counts and each viewer, as JSON
+       voxl stats [--runtime DIR]           pipeline metrics and seated session, as JSON
        voxl screenshot [--runtime DIR]      the screen as a PNG on stdout
-       voxl open [--runtime DIR] LINK       the attached viewers open a web link
+       voxl open [--runtime DIR] LINK       open a web link on the seated viewer
        voxl relay ...
 
-Runs the daemon: streams the X display in $DISPLAY to the sessions that attach to it. A
-session is `voxl attach` run over ssh (its control stream) and the lane its relay opens
-through a tunnel to the lane socket (video and audio); the daemon listens on unix sockets only. Flags take
---name=value or --name value; a switch alone is true.
+Runs the single-seat daemon: streams the desktop as AV1 video and 48 kHz Opus audio
+(PipeWire on Linux) over protobuf Unix sockets. `voxl attach` opens a session control
+stream over ssh; a second viewer cleanly displaces the first.
 
 Flags:
 ";
@@ -21,15 +20,13 @@ const END: &str = "
   -V, --version                 print the version and exit
 ";
 
-/// What `--help` prints.
 fn help(version: &str) -> String {
     format!(
-        "voxl {version}: low-latency desktop streaming for the browser.\n{USAGE}{}{END}",
+        "voxl {version}: low-latency single-seat desktop streaming.\n{USAGE}{}{END}",
         flags()
     )
 }
 
-/// The daemon's flags as `--help` lists them: each with what it is and its default.
 fn flags() -> String {
     crate::FLAGS
         .map(crate::Which::flag)
@@ -38,15 +35,12 @@ fn flags() -> String {
         .collect()
 }
 
-/// Which of the two the arguments ask for, if either. Help wins over version: the order
-/// of the variants is which wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Request {
     Help,
     Version,
 }
 
-/// The words that ask for either, each with what it asks for.
 const ASKS: [(&str, Request); 4] = [
     ("-h", Request::Help),
     ("--help", Request::Help),
@@ -62,7 +56,6 @@ fn request(args: &[String]) -> Option<Request> {
 }
 
 #[cfg(target_os = "linux")]
-/// Prints the help or the version if the arguments ask for either, and says whether it did.
 pub fn print_if_asked(args: &[String]) -> bool {
     let version = env!("CARGO_PKG_VERSION");
     match request(args) {
@@ -82,9 +75,6 @@ pub fn print_if_asked(args: &[String]) -> bool {
 mod tests {
     use super::*;
 
-    /// `-h` or `--help` anywhere asks for the help, else `-V` or `--version` anywhere for
-    /// the version, else neither: over generated command lines of those, the daemon's
-    /// flags, near misses of them, and values.
     #[test]
     fn help_wins_then_version_then_the_daemon() {
         let mut rng = crate::xorshift::Xorshift::new(0x6a09_e667_f3bc_c908);
@@ -101,7 +91,6 @@ mod tests {
             "--Version",
             "help",
             "version",
-            "--resize-scale=2",
             "-",
             "--",
         ];
@@ -119,8 +108,6 @@ mod tests {
         }
     }
 
-    /// The help lists every flag the daemon reads, each once, on a line with what it is
-    /// and its default, and no flag it does not read.
     #[test]
     fn the_help_lists_every_flag_with_its_default() {
         let text = help("0");

@@ -3,5 +3,5 @@
 {pkgs ? import <nixpkgs> {}}:
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [pkg-config clang rustPlatform.bindgenHook esbuild typescript];
-  buildInputs = with pkgs; [libaom libyuv libopus libpulseaudio xorg.libX11 xorg.libXext xorg.libxcb];
+  buildInputs = with pkgs; [libaom libyuv libopus pipewire xorg.libX11 xorg.libXext xorg.libxcb];
 }
