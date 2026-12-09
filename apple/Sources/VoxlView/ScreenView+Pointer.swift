@@ -24,6 +24,7 @@
             _ action: (Surface, Desk) -> [Up]
         ) {
             guard case .live(let desk, .at(let fit)) = showing else { return }
+            boostPace()
             say(action(fit.surface, desk), stamp)
         }
 
@@ -127,6 +128,7 @@
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             takeKeys()
+            boostPace()
             let stamp: Stamp = event.map { .event(.pointer, $0.timestamp) } ?? .untimed
             if indirectTouch(in: touches) != nil {
                 handleIndirectMouse(touches, event, stamp)

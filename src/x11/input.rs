@@ -2,9 +2,12 @@
 
 use super::connection::sent;
 use super::desktop::ClipboardHandle;
-use super::keys::{plan_key, repeat_off, set_repeat, sync_locks, x_keycode, KeyStroke};
+use super::keys::{
+    caps_lock_active, plan_key, repeat_off, set_caps_lock, set_repeat, sync_locks, x_keycode,
+    KeyStroke,
+};
 use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, SmoothScroll};
-use super::text::{plan_text_commit, tap_strokes, unicode_to_keysym, ScratchKeymap, TextStep};
+use super::text::{tap_strokes, ScratchKeymap};
 use crate::event::{DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
 use crate::protocol::{
@@ -162,17 +165,71 @@ impl Injector {
     }
 
     fn handle_text_commit(&mut self, commit: TextCommit) {
-        for step in plan_text_commit(commit.as_str()) {
-            match step {
-                TextStep::Return => self.tap_usage(KeyUsage::Enter),
-                TextStep::Tab => self.tap_usage(KeyUsage::Tab),
-                TextStep::Char(c) => {
-                    let ks = unicode_to_keysym(c);
-                    if let Some(kc) = self.scratch.keycode_for(&self.conn, ks) {
-                        self.stroke(KeyStroke::Press(kc));
-                        self.stroke(KeyStroke::Release(kc));
+        self.scratch.refresh_if_changed(&self.conn);
+
+        let held_keycodes: HashSet<u8> = self.held_keys.iter().map(|&u| x_keycode(u)).collect();
+        let mut held_shifts = Vec::with_capacity(2);
+        for usage in [KeyUsage::ShiftLeft, KeyUsage::ShiftRight] {
+            if self.held_keys.contains(&usage) {
+                held_shifts.push(x_keycode(usage));
+            }
+        }
+        let shift_kc = self.scratch.shift_keycode();
+        if held_keycodes.contains(&shift_kc) && !held_shifts.contains(&shift_kc) {
+            held_shifts.push(shift_kc);
+        }
+
+        let plan = self
+            .scratch
+            .plan_text_commit(commit.as_str(), &held_keycodes, &held_shifts);
+        if plan.waves.is_empty() {
+            return;
+        }
+
+        let restore_caps_lock = if plan.needs_unmasked_shift {
+            match caps_lock_active(&self.conn) {
+                Ok(true) => {
+                    if let Err(e) = set_caps_lock(&self.conn, false) {
+                        log::warn!("clearing CapsLock before TextCommit failed: {e}");
+                        false
+                    } else {
+                        true
                     }
                 }
+                Ok(false) => false,
+                Err(e) => {
+                    log::warn!("querying XKB CapsLock state failed: {e}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        let mut persisted = false;
+        for (idx, wave) in plan.waves.iter().enumerate() {
+            if !wave.remaps.is_empty() {
+                if idx > 0 {
+                    // Close the async eviction race: ensure the X server has processed the
+                    // previous wave's keystrokes before remapping any scratch keycode.
+                    if let Err(e) = self.conn.sync() {
+                        log::error!("text wave sync before remap failed: {e}");
+                    }
+                }
+                if plan.newly_used_scratch && !persisted {
+                    self.scratch.persist_used();
+                    persisted = true;
+                }
+                self.scratch.apply_remaps(&self.conn, &wave.remaps);
+            }
+            for &stroke in &wave.strokes {
+                self.stroke(stroke);
+            }
+        }
+
+        if restore_caps_lock {
+            if let Err(e) = set_caps_lock(&self.conn, true) {
+                log::warn!("restoring CapsLock after TextCommit failed: {e}");
             }
         }
     }

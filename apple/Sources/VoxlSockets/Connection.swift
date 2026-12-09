@@ -14,6 +14,7 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
 
     public enum Event: Sendable {
         case front
+        case background
         case changed
         case asked
         case looked(Mounts)
@@ -34,7 +35,13 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
         switch (self, event) {
         case (.asleep, .front):
             return reach()
-        case (.asleep, _):
+        case (.asleep, .background), (.asleep, .changed), (.asleep, .asked),
+            (.asleep, .looked), (.asleep, .unread), (.asleep, .opened),
+            (.asleep, .refused), (.asleep, .live), (.asleep, .ended):
+            return .nothing
+
+        case (.reaching, .background), (.on, .background), (.stuck, .background):
+            self = .asleep
             return .nothing
 
         case (.reaching, .looked(let mounts)):
@@ -75,7 +82,9 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
                 self = .stuck(.broken(mount, end))
                 return .nothing
             }
-        case (.on, _):
+        case (.on, .front), (.on, .changed), (.on, .asked),
+            (.on, .looked), (.on, .unread), (.on, .opened),
+            (.on, .refused), (.on, .live), (.on, .ended):
             return .nothing
 
         case (.stuck(let stuck), .front):

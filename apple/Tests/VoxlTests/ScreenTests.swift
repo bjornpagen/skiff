@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 
 #if canImport(CoreGraphics)
@@ -104,5 +105,70 @@ import Testing
         osk.compose("dropped")
         osk.dismissed()
         #expect(osk.composing.isEmpty)
+    }
+
+    @Test func screenShowingStaysLiveAcrossVisibilityChangesWithoutFramesAndDimsOnlyOnSessionStop()
+        throws
+    {
+        let desk = try Desk(width: 2388, height: 1668)
+        let window = WindowSize(width: 1194, height: 834)
+        let wish = try #require(DisplayTarget.wish(for: window, scale: 2.0))
+        let fit = try Fit(desk, in: window, pixelsPerPoint: 2.0)
+
+        var showing = ScreenShowing.nothing(.open)
+        showing.attach()
+        #expect(showing == .nothing(.open))
+        showing.opened()
+        #expect(showing == .nothing(.picture))
+        showing.receiveFrame(desk)
+        showing.lay { _ in .at(fit) }
+        #expect(showing == .live(desk, .at(fit)))
+
+        // Transient hide -> show (e.g. Control Center / app switcher / idle desktop returning 0
+        // frames) MUST keep .live instead of getting stuck in .stale!
+        showing.sightChanged(from: .shown(wish), to: .hidden)
+        #expect(showing == .live(desk, .at(fit)))
+        showing.sightChanged(from: .hidden, to: .shown(wish))
+        #expect(showing == .live(desk, .at(fit)))
+
+        // Only session teardown/end transitions .live -> .stale.
+        showing.sessionStopped()
+        #expect(showing == .stale(desk, .at(fit)))
+    }
+
+    @Test func displayCadenceBoostsOnlyOnIdleEdgeAndDropsToIdleAfterHoldDuration() {
+        let now = Mutex<UInt64>(10_000_000_000)
+        let gate = DisplayCadenceGate(nowNs: { now.withLock { $0 } })
+
+        #expect(!gate.isBoosted)
+        // First frame/input transitions .idle -> .boosted (returns true -> single @MainActor wake).
+        #expect(gate.recordActivity())
+        #expect(gate.isBoosted)
+
+        // Sustained 120 fps frames while .boosted all return false (zero @MainActor hops).
+        for _ in 0..<120 {
+            now.withLock { $0 += 8_333_333 }
+            #expect(!gate.recordActivity())
+        }
+        #expect(gate.isBoosted)
+
+        // Half a hold window after last frame: still boosted, returns exact remaining wait.
+        now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
+        #expect(gate.checkCooldown() == .continueWaiting(remainingNs: DisplayCadence.holdDurationNs / 2))
+        #expect(gate.isBoosted)
+
+        // Once the full hold window elapses with no new activity, transitions cleanly to .idle.
+        now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
+        #expect(gate.checkCooldown() == .fellIdle)
+        #expect(!gate.isBoosted)
+
+        // Next frame wakes immediately on .idle -> .boosted edge.
+        now.withLock { $0 += 50_000_000 }
+        #expect(gate.recordActivity())
+        #expect(gate.isBoosted)
+
+        // Focus loss / hide suspends immediately to .idle.
+        gate.suspend()
+        #expect(!gate.isBoosted)
     }
 }

@@ -24,9 +24,12 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
     private let ring = AudioRingBuffer(minimumCapacity: 32_768)
     private let state = Mutex(DecoderState())
     private let engine = AVAudioEngine()
+    private let session: AudioSessionCoordinator
     private var sourceNode: AVAudioSourceNode?
 
-    public init() {}
+    public init(session: AudioSessionCoordinator = .shared) {
+        self.session = session
+    }
 
     deinit {
         stop()
@@ -45,9 +48,13 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
         let alreadyRunning = state.withLock { $0.running }
         if alreadyRunning { return }
 
-        #if os(iOS)
-            try configurePlaybackSession()
-        #endif
+        try session.activatePlayer()
+        var started = false
+        defer {
+            if !started {
+                session.deactivatePlayer()
+            }
+        }
 
         let renderFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -86,9 +93,10 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
         engine.prepare()
         try engine.start()
         state.withLock { $0.running = true }
+        started = true
     }
 
-    /// Stops playback and resets buffered audio.
+    /// Stops playback, resets buffered audio, and releases the shared `AVAudioSession` if idle.
     public func stop() {
         let wasRunning = state.withLock { state -> Bool in
             let prev = state.running
@@ -103,6 +111,9 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
             sourceNode = nil
         }
         ring.reset()
+        if wasRunning {
+            session.deactivatePlayer()
+        }
     }
 
     /// Decodes one incoming `AudioPacket` and pushes stereo Float32 PCM into the ring buffer.
@@ -165,19 +176,4 @@ public final class AudioPlayer: AudioOutput, @unchecked Sendable {
             }
         }
     }
-
-    #if os(iOS)
-        private func configurePlaybackSession() throws {
-            let session = AVAudioSession.sharedInstance()
-            if session.category != .playAndRecord {
-                try session.setCategory(
-                    .playback,
-                    mode: .default,
-                    options: [.mixWithOthers])
-            }
-            try session.setPreferredSampleRate(OpusFormat.sampleRate)
-            try session.setPreferredIOBufferDuration(0.01)
-            try session.setActive(true)
-        }
-    #endif
 }

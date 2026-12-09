@@ -101,9 +101,19 @@ private struct DeskView: View {
             }
         }
         .onChange(of: phase, initial: true) { _, now in
-            if now == .active { happen(.front) }
+            switch now {
+            case .active:
+                happen(.front)
+            case .background:
+                happen(.background)
+            case .inactive:
+                break
+            @unknown default:
+                break
+            }
         }
-        .task {
+        .task(id: phase == .active) {
+            guard phase == .active else { return }
             for await _ in Signals.of(folder: folder) { happen(.changed) }
         }
     }

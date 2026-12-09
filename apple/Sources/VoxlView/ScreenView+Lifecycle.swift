@@ -20,14 +20,9 @@
             case (.unseen, .hidden), (.detached, _):
                 break
             }
-            switch (was, next) {
-            case (.hidden, .shown):
+            showing.sightChanged(from: was, to: next)
+            if case (.hidden, .shown) = (was, next) {
                 presenter.restoreIfNeeded()
-            case (.shown, .hidden):
-                rest()
-                mark()
-            case (.shown, .shown), (.hidden, .hidden):
-                break
             }
             updatePace()
         }
@@ -35,6 +30,8 @@
         func configurePace(_ pace: Pace) {
             guard currentPace != pace || (pace == .full && paceLink == nil) else { return }
             currentPace = pace
+            cooldownTimer?.invalidate()
+            cooldownTimer = nil
             paceLink?.invalidate()
             paceLink = nil
             if pace == .full {
@@ -46,16 +43,90 @@
             updatePace()
         }
 
+        private var canBoostPace: Bool {
+            guard paceLink != nil,
+                currentPace == .full,
+                isWindowActive,
+                window?.windowScene?.screen != nil,
+                case .running = running,
+                case .shown = sight
+            else { return false }
+            return true
+        }
+
+        func boostPace() {
+            guard canBoostPace else { return }
+            _ = cadence.recordActivity()
+            applyBoostedPace()
+        }
+
+        func syncPaceFromActivity() {
+            guard canBoostPace else {
+                suspendPace()
+                return
+            }
+            if cadence.isBoosted {
+                applyBoostedPace()
+            } else {
+                paceLink?.isPaused = true
+            }
+        }
+
+        func suspendPace() {
+            cooldownTimer?.invalidate()
+            cooldownTimer = nil
+            cadence.suspend()
+            paceLink?.isPaused = true
+        }
+
         func updatePace() {
-            guard let link = paceLink else { return }
-            switch (running, sight, window?.windowScene?.screen) {
-            case (.running, .shown, let screen?):
-                let most = Float(screen.maximumFramesPerSecond)
-                link.preferredFrameRateRange = CAFrameRateRange(
-                    minimum: most, maximum: most, preferred: most)
+            guard canBoostPace else {
+                suspendPace()
+                return
+            }
+            if cadence.isBoosted {
+                applyBoostedPace()
+            } else {
+                paceLink?.isPaused = true
+            }
+        }
+
+        private func applyBoostedPace() {
+            guard let link = paceLink, let screen = window?.windowScene?.screen else { return }
+            let most = Float(screen.maximumFramesPerSecond)
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: most, maximum: most, preferred: most)
+            if link.isPaused {
                 link.isPaused = false
-            default:
-                link.isPaused = true
+            }
+            if cooldownTimer == nil {
+                armCooldownTimer(afterNs: DisplayCadence.holdDurationNs)
+            }
+        }
+
+        private func armCooldownTimer(afterNs delayNs: UInt64) {
+            cooldownTimer?.invalidate()
+            let seconds = Double(delayNs) / 1_000_000_000.0
+            let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.checkPaceCooldown()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            cooldownTimer = timer
+        }
+
+        private func checkPaceCooldown() {
+            cooldownTimer = nil
+            guard canBoostPace else {
+                suspendPace()
+                return
+            }
+            switch cadence.checkCooldown() {
+            case .fellIdle:
+                paceLink?.isPaused = true
+            case .continueWaiting(let remainingNs):
+                armCooldownTimer(afterNs: remainingNs)
             }
         }
 
@@ -98,11 +169,22 @@
             super.didMoveToWindow()
             if let scene = window?.windowScene {
                 switch scene.activationState {
-                case .foregroundActive, .foregroundInactive: inForeground = true
-                case .background, .unattached: inForeground = false
-                @unknown default: inForeground = false
+                case .foregroundActive:
+                    inForeground = true
+                    isWindowActive = true
+                case .foregroundInactive:
+                    inForeground = true
+                    isWindowActive = false
+                case .background, .unattached:
+                    inForeground = false
+                    isWindowActive = false
+                @unknown default:
+                    inForeground = false
+                    isWindowActive = false
                 }
                 takeKeys()
+            } else {
+                isWindowActive = false
             }
             see()
         }
@@ -144,6 +226,7 @@
         @objc private func sceneLeft(_ notification: Notification) {
             guard isOurs(notification) else { return }
             inForeground = false
+            isWindowActive = false
             see()
         }
 
@@ -156,13 +239,20 @@
         @objc private func sceneActive(_ notification: Notification) {
             guard isOurs(notification) else { return }
             inForeground = true
+            isWindowActive = true
             see()
-            if case .shown = sight { presenter.restoreIfNeeded() }
+            if case .shown = sight {
+                presenter.restoreIfNeeded()
+                boostPace()
+            }
             offerClipboard()
         }
 
         @objc private func sceneLostFocus(_ notification: Notification) {
             guard isOurs(notification) else { return }
+            isWindowActive = false
+            suspendPace()
+            keyBar.stopRepeating()
             releaseFocus()
         }
     }

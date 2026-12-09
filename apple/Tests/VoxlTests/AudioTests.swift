@@ -209,4 +209,64 @@ import Testing
         let ok = await consumer.value
         #expect(ok)
     }
+
+    @Test func audioSessionModeAndCoordinatorSerializeTransitionsAndDeactivateWhenIdle() throws {
+        #expect(AudioSessionMode(playerRunning: false, micRunning: false) == .inactive)
+        #expect(AudioSessionMode(playerRunning: true, micRunning: false) == .playback)
+        #expect(AudioSessionMode(playerRunning: false, micRunning: true) == .playAndRecord)
+        #expect(AudioSessionMode(playerRunning: true, micRunning: true) == .playAndRecord)
+
+        final class Log: @unchecked Sendable {
+            var modes: [AudioSessionMode] = []
+            var shouldFail = false
+        }
+        struct Boom: Error {}
+
+        let log = Log()
+        let coord = AudioSessionCoordinator { mode in
+            if log.shouldFail { throw Boom() }
+            log.modes.append(mode)
+        }
+
+        #expect(coord.mode == .inactive)
+
+        // inactive -> playback -> playAndRecord -> playback -> inactive
+        try coord.activatePlayer()
+        #expect(coord.mode == .playback)
+        // Redundant activation does not reapply.
+        try coord.activatePlayer()
+
+        try coord.activateMic()
+        #expect(coord.mode == .playAndRecord)
+
+        coord.deactivateMic()
+        #expect(coord.mode == .playback)
+
+        coord.deactivatePlayer()
+        #expect(coord.mode == .inactive)
+        // Redundant deactivation does not reapply.
+        coord.deactivatePlayer()
+
+        // Mic-only path: inactive -> playAndRecord -> inactive.
+        try coord.activateMic()
+        #expect(coord.mode == .playAndRecord)
+        coord.deactivateMic()
+        #expect(coord.mode == .inactive)
+
+        #expect(log.modes == [
+            .playback,
+            .playAndRecord,
+            .playback,
+            .inactive,
+            .playAndRecord,
+            .inactive,
+        ])
+
+        // Activation failure leaves coordinator cleanly in .inactive.
+        log.shouldFail = true
+        #expect(throws: Boom.self) {
+            try coord.activatePlayer()
+        }
+        #expect(coord.mode == .inactive)
+    }
 }

@@ -90,4 +90,45 @@ private struct World {
         #expect(world.happen(.changed) == [.look, .connect(Self.mountA)])
         #expect(world.hold == .on(Self.mountA, Fake(id: 3), .notYet))
     }
+
+    @Test func backgroundFromAnyStateTransitionsToAsleepAndSuppressesBackgroundReconnects() {
+        // 1. From .reaching (before .looked completes).
+        var reaching = Connection<Fake>.asleep
+        #expect(reaching.step(.front) == .look)
+        #expect(reaching == .reaching)
+        #expect(reaching.step(.background) == .nothing)
+        #expect(reaching == .asleep)
+
+        // 2. From .on (.notYet and .live).
+        for becomeLive in [false, true] {
+            var world = World(served: [Self.mountA], listening: [Self.mountA])
+            _ = world.happen(.front)
+            if becomeLive { _ = world.happen(.live(1)) }
+            #expect(world.happen(.background).isEmpty)
+            #expect(world.hold == .asleep)
+
+            // No event while .asleep may reconnect until .front arrives.
+            #expect(world.happen(.changed).isEmpty)
+            #expect(world.happen(.ended(1, .controlEnded("eof"))).isEmpty)
+            #expect(world.happen(.live(1)).isEmpty)
+            #expect(world.happen(.asked).isEmpty)
+            #expect(world.happen(.background).isEmpty)
+            #expect(world.hold == .asleep)
+
+            // Returning to foreground reconnects cleanly.
+            #expect(world.happen(.front) == [.look, .connect(Self.mountA)])
+            #expect(world.hold == .on(Self.mountA, Fake(id: 2), .notYet))
+        }
+
+        // 3. From .stuck (both transient and broken).
+        var stuckWorld = World(served: [], listening: [])
+        _ = stuckWorld.happen(.front)
+        #expect(stuckWorld.hold == .stuck(.nothing))
+        #expect(stuckWorld.happen(.background).isEmpty)
+        #expect(stuckWorld.hold == .asleep)
+        stuckWorld.served = [Self.mountA]
+        stuckWorld.listening = [Self.mountA]
+        #expect(stuckWorld.happen(.changed).isEmpty)
+        #expect(stuckWorld.hold == .asleep)
+    }
 }

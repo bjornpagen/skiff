@@ -6,6 +6,9 @@
 
     extension ScreenView {
         func handleFrameNotice(_ notice: SampleBufferPresenter.FrameNotice) {
+            guard case .running(let currentID, _, let onLive, _, _) = running,
+                currentID == notice.sessionID
+            else { return }
             if case .on(let stopwatch, let readout, _) = measuring,
                 stopwatch.showed(pipeUs: notice.pipeUs)
             {
@@ -16,21 +19,20 @@
                     ]))
             }
             let was = showing
-            showing = .live(notice.desk, .nowhere)
+            showing.receiveFrame(notice.desk)
             lay()
             if notice.isFirstFrame {
                 mark()
-                if case .running(_, _, let onLive, _, _) = running {
-                    onLive()
-                }
+                onLive()
             } else if case .stale = was {
                 mark()
             }
         }
 
         func sessionOpened(_ open: Open) {
-            if case .nothing(.open) = showing {
-                showing = .nothing(.picture)
+            let was = showing
+            showing.opened()
+            if showing != was {
                 mark()
             }
             if micWanted {
@@ -45,9 +47,7 @@
         }
 
         func rest() {
-            if case .live(let desk, let drawn) = showing {
-                showing = .stale(desk, drawn)
-            }
+            showing.sessionStopped()
         }
 
         func mark() {
@@ -78,11 +78,7 @@
         func lay() {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            switch showing {
-            case .nothing: break
-            case .stale(let desk, _): showing = .stale(desk, place(desk))
-            case .live(let desk, _): showing = .live(desk, place(desk))
-            }
+            showing.lay { place($0) }
             CATransaction.commit()
             drawCursor()
         }

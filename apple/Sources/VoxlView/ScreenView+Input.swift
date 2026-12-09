@@ -123,6 +123,7 @@
         }
 
         func struck(_ struck: KeyBar.Struck) {
+            boostPace()
             switch struck {
             case .down(let usage):
                 say(keyboard.press(usage: usage))
@@ -136,6 +137,7 @@
         }
 
         func type(_ typed: Typed) {
+            boostPace()
             say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
         }
 
@@ -165,6 +167,7 @@
         }
 
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            boostPace()
             for (key, at) in sortedKeys(in: presses) {
                 guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
                 let ups = keyboard.pressHID(
@@ -185,6 +188,7 @@
         }
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            boostPace()
             for (key, _) in sortedKeys(in: presses) {
                 guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
                 say(
@@ -224,6 +228,7 @@
                 let hid = UInt32(exactly: raw),
                 let usage = KeyUsage.fromHID(hid)
             else { return }
+            boostPace()
             say(keyboard.systemSaidDown(usage: usage))
         }
     }

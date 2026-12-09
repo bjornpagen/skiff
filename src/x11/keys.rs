@@ -96,6 +96,38 @@ pub(crate) fn sync_locks(
     Ok(())
 }
 
+/// Queries whether Caps Lock (`ModMask::LOCK`) is currently locked on the core XKB keyboard.
+#[cfg(target_os = "linux")]
+pub(crate) fn caps_lock_active(conn: &RustConnection) -> Result<bool, x11rb::errors::ReplyError> {
+    let reply = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
+    Ok(reply.locked_mods.contains(xproto::ModMask::LOCK))
+}
+
+/// Sets or clears Caps Lock (`ModMask::LOCK`) via fire-and-forget `xkb_latch_lock_state`,
+/// preserving Num Lock and all latched modifiers (Control/Alt/Meta).
+#[cfg(target_os = "linux")]
+pub(crate) fn set_caps_lock(
+    conn: &RustConnection,
+    locked: bool,
+) -> Result<(), x11rb::errors::ConnectionError> {
+    let values = if locked {
+        xproto::ModMask::LOCK
+    } else {
+        xproto::ModMask::from(0u16)
+    };
+    conn.xkb_latch_lock_state(
+        xkb::ID::USE_CORE_KBD.into(),
+        xproto::ModMask::LOCK,
+        values,
+        false,
+        xkb::Group::M1,
+        xproto::ModMask::from(0u16),
+        false,
+        0,
+    )?;
+    Ok(())
+}
+
 /// Disables X11 core keyboard autorepeat on every keycode, returning the prior 32-byte
 /// bitmask so `finish` restores it on clean shutdown.
 #[cfg(target_os = "linux")]

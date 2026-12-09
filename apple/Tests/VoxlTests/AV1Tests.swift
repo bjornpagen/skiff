@@ -285,4 +285,58 @@ private struct BitsOut {
         }
         #expect(forms.count > 50)
     }
+
+    @Test func sampleBufferPresenterPhaseTracksSessionIDAndRejectsStaleNotices() throws {
+        let d1 = try Desk(width: 2388, height: 1668)
+        let d2 = try Desk(width: 1668, height: 2388)
+
+        var phase = SampleBufferPresenter.Phase.idle
+        // Idle drops frames cleanly.
+        #expect(phase.present(sessionID: 1, desk: d1, pipeUs: 100, alwaysNotify: true) == nil)
+        #expect(phase == .idle)
+
+        // Session 1 starts -> first frame produces FrameNotice tagged with sessionID 1.
+        phase = .awaitingFirstFrame(sessionID: 1)
+        let first1 = phase.present(sessionID: 1, desk: d1, pipeUs: 150, alwaysNotify: false)
+        #expect(
+            first1
+                == SampleBufferPresenter.FrameNotice(
+                    sessionID: 1, desk: d1, isFirstFrame: true, sizeChanged: true, pipeUs: 150))
+        #expect(phase == .presenting(sessionID: 1, desk: d1))
+
+        // Steady-state frame with same geometry and alwaysNotify=false produces nil (zero hops).
+        #expect(phase.present(sessionID: 1, desk: d1, pipeUs: 160, alwaysNotify: false) == nil)
+
+        // Diagnostics mode (alwaysNotify=true) emits notice with isFirstFrame=false.
+        let diag1 = phase.present(sessionID: 1, desk: d1, pipeUs: 170, alwaysNotify: true)
+        #expect(
+            diag1
+                == SampleBufferPresenter.FrameNotice(
+                    sessionID: 1, desk: d1, isFirstFrame: false, sizeChanged: false, pipeUs: 170))
+
+        // Geometry change emits notice with sizeChanged=true.
+        let resize1 = phase.present(sessionID: 1, desk: d2, pipeUs: 180, alwaysNotify: false)
+        #expect(
+            resize1
+                == SampleBufferPresenter.FrameNotice(
+                    sessionID: 1, desk: d2, isFirstFrame: false, sizeChanged: true, pipeUs: 180))
+        #expect(phase == .presenting(sessionID: 1, desk: d2))
+
+        // New session 2 starts -> stale frame from session 1 is ignored and never corrupts phase.
+        phase = .awaitingFirstFrame(sessionID: 2)
+        #expect(phase.present(sessionID: 1, desk: d2, pipeUs: 190, alwaysNotify: true) == nil)
+        #expect(phase == .awaitingFirstFrame(sessionID: 2))
+
+        // Session 2's first frame (even with identical desk d2) emits isFirstFrame=true for id 2.
+        let first2 = phase.present(sessionID: 2, desk: d2, pipeUs: 200, alwaysNotify: false)
+        #expect(
+            first2
+                == SampleBufferPresenter.FrameNotice(
+                    sessionID: 2, desk: d2, isFirstFrame: true, sizeChanged: true, pipeUs: 200))
+        #expect(phase == .presenting(sessionID: 2, desk: d2))
+
+        // Stale frame from session 1 while session 2 is presenting is also dropped.
+        #expect(phase.present(sessionID: 1, desk: d1, pipeUs: 210, alwaysNotify: true) == nil)
+        #expect(phase == .presenting(sessionID: 2, desk: d2))
+    }
 }

@@ -13,22 +13,6 @@
     final class ScreenView: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
         static let dimmedOpacity: Float = 0.45
 
-        enum Drawn {
-            case nowhere
-            case at(Fit)
-        }
-
-        enum Awaits {
-            case open
-            case picture
-        }
-
-        enum Showing {
-            case nothing(Awaits)
-            case stale(Desk, Drawn)
-            case live(Desk, Drawn)
-        }
-
         enum Running {
             case detached
             case unseen(SessionAttachment)
@@ -63,16 +47,26 @@
 
         var running = Running.detached
         var sight = Sight.hidden
-        var showing = Showing.nothing(.open)
+        var showing = ScreenShowing.nothing(.open)
         var inForeground = false
+        var isWindowActive = false
 
         let pictureLayer = AVSampleBufferDisplayLayer()
-        private(set) lazy var presenter = SampleBufferPresenter(displayLayer: pictureLayer) {
-            [weak self] notice in
-            Task { @MainActor [weak self] in
-                self?.handleFrameNotice(notice)
-            }
-        }
+        let cadence = DisplayCadenceGate()
+        private(set) lazy var presenter = SampleBufferPresenter(
+            displayLayer: pictureLayer,
+            onActivity: { [weak self, cadence] in
+                if cadence.recordActivity() {
+                    Task { @MainActor [weak self] in
+                        self?.syncPaceFromActivity()
+                    }
+                }
+            },
+            onNotice: { [weak self] notice in
+                Task { @MainActor [weak self] in
+                    self?.handleFrameNotice(notice)
+                }
+            })
         let waiting = UIButton(configuration: .glass())
 
         var look = Look.system
@@ -84,6 +78,7 @@
 
         var measuring = Measuring.off
         var paceLink: CADisplayLink?
+        var cooldownTimer: Timer?
         var currentPace = Pace.full
 
         var keyboard = Keyboard() {
@@ -142,6 +137,7 @@
         }
 
         isolated deinit {
+            cooldownTimer?.invalidate()
             paceLink?.invalidate()
             micCapture.stop()
             audioPlayer.stop()
@@ -164,9 +160,7 @@
 
             configurePace(attachment.pace)
             configureMeasuring(attachment.diagnostics)
-            if case .nothing = showing {
-                showing = .nothing(.open)
-            }
+            showing.attach()
             running = .unseen(attachment)
             see()
             mark()
@@ -184,6 +178,7 @@
 
         private func stopCurrentSession(notifyEnd: Bool) {
             micCapture.stop()
+            audioPlayer.stop()
             micWanted = false
             updateAudioControls()
             keyBar.stopRepeating()
@@ -193,21 +188,23 @@
             case .unseen(let pending):
                 running = .detached
                 rest()
-                updatePace()
+                suspendPace()
                 if notifyEnd { pending.onEnd(.closed) }
-            case .running(_, let inputs, _, _, let onEnd):
+            case .running(let currentID, let inputs, _, _, let onEnd):
                 running = .detached
+                presenter.endSession(id: currentID)
                 inputs.finish()
                 rest()
-                updatePace()
+                suspendPace()
                 if notifyEnd { onEnd(.closed) }
             }
         }
 
         func begin(_ attachment: SessionAttachment, initialDisplay: DisplayWish) {
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
+            let sessionID = attachment.id
             running = .running(
-                id: attachment.id,
+                id: sessionID,
                 inputs: continuation,
                 onLive: attachment.onLive,
                 onEvent: attachment.onEvent,
@@ -216,10 +213,10 @@
             let presenter = self.presenter
             let alwaysNotify: Bool
             if case .on = measuring { alwaysNotify = true } else { alwaysNotify = false }
-            presenter.beginSession(alwaysNotify: alwaysNotify)
+            presenter.beginSession(id: sessionID, alwaysNotify: alwaysNotify)
 
             let rawDecoder = attachment.decoder { picture async throws(DecoderFault) in
-                try presenter.present(picture)
+                try presenter.present(picture, sessionID: sessionID)
             }
             let video: any VideoDecoder
             let transport: any Transport
@@ -234,7 +231,6 @@
 
             let viewer = Onlooker(self)
             let audio = self.audioPlayer
-            let sessionID = attachment.id
             let wantsAudio = self.audioWanted
             let onEnd = attachment.onEnd
 
@@ -258,12 +254,15 @@
                 return
             }
             running = .detached
+            presenter.endSession(id: currentID)
             micCapture.stop()
+            audioPlayer.stop()
             micWanted = false
             updateAudioControls()
+            keyBar.stopRepeating()
             rest()
             mark()
-            updatePace()
+            suspendPace()
             onEnd(end)
         }
 

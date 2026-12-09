@@ -37,8 +37,11 @@ public final class MicCapture: @unchecked Sendable {
 
     private let state = Mutex(CaptureState())
     private let engine = AVAudioEngine()
+    private let session: AudioSessionCoordinator
 
-    public init() {}
+    public init(session: AudioSessionCoordinator = .shared) {
+        self.session = session
+    }
 
     deinit {
         stop()
@@ -52,9 +55,13 @@ public final class MicCapture: @unchecked Sendable {
     public func start(onPacket: @escaping @Sendable (AudioPacket) -> Void) throws {
         if isRunning { return }
 
-        #if os(iOS)
-            try configureCaptureSession()
-        #endif
+        try session.activateMic()
+        var started = false
+        defer {
+            if !started {
+                session.deactivateMic()
+            }
+        }
 
         let encoder: OpusEncoder
         do throws(OpusCodecError) {
@@ -110,13 +117,14 @@ public final class MicCapture: @unchecked Sendable {
         engine.prepare()
         do {
             try engine.start()
+            started = true
         } catch {
             stop()
             throw error
         }
     }
 
-    /// Stops microphone capture and tears down the input tap cleanly.
+    /// Stops microphone capture, tears down the input tap, and updates the shared `AVAudioSession`.
     public func stop() {
         let wasRunning = state.withLock { state -> Bool in
             let prev = state.running
@@ -129,6 +137,7 @@ public final class MicCapture: @unchecked Sendable {
         if wasRunning {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            session.deactivateMic()
         }
     }
 
@@ -201,17 +210,4 @@ public final class MicCapture: @unchecked Sendable {
             }
         }
     }
-
-    #if os(iOS)
-        private func configureCaptureSession() throws {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP])
-            try session.setPreferredSampleRate(OpusFormat.sampleRate)
-            try session.setPreferredIOBufferDuration(0.02)
-            try session.setActive(true)
-        }
-    #endif
 }

@@ -5,12 +5,16 @@ use super::clipboard::{build_selection, canonical_mime, filter_targets};
 use super::keys::{is_modifier, lock_masks, plan_key, x_keycode, KeyStroke};
 use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, PX_PER_NOTCH};
 use super::screen::{fit, ModeSpec};
-use super::text::{plan_text_commit, tap_strokes, unicode_to_keysym, TextStep};
+use super::text::{
+    plan_text_commit, tap_strokes, unicode_to_keysym, KeysymSlot, ShiftNeed, TextKeymap, TextPlan,
+    TextStep, SAFE_SCRATCH, XK_SHIFT_L,
+};
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ContinuousScroll, DiscreteScroll, DisplayWish, Key, KeyState, Lock, MimeType, Point,
     RepresentationPayload, Scroll, ScrollPhase,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -252,4 +256,386 @@ fn clipboard_canonicalization_dedup_and_raw_image_filtering() {
         sel.representations()[0].payload(),
         &RepresentationPayload::Text("hello".into())
     );
+}
+
+/// Builds a synthetic US-QWERTY X11 `GetKeyboardMapping` table (`min_kc = 8`, `per = 4`)
+/// containing printable ASCII, Shift_L, Shift_R, Return, Tab, and `scratch_slots` empty
+/// `SAFE_SCRATCH` keycodes.
+fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<u8, [u32; 2]>) {
+    const MIN_KC: u8 = 8;
+    const MAX_KC: u8 = 255;
+    const PER: usize = 4;
+    let count = usize::from(MAX_KC - MIN_KC) + 1;
+    let mut table = vec![0u32; count * PER];
+    let mut server_rows: HashMap<u8, [u32; 2]> = HashMap::new();
+
+    let mut set_row = |kc: u8, l0: u32, l1: u32| {
+        let i = usize::from(kc - MIN_KC);
+        table[i * PER] = l0;
+        table[i * PER + 1] = l1;
+        server_rows.insert(kc, [l0, l1]);
+    };
+
+    // Reserve every SAFE_SCRATCH slot beyond the first `scratch_slots` with a non-zero sentinel
+    // so tests can deterministically control `scratch_pool.len()`.
+    for &kc in SAFE_SCRATCH.iter().skip(scratch_slots) {
+        set_row(kc, 0x1008_ff01, 0);
+    }
+
+    // Standard evdev + 8 US QWERTY printable ASCII rows.
+    let ascii_pairs: &[(KeyUsage, char, char)] = &[
+        (KeyUsage::Digit1, '1', '!'),
+        (KeyUsage::Digit2, '2', '@'),
+        (KeyUsage::Digit3, '3', '#'),
+        (KeyUsage::Digit4, '4', '$'),
+        (KeyUsage::Digit5, '5', '%'),
+        (KeyUsage::Digit6, '6', '^'),
+        (KeyUsage::Digit7, '7', '&'),
+        (KeyUsage::Digit8, '8', '*'),
+        (KeyUsage::Digit9, '9', '('),
+        (KeyUsage::Digit0, '0', ')'),
+        (KeyUsage::Minus, '-', '_'),
+        (KeyUsage::Equal, '=', '+'),
+        (KeyUsage::KeyQ, 'q', 'Q'),
+        (KeyUsage::KeyW, 'w', 'W'),
+        (KeyUsage::KeyE, 'e', 'E'),
+        (KeyUsage::KeyR, 'r', 'R'),
+        (KeyUsage::KeyT, 't', 'T'),
+        (KeyUsage::KeyY, 'y', 'Y'),
+        (KeyUsage::KeyU, 'u', 'U'),
+        (KeyUsage::KeyI, 'i', 'I'),
+        (KeyUsage::KeyO, 'o', 'O'),
+        (KeyUsage::KeyP, 'p', 'P'),
+        (KeyUsage::BracketLeft, '[', '{'),
+        (KeyUsage::BracketRight, ']', '}'),
+        (KeyUsage::KeyA, 'a', 'A'),
+        (KeyUsage::KeyS, 's', 'S'),
+        (KeyUsage::KeyD, 'd', 'D'),
+        (KeyUsage::KeyF, 'f', 'F'),
+        (KeyUsage::KeyG, 'g', 'G'),
+        (KeyUsage::KeyH, 'h', 'H'),
+        (KeyUsage::KeyJ, 'j', 'J'),
+        (KeyUsage::KeyK, 'k', 'K'),
+        (KeyUsage::KeyL, 'l', 'L'),
+        (KeyUsage::Semicolon, ';', ':'),
+        (KeyUsage::Quote, '\'', '"'),
+        (KeyUsage::Backquote, '`', '~'),
+        (KeyUsage::Backslash, '\\', '|'),
+        (KeyUsage::KeyZ, 'z', 'Z'),
+        (KeyUsage::KeyX, 'x', 'X'),
+        (KeyUsage::KeyC, 'c', 'C'),
+        (KeyUsage::KeyV, 'v', 'V'),
+        (KeyUsage::KeyB, 'b', 'B'),
+        (KeyUsage::KeyN, 'n', 'N'),
+        (KeyUsage::KeyM, 'm', 'M'),
+        (KeyUsage::Comma, ',', '<'),
+        (KeyUsage::Period, '.', '>'),
+        (KeyUsage::Slash, '/', '?'),
+    ];
+    for &(usage, lower, upper) in ascii_pairs {
+        set_row(
+            x_keycode(usage),
+            unicode_to_keysym(lower),
+            unicode_to_keysym(upper),
+        );
+    }
+    // Space is shift-neutral (`l1 == 0`) just like Xvfb's default US keymap.
+    set_row(x_keycode(KeyUsage::Space), unicode_to_keysym(' '), 0);
+    set_row(x_keycode(KeyUsage::ShiftLeft), XK_SHIFT_L, 0);
+    set_row(x_keycode(KeyUsage::ShiftRight), 0xffe2, 0);
+    set_row(x_keycode(KeyUsage::Enter), 0xff0d, 0);
+    set_row(x_keycode(KeyUsage::Tab), 0xff09, 0);
+
+    (MIN_KC, PER, table, server_rows)
+}
+
+/// Simulates X11 server execution of a `TextPlan` against a live keymap and held keycode set,
+/// asserting valid press/release transitions, exact character output, no intra-wave remap races,
+/// and exact restoration of physically held keycodes.
+fn execute_text_plan(
+    plan: &TextPlan,
+    server_rows: &mut HashMap<u8, [u32; 2]>,
+    initial_held: &HashSet<u8>,
+) -> String {
+    let shift_l = x_keycode(KeyUsage::ShiftLeft);
+    let shift_r = x_keycode(KeyUsage::ShiftRight);
+    let enter_kc = x_keycode(KeyUsage::Enter);
+    let tab_kc = x_keycode(KeyUsage::Tab);
+
+    let mut held = initial_held.clone();
+    let mut produced = String::new();
+
+    for (wave_idx, wave) in plan.waves.iter().enumerate() {
+        // Every keycode remapped in a wave must be unique within that wave.
+        let mut remapped_in_wave = HashSet::new();
+        for &(kc, ks) in &wave.remaps {
+            assert!(
+                remapped_in_wave.insert(kc),
+                "wave {wave_idx} remapped keycode {kc} twice"
+            );
+            server_rows.insert(kc, [ks, ks]);
+        }
+
+        for &stroke in &wave.strokes {
+            match stroke {
+                KeyStroke::Press(kc) => {
+                    assert!(
+                        held.insert(kc),
+                        "wave {wave_idx} double-pressed keycode {kc}"
+                    );
+                    if kc == shift_l || kc == shift_r {
+                        continue;
+                    }
+                    let shifted = held.contains(&shift_l) || held.contains(&shift_r);
+                    if kc == enter_kc {
+                        assert!(
+                            !shifted,
+                            "Return pressed with Shift held in wave {wave_idx}"
+                        );
+                        produced.push('\n');
+                        continue;
+                    }
+                    if kc == tab_kc {
+                        assert!(!shifted, "Tab pressed with Shift held in wave {wave_idx}");
+                        produced.push('\t');
+                        continue;
+                    }
+                    let [l0, l1] = *server_rows
+                        .get(&kc)
+                        .unwrap_or_else(|| panic!("unmapped keycode {kc} pressed"));
+                    let ks = if shifted && l1 != 0 { l1 } else { l0 };
+                    let ch = if ks >= 0x0100_0000 {
+                        char::from_u32(ks & 0x00ff_ffff).expect("unicode keysym")
+                    } else {
+                        char::from_u32(ks).expect("latin1 keysym")
+                    };
+                    produced.push(ch);
+                }
+                KeyStroke::Release(kc) => {
+                    assert!(
+                        held.remove(&kc),
+                        "wave {wave_idx} released unpressed keycode {kc}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        held, *initial_held,
+        "physically held keycodes not restored exactly"
+    );
+    produced
+}
+
+#[test]
+fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_minimal_shifts_and_preserves_held_keys() {
+    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(8);
+    let mut km = TextKeymap::new();
+    km.load_from_mapping(min_kc, per, &table);
+    assert_eq!(km.shift_keycode(), x_keycode(KeyUsage::ShiftLeft));
+    assert_eq!(
+        km.slot(unicode_to_keysym(' ')),
+        KeysymSlot::Native {
+            keycode: x_keycode(KeyUsage::Space),
+            shift: ShiftNeed::Either,
+        }
+    );
+    assert_eq!(
+        km.slot(unicode_to_keysym('a')),
+        KeysymSlot::Native {
+            keycode: x_keycode(KeyUsage::KeyA),
+            shift: ShiftNeed::Unshifted,
+        }
+    );
+    assert_eq!(
+        km.slot(unicode_to_keysym('A')),
+        KeysymSlot::Native {
+            keycode: x_keycode(KeyUsage::KeyA),
+            shift: ShiftNeed::Shifted,
+        }
+    );
+
+    // Build a deterministic 4,096-byte payload with long mixed-case runs, digits, punctuation,
+    // spaces, tabs, and newlines.
+    let chunk = "Hello WORLD 1234567890!@#$%^&*()_+-=[]{}|;':\",./<>? `~UPPER CASE\tline\n";
+    let mut payload = String::with_capacity(4096 + chunk.len());
+    while payload.len() < 4096 {
+        payload.push_str(chunk);
+    }
+    payload.truncate(4096);
+    assert_eq!(payload.len(), 4096);
+
+    // Case 1: no physically held keys.
+    let empty_held = HashSet::new();
+    let plan = km.plan(&payload, &empty_held, &[]);
+    assert_eq!(plan.waves.len(), 1);
+    assert!(plan.waves[0].remaps.is_empty());
+    assert!(plan.needs_unmasked_shift);
+    assert!(!plan.newly_used_scratch);
+    assert_eq!(
+        execute_text_plan(&plan, &mut server_rows, &empty_held),
+        payload
+    );
+
+    // Verify minimal Shift transitions on a run: `"HELLO WORLD"` needs ONLY 1 Shift press + 1
+    // Shift release (Space is ShiftNeed::Either), NOT per-character Shift toggling.
+    let run_plan = km.plan("HELLO WORLD", &empty_held, &[]);
+    let shift_kc = x_keycode(KeyUsage::ShiftLeft);
+    let shift_strokes: Vec<_> = run_plan.waves[0]
+        .strokes
+        .iter()
+        .copied()
+        .filter(|s| matches!(s, KeyStroke::Press(k) | KeyStroke::Release(k) if *k == shift_kc))
+        .collect();
+    assert_eq!(
+        shift_strokes,
+        vec![KeyStroke::Press(shift_kc), KeyStroke::Release(shift_kc)]
+    );
+
+    // Case 2: physically held ShiftLeft + KeyA + Enter preserved across the full 4,096-byte bulk
+    // commit!
+    let held: HashSet<u8> = [
+        x_keycode(KeyUsage::ShiftLeft),
+        x_keycode(KeyUsage::KeyA),
+        x_keycode(KeyUsage::Enter),
+    ]
+    .into_iter()
+    .collect();
+    let held_shifts = [x_keycode(KeyUsage::ShiftLeft)];
+    let held_plan = km.plan(&payload, &held, &held_shifts);
+    assert_eq!(held_plan.waves.len(), 1);
+    assert!(held_plan.waves[0].remaps.is_empty());
+    assert_eq!(
+        execute_text_plan(&held_plan, &mut server_rows, &held),
+        payload
+    );
+}
+
+#[test]
+fn mixed_ascii_and_five_unicode_symbols_remaps_only_unicode_once_and_caches_repeats() {
+    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(8);
+    let mut km = TextKeymap::new();
+    km.load_from_mapping(min_kc, per, &table);
+
+    let text = "status: ✓ αβγ → 😀 (α✓)";
+    let held = HashSet::new();
+
+    // First commit: single wave, ONLY the 5 unique Unicode symbols (`✓`, `α`, `β`, `γ`, `→`, wait:
+    // use exactly 5 unique out-of-layout Unicode symbols!).
+    let five_unicode = "ASCII 123: α β γ → 😀 and again αβγ→😀!";
+    let plan1 = km.plan(five_unicode, &held, &[]);
+    assert_eq!(plan1.waves.len(), 1);
+    assert_eq!(plan1.waves[0].remaps.len(), 5);
+    assert!(plan1.newly_used_scratch);
+    let remapped_syms: HashSet<u32> = plan1.waves[0].remaps.iter().map(|&(_, ks)| ks).collect();
+    let expected_syms: HashSet<u32> = ['α', 'β', 'γ', '→', '😀']
+        .into_iter()
+        .map(unicode_to_keysym)
+        .collect();
+    assert_eq!(remapped_syms, expected_syms);
+    assert_eq!(
+        execute_text_plan(&plan1, &mut server_rows, &held),
+        five_unicode
+    );
+
+    // Repeating the same mixed commit produces zero remaps and zero newly-used scratch persistence.
+    let plan2 = km.plan(five_unicode, &held, &[]);
+    assert_eq!(plan2.waves.len(), 1);
+    assert!(plan2.waves[0].remaps.is_empty());
+    assert!(!plan2.newly_used_scratch);
+    assert_eq!(
+        execute_text_plan(&plan2, &mut server_rows, &held),
+        five_unicode
+    );
+
+    // One additional new symbol ('✓') remaps only that 1 symbol while keeping the 5 cached.
+    let plan3 = km.plan(text, &held, &[]);
+    assert_eq!(plan3.waves.len(), 1);
+    assert_eq!(plan3.waves[0].remaps.len(), 1);
+    assert_eq!(plan3.waves[0].remaps[0].1, unicode_to_keysym('✓'));
+    assert_eq!(execute_text_plan(&plan3, &mut server_rows, &held), text);
+}
+
+#[test]
+fn unicode_exceeding_scratch_pool_splits_into_ceil_waves_without_intra_wave_eviction() {
+    const POOL_LEN: usize = 4;
+    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(POOL_LEN);
+    let mut km = TextKeymap::new();
+    km.load_from_mapping(min_kc, per, &table);
+    assert_eq!(km.scratch_pool_len(), POOL_LEN);
+
+    // 10 unique out-of-layout Unicode symbols across a 4-slot pool -> ceil(10 / 4) = 3 waves
+    // (4 + 4 + 2 remaps).
+    let symbols = "αβγδεζηθικ";
+    assert_eq!(symbols.chars().count(), 10);
+    let held = HashSet::new();
+
+    let plan = km.plan(symbols, &held, &[]);
+    assert_eq!(plan.waves.len(), 10usize.div_ceil(POOL_LEN));
+    assert_eq!(plan.waves[0].remaps.len(), 4);
+    assert_eq!(plan.waves[1].remaps.len(), 4);
+    assert_eq!(plan.waves[2].remaps.len(), 2);
+    assert!(!plan.needs_unmasked_shift);
+    assert!(plan.newly_used_scratch);
+    assert_eq!(execute_text_plan(&plan, &mut server_rows, &held), symbols);
+
+    // Now test hitting cached scratch symbols BEFORE an eviction in the same commit:
+    // Currently the 4 slots hold the last 4 symbols ('η', 'θ', 'ι', 'κ').
+    // Typing "ηθικλ" hits all 4 cached slots in wave 0 (0 remaps, pinning all 4), then MUST
+    // start wave 1 for 'λ' rather than remapping a keycode already referenced in wave 0!
+    let cached_then_evict = "ηθικλ";
+    let plan2 = km.plan(cached_then_evict, &held, &[]);
+    assert_eq!(plan2.waves.len(), 2);
+    assert!(plan2.waves[0].remaps.is_empty());
+    assert_eq!(plan2.waves[1].remaps.len(), 1);
+    assert_eq!(plan2.waves[1].remaps[0].1, unicode_to_keysym('λ'));
+    // Every scratch keycode was already used in `plan`, so no second persistence write needed.
+    assert!(!plan2.newly_used_scratch);
+    assert_eq!(
+        execute_text_plan(&plan2, &mut server_rows, &held),
+        cached_then_evict
+    );
+}
+
+#[test]
+fn keymap_reload_refreshes_native_layout_and_tracks_scratch_lifecycle() {
+    let (min_kc, per, mut table, _server_rows) = build_us_qwerty_table(4);
+    let mut km = TextKeymap::new();
+    km.load_from_mapping(min_kc, per, &table);
+    assert!(km.native_len() >= 90);
+
+    let held = HashSet::new();
+    let p = km.plan("😀", &held, &[]);
+    assert_eq!(p.waves.len(), 1);
+    let scratch_kc = p.waves[0].remaps[0].0;
+    assert!(km.is_scratch_keycode(scratch_kc));
+    assert!(!km.is_scratch_keycode(x_keycode(KeyUsage::KeyA)));
+    let used: Vec<u8> = km.ever_remapped_keycodes().collect();
+    assert_eq!(used, vec![scratch_kc]);
+
+    // Simulate an external `setxkbmap` that swaps 'a'/'A' onto KeyQ and clears scratch rows.
+    let q_idx = usize::from(x_keycode(KeyUsage::KeyQ) - min_kc);
+    table[q_idx * per] = unicode_to_keysym('a');
+    table[q_idx * per + 1] = unicode_to_keysym('A');
+    let a_idx = usize::from(x_keycode(KeyUsage::KeyA) - min_kc);
+    table[a_idx * per] = unicode_to_keysym('q');
+    table[a_idx * per + 1] = unicode_to_keysym('Q');
+    km.load_from_mapping(min_kc, per, &table);
+
+    assert_eq!(
+        km.slot(unicode_to_keysym('a')),
+        KeysymSlot::Native {
+            keycode: x_keycode(KeyUsage::KeyQ),
+            shift: ShiftNeed::Unshifted,
+        }
+    );
+    // Scratch cache was cleared by the simulated `setxkbmap` reset.
+    assert_eq!(
+        km.slot(unicode_to_keysym('😀')),
+        KeysymSlot::Unmapped(unicode_to_keysym('😀'))
+    );
+    let restored = km.take_remapped_keycodes();
+    assert_eq!(restored, vec![scratch_kc]);
+    assert!(km.ever_remapped_keycodes().next().is_none());
 }
