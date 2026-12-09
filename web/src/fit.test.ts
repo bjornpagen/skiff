@@ -76,7 +76,10 @@ function assert(cond: boolean, msg: string): void {
 // 2. DisplayWish clamping & schema compliance across fractional & extreme DPRs.
 {
 	assert(displayWishOf(0, 800, 2) === undefined, '0 width -> undefined');
-	assert(displayWishOf(1280, 800, NaN) === undefined, 'NaN dpr -> undefined');
+	assert(
+		displayWishOf(1280, 800, Number.NaN) === undefined,
+		'NaN dpr -> undefined'
+	);
 
 	const cases: readonly [number, number, number, number, number, number][] = [
 		[1470, 956, 2, 2940, 1912, 240],

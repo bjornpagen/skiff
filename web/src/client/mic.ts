@@ -39,6 +39,7 @@ export function createMic(host: ClientHost): MicController {
 	const btn = button('mic-btn');
 	let mic: MicState = { s: 'off' };
 	let sessionOpen = false;
+	const isSessionOpen = (): boolean => sessionOpen;
 	let gen = 0;
 	let ptsUs = 0;
 
@@ -119,7 +120,7 @@ export function createMic(host: ClientHost): MicController {
 			return;
 		}
 
-		if (myGen !== gen || !sessionOpen) {
+		if (myGen !== gen || !isSessionOpen()) {
 			for (const track of stream.getTracks()) track.stop();
 			return;
 		}
@@ -189,7 +190,7 @@ export function createMic(host: ClientHost): MicController {
 			return;
 		}
 
-		if (myGen !== gen || !sessionOpen) {
+		if (myGen !== gen || !isSessionOpen()) {
 			for (const track of stream.getTracks()) track.stop();
 			ctx.close().catch(() => {});
 			if (enc.state !== 'closed') enc.close();

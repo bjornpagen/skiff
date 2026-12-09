@@ -380,12 +380,13 @@ for (let seed = 1; seed <= RUNS; seed++) {
 				oracle.apply(u, `seed ${seed} step ${step} down ${code}`);
 			}
 		} else {
-			const hadPendingNoRead = kb.hasPendingPaste && pendingGen === undefined;
+			const hasPending = (): boolean => kb.hasPendingPaste;
+			const hadPendingNoRead = hasPending() && pendingGen === undefined;
 			const heldNonModsBefore = [...oracle.held].filter(
 				(u) => !isModifierKey(u)
 			).length;
 			const ups = kb.keyUp(e);
-			if (hadPendingNoRead && !kb.hasPendingPaste) {
+			if (hadPendingNoRead && !hasPending()) {
 				reached.pasteFlushedByTriggerUp++;
 			}
 			if (

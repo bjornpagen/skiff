@@ -4,7 +4,9 @@
  * Swizzles premultiplied BGRA8 bytes into straight (unpremultiplied) RGBA8 for Canvas 2D
  * ImageData so semi-transparent cursor edges render accurately without dark fringes.
  */
-export function bgraPremulToRgbaStraight(bgra: Uint8Array): Uint8ClampedArray {
+export function bgraPremulToRgbaStraight(
+	bgra: Uint8Array
+): Uint8ClampedArray<ArrayBuffer> {
 	const out = new Uint8ClampedArray(bgra.byteLength);
 	for (let i = 0; i + 3 < bgra.byteLength; i += 4) {
 		const b = bgra[i];

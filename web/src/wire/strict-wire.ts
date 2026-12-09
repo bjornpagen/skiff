@@ -242,8 +242,10 @@ export function requireField(
 	localName: string,
 	label: string
 ): void {
-	const field = schema.field[localName];
-	if (field === undefined || !isFieldSet(msg, field)) {
+	if (
+		!Object.hasOwn(schema.field, localName) ||
+		!isFieldSet(msg, schema.field[localName])
+	) {
 		throw new ProtocolError('MISSING_REQUIRED', label);
 	}
 }
@@ -254,6 +256,8 @@ export function hasField(
 	msg: Message,
 	localName: string
 ): boolean {
-	const field = schema.field[localName];
-	return field !== undefined && isFieldSet(msg, field);
+	return (
+		Object.hasOwn(schema.field, localName) &&
+		isFieldSet(msg, schema.field[localName])
+	);
 }

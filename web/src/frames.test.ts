@@ -120,8 +120,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 		},
 		present(p, version, coding, since) {
 			assert(
-				inFlight !== undefined &&
-					inFlight.version === version &&
+				inFlight?.version === version &&
 					inFlight.coding === coding &&
 					inFlight.at === since,
 				`seed ${seed}: present metadata mismatch`
@@ -220,7 +219,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 			frames.output(curLive, p);
 			assert(p.presented && p.lets === 1, 'live output must present once');
 			assert(meter.decoder(step + 1).s === 'idle', 'meter idle after output');
-		} else if (r < 80 && curLive !== undefined && curLive.open) {
+		} else if (r < 80 && curLive?.open) {
 			const dec = curLive;
 			const isNotSupported = draw(5) === 0;
 			const name = isNotSupported ? 'NotSupportedError' : 'EncodingError';

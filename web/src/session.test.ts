@@ -108,7 +108,7 @@ export function replaySessionTrace(trace: SessionTraceSpec): void {
 		}
 		assert(
 			sameValue(got, step.expectedActions),
-			`${trace.name}[${i}] (${step.event.kind}):\n  got:  ${JSON.stringify(got, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}\n  want: ${JSON.stringify(step.expectedActions, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`
+			`${trace.name}[${i}] (${step.event.kind}):\n  got:  ${JSON.stringify(got, (_: string, v: unknown): unknown => (typeof v === 'bigint' ? v.toString() : v))}\n  want: ${JSON.stringify(step.expectedActions, (_: string, v: unknown): unknown => (typeof v === 'bigint' ? v.toString() : v))}`
 		);
 	}
 }
@@ -877,8 +877,6 @@ for (let seed = 1; seed <= RUNS; seed++) {
 					]),
 					'relayEnded ends session'
 				);
-				break;
-			default:
 				break;
 		}
 	}

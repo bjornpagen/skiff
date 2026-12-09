@@ -69,11 +69,9 @@ import {
 	validateTextDelete,
 } from './validate.ts';
 
-function assertNever(x: never): never {
-	throw new Error(`unexpected variant: ${String(x)}`);
-}
-
-function checkMaxEncoded(bytes: Uint8Array): Uint8Array {
+function checkMaxEncoded(
+	bytes: Uint8Array<ArrayBuffer>
+): Uint8Array<ArrayBuffer> {
 	if (bytes.byteLength > MAX_MESSAGE) {
 		throw new ProtocolError(
 			'OVER_MAX_MESSAGE',
@@ -123,8 +121,6 @@ function toCursorProto(v: Cursor): pb.Cursor {
 			return create(pb.CursorSchema, {
 				is: { case: 'image', value: toCursorImageProto(v.image) },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -163,8 +159,6 @@ function toEndedProto(v: Ended): pb.Ended {
 					value: create(pb.RefusedSchema, { detail: v.detail }),
 				},
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -218,8 +212,6 @@ function toAudioStatusProto(v: AudioStatus): pb.AudioStatus {
 			return create(pb.AudioStatusSchema, {
 				is: { case: 'unavailable', value: toFailureProto(v.detail) },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -315,8 +307,6 @@ function toHoldsProto(v: Holds): pb.Holds {
 			return create(pb.HoldsSchema, {
 				is: { case: 'through', value: v.version },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -351,8 +341,6 @@ function toRelayEndedProto(v: RelayEnded): pb.RelayEnded {
 			return create(pb.RelayEndedSchema, {
 				why: { case: 'malformed', value: toFailureProto(v.detail) },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -394,8 +382,6 @@ function toDownProto(v: Down): pb.Down {
 			return create(pb.DownSchema, {
 				is: { case: 'micStatus', value: toAudioStatusProto(v.status) },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -460,8 +446,6 @@ function toUpProto(v: Up): pb.Up {
 			return create(pb.UpSchema, {
 				is: { case: 'micPacket', value: toAudioPacketProto(v.micPacket) },
 			});
-		default:
-			return assertNever(v);
 	}
 }
 
@@ -483,7 +467,7 @@ function toFrameProto(v: Frame): pb.Frame {
 	});
 }
 
-export function encodeOpening(v: Opening): Uint8Array {
+export function encodeOpening(v: Opening): Uint8Array<ArrayBuffer> {
 	let proto: pb.Opening;
 	switch (v.kind) {
 		case 'join':
@@ -506,13 +490,11 @@ export function encodeOpening(v: Opening): Uint8Array {
 				is: { case: 'open', value: toLinkProto(v.url) },
 			});
 			break;
-		default:
-			return assertNever(v);
 	}
 	return checkMaxEncoded(toBinary(pb.OpeningSchema, proto));
 }
 
-export function encodeAnswer(v: Answer): Uint8Array {
+export function encodeAnswer(v: Answer): Uint8Array<ArrayBuffer> {
 	let proto: pb.Answer;
 	switch (v.kind) {
 		case 'statsJson':
@@ -535,31 +517,29 @@ export function encodeAnswer(v: Answer): Uint8Array {
 				is: { case: 'failed', value: toFailureProto(v.detail) },
 			});
 			break;
-		default:
-			return assertNever(v);
 	}
 	return checkMaxEncoded(toBinary(pb.AnswerSchema, proto));
 }
 
-export function encodeDown(msg: Down): Uint8Array {
+export function encodeDown(msg: Down): Uint8Array<ArrayBuffer> {
 	return checkMaxEncoded(toBinary(pb.DownSchema, toDownProto(msg)));
 }
 
-export function encodeUp(msg: Up): Uint8Array {
+export function encodeUp(msg: Up): Uint8Array<ArrayBuffer> {
 	return checkMaxEncoded(toBinary(pb.UpSchema, toUpProto(msg)));
 }
 
-export function encodeLaneOpening(msg: LaneOpening): Uint8Array {
+export function encodeLaneOpening(msg: LaneOpening): Uint8Array<ArrayBuffer> {
 	return checkMaxEncoded(
 		toBinary(pb.LaneOpeningSchema, toLaneOpeningProto(msg))
 	);
 }
 
-export function encodeFrame(msg: Frame): Uint8Array {
+export function encodeFrame(msg: Frame): Uint8Array<ArrayBuffer> {
 	return checkMaxEncoded(toBinary(pb.FrameSchema, toFrameProto(msg)));
 }
 
-export function encodeFromPage(msg: FromPage): Uint8Array {
+export function encodeFromPage(msg: FromPage): Uint8Array<ArrayBuffer> {
 	let proto: pb.FromPage;
 	switch (msg.kind) {
 		case 'up':
@@ -572,13 +552,11 @@ export function encodeFromPage(msg: FromPage): Uint8Array {
 				is: { case: 'openLane', value: toLaneOpeningProto(msg.openLane) },
 			});
 			break;
-		default:
-			return assertNever(msg);
 	}
 	return checkMaxEncoded(toBinary(pb.FromPageSchema, proto));
 }
 
-export function encodeToPage(msg: ToPage): Uint8Array {
+export function encodeToPage(msg: ToPage): Uint8Array<ArrayBuffer> {
 	let proto: pb.ToPage;
 	switch (msg.kind) {
 		case 'down':
@@ -601,8 +579,6 @@ export function encodeToPage(msg: ToPage): Uint8Array {
 				is: { case: 'ended', value: toRelayEndedProto(msg.ended) },
 			});
 			break;
-		default:
-			return assertNever(msg);
 	}
 	return checkMaxEncoded(toBinary(pb.ToPageSchema, proto));
 }

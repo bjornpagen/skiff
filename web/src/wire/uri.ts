@@ -267,9 +267,13 @@ class UriParser {
 		}
 	}
 
+	private resetPctEncoded(): void {
+		this.pctEncodedFound = false;
+	}
+
 	private host(): boolean {
 		const start = this.i;
-		this.pctEncodedFound = false;
+		this.resetPctEncoded();
 		const ok = this.peek() === 0x5b ? this.ipLiteral() : this.regName();
 		if (!ok) {
 			return false;

@@ -1,0 +1,16 @@
+{
+	// The page (main thread).
+	"extends": "./tsconfig.base.json",
+	"compilerOptions": {
+		"lib": ["ES2022", "DOM", "DOM.Iterable"]
+	},
+	"include": [
+		"src/client",
+		"src/audio-format.ts",
+		"src/messages.ts",
+		"src/session",
+		"src/stats.ts",
+		"src/wire",
+		"src/types/dom-extra.d.ts"
+	]
+}

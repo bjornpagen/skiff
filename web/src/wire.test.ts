@@ -21,6 +21,7 @@ import {
 import { createValidator } from '@bufbuild/protovalidate';
 import * as fpb from './gen/fixtures_pb.js';
 import * as pb from './gen/voxl_pb.js';
+import { encodeKeyUsage } from './wire/enums.ts';
 import {
 	Framer,
 	KEY_USAGES,
@@ -92,7 +93,7 @@ function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 			case 'enum':
 				if (!field.enum.open) {
 					const val = rm.get(field);
-					if (field.enum.value[val] === undefined) return true;
+					if (!Object.hasOwn(field.enum.value, val)) return true;
 				}
 				break;
 			case 'list': {
@@ -107,7 +108,7 @@ function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 					for (const item of list) {
 						if (
 							typeof item !== 'number' ||
-							field.enum.value[item] === undefined
+							!Object.hasOwn(field.enum.value, item)
 						) {
 							return true;
 						}
@@ -126,28 +127,22 @@ function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 /** Independent boundary checks documented in proto/voxl.proto comments outside buf.validate. */
 function checkDocumentedBoundaryCaps(rm: ReflectMessage): string | undefined {
 	if (rm.desc.typeName === 'voxl.Selection') {
-		const repsField = rm.desc.field['representations'];
-		if (repsField !== undefined && repsField.fieldKind === 'list') {
+		const repsField = rm.desc.fields.find(
+			(f) => f.localName === 'representations'
+		);
+		if (repsField?.fieldKind === 'list') {
 			const list = rm.get(repsField);
 			let total = 0;
 			for (const item of list) {
 				if (!isReflectMessage(item)) {
 					continue;
 				}
-				const textField = item.desc.field['text'];
-				const dataField = item.desc.field['data'];
-				if (
-					textField !== undefined &&
-					textField.fieldKind === 'scalar' &&
-					item.isSet(textField)
-				) {
+				const textField = item.desc.fields.find((f) => f.localName === 'text');
+				const dataField = item.desc.fields.find((f) => f.localName === 'data');
+				if (textField?.fieldKind === 'scalar' && item.isSet(textField)) {
 					const s = item.get(textField);
 					if (typeof s === 'string') total += UTF8_ENCODER.encode(s).byteLength;
-				} else if (
-					dataField !== undefined &&
-					dataField.fieldKind === 'scalar' &&
-					item.isSet(dataField)
-				) {
+				} else if (dataField?.fieldKind === 'scalar' && item.isSet(dataField)) {
 					const b = item.get(dataField);
 					if (b instanceof Uint8Array) total += b.byteLength;
 				}
@@ -158,12 +153,8 @@ function checkDocumentedBoundaryCaps(rm: ReflectMessage): string | undefined {
 		}
 	}
 	if (rm.desc.typeName === 'voxl.Link') {
-		const urlField = rm.desc.field['url'];
-		if (
-			urlField !== undefined &&
-			urlField.fieldKind === 'scalar' &&
-			rm.isSet(urlField)
-		) {
+		const urlField = rm.desc.fields.find((f) => f.localName === 'url');
+		if (urlField?.fieldKind === 'scalar' && rm.isSet(urlField)) {
 			const url = rm.get(urlField);
 			if (typeof url === 'string') {
 				const afterScheme = url.startsWith('https://')
@@ -349,8 +340,12 @@ function testKeysFixture(): number {
 			`keys[${i}]: expected ${row.domCode}, got ${domCodeOfKey(usage)}`
 		);
 		assert(
-			hidOfKey(usage) === row.usage,
-			`keys[${i}] ${usage}: expected HID ${row.usage}, got ${hidOfKey(usage)}`
+			encodeKeyUsage(usage) === row.usage,
+			`keys[${i}] ${usage}: expected HID ${row.usage}, got ${encodeKeyUsage(usage)}`
+		);
+		assert(
+			keyFromHid(hidOfKey(usage)) === usage,
+			`hidOfKey(${usage}) round-trip failed`
 		);
 		assert(
 			keyFromHid(row.usage) === usage,
@@ -362,7 +357,9 @@ function testKeysFixture(): number {
 		);
 		// Sanity-check explicit presence on macVirtualKey: KeyA (0x04) has macVirtualKey = 0 set!
 		if (row.domCode === 'KeyA') {
-			const macField = fpb.KeyRowSchema.field['macVirtualKey'];
+			const macField = fpb.KeyRowSchema.fields.find(
+				(f) => f.localName === 'macVirtualKey'
+			);
 			assert(
 				macField !== undefined &&
 					isFieldSet(row, macField) &&
@@ -535,7 +532,7 @@ function testWireFixtureAndOracle(): OracleCounts {
 				`${c.name}: expected refusal ${wantRule}, but decoded ok`
 			);
 			assert(
-				caught !== undefined && caught.rule === wantRule,
+				caught?.rule === wantRule,
 				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
 			);
 
@@ -582,7 +579,7 @@ function testWireFixtureAndOracle(): OracleCounts {
 				`${c.name}: expected framed refusal ${wantRule}, but succeeded`
 			);
 			assert(
-				caught !== undefined && caught.rule === wantRule,
+				caught?.rule === wantRule,
 				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
 			);
 		} else {

@@ -70,10 +70,11 @@ export class PointerState {
 	}
 
 	scroll(at: Point | undefined, scroll: Scroll): PointerFrame {
-		const includeAt = at !== undefined && !samePoint(this.#lastAt, at);
+		const nextAt =
+			at !== undefined && !samePoint(this.#lastAt, at) ? at : undefined;
 		if (at !== undefined) this.#lastAt = at;
 		return {
-			...(includeAt && at !== undefined ? { at } : {}),
+			...(nextAt !== undefined ? { at: nextAt } : {}),
 			buttons: [],
 			scroll,
 		};

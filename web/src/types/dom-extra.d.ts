@@ -4,7 +4,7 @@
 interface MediaStreamTrackGenerator extends MediaStreamTrack {
 	readonly writable: WritableStream<VideoFrame>;
 }
-declare var MediaStreamTrackGenerator: {
+declare const MediaStreamTrackGenerator: {
 	prototype: MediaStreamTrackGenerator;
 	new (init: { kind: 'video' | 'audio' }): MediaStreamTrackGenerator;
 };

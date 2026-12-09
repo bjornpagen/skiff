@@ -120,7 +120,7 @@ assert(
 	}
 	const capped32 = buildSelection(many);
 	assert(
-		capped32 !== undefined && capped32.representations.length === 32,
+		capped32?.representations.length === 32,
 		'capped at 32 representations'
 	);
 	if (capped32 !== undefined) {

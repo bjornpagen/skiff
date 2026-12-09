@@ -1,18 +1,11 @@
 {
-	// The page (main thread). Type-check all three:
-	//   tsc -p web && tsc -p web/tsconfig.worker.json && tsc -p web/tsconfig.worklet.json
-	"extends": "./tsconfig.base.json",
-	"compilerOptions": {
-		"lib": ["ES2022", "DOM", "DOM.Iterable"],
-		"allowImportingTsExtensions": true
-	},
-	"include": [
-		"src/client",
-		"src/audio-format.ts",
-		"src/messages.ts",
-		"src/session",
-		"src/stats.ts",
-		"src/wire",
-		"src/types/dom-extra.d.ts"
+	// Solution config for editors and type-aware linting across all three web runtimes.
+	// Type-check all three with TypeScript 7:
+	//   pnpm typecheck
+	"files": [],
+	"references": [
+		{ "path": "./tsconfig.client.json" },
+		{ "path": "./tsconfig.worker.json" },
+		{ "path": "./tsconfig.worklet.json" }
 	]
 }

@@ -8,7 +8,7 @@ class MicCapture extends AudioWorkletProcessor {
 	#n = 0;
 
 	process(inputs: Float32Array[][]): boolean {
-		const ch = inputs[0][0];
+		const ch = inputs.at(0)?.at(0);
 		if (ch === undefined) return true;
 		for (let i = 0; i < ch.length; i++) {
 			this.#buf[this.#n++] = ch[i];
