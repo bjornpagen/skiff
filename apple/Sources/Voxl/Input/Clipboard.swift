@@ -140,28 +140,64 @@ public protocol Pasteboard {
     func write(_ selection: Selection)
 }
 
-/// Tracks the last accounted `Pasteboard.changeCount` so inbound desktop clipboards are
-/// never echoed back and concealed entries are never read.
+/// Tracks the device pasteboard's `changeCount` and provenance so:
+/// - inbound desktop selections written by `take(_:into:)` are never echoed back (even across
+///   reconnects),
+/// - concealed pasteboard entries (`org.nspasteboard.ConcealedType`) are never read or sent,
+/// - a pre-existing local clipboard is delivered once per open session without re-reading
+///   `UIPasteboard` (avoiding repeated iOS paste-permission prompts on reconnect), and
+/// - `offer(_:session:)` only consumes a `changeCount` when a session is `.open` (keyed), so
+///   detached or still-connecting sessions can never drop a clipboard change into the void.
 public struct ClipboardRegister: Sendable {
-    private enum Accounted: Equatable, Sendable {
-        case nothing
-        case count(Int)
+    public enum SessionState: Equatable, Sendable {
+        case detached
+        case connecting(UInt64)
+        case open(UInt64)
     }
 
-    private var accounted = Accounted.nothing
+    private enum Entry: Equatable, Sendable {
+        case nothing
+        case remote(changeCount: Int)
+        case concealed(changeCount: Int)
+        case local(changeCount: Int, selection: Selection?, syncedSession: UInt64)
+    }
+
+    private var entry = Entry.nothing
 
     public init() {}
 
     public mutating func take(_ selection: Selection, into board: some Pasteboard) {
+        let before = board.changeCount
         board.write(selection)
-        accounted = .count(board.changeCount)
+        let after = board.changeCount
+        if after != before {
+            entry = .remote(changeCount: after)
+        }
     }
 
-    public mutating func offer(_ board: some Pasteboard) -> Selection? {
-        let now = Accounted.count(board.changeCount)
-        guard accounted != now else { return nil }
-        accounted = now
-        if board.isConcealed { return nil }
-        return board.readSelection()
+    public mutating func offer(
+        _ board: some Pasteboard,
+        session: SessionState
+    ) -> Selection? {
+        guard case .open(let sessionID) = session else { return nil }
+        let now = board.changeCount
+        switch entry {
+        case .remote(let count) where count == now:
+            return nil
+        case .concealed(let count) where count == now:
+            return nil
+        case .local(let count, let selection, let syncedSession) where count == now:
+            guard syncedSession != sessionID else { return nil }
+            entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
+            return selection
+        case .nothing, .remote, .concealed, .local:
+            if board.isConcealed {
+                entry = .concealed(changeCount: now)
+                return nil
+            }
+            let selection = board.readSelection()
+            entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
+            return selection
+        }
     }
 }

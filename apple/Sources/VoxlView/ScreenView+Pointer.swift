@@ -120,6 +120,10 @@
             let at = touch.location(in: self)
             pressing = .at(at)
             let held = Button.down(inMouseMask: event.buttonMask.rawValue)
+            let newlyPressed = held.subtracting(pointer.heldButtons)
+            if newlyPressed.contains(.secondary) || newlyPressed.contains(.tertiary) {
+                offerClipboard()
+            }
             withPoint(at: at, stamp) { place, surface, desk in
                 pointer.mouse(at: place, holding: held, on: surface, of: desk)
             }
@@ -201,6 +205,9 @@
                 stamp = .untimed
             case (.tap, _), (.hold, _):
                 return
+            }
+            if button == .secondary || button == .tertiary {
+                offerClipboard()
             }
             withPoint(at: recognizer.location(in: self), stamp) { place, surface, desk in
                 pointer.click(button, at: place, on: surface, of: desk)

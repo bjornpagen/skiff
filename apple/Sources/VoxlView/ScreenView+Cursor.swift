@@ -4,7 +4,8 @@
     import VoxlWire
 
     extension ScreenView {
-        func updateCursor(_ cursor: VoxlWire.Cursor) {
+        func updateCursor(_ cursor: VoxlWire.Cursor, sessionID: UInt64) {
+            guard running.activeSession?.id == sessionID else { return }
             switch cursor {
             case .hidden:
                 look = .hidden

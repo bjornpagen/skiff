@@ -13,15 +13,34 @@
     final class ScreenView: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
         static let dimmedOpacity: Float = 0.45
 
+        struct ActiveSession {
+            let id: UInt64
+            let inputs: AsyncStream<SessionInput>.Continuation
+            let onLive: @MainActor @Sendable () -> Void
+            let onEvent: @MainActor @Sendable (ViewerEvent) -> Void
+            let onEnd: @MainActor @Sendable (End) -> Void
+        }
+
         enum Running {
             case detached
             case unseen(SessionAttachment)
-            case running(
-                id: UInt64,
-                inputs: AsyncStream<SessionInput>.Continuation,
-                onLive: @MainActor @Sendable () -> Void,
-                onEvent: @MainActor @Sendable (ViewerEvent) -> Void,
-                onEnd: @MainActor @Sendable (End) -> Void)
+            case connecting(ActiveSession)
+            case open(ActiveSession)
+
+            var activeSession: ActiveSession? {
+                switch self {
+                case .detached, .unseen: nil
+                case .connecting(let session), .open(let session): session
+                }
+            }
+
+            var clipboardSessionState: ClipboardRegister.SessionState {
+                switch self {
+                case .detached, .unseen: .detached
+                case .connecting(let session): .connecting(session.id)
+                case .open(let session): .open(session.id)
+                }
+            }
         }
 
         enum Look {
@@ -119,6 +138,7 @@
         init() {
             super.init(frame: .zero)
             backgroundColor = .black
+            isMultipleTouchEnabled = true
             pictureLayer.videoGravity = .resize
             layer.addSublayer(pictureLayer)
             cursorLayer.isHidden = true
@@ -141,18 +161,19 @@
             paceLink?.invalidate()
             micCapture.stop()
             audioPlayer.stop()
-            if case .running(_, let inputs, _, _, _) = running {
-                inputs.finish()
+            if let active = running.activeSession {
+                active.inputs.finish()
             }
         }
 
         func attach(_ attachment: SessionAttachment) {
             switch running {
-            case .running(let currentID, _, _, _, _) where currentID == attachment.id:
+            case .connecting(let active) where active.id == attachment.id,
+                .open(let active) where active.id == attachment.id:
                 return
             case .unseen(let pending) where pending.id == attachment.id:
                 return
-            case .running, .unseen:
+            case .connecting, .open, .unseen:
                 stopCurrentSession(notifyEnd: false)
             case .detached:
                 break
@@ -190,25 +211,26 @@
                 rest()
                 suspendPace()
                 if notifyEnd { pending.onEnd(.closed) }
-            case .running(let currentID, let inputs, _, _, let onEnd):
+            case .connecting(let active), .open(let active):
                 running = .detached
-                presenter.endSession(id: currentID)
-                inputs.finish()
+                presenter.endSession(id: active.id)
+                active.inputs.finish()
                 rest()
                 suspendPace()
-                if notifyEnd { onEnd(.closed) }
+                if notifyEnd { active.onEnd(.closed) }
             }
         }
 
         func begin(_ attachment: SessionAttachment, initialDisplay: DisplayWish) {
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
             let sessionID = attachment.id
-            running = .running(
-                id: sessionID,
-                inputs: continuation,
-                onLive: attachment.onLive,
-                onEvent: attachment.onEvent,
-                onEnd: attachment.onEnd)
+            running = .connecting(
+                ActiveSession(
+                    id: sessionID,
+                    inputs: continuation,
+                    onLive: attachment.onLive,
+                    onEvent: attachment.onEvent,
+                    onEnd: attachment.onEnd))
 
             let presenter = self.presenter
             let alwaysNotify: Bool
@@ -229,7 +251,7 @@
                 transport = TimedTransport(timed: attachment.transport, stopwatch: stopwatch)
             }
 
-            let viewer = Onlooker(self)
+            let viewer = Onlooker(self, sessionID: sessionID)
             let audio = self.audioPlayer
             let wantsAudio = self.audioWanted
             let onEnd = attachment.onEnd
@@ -246,15 +268,14 @@
                     inputs: stream)
                 self?.sessionEnded(id: sessionID, end: end, onEnd: onEnd)
             }
-            offerClipboard()
         }
 
         private func sessionEnded(id: UInt64, end: End, onEnd: @MainActor @Sendable (End) -> Void) {
-            guard case .running(let currentID, _, _, _, _) = running, currentID == id else {
+            guard let active = running.activeSession, active.id == id else {
                 return
             }
             running = .detached
-            presenter.endSession(id: currentID)
+            presenter.endSession(id: active.id)
             micCapture.stop()
             audioPlayer.stop()
             micWanted = false
@@ -267,11 +288,12 @@
         }
 
         func tell(_ inputs: [SessionInput]) {
-            guard case .running(_, let sink, _, _, _) = running else { return }
-            for input in inputs { sink.yield(input) }
+            guard let active = running.activeSession else { return }
+            for input in inputs { active.inputs.yield(input) }
         }
 
         func say(_ ups: [Up], _ stamp: Stamp = .untimed) {
+            guard case .open(let active) = running else { return }
             if case .on(let stopwatch, _, _) = measuring,
                 case .event(let kind, let event) = stamp,
                 let first = ups.first,
@@ -279,7 +301,7 @@
             {
                 stopwatch.said(kind, event: event, as: framed)
             }
-            tell(ups.map(SessionInput.say))
+            for up in ups { active.inputs.yield(.say(up)) }
         }
     }
 #endif

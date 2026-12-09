@@ -1,7 +1,9 @@
 //! Unit tests for X11 isolation, RandR display fitting, pointer/scroll math, key
 //! planning, text commit/delete normalization, and MIME clipboard canonicalization.
 
-use super::clipboard::{build_selection, canonical_mime, filter_targets};
+use super::clipboard::{
+    build_selection, canonical_mime, filter_targets, OwnedSelections, SelectionSlot,
+};
 use super::keys::{is_modifier, lock_masks, plan_key, x_keycode, KeyStroke};
 use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, PX_PER_NOTCH};
 use super::screen::{fit, ModeSpec};
@@ -256,6 +258,45 @@ fn clipboard_canonicalization_dedup_and_raw_image_filtering() {
         sel.representations()[0].payload(),
         &RepresentationPayload::Text("hello".into())
     );
+}
+
+#[test]
+fn owned_selections_tracks_clipboard_and_primary_independently() {
+    let sel_a = build_selection(vec![(
+        MimeType::parse("text/plain").unwrap(),
+        b"from ipad".to_vec(),
+    )])
+    .unwrap();
+    let sel_b = build_selection(vec![(
+        MimeType::parse("text/plain").unwrap(),
+        b"second copy".to_vec(),
+    )])
+    .unwrap();
+
+    let mut owned = OwnedSelections::new();
+    assert!(!owned.holds_clipboard(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), None);
+    assert_eq!(owned.get(SelectionSlot::Primary), None);
+
+    // Setting viewer selection owns BOTH CLIPBOARD and PRIMARY.
+    owned.set_both(sel_a.clone());
+    assert!(owned.holds_clipboard(&sel_a));
+    assert!(!owned.holds_clipboard(&sel_b));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_a));
+
+    // Highlighting text in a Linux terminal clears PRIMARY only, preserving CLIPBOARD!
+    owned.clear(SelectionSlot::Primary);
+    assert!(owned.holds_clipboard(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Primary), None);
+
+    // Losing CLIPBOARD clears CLIPBOARD only.
+    owned.set_both(sel_b.clone());
+    owned.clear(SelectionSlot::Clipboard);
+    assert!(!owned.holds_clipboard(&sel_b));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), None);
+    assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_b));
 }
 
 /// Builds a synthetic US-QWERTY X11 `GetKeyboardMapping` table (`min_kc = 8`, `per = 4`)

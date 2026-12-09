@@ -19,15 +19,20 @@
         func readSelection() -> Selection? {
             var candidates: [(mime: String, payload: RepresentationPayload)] = []
 
-            if board.hasStrings, let text = board.string, !text.isEmpty {
-                candidates.append(("text/plain", .text(text)))
+            if board.hasStrings {
+                guard let text = board.string else { return nil }
+                if !text.isEmpty {
+                    candidates.append(("text/plain", .text(text)))
+                }
             }
+
+            let hasPlainText = !candidates.isEmpty
 
             for typeID in board.types {
                 guard let utType = UTType(typeID),
                     let mime = ClipboardMIME.mime(for: utType)
                 else { continue }
-                if mime == ClipboardMIME.plainText { continue }
+                if hasPlainText && mime == ClipboardMIME.plainText { continue }
                 guard let data = board.data(forPasteboardType: typeID), !data.isEmpty else {
                     continue
                 }
@@ -37,6 +42,14 @@
                     }
                 } else {
                     candidates.append((mime.rawValue, .bytes(data)))
+                }
+            }
+
+            if !hasPlainText, board.hasURLs {
+                guard let url = board.url else { return nil }
+                let text = url.absoluteString
+                if !text.isEmpty {
+                    candidates.append(("text/plain", .text(text)))
                 }
             }
 

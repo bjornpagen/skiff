@@ -22,5 +22,6 @@ public enum FingerGesture: Equatable, Hashable, Sendable {
         .slide(fingers: 1, .drag(.primary)),
         .press(fingers: 2, .tap, clicks: .secondary),
         .slide(fingers: 2, .pan),
+        .press(fingers: 3, .tap, clicks: .tertiary),
     ]
 }

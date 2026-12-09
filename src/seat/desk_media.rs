@@ -72,12 +72,14 @@ impl Desk {
         }
     }
 
-    /// Pushes a clipboard selection update to the seated session's latest-selection slot.
+    /// Pushes a clipboard selection update to the seated session's latest-selection slot,
+    /// returning `true` iff a viewer was seated and accepted it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn set_selection(&self, selection: Selection) {
+    pub fn set_selection(&self, selection: Selection) -> bool {
         let seat = self.seat.lock();
-        if let Seat::Taken(s) = &*seat {
-            s.control.send(Down::Selection(selection));
+        match &*seat {
+            Seat::Taken(s) => s.control.send(Down::Selection(selection)),
+            Seat::Empty => false,
         }
     }
 

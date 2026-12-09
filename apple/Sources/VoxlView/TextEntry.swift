@@ -40,6 +40,8 @@
 
         override var canBecomeFirstResponder: Bool { true }
 
+        override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
         @discardableResult
         override func becomeFirstResponder() -> Bool {
             let became = super.becomeFirstResponder()

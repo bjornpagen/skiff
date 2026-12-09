@@ -110,9 +110,66 @@ pub fn build_selection(items: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
     Selection::new(reps).ok()
 }
 
+/// Which X11 selection buffer a `SelectionRequest` or `SelectionClear` targets.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionSlot {
+    Clipboard,
+    Primary,
+}
+
+/// Tracks viewer-provided selections owned by `voxl` on X11 (`CLIPBOARD` and `PRIMARY`).
+///
+/// - A new viewer `Selection` populates **both** `CLIPBOARD` and `PRIMARY` so right-click
+///   Paste / `Ctrl+Shift+V` (`CLIPBOARD`) and middle-click / 3-finger tap (`PRIMARY`) both
+///   paste what was copied on the viewer.
+/// - Losing `PRIMARY` (e.g. highlighting text in a Linux terminal) clears only `PRIMARY` and
+///   preserves `CLIPBOARD`; losing `CLIPBOARD` clears only `CLIPBOARD`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedSelections {
+    clipboard: Option<Selection>,
+    primary: Option<Selection>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl OwnedSelections {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` iff `CLIPBOARD` currently holds an equal `Selection`.
+    pub fn holds_clipboard(&self, selection: &Selection) -> bool {
+        self.clipboard.as_ref() == Some(selection)
+    }
+
+    /// Records ownership of both `CLIPBOARD` and `PRIMARY` for a viewer-provided `Selection`.
+    pub fn set_both(&mut self, selection: Selection) {
+        self.primary = Some(selection.clone());
+        self.clipboard = Some(selection);
+    }
+
+    /// Clears ownership of the single `slot` reported lost by X11 `SelectionClear`.
+    pub fn clear(&mut self, slot: SelectionSlot) {
+        match slot {
+            SelectionSlot::Clipboard => self.clipboard = None,
+            SelectionSlot::Primary => self.primary = None,
+        }
+    }
+
+    /// Returns the owned `Selection` for `slot`, if still owned by `voxl`.
+    pub fn get(&self, slot: SelectionSlot) -> Option<&Selection> {
+        match slot {
+            SelectionSlot::Clipboard => self.clipboard.as_ref(),
+            SelectionSlot::Primary => self.primary.as_ref(),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod x11_owner {
     use super::super::connection::{atom_name, intern_atom};
+    use super::SelectionSlot;
     use crate::protocol::{RepresentationPayload, Selection};
     use std::collections::HashMap;
     use x11rb::errors::ConnectionError;
@@ -122,6 +179,7 @@ pub(crate) mod x11_owner {
 
     pub(crate) struct Atoms {
         pub clipboard: u32,
+        pub primary: u32,
         pub targets: u32,
         pub utf8: u32,
         pub text: u32,
@@ -135,6 +193,7 @@ pub(crate) mod x11_owner {
         pub(crate) fn intern(conn: &RustConnection) -> Result<Self, String> {
             Ok(Self {
                 clipboard: intern_atom(conn, "CLIPBOARD")?,
+                primary: u32::from(AtomEnum::PRIMARY),
                 targets: intern_atom(conn, "TARGETS")?,
                 utf8: intern_atom(conn, "UTF8_STRING")?,
                 text: intern_atom(conn, "TEXT")?,
@@ -143,6 +202,16 @@ pub(crate) mod x11_owner {
                 incr: intern_atom(conn, "INCR")?,
                 prop: intern_atom(conn, "VOXL_CLIP")?,
             })
+        }
+
+        pub(crate) fn slot_for(&self, atom: u32) -> Option<SelectionSlot> {
+            if atom == self.clipboard {
+                Some(SelectionSlot::Clipboard)
+            } else if atom == self.primary {
+                Some(SelectionSlot::Primary)
+            } else {
+                None
+            }
         }
 
         pub(crate) fn plain_atoms(&self) -> [u32; 5] {
@@ -194,7 +263,7 @@ pub(crate) mod x11_owner {
         prop: u32,
         cache: &mut HashMap<String, u32>,
     ) -> Result<bool, ConnectionError> {
-        if e.selection != atoms.clipboard {
+        if atoms.slot_for(e.selection).is_none() {
             return Ok(false);
         }
         if e.target == atoms.targets {

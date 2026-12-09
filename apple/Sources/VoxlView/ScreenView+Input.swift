@@ -20,6 +20,10 @@
 
         override var canBecomeFirstResponder: Bool { true }
 
+        /// Disables iPadOS's system 3-finger Undo/Copy/Paste HUD so 3-finger taps reach
+        /// `FingerGesture`'s middle-click recognizer cleanly.
+        override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
         override func resignFirstResponder() -> Bool {
             let resigned = super.resignFirstResponder()
             if resigned { releaseFocus() }
@@ -138,6 +142,9 @@
 
         func type(_ typed: Typed) {
             boostPace()
+            if keyboard.controlLatch.isActive {
+                offerClipboard()
+            }
             say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
         }
 
@@ -170,9 +177,16 @@
             boostPace()
             for (key, at) in sortedKeys(in: presses) {
                 guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                let modifiers = Self.modifierFamilies(key.modifierFlags)
+                if let usage = KeyUsage.fromHID(hid),
+                    (usage == .keyV || usage == .insert),
+                    !modifiers.isDisjoint(with: [.control, .meta, .shift])
+                {
+                    offerClipboard()
+                }
                 let ups = keyboard.pressHID(
                     hid,
-                    modifiers: Self.modifierFamilies(key.modifierFlags),
+                    modifiers: modifiers,
                     locks: Self.locks(key.modifierFlags),
                     unmodified: key.charactersIgnoringModifiers)
                 say(ups, .event(.key, at))

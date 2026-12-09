@@ -15,7 +15,7 @@
             switch (running, next) {
             case (.unseen(let attachment), .shown(let wish)):
                 begin(attachment, initialDisplay: wish)
-            case (.running, _):
+            case (.connecting, _), (.open, _):
                 tell(was.inputs(becoming: next))
             case (.unseen, .hidden), (.detached, _):
                 break
@@ -48,7 +48,7 @@
                 currentPace == .full,
                 isWindowActive,
                 window?.windowScene?.screen != nil,
-                case .running = running,
+                running.activeSession != nil,
                 case .shown = sight
             else { return false }
             return true

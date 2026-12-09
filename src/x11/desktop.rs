@@ -3,7 +3,7 @@
 //! Uses its **own** [`crate::seat::Wake`] instance, never sharing the capture thread's pipe.
 
 use super::clipboard::x11_owner::{answer_request, Atoms};
-use super::clipboard::{build_selection, filter_targets};
+use super::clipboard::{build_selection, filter_targets, OwnedSelections};
 use super::connection::{atom_name, said};
 use super::cursor::publish_cursor;
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
@@ -83,7 +83,7 @@ pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String
         win,
         atoms,
         desk,
-        owned: None,
+        owned: OwnedSelections::new(),
         atom_cache: HashMap::new(),
         pending_fetches: VecDeque::new(),
         active_fetch: None,
@@ -110,7 +110,7 @@ struct Desktop {
     win: u32,
     atoms: Atoms,
     desk: Arc<Desk>,
-    owned: Option<Selection>,
+    owned: OwnedSelections,
     atom_cache: HashMap<String, u32>,
     pending_fetches: VecDeque<(u32, MimeType)>,
     active_fetch: Option<(u32, MimeType)>,
@@ -148,14 +148,24 @@ impl Desktop {
     }
 
     fn own(&mut self, selection: Selection) -> Result<(), ConnectionError> {
+        // On viewer reconnect with an unchanged local clipboard, avoid claiming PRIMARY if we
+        // already own X11 CLIPBOARD with the identical Selection (preserves any Linux highlight).
+        let already_owning_same = self.owned.holds_clipboard(&selection)
+            && said(self.conn.get_selection_owner(self.atoms.clipboard)?.reply())
+                .is_some_and(|r| r.owner == self.win);
+        if already_owning_same {
+            return Ok(());
+        }
         self.last_published = Some(selection.clone());
-        self.owned = Some(selection);
+        self.owned.set_both(selection);
         self.pending_fetches.clear();
         self.active_fetch = None;
         self.fetched_items.clear();
         self.incr = None;
         self.conn
             .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME)?;
+        self.conn
+            .set_selection_owner(self.win, self.atoms.primary, x11rb::CURRENT_TIME)?;
         let _ = said(self.conn.get_selection_owner(self.atoms.clipboard)?.reply());
         Ok(())
     }
@@ -186,8 +196,10 @@ impl Desktop {
             }
         } else if let Event::SelectionRequest(e) = ev {
             self.on_selection_request(e)?;
-        } else if let Event::SelectionClear(_) = ev {
-            self.owned = None;
+        } else if let Event::SelectionClear(e) = ev {
+            if let Some(slot) = self.atoms.slot_for(e.selection) {
+                self.owned.clear(slot);
+            }
         }
         Ok(())
     }
@@ -284,9 +296,10 @@ impl Desktop {
         }
         let items = std::mem::take(&mut self.fetched_items);
         if let Some(selection) = build_selection(items) {
-            if self.last_published.as_ref() != Some(&selection) {
-                self.last_published = Some(selection.clone());
-                self.desk.set_selection(selection);
+            if self.last_published.as_ref() != Some(&selection)
+                && self.desk.set_selection(selection.clone())
+            {
+                self.last_published = Some(selection);
             }
         }
         Ok(())
@@ -297,7 +310,11 @@ impl Desktop {
         e: xproto::SelectionRequestEvent,
     ) -> Result<(), ConnectionError> {
         let prop = std::num::NonZeroU32::new(e.property).map_or(e.target, |p| p.get());
-        let given = match &self.owned {
+        let given = match self
+            .atoms
+            .slot_for(e.selection)
+            .and_then(|slot| self.owned.get(slot))
+        {
             Some(sel) => {
                 answer_request(&self.conn, &self.atoms, sel, &e, prop, &mut self.atom_cache)?
             }

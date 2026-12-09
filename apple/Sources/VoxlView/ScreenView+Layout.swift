@@ -6,8 +6,8 @@
 
     extension ScreenView {
         func handleFrameNotice(_ notice: SampleBufferPresenter.FrameNotice) {
-            guard case .running(let currentID, _, let onLive, _, _) = running,
-                currentID == notice.sessionID
+            guard let active = running.activeSession,
+                active.id == notice.sessionID
             else { return }
             if case .on(let stopwatch, let readout, _) = measuring,
                 stopwatch.showed(pipeUs: notice.pipeUs)
@@ -23,13 +23,15 @@
             lay()
             if notice.isFirstFrame {
                 mark()
-                onLive()
+                active.onLive()
             } else if case .stale = was {
                 mark()
             }
         }
 
-        func sessionOpened(_ open: Open) {
+        func sessionOpened(_ open: Open, sessionID: UInt64) {
+            guard case .connecting(let session) = running, session.id == sessionID else { return }
+            running = .open(session)
             let was = showing
             showing.opened()
             if showing != was {
@@ -38,12 +40,12 @@
             if micWanted {
                 say([.mic(.on)])
             }
+            offerClipboard()
         }
 
-        func notifyEvent(_ event: ViewerEvent) {
-            if case .running(_, _, _, let onEvent, _) = running {
-                onEvent(event)
-            }
+        func notifyEvent(_ event: ViewerEvent, sessionID: UInt64) {
+            guard let active = running.activeSession, active.id == sessionID else { return }
+            active.onEvent(event)
         }
 
         func rest() {
@@ -52,11 +54,12 @@
 
         func mark() {
             switch (showing, running) {
-            case (.nothing(let awaits), .unseen), (.nothing(let awaits), .running):
+            case (.nothing(let awaits), .unseen), (.nothing(let awaits), .connecting),
+                (.nothing(let awaits), .open):
                 waiting.configuration?.title =
                     awaits == .open ? "Connecting to the desktop" : "Waiting for the picture"
                 waiting.isHidden = false
-            case (.stale, .unseen), (.stale, .running):
+            case (.stale, .unseen), (.stale, .connecting), (.stale, .open):
                 waiting.configuration?.title = nil
                 waiting.isHidden = false
             case (.nothing, .detached), (.stale, .detached), (.live, _):
@@ -101,15 +104,16 @@
 
         // MARK: Clipboard
 
-        func receiveSelection(_ selection: Selection) {
+        func receiveSelection(_ selection: Selection, sessionID: UInt64) {
+            guard running.activeSession?.id == sessionID else { return }
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
         func offerClipboard() {
-            guard case .running = running,
-                window?.windowScene?.activationState == .foregroundActive
-            else { return }
-            if let selection = Self.clipboardRegister.offer(DevicePasteboard()) {
+            guard window?.windowScene?.activationState == .foregroundActive else { return }
+            if let selection = Self.clipboardRegister.offer(
+                DevicePasteboard(), session: running.clipboardSessionState)
+            {
                 say([.selection(selection)])
             }
         }

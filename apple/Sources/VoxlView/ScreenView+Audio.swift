@@ -34,7 +34,8 @@
             updateAudioControls()
         }
 
-        func updateAudioStatus(_ status: AudioStatus) {
+        func updateAudioStatus(_ status: AudioStatus, sessionID: UInt64) {
+            guard running.activeSession?.id == sessionID else { return }
             remoteAudioStatus = status
             if case .unavailable = status {
                 audioPlayer.stop()
@@ -42,7 +43,8 @@
             updateAudioControls()
         }
 
-        func updateMicStatus(_ status: AudioStatus) {
+        func updateMicStatus(_ status: AudioStatus, sessionID: UInt64) {
+            guard running.activeSession?.id == sessionID else { return }
             remoteMicStatus = status
             switch status {
             case .active where micWanted:

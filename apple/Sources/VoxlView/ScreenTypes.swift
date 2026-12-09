@@ -71,37 +71,41 @@
         }
     }
 
-    /// Weak `Viewer` adapter bridging `Driver` callbacks onto `@MainActor` `ScreenView`.
+    /// Weak `Viewer` adapter bridging `Driver` callbacks onto `@MainActor` `ScreenView`,
+    /// tagged with `sessionID` so a closing session can never deliver stale callbacks to a
+    /// newer session.
     @MainActor
     final class Onlooker: Viewer {
         private weak var screen: ScreenView?
+        private let sessionID: UInt64
 
-        init(_ screen: ScreenView) {
+        init(_ screen: ScreenView, sessionID: UInt64) {
             self.screen = screen
+            self.sessionID = sessionID
         }
 
         func opened(_ open: Open) async {
-            screen?.sessionOpened(open)
+            screen?.sessionOpened(open, sessionID: sessionID)
         }
 
         func cursor(_ cursor: VoxlWire.Cursor) async {
-            screen?.updateCursor(cursor)
+            screen?.updateCursor(cursor, sessionID: sessionID)
         }
 
         func selection(_ selection: Selection) async {
-            screen?.receiveSelection(selection)
+            screen?.receiveSelection(selection, sessionID: sessionID)
         }
 
         func link(_ link: Link) async {
-            screen?.notifyEvent(.open(link))
+            screen?.notifyEvent(.open(link), sessionID: sessionID)
         }
 
         func audioStatus(_ status: AudioStatus) async {
-            screen?.updateAudioStatus(status)
+            screen?.updateAudioStatus(status, sessionID: sessionID)
         }
 
         func micStatus(_ status: AudioStatus) async {
-            screen?.updateMicStatus(status)
+            screen?.updateMicStatus(status, sessionID: sessionID)
         }
     }
 #endif

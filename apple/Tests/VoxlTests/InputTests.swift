@@ -336,6 +336,63 @@ private struct ReferenceDaemonInputState {
         #expect(daemon.heldButtons.isEmpty)
         #expect(daemon.lastPoint == Pointer.point(for: hoverAfter, on: fit.surface, of: desk))
     }
+
+    @Test func multiFingerTapRosterAndSecondaryTertiaryClicksPreserveDaemonButtonBalance() throws {
+        // Complete direct-touch gesture roster: 1-finger tap/hold/drag, 2-finger tap/pan,
+        // and 3-finger tap -> tertiary (middle-click).
+        #expect(FingerGesture.all.contains(.press(fingers: 1, .tap, clicks: .primary)))
+        #expect(FingerGesture.all.contains(.press(fingers: 1, .hold, clicks: .secondary)))
+        #expect(FingerGesture.all.contains(.slide(fingers: 1, .drag(.primary))))
+        #expect(FingerGesture.all.contains(.press(fingers: 2, .tap, clicks: .secondary)))
+        #expect(FingerGesture.all.contains(.slide(fingers: 2, .pan)))
+        #expect(FingerGesture.all.contains(.press(fingers: 3, .tap, clicks: .tertiary)))
+        #expect(Set(FingerGesture.all).count == FingerGesture.all.count)
+
+        let desk = try Desk(width: 2064, height: 2752)
+        let fit = try Fit(desk, in: WindowSize(width: 1032, height: 1376), pixelsPerPoint: 2)
+        var pointer = Pointer()
+        var daemon = ReferenceDaemonInputState()
+
+        // 2-finger tap centroid -> secondary click (press + release at exact centroid).
+        let rightAt = try Place(x: 512, y: 640)
+        let rightUps = pointer.click(.secondary, at: rightAt, on: fit.surface, of: desk)
+        #expect(
+            rightUps == [
+                .pointer(
+                    try PointerFrame(
+                        at: Pointer.point(for: rightAt, on: fit.surface, of: desk),
+                        buttons: [ButtonChange(button: .secondary, state: .pressed)])),
+                .pointer(
+                    try PointerFrame(
+                        buttons: [ButtonChange(button: .secondary, state: .released)])),
+            ])
+        try daemon.apply(rightUps)
+        #expect(daemon.heldButtons.isEmpty)
+        #expect(daemon.lastPoint == Pointer.point(for: rightAt, on: fit.surface, of: desk))
+
+        // 3-finger tap centroid -> tertiary click (middle-click press + release at centroid).
+        let middleAt = try Place(x: 256, y: 320)
+        let middleUps = pointer.click(.tertiary, at: middleAt, on: fit.surface, of: desk)
+        #expect(
+            middleUps == [
+                .pointer(
+                    try PointerFrame(
+                        at: Pointer.point(for: middleAt, on: fit.surface, of: desk),
+                        buttons: [ButtonChange(button: .tertiary, state: .pressed)])),
+                .pointer(
+                    try PointerFrame(
+                        buttons: [ButtonChange(button: .tertiary, state: .released)])),
+            ])
+        try daemon.apply(middleUps)
+        #expect(daemon.heldButtons.isEmpty)
+        #expect(daemon.lastPoint == Pointer.point(for: middleAt, on: fit.surface, of: desk))
+
+        // Repeated click at the exact same point still emits valid press + release frames.
+        let repeatMiddle = pointer.click(.tertiary, at: middleAt, on: fit.surface, of: desk)
+        #expect(repeatMiddle.count == 2)
+        try daemon.apply(repeatMiddle)
+        #expect(daemon.heldButtons.isEmpty)
+    }
 }
 
 @Suite struct ClipboardTests {
@@ -377,12 +434,13 @@ private struct ReferenceDaemonInputState {
         #expect(capped.representations.map(\.mime.rawValue) == ["text/plain", "image/png"])
     }
 
-    @Test func clipboardRegisterPreventsEchoAndSkipsConcealedEntries() throws {
+    @Test func clipboardRegisterSyncsOnlyWhenOpenHandlesReconnectAndNeverEchoesRemote() throws {
         final class FakeBoard: Pasteboard {
             var changeCount = 0
             var isConcealed = false
             var current: Selection?
             var readCount = 0
+            var writeAdvancesCount = true
 
             func readSelection() -> Selection? {
                 readCount += 1
@@ -392,37 +450,85 @@ private struct ReferenceDaemonInputState {
             func write(_ selection: Selection) {
                 current = selection
                 isConcealed = false
-                changeCount += 1
+                if writeAdvancesCount {
+                    changeCount += 1
+                }
             }
         }
 
+        let sel1 = try Selection(representations: [
+            try Representation.text(mime: ClipboardMIME.plainText, "copied before launch")
+        ])
+        let sel2 = try Selection(representations: [
+            try Representation.text(mime: ClipboardMIME.plainText, "copied in Safari while asleep")
+        ])
+        let fromDesktop = try Selection(representations: [
+            try Representation.text(mime: ClipboardMIME.plainText, "copied in Linux")
+        ])
+
         var register = ClipboardRegister()
         let board = FakeBoard()
-        let sel1 = try Selection(representations: [
-            try Representation.text(mime: ClipboardMIME.plainText, "hello")
-        ])
+        board.current = sel1
+        board.changeCount = 10
 
-        // Inbound take writes and accounts for changeCount -> no echo back on offer!
-        register.take(sel1, into: board)
-        #expect(register.offer(board) == nil)
+        // 1. Detached & connecting sessions MUST NEVER read or consume changeCount!
+        #expect(register.offer(board, session: .detached) == nil)
+        #expect(register.offer(board, session: .connecting(1)) == nil)
         #expect(board.readCount == 0)
 
-        // Concealed copy on device is never read or offered.
-        board.changeCount += 1
-        board.isConcealed = true
-        #expect(register.offer(board) == nil)
-        #expect(board.readCount == 0)
+        // 2. Once session 1 opens (Down.open arrived), pre-existing clipboard is read & sent once.
+        #expect(register.offer(board, session: .open(1)) == sel1)
+        #expect(board.readCount == 1)
+        #expect(register.offer(board, session: .open(1)) == nil)
+        #expect(board.readCount == 1)
 
-        // Non-concealed copy on device is offered once.
-        let sel2 = try Selection(representations: [
-            try Representation.text(mime: ClipboardMIME.plainText, "from device")
-        ])
+        // 3. Reconnect to session 2 with unchanged local clipboard: delivers cached selection
+        //    to session 2 WITHOUT re-reading UIPasteboard (no extra paste-permission prompt!).
+        #expect(register.offer(board, session: .detached) == nil)
+        #expect(register.offer(board, session: .connecting(2)) == nil)
+        #expect(register.offer(board, session: .open(2)) == sel1)
+        #expect(board.readCount == 1)
+        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(board.readCount == 1)
+
+        // 4. Background -> copy new text -> return -> new session connecting -> open:
+        //    detached & connecting never eat the new changeCount; .open(3) syncs sel2!
         board.current = sel2
+        board.changeCount = 11
+        #expect(register.offer(board, session: .detached) == nil)
+        #expect(register.offer(board, session: .connecting(3)) == nil)
+        #expect(board.readCount == 1)
+        #expect(register.offer(board, session: .open(3)) == sel2)
+        #expect(board.readCount == 2)
+        #expect(register.offer(board, session: .open(3)) == nil)
+        #expect(board.readCount == 2)
+
+        // 5. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
+        register.take(fromDesktop, into: board)
+        #expect(board.changeCount == 12)
+        #expect(register.offer(board, session: .open(3)) == nil)
+        #expect(register.offer(board, session: .open(4)) == nil)
+        #expect(board.readCount == 2)
+
+        // 6. Concealed entry (password manager) is never read or sent on current OR new sessions.
+        board.changeCount = 13
+        board.isConcealed = true
+        #expect(register.offer(board, session: .open(4)) == nil)
+        #expect(register.offer(board, session: .open(5)) == nil)
+        #expect(board.readCount == 2)
+
+        // 7. Subsequent non-concealed copy syncs cleanly again.
+        board.current = sel1
         board.isConcealed = false
-        board.changeCount += 1
-        #expect(register.offer(board) == sel2)
-        #expect(board.readCount == 1)
-        #expect(register.offer(board) == nil)
-        #expect(board.readCount == 1)
+        board.changeCount = 14
+        #expect(register.offer(board, session: .open(5)) == sel1)
+        #expect(board.readCount == 3)
+
+        // 8. A no-op write (unsupported MIME that does not advance changeCount) does not mark
+        //    the current local count as remote.
+        board.writeAdvancesCount = false
+        register.take(fromDesktop, into: board)
+        #expect(register.offer(board, session: .open(6)) == sel1)
+        #expect(board.readCount == 3)
     }
 }
