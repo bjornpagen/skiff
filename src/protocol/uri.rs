@@ -105,7 +105,11 @@ impl<'a> Parser<'a> {
     }
 
     fn pchar(&mut self) -> bool {
-        self.unreserved() || self.pct_encoded() || self.sub_delims() || self.take(b':') || self.take(b'@')
+        self.unreserved()
+            || self.pct_encoded()
+            || self.sub_delims()
+            || self.take(b':')
+            || self.take(b'@')
     }
 
     fn uri(&mut self) -> bool {
@@ -126,7 +130,12 @@ impl<'a> Parser<'a> {
     fn scheme(&mut self) -> bool {
         let start = self.i;
         if self.alpha() {
-            while self.alpha() || self.digit() || self.take(b'+') || self.take(b'-') || self.take(b'.') {}
+            while self.alpha()
+                || self.digit()
+                || self.take(b'+')
+                || self.take(b'-')
+                || self.take(b'.')
+            {}
             if self.peek() == Some(b':') {
                 return true;
             }

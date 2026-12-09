@@ -109,10 +109,16 @@ impl std::fmt::Display for ProtocolError {
             ProtocolError::CursorHot => write!(f, "cursor hot spot is outside the image"),
             ProtocolError::SelectionUnique => write!(f, "duplicate MIME type in selection"),
             ProtocolError::SelectionTooLarge { total } => {
-                write!(f, "selection total {total} bytes exceeds {MAX_SELECTION_BYTES}")
+                write!(
+                    f,
+                    "selection total {total} bytes exceeds {MAX_SELECTION_BYTES}"
+                )
             }
             ProtocolError::RepresentationText => {
-                write!(f, "text/ MIME must carry UTF-8 text; other MIME must carry bytes")
+                write!(
+                    f,
+                    "text/ MIME must carry UTF-8 text; other MIME must carry bytes"
+                )
             }
             ProtocolError::LinkScheme => write!(f, "link scheme must be http:// or https://"),
             ProtocolError::LinkUri => write!(f, "link is not a valid RFC 3986 URI"),
@@ -225,7 +231,9 @@ pub fn decode_framed_slice(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError
 pub fn unframe_exact(input: &[u8]) -> Result<&[u8], ProtocolError> {
     let (payload, rest) = decode_framed_slice(input)?;
     if !rest.is_empty() {
-        return Err(ProtocolError::WireDecode("trailing bytes after frame".into()));
+        return Err(ProtocolError::WireDecode(
+            "trailing bytes after frame".into(),
+        ));
     }
     Ok(payload)
 }

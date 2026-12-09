@@ -117,7 +117,11 @@ export default defineConfig({
 	},
 	overrides: [
 		{
-			files: ['web/src/wire/**/*.ts', 'web/src/wire.test.ts'],
+			files: [
+				'web/src/wire/**/*.ts',
+				'web/src/wire.test.ts',
+				'web/src/session.test.ts',
+			],
 			rules: {
 				'eslint/no-restricted-imports': 'off',
 			},

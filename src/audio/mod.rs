@@ -2,7 +2,7 @@
 //!
 //! - Linux: **PipeWire-only** (`pipewire` module) — captures from the default PipeWire
 //!   sink monitor (`stream.capture.sink = true`) and publishes a virtual PipeWire
-//!   microphone source (`Audio/Source/Virtual`). Zero PulseAudio dependencies.
+//!   microphone source (`Audio/Source/Virtual`) directly over PipeWire native APIs.
 //! - macOS: **Native Core Audio + AudioToolbox** (`macos` module) — captures via macOS
 //!   14.2+ Core Audio Process Taps (`CATapDescription` + `AudioHardwareCreateProcessTap`),
 //!   encodes/decodes Opus natively via `AudioToolbox.framework` (`kAudioFormatOpus`).

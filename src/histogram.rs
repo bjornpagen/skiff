@@ -208,7 +208,7 @@ impl Sizes {
 /// @limitKind derived
 /// @owner the daemon's `voxl stats`
 /// @unit classes
-/// @scope a frame's time to its took, by its size (`hub::Tooks`)
+/// @scope a frame's time to its took, by its size (`seat::stats::Tooks`)
 /// @constraint the classes must tell apart sizes that cost the transport a different number
 /// of round trips, and no finer, or a class's few times say nothing
 /// @source the coarse step of this module's own scale (a bucket's octave, above), and the

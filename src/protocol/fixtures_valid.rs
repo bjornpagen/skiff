@@ -1,8 +1,10 @@
 //! Deterministic valid conformance vectors for `apple/Fixtures/wire.binpb`.
 
-use super::{append_bytes_field, append_varint_field, valid_framed_case, valid_msg_case, valid_roundtrip};
-use crate::protocol::*;
+use super::{
+    append_bytes_field, append_varint_field, valid_framed_case, valid_msg_case, valid_roundtrip,
+};
 use crate::proto::voxl::fixtures as fpb;
+use crate::protocol::*;
 
 fn cap_a() -> Capability {
     Capability::from_bytes([0x11; 32])
@@ -22,13 +24,27 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
 
     // --- Framed valid vectors ---
     v.push(valid_framed_case("valid/framed/empty", vec![]));
-    v.push(valid_framed_case("valid/framed/small", vec![0x0a, 0x0b, 0x0c]));
+    v.push(valid_framed_case(
+        "valid/framed/small",
+        vec![0x0a, 0x0b, 0x0c],
+    ));
     v.push(valid_framed_case("valid/framed/len_128", vec![0x5A; 128]));
-    v.push(valid_framed_case("valid/framed/len_16384", vec![0x3C; 16_384]));
+    v.push(valid_framed_case(
+        "valid/framed/len_16384",
+        vec![0x3C; 16_384],
+    ));
 
     // --- Opening (all 4 oneof arms) ---
-    v.push(valid_roundtrip("valid/opening/join", K::MESSAGE_KIND_OPENING, &Opening::Join));
-    v.push(valid_roundtrip("valid/opening/stats", K::MESSAGE_KIND_OPENING, &Opening::Stats));
+    v.push(valid_roundtrip(
+        "valid/opening/join",
+        K::MESSAGE_KIND_OPENING,
+        &Opening::Join,
+    ));
+    v.push(valid_roundtrip(
+        "valid/opening/stats",
+        K::MESSAGE_KIND_OPENING,
+        &Opening::Stats,
+    ));
     v.push(valid_roundtrip(
         "valid/opening/screenshot",
         K::MESSAGE_KIND_OPENING,
@@ -134,7 +150,8 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         K::MESSAGE_KIND_DOWN,
         &Down::Selection(
             Selection::new(vec![
-                Representation::text(MimeType::parse("text/plain").unwrap(), "hello world").unwrap(),
+                Representation::text(MimeType::parse("text/plain").unwrap(), "hello world")
+                    .unwrap(),
                 Representation::text(MimeType::parse("text/html").unwrap(), "<b>hi</b>").unwrap(),
                 Representation::bytes(
                     MimeType::parse("image/png").unwrap(),
@@ -167,11 +184,31 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     ));
     for (label, samples, channels, pts) in [
         ("2_5ms_mono", AudioSamples::Ms2_5, AudioChannels::Mono, 0u64),
-        ("5ms_stereo", AudioSamples::Ms5, AudioChannels::Stereo, 5_000),
-        ("10ms_stereo", AudioSamples::Ms10, AudioChannels::Stereo, 10_000),
+        (
+            "5ms_stereo",
+            AudioSamples::Ms5,
+            AudioChannels::Stereo,
+            5_000,
+        ),
+        (
+            "10ms_stereo",
+            AudioSamples::Ms10,
+            AudioChannels::Stereo,
+            10_000,
+        ),
         ("20ms_mono", AudioSamples::Ms20, AudioChannels::Mono, 20_000),
-        ("40ms_stereo", AudioSamples::Ms40, AudioChannels::Stereo, 40_000),
-        ("60ms_stereo_max_pts", AudioSamples::Ms60, AudioChannels::Stereo, u64::MAX),
+        (
+            "40ms_stereo",
+            AudioSamples::Ms40,
+            AudioChannels::Stereo,
+            40_000,
+        ),
+        (
+            "60ms_stereo_max_pts",
+            AudioSamples::Ms60,
+            AudioChannels::Stereo,
+            u64::MAX,
+        ),
     ] {
         v.push(valid_roundtrip(
             &format!("valid/down/audio_{label}"),
@@ -239,11 +276,26 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
             PointerFrame::new(
                 None,
                 vec![
-                    ButtonChange { button: Button::Primary, state: ButtonState::Pressed },
-                    ButtonChange { button: Button::Secondary, state: ButtonState::Released },
-                    ButtonChange { button: Button::Tertiary, state: ButtonState::Pressed },
-                    ButtonChange { button: Button::Back, state: ButtonState::Released },
-                    ButtonChange { button: Button::Forward, state: ButtonState::Pressed },
+                    ButtonChange {
+                        button: Button::Primary,
+                        state: ButtonState::Pressed,
+                    },
+                    ButtonChange {
+                        button: Button::Secondary,
+                        state: ButtonState::Released,
+                    },
+                    ButtonChange {
+                        button: Button::Tertiary,
+                        state: ButtonState::Pressed,
+                    },
+                    ButtonChange {
+                        button: Button::Back,
+                        state: ButtonState::Released,
+                    },
+                    ButtonChange {
+                        button: Button::Forward,
+                        state: ButtonState::Pressed,
+                    },
                 ],
                 None,
             )
@@ -350,12 +402,24 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         )
         .unwrap(),
     );
-    v.push(valid_roundtrip("valid/up/keyboard_enter_packed", K::MESSAGE_KIND_UP, &ke_packed));
+    v.push(valid_roundtrip(
+        "valid/up/keyboard_enter_packed",
+        K::MESSAGE_KIND_UP,
+        &ke_packed,
+    ));
     // Unpacked repeated enums on wire must normalize to packed canonical encoding.
     let mut ke_inner_unpacked = Vec::new();
     append_varint_field(1, u64::from(KeyUsage::KeyA.hid()), &mut ke_inner_unpacked);
-    append_varint_field(1, u64::from(KeyUsage::ShiftLeft.hid()), &mut ke_inner_unpacked);
-    append_varint_field(1, u64::from(KeyUsage::MetaRight.hid()), &mut ke_inner_unpacked);
+    append_varint_field(
+        1,
+        u64::from(KeyUsage::ShiftLeft.hid()),
+        &mut ke_inner_unpacked,
+    );
+    append_varint_field(
+        1,
+        u64::from(KeyUsage::MetaRight.hid()),
+        &mut ke_inner_unpacked,
+    );
     append_varint_field(2, 1, &mut ke_inner_unpacked);
     append_varint_field(2, 2, &mut ke_inner_unpacked);
     let mut ke_unpacked_wire = Vec::new();
@@ -374,19 +438,32 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     v.push(valid_roundtrip(
         "valid/up/key_released",
         K::MESSAGE_KIND_UP,
-        &Up::Key(Key { usage: KeyUsage::KeyA, state: KeyState::Released }),
+        &Up::Key(Key {
+            usage: KeyUsage::KeyA,
+            state: KeyState::Released,
+        }),
     ));
     v.push(valid_roundtrip(
         "valid/up/key_pressed",
         K::MESSAGE_KIND_UP,
-        &Up::Key(Key { usage: KeyUsage::Enter, state: KeyState::Pressed }),
+        &Up::Key(Key {
+            usage: KeyUsage::Enter,
+            state: KeyState::Pressed,
+        }),
     ));
     v.push(valid_roundtrip(
         "valid/up/key_repeated",
         K::MESSAGE_KIND_UP,
-        &Up::Key(Key { usage: KeyUsage::MetaRight, state: KeyState::Repeated }),
+        &Up::Key(Key {
+            usage: KeyUsage::MetaRight,
+            state: KeyState::Repeated,
+        }),
     ));
-    v.push(valid_roundtrip("valid/up/leave", K::MESSAGE_KIND_UP, &Up::Leave));
+    v.push(valid_roundtrip(
+        "valid/up/leave",
+        K::MESSAGE_KIND_UP,
+        &Up::Leave,
+    ));
     v.push(valid_roundtrip(
         "valid/up/text_commit_utf8",
         K::MESSAGE_KIND_UP,
@@ -416,9 +493,11 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         "valid/up/selection",
         K::MESSAGE_KIND_UP,
         &Up::Selection(
-            Selection::new(vec![
-                Representation::text(MimeType::parse("text/plain").unwrap(), "copied").unwrap(),
-            ])
+            Selection::new(vec![Representation::text(
+                MimeType::parse("text/plain").unwrap(),
+                "copied",
+            )
+            .unwrap()])
             .unwrap(),
         ),
     ));
@@ -454,47 +533,104 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     v.push(valid_roundtrip(
         "valid/up/watch_nothing",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch { holds: Holds::Nothing }),
+        &Up::Watch(Watch {
+            holds: Holds::Nothing,
+        }),
     ));
     v.push(valid_roundtrip(
         "valid/up/watch_through_0",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch { holds: Holds::Through(0) }),
+        &Up::Watch(Watch {
+            holds: Holds::Through(0),
+        }),
     ));
     v.push(valid_roundtrip(
         "valid/up/watch_through_max",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch { holds: Holds::Through(u32::MAX) }),
+        &Up::Watch(Watch {
+            holds: Holds::Through(u32::MAX),
+        }),
     ));
-    v.push(valid_roundtrip("valid/up/unwatch", K::MESSAGE_KIND_UP, &Up::Unwatch));
-    v.push(valid_roundtrip("valid/up/took_0", K::MESSAGE_KIND_UP, &Up::Took(Took { version: 0 })));
+    v.push(valid_roundtrip(
+        "valid/up/unwatch",
+        K::MESSAGE_KIND_UP,
+        &Up::Unwatch,
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/took_0",
+        K::MESSAGE_KIND_UP,
+        &Up::Took(Took { version: 0 }),
+    ));
     v.push(valid_roundtrip(
         "valid/up/took_42",
         K::MESSAGE_KIND_UP,
         &Up::Took(Took { version: 42 }),
     ));
-    v.push(valid_roundtrip("valid/up/audio_off", K::MESSAGE_KIND_UP, &Up::Audio(AudioWish::Off)));
-    v.push(valid_roundtrip("valid/up/audio_on", K::MESSAGE_KIND_UP, &Up::Audio(AudioWish::On)));
-    v.push(valid_roundtrip("valid/up/mic_off", K::MESSAGE_KIND_UP, &Up::Mic(MicWish::Off)));
-    v.push(valid_roundtrip("valid/up/mic_on", K::MESSAGE_KIND_UP, &Up::Mic(MicWish::On)));
+    v.push(valid_roundtrip(
+        "valid/up/audio_off",
+        K::MESSAGE_KIND_UP,
+        &Up::Audio(AudioWish::Off),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/audio_on",
+        K::MESSAGE_KIND_UP,
+        &Up::Audio(AudioWish::On),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/mic_off",
+        K::MESSAGE_KIND_UP,
+        &Up::Mic(MicWish::Off),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/mic_on",
+        K::MESSAGE_KIND_UP,
+        &Up::Mic(MicWish::On),
+    ));
     v.push(valid_roundtrip(
         "valid/up/mic_packet",
         K::MESSAGE_KIND_UP,
         &Up::MicPacket(
-            AudioPacket::new(123_456, AudioSamples::Ms20, AudioChannels::Mono, vec![0xB8, 0x01])
-                .unwrap(),
+            AudioPacket::new(
+                123_456,
+                AudioSamples::Ms20,
+                AudioChannels::Mono,
+                vec![0xB8, 0x01],
+            )
+            .unwrap(),
         ),
     ));
 
     // --- LaneOpening & Frame ---
-    let lo_nothing = LaneOpening { capability: cap_a(), holds: Holds::Nothing };
-    let lo_through = LaneOpening { capability: cap_b(), holds: Holds::Through(77) };
-    v.push(valid_roundtrip("valid/lane_opening/nothing", K::MESSAGE_KIND_LANE_OPENING, &lo_nothing));
-    v.push(valid_roundtrip("valid/lane_opening/through", K::MESSAGE_KIND_LANE_OPENING, &lo_through));
+    let lo_nothing = LaneOpening {
+        capability: cap_a(),
+        holds: Holds::Nothing,
+    };
+    let lo_through = LaneOpening {
+        capability: cap_b(),
+        holds: Holds::Through(77),
+    };
+    v.push(valid_roundtrip(
+        "valid/lane_opening/nothing",
+        K::MESSAGE_KIND_LANE_OPENING,
+        &lo_nothing,
+    ));
+    v.push(valid_roundtrip(
+        "valid/lane_opening/through",
+        K::MESSAGE_KIND_LANE_OPENING,
+        &lo_through,
+    ));
     let frame_key = Frame::new(0, Coding::Key, 0, vec![0x12, 0x00, 0x0a, 0x01]).unwrap();
     let frame_delta = Frame::new(999, Coding::Delta, 4_200, vec![0x12, 0x00, 0x32]).unwrap();
-    v.push(valid_roundtrip("valid/frame/key", K::MESSAGE_KIND_FRAME, &frame_key));
-    v.push(valid_roundtrip("valid/frame/delta", K::MESSAGE_KIND_FRAME, &frame_delta));
+    v.push(valid_roundtrip(
+        "valid/frame/key",
+        K::MESSAGE_KIND_FRAME,
+        &frame_key,
+    ));
+    v.push(valid_roundtrip(
+        "valid/frame/delta",
+        K::MESSAGE_KIND_FRAME,
+        &frame_delta,
+    ));
 
     // --- FromPage (both arms) ---
     v.push(valid_roundtrip(
@@ -519,7 +655,11 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         K::MESSAGE_KIND_TO_PAGE,
         &ToPage::Frame(frame_key),
     ));
-    v.push(valid_roundtrip("valid/to_page/lane_ended", K::MESSAGE_KIND_TO_PAGE, &ToPage::LaneEnded));
+    v.push(valid_roundtrip(
+        "valid/to_page/lane_ended",
+        K::MESSAGE_KIND_TO_PAGE,
+        &ToPage::LaneEnded,
+    ));
     v.push(valid_roundtrip(
         "valid/to_page/ended_no_door",
         K::MESSAGE_KIND_TO_PAGE,
@@ -538,7 +678,9 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     v.push(valid_roundtrip(
         "valid/to_page/ended_lane_refused",
         K::MESSAGE_KIND_TO_PAGE,
-        &ToPage::Ended(RelayEnded::LaneRefused(Failure::new("connection refused").unwrap())),
+        &ToPage::Ended(RelayEnded::LaneRefused(
+            Failure::new("connection refused").unwrap(),
+        )),
     ));
     v.push(valid_roundtrip(
         "valid/to_page/ended_malformed",

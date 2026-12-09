@@ -17,6 +17,7 @@ pub struct Level(pub(crate) u8);
 
 impl Level {
     /// Its `seq_level_idx`, as `av1C` carries it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn index(self) -> u8 {
         self.0
     }

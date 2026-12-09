@@ -1,13 +1,22 @@
-// Exhaustive property-based and trace-replay tests for web/src/session/:
+// Exhaustive cross-language trace replay + property-based oracle for web/src/session/:
 //   node web/src/session.test.ts
-// Covers unkeyed/keyed/ended transitions, Expecting (FirstKey | ResyncKey | Any),
-// decoderLost -> Took + Watch(HoldsNothing) -> ResyncKey discarding stale deltas with Took,
-// lane reopen while free or drainingHeld, full audio/mic decoupling, schema mismatch,
-// displaced/refused/relay terminal and retryable ends, and a clean trace-replay helper
-// matching proto/fixtures.proto's SessionTrace for Phase 3 sessions.binpb replay.
+// Replays all 20 canonical Swift traces from apple/Fixtures/sessions.binpb (verified via
+// @bufbuild/protovalidate + zero unknown fields) plus Web-specific drainingHeld & 10,000
+// seeded randomized sessions against an independent state-machine oracle.
 
+import { readFileSync } from 'node:fs';
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import {
+	isReflectMessage,
+	reflect,
+	type ReflectMessage,
+} from '@bufbuild/protobuf/reflect';
+import { createValidator } from '@bufbuild/protovalidate';
+import * as fpb from './gen/fixtures_pb.js';
+import * as pb from './gen/voxl_pb.js';
 import {
 	Session,
+	codeOfEnd,
 	describeEnd,
 	holdsOf,
 	isTerminalEnd,
@@ -18,13 +27,19 @@ import {
 } from './session/index.ts';
 import {
 	SCHEMA_DIGEST,
+	decodeDown,
+	decodeFrame,
+	decodeLaneOpening,
+	decodeUp,
 	encodeLaneOpening,
 	encodeUp,
 	type AudioPacket,
 	type AudioStatus,
 	type AudioWish,
+	type Cursor,
 	type Frame,
 	type Open,
+	type Selection,
 } from './wire/index.ts';
 
 function assert(cond: boolean, msg: string): void {
@@ -75,8 +90,53 @@ function sameValue(a: unknown, b: unknown): boolean {
 	);
 }
 
+function hasUnknownsRecursive(rm: ReflectMessage): boolean {
+	const unknown = rm.getUnknown();
+	if (unknown !== undefined && unknown.length > 0) {
+		return true;
+	}
+	for (const field of rm.fields) {
+		if (!rm.isSet(field)) continue;
+		switch (field.fieldKind) {
+			case 'message':
+				if (hasUnknownsRecursive(rm.get(field))) return true;
+				break;
+			case 'enum':
+				if (!field.enum.open) {
+					const val = rm.get(field);
+					if (!Object.hasOwn(field.enum.value, val)) return true;
+				}
+				break;
+			case 'list': {
+				const list = rm.get(field);
+				if (field.listKind === 'message') {
+					for (const item of list) {
+						if (isReflectMessage(item) && hasUnknownsRecursive(item)) {
+							return true;
+						}
+					}
+				} else if (field.listKind === 'enum' && !field.enum.open) {
+					for (const item of list) {
+						if (
+							typeof item !== 'number' ||
+							!Object.hasOwn(field.enum.value, item)
+						) {
+							return true;
+						}
+					}
+				}
+				break;
+			}
+			case 'scalar':
+			case 'map':
+				break;
+		}
+	}
+	return false;
+}
+
 // ---------------------------------------------------------------------------
-// Trace-replay helper ready for apple/Fixtures/sessions.binpb (Phase 3).
+// Trace-replay engine + apple/Fixtures/sessions.binpb decoder.
 
 export interface SessionTraceStep {
 	readonly event: SessionEvent;
@@ -113,6 +173,260 @@ export function replaySessionTrace(trace: SessionTraceSpec): void {
 	}
 }
 
+function decodeFixtureEnd(code: string): End {
+	switch (code) {
+		case 'closed':
+			return { kind: 'closed' };
+		case 'displaced':
+			return { kind: 'displaced' };
+		case 'mismatch':
+			return { kind: 'mismatch' };
+		case 'before_open':
+			return { kind: 'beforeOpen' };
+		case 'unexpected_open':
+			return { kind: 'unexpectedOpen' };
+		case 'unexpected_lane_attached':
+			return { kind: 'unexpectedLaneAttached' };
+		case 'delta_before_keyframe':
+			return { kind: 'deltaBeforeKeyframe' };
+	}
+	if (code.startsWith('refused:')) {
+		return { kind: 'refused', detail: code.slice('refused:'.length) };
+	}
+	if (code.startsWith('control_ended:')) {
+		return {
+			kind: 'controlEnded',
+			detail: code.slice('control_ended:'.length),
+		};
+	}
+	if (code.startsWith('lane_refused:')) {
+		return {
+			kind: 'laneRefused',
+			detail: code.slice('lane_refused:'.length),
+		};
+	}
+	if (code.startsWith('lane_unattached:')) {
+		return {
+			kind: 'laneUnattached',
+			detail: code.slice('lane_unattached:'.length),
+		};
+	}
+	if (code.startsWith('lane_ended:')) {
+		return {
+			kind: 'laneEndedBeforeAttached',
+			detail: code.slice('lane_ended:'.length),
+		};
+	}
+	if (code.startsWith('decoder:')) {
+		return { kind: 'decoderFailed', detail: code.slice('decoder:'.length) };
+	}
+	throw new Error(`unrecognized End code in sessions.binpb: ${code}`);
+}
+
+function decodeEmbeddedAudioPacket(msg: pb.AudioPacket): AudioPacket {
+	const down = decodeDown(
+		toBinary(
+			pb.DownSchema,
+			create(pb.DownSchema, { is: { case: 'audio', value: msg } })
+		)
+	);
+	if (down.kind !== 'audio') throw new Error('expected Down.audio');
+	return down.audio;
+}
+
+function decodeEmbeddedAudioStatus(msg: pb.AudioStatus): AudioStatus {
+	const down = decodeDown(
+		toBinary(
+			pb.DownSchema,
+			create(pb.DownSchema, { is: { case: 'audioStatus', value: msg } })
+		)
+	);
+	if (down.kind !== 'audioStatus') throw new Error('expected Down.audioStatus');
+	return down.status;
+}
+
+function decodeEmbeddedCursor(msg: pb.Cursor): Cursor {
+	const down = decodeDown(
+		toBinary(
+			pb.DownSchema,
+			create(pb.DownSchema, { is: { case: 'cursor', value: msg } })
+		)
+	);
+	if (down.kind !== 'cursor') throw new Error('expected Down.cursor');
+	return down.cursor;
+}
+
+function decodeEmbeddedSelection(msg: pb.Selection): Selection {
+	const down = decodeDown(
+		toBinary(
+			pb.DownSchema,
+			create(pb.DownSchema, { is: { case: 'selection', value: msg } })
+		)
+	);
+	if (down.kind !== 'selection') throw new Error('expected Down.selection');
+	return down.selection;
+}
+
+function decodeEmbeddedLink(msg: pb.Link): string {
+	const down = decodeDown(
+		toBinary(
+			pb.DownSchema,
+			create(pb.DownSchema, { is: { case: 'link', value: msg } })
+		)
+	);
+	if (down.kind !== 'link') throw new Error('expected Down.link');
+	return down.url;
+}
+
+function decodeFixtureEvent(ev: fpb.SessionEvent): SessionEvent {
+	switch (ev.is.case) {
+		case 'down':
+			return {
+				kind: 'down',
+				down: decodeDown(toBinary(pb.DownSchema, ev.is.value)),
+			};
+		case 'controlEnded':
+			return { kind: 'controlEnded', detail: ev.is.value };
+		case 'laneConnected':
+			return { kind: 'laneConnected' };
+		case 'laneRefused':
+			return { kind: 'laneRefused', detail: ev.is.value };
+		case 'laneUnattached':
+			return { kind: 'laneUnattached', detail: ev.is.value };
+		case 'frame':
+			return {
+				kind: 'frame',
+				frame: decodeFrame(toBinary(pb.FrameSchema, ev.is.value)),
+			};
+		case 'laneEnded':
+			return { kind: 'laneEnded', detail: ev.is.value };
+		case 'decoded':
+			return { kind: 'decoded', version: ev.is.value };
+		case 'decoderLost':
+			return { kind: 'decoderLost', version: ev.is.value };
+		case 'decoderFailed':
+			return { kind: 'decoderFailed', detail: ev.is.value };
+		case 'say':
+			return { kind: 'say', up: decodeUp(toBinary(pb.UpSchema, ev.is.value)) };
+		case 'wantsVideo':
+			return { kind: 'wantsVideo', on: ev.is.value };
+		case 'wantsAudio':
+			return { kind: 'wantsAudio', wish: ev.is.value ? 'on' : 'off' };
+		case 'close':
+			return { kind: 'close' };
+		case undefined:
+			throw new Error('sessions.binpb: SessionEvent missing oneof');
+	}
+}
+
+function decodeFixtureAction(action: fpb.SessionAction): SessionAction {
+	switch (action.is.case) {
+		case 'connectLane':
+			return { kind: 'connectLane' };
+		case 'attachLane':
+			return {
+				kind: 'attachLane',
+				opening: decodeLaneOpening(
+					toBinary(pb.LaneOpeningSchema, action.is.value)
+				),
+			};
+		case 'send':
+			return {
+				kind: 'send',
+				up: decodeUp(toBinary(pb.UpSchema, action.is.value)),
+			};
+		case 'decode':
+			return {
+				kind: 'decode',
+				frame: decodeFrame(toBinary(pb.FrameSchema, action.is.value)),
+			};
+		case 'play':
+			return {
+				kind: 'play',
+				packet: decodeEmbeddedAudioPacket(action.is.value),
+			};
+		case 'audioStatus':
+			return {
+				kind: 'audioStatus',
+				status: decodeEmbeddedAudioStatus(action.is.value),
+			};
+		case 'micStatus':
+			return {
+				kind: 'micStatus',
+				status: decodeEmbeddedAudioStatus(action.is.value),
+			};
+		case 'cursor':
+			return { kind: 'cursor', cursor: decodeEmbeddedCursor(action.is.value) };
+		case 'selection':
+			return {
+				kind: 'selection',
+				selection: decodeEmbeddedSelection(action.is.value),
+			};
+		case 'link':
+			return { kind: 'link', url: decodeEmbeddedLink(action.is.value) };
+		case 'end': {
+			const end = decodeFixtureEnd(action.is.value);
+			assert(
+				codeOfEnd(end) === action.is.value,
+				`End code round-trip mismatch: ${codeOfEnd(end)} !== ${action.is.value}`
+			);
+			return { kind: 'end', end };
+		}
+		case undefined:
+			throw new Error('sessions.binpb: SessionAction missing oneof');
+	}
+}
+
+function replaySwiftSessionsFixture(): number {
+	const fixtureUrl = new URL(
+		'../../apple/Fixtures/sessions.binpb',
+		import.meta.url
+	);
+	const raw = new Uint8Array(readFileSync(fixtureUrl));
+	const suite = fromBinary(fpb.SessionTracesSchema, raw, {
+		readUnknownFields: true,
+	});
+	assert(
+		!hasUnknownsRecursive(reflect(fpb.SessionTracesSchema, suite)),
+		'sessions.binpb: unexpected unknown fields'
+	);
+	const validator = createValidator();
+	const validation = validator.validate(fpb.SessionTracesSchema, suite);
+	assert(
+		validation.kind === 'valid',
+		`sessions.binpb: protovalidate failed: ${validation.kind === 'invalid' ? validation.error.message : validation.kind}`
+	);
+	assert(
+		suite.traces.length === 20,
+		`expected 20 Swift session traces in sessions.binpb, got ${suite.traces.length}`
+	);
+
+	const names = new Set<string>();
+	for (const t of suite.traces) {
+		assert(
+			!names.has(t.name),
+			`duplicate trace name in sessions.binpb: ${t.name}`
+		);
+		names.add(t.name);
+		const spec: SessionTraceSpec = {
+			name: `sessions.binpb:${t.name}`,
+			initialWatch: t.initialWatch,
+			initialAudio: t.initialAudio ? 'on' : 'off',
+			steps: t.steps.map((s) => {
+				if (s.event === undefined) {
+					throw new Error(`${t.name}: SessionStep missing event`);
+				}
+				return {
+					event: decodeFixtureEvent(s.event),
+					expectedActions: s.actions.map(decodeFixtureAction),
+				};
+			}),
+		};
+		replaySessionTrace(spec);
+	}
+	return suite.traces.length;
+}
+
 const CAP = new Uint8Array(32).fill(0x42);
 const GOOD_OPEN: Open = {
 	capability: CAP,
@@ -140,143 +454,9 @@ const mkAudio = (ptsUs: bigint): AudioPacket => ({
 });
 
 // ---------------------------------------------------------------------------
-// Deterministic traces exercising every critical protocol invariant.
+// Additional Web-specific traces (drainingHeld on WebSocket lane EOF mid-decode).
 
-const TRACES: readonly SessionTraceSpec[] = [
-	{
-		name: 'decoder_lost_resync_discards_stale_deltas_with_took',
-		initialWatch: true,
-		initialAudio: 'on',
-		steps: [
-			{ event: { kind: 'laneConnected' }, expectedActions: [] },
-			{
-				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
-				expectedActions: [
-					{ kind: 'open', open: GOOD_OPEN },
-					{
-						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
-					},
-					{ kind: 'send', up: { kind: 'audio', audio: 'on' } },
-					{
-						kind: 'attachLane',
-						opening: { capability: CAP, holds: { kind: 'nothing' } },
-					},
-				],
-			},
-			{
-				event: { kind: 'down', down: { kind: 'laneAttached' } },
-				expectedActions: [],
-			},
-			{
-				event: { kind: 'frame', frame: mkFrame(1, 'key') },
-				expectedActions: [{ kind: 'decode', frame: mkFrame(1, 'key') }],
-			},
-			{
-				event: { kind: 'decoded', version: 1 },
-				expectedActions: [
-					{ kind: 'send', up: { kind: 'took', took: { version: 1 } } },
-				],
-			},
-			{
-				event: { kind: 'frame', frame: mkFrame(2, 'delta') },
-				expectedActions: [{ kind: 'decode', frame: mkFrame(2, 'delta') }],
-			},
-			// Decoder loses context on delta 2 -> Took(2) + Watch(HoldsNothing), stay on lane, enter ResyncKey!
-			{
-				event: { kind: 'decoderLost', version: 2 },
-				expectedActions: [
-					{ kind: 'send', up: { kind: 'took', took: { version: 2 } } },
-					{
-						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
-					},
-				],
-			},
-			// Stale in-flight deltas 3 & 4 discarded without decoding, BOTH answered with Took!
-			{
-				event: { kind: 'frame', frame: mkFrame(3, 'delta') },
-				expectedActions: [
-					{ kind: 'send', up: { kind: 'took', took: { version: 3 } } },
-				],
-			},
-			// Audio keeps playing unimpeded during video ResyncKey and sends NO Took!
-			{
-				event: {
-					kind: 'down',
-					down: { kind: 'audio', audio: mkAudio(10_000n) },
-				},
-				expectedActions: [{ kind: 'play', packet: mkAudio(10_000n) }],
-			},
-			{
-				event: { kind: 'frame', frame: mkFrame(4, 'delta') },
-				expectedActions: [
-					{ kind: 'send', up: { kind: 'took', took: { version: 4 } } },
-				],
-			},
-			// Recovery keyframe 5 decodes and returns Expecting to Any(5)!
-			{
-				event: { kind: 'frame', frame: mkFrame(5, 'key') },
-				expectedActions: [{ kind: 'decode', frame: mkFrame(5, 'key') }],
-			},
-			{
-				event: { kind: 'decoded', version: 5 },
-				expectedActions: [
-					{ kind: 'send', up: { kind: 'took', took: { version: 5 } } },
-				],
-			},
-			// Next delta 6 decodes normally!
-			{
-				event: { kind: 'frame', frame: mkFrame(6, 'delta') },
-				expectedActions: [{ kind: 'decode', frame: mkFrame(6, 'delta') }],
-			},
-		],
-	},
-	{
-		name: 'delta_before_first_keyframe_is_fault',
-		initialWatch: true,
-		initialAudio: 'off',
-		steps: [
-			{ event: { kind: 'laneConnected' }, expectedActions: [] },
-			{
-				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
-				expectedActions: [
-					{ kind: 'open', open: GOOD_OPEN },
-					{
-						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
-					},
-					{ kind: 'send', up: { kind: 'audio', audio: 'off' } },
-					{
-						kind: 'attachLane',
-						opening: { capability: CAP, holds: { kind: 'nothing' } },
-					},
-				],
-			},
-			{
-				event: { kind: 'frame', frame: mkFrame(1, 'delta') },
-				expectedActions: [
-					{ kind: 'end', end: { kind: 'deltaBeforeKeyframe' } },
-				],
-			},
-		],
-	},
-	{
-		name: 'schema_mismatch_is_terminal',
-		initialWatch: true,
-		initialAudio: 'off',
-		steps: [
-			{
-				event: { kind: 'down', down: { kind: 'open', open: BAD_SCHEMA_OPEN } },
-				expectedActions: [{ kind: 'end', end: { kind: 'mismatch' } }],
-			},
-			// Nothing runs after end.
-			{
-				event: { kind: 'say', up: { kind: 'leave' } },
-				expectedActions: [],
-			},
-		],
-	},
+const WEB_TRACES: readonly SessionTraceSpec[] = [
 	{
 		name: 'lane_ended_while_decoding_drains_then_reopens_with_through',
 		initialWatch: true,
@@ -286,15 +466,13 @@ const TRACES: readonly SessionTraceSpec[] = [
 			{
 				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
 				expectedActions: [
-					{ kind: 'open', open: GOOD_OPEN },
-					{
-						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
-					},
-					{ kind: 'send', up: { kind: 'audio', audio: 'off' } },
 					{
 						kind: 'attachLane',
 						opening: { capability: CAP, holds: { kind: 'nothing' } },
+					},
+					{
+						kind: 'send',
+						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
 					},
 				],
 			},
@@ -334,67 +512,12 @@ const TRACES: readonly SessionTraceSpec[] = [
 			},
 		],
 	},
-	{
-		name: 'audio_and_mic_status_and_packets_decoupled_from_video',
-		initialWatch: false,
-		initialAudio: 'off',
-		steps: [
-			{
-				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
-				expectedActions: [
-					{ kind: 'open', open: GOOD_OPEN },
-					{ kind: 'send', up: { kind: 'unwatch' } },
-					{ kind: 'send', up: { kind: 'audio', audio: 'off' } },
-				],
-			},
-			// Audio dropped while wantsAudio == 'off'.
-			{
-				event: { kind: 'down', down: { kind: 'audio', audio: mkAudio(100n) } },
-				expectedActions: [],
-			},
-			// Turning audio on sends Up.audio('on').
-			{
-				event: { kind: 'wantsAudio', wish: 'on' },
-				expectedActions: [{ kind: 'send', up: { kind: 'audio', audio: 'on' } }],
-			},
-			// Now audio plays even with video unwatched and lane still opening!
-			{
-				event: { kind: 'down', down: { kind: 'audio', audio: mkAudio(200n) } },
-				expectedActions: [{ kind: 'play', packet: mkAudio(200n) }],
-			},
-			{
-				event: {
-					kind: 'down',
-					down: { kind: 'audioStatus', status: { kind: 'active' } },
-				},
-				expectedActions: [{ kind: 'audioStatus', status: { kind: 'active' } }],
-			},
-			{
-				event: {
-					kind: 'down',
-					down: {
-						kind: 'micStatus',
-						status: { kind: 'unavailable', detail: 'no sink' },
-					},
-				},
-				expectedActions: [
-					{
-						kind: 'micStatus',
-						status: { kind: 'unavailable', detail: 'no sink' },
-					},
-				],
-			},
-			{
-				event: { kind: 'say', up: { kind: 'mic', mic: 'on' } },
-				expectedActions: [{ kind: 'send', up: { kind: 'mic', mic: 'on' } }],
-			},
-		],
-	},
 ];
 
-for (const trace of TRACES) replaySessionTrace(trace);
+const swiftTraceCount = replaySwiftSessionsFixture();
+for (const trace of WEB_TRACES) replaySessionTrace(trace);
 
-// Verify terminal classification & non-empty human descriptions for every End kind.
+// Verify terminal classification, code tags, & human descriptions for every End kind.
 const SAMPLE_ENDS: readonly End[] = [
 	{ kind: 'closed' },
 	{ kind: 'displaced' },
@@ -407,15 +530,19 @@ const SAMPLE_ENDS: readonly End[] = [
 	{ kind: 'relay', ended: { kind: 'malformed', detail: 'varint' } },
 	{ kind: 'controlEnded', detail: 'closed' },
 	{ kind: 'wire', rule: 'UNKNOWN_FIELD', detail: 'tag 99' },
-	{ kind: 'secondOpen' },
+	{ kind: 'beforeOpen' },
+	{ kind: 'unexpectedOpen' },
+	{ kind: 'unexpectedLaneAttached' },
 	{ kind: 'unexpectedMessage', detail: 'early' },
 	{ kind: 'laneRefused', detail: 'refused' },
+	{ kind: 'laneUnattached', detail: 'broken pipe' },
 	{ kind: 'laneEndedBeforeAttached', detail: 'eof' },
 	{ kind: 'deltaBeforeKeyframe' },
 	{ kind: 'decoderFailed', detail: 'unsupported' },
 ];
 for (const e of SAMPLE_ENDS) {
 	assert(describeEnd(e).length > 0, `empty description for ${e.kind}`);
+	assert(codeOfEnd(e).length > 0, `empty code for ${e.kind}`);
 	const wantTerminal = e.kind === 'displaced' || e.kind === 'mismatch';
 	assert(
 		isTerminalEnd(e) === wantTerminal,
@@ -433,7 +560,8 @@ const reached = {
 	openBeforeLane: 0,
 	laneBeforeOpen: 0,
 	schemaMismatch: 0,
-	secondOpen: 0,
+	unexpectedOpen: 0,
+	beforeOpen: 0,
 	decodedKey: 0,
 	decodedDelta: 0,
 	deltaBeforeFirstKey: 0,
@@ -602,16 +730,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 						} else {
 							phase = 'keyed';
 							expecting = { kind: 'firstKey' };
-							const want: SessionAction[] = [
-								{ kind: 'open', open: GOOD_OPEN },
-								{
-									kind: 'send',
-									up: wantsVideo
-										? { kind: 'watch', watch: { holds: { kind: 'nothing' } } }
-										: { kind: 'unwatch' },
-								},
-								{ kind: 'send', up: { kind: 'audio', audio: wantsAudio } },
-							];
+							const want: SessionAction[] = [];
 							if (unkeyedLane === 'connected') {
 								reached.laneBeforeOpen++;
 								lane = 'free';
@@ -624,22 +743,31 @@ for (let seed = 1; seed <= RUNS; seed++) {
 								reached.openBeforeLane++;
 								lane = 'opening';
 							}
+							if (wantsVideo) {
+								want.push({
+									kind: 'send',
+									up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+								});
+							}
+							if (wantsAudio === 'on') {
+								want.push({ kind: 'send', up: { kind: 'audio', audio: 'on' } });
+							}
 							assert(sameValue(got, want), `seed ${seed}: open mismatch`);
 						}
-					} else if (event.down.kind === 'ended') {
-						phase = 'ended';
-						reached.displaced++;
-						assert(got.at(-1)?.kind === 'end', 'ended expected');
 					} else {
 						phase = 'ended';
-						assert(got.at(-1)?.kind === 'end', 'unexpected down ends session');
+						reached.beforeOpen++;
+						assert(
+							sameValue(got, [{ kind: 'end', end: { kind: 'beforeOpen' } }]),
+							'beforeOpen expected'
+						);
 					}
 				} else if (event.down.kind === 'open') {
 					phase = 'ended';
-					reached.secondOpen++;
+					reached.unexpectedOpen++;
 					assert(
-						sameValue(got, [{ kind: 'end', end: { kind: 'secondOpen' } }]),
-						'secondOpen expected'
+						sameValue(got, [{ kind: 'end', end: { kind: 'unexpectedOpen' } }]),
+						'unexpectedOpen expected'
 					);
 				} else if (event.down.kind === 'laneAttached') {
 					if (
@@ -650,7 +778,12 @@ for (let seed = 1; seed <= RUNS; seed++) {
 						assert(got.length === 0, 'laneAttached emits nothing');
 					} else {
 						phase = 'ended';
-						assert(got.at(-1)?.kind === 'end', 'bad laneAttached ends session');
+						assert(
+							sameValue(got, [
+								{ kind: 'end', end: { kind: 'unexpectedLaneAttached' } },
+							]),
+							'unexpectedLaneAttached expected'
+						);
 					}
 				} else if (event.down.kind === 'audio') {
 					if (wantsAudio === 'on') {
@@ -886,6 +1019,6 @@ for (const [clause, n] of Object.entries(reached)) {
 	assert(n > 0, `session.test: never reached clause ${clause}`);
 }
 console.log(
-	`session: ${TRACES.length} traces + ${RUNS} seeded runs ok`,
+	`session: ${swiftTraceCount}/20 Swift sessions.binpb traces + ${WEB_TRACES.length} web trace + ${RUNS} seeded runs ok`,
 	reached
 );

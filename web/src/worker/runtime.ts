@@ -209,7 +209,18 @@ export class WorkerRuntime {
 	#dispatch(event: SessionEvent): void {
 		const active = this.#active;
 		if (active === undefined || active.session.ended) return;
+		const openedCodec =
+			active.session.state.kind === 'unkeyed' &&
+			event.kind === 'down' &&
+			event.down.kind === 'open'
+				? event.down.open.codec
+				: undefined;
 		const actions = active.session.handle(event);
+		if (openedCodec !== undefined && !actions.some((a) => a.kind === 'end')) {
+			this.#frames.openSession(openedCodec);
+			this.#post({ t: 'status', status: { s: 'waiting' } }, []);
+			this.#post({ t: 'open', codec: openedCodec }, []);
+		}
 		this.#runActions(active, actions);
 	}
 
@@ -227,11 +238,6 @@ export class WorkerRuntime {
 				}
 				case 'attachLane':
 					conn.socket.send({ kind: 'openLane', openLane: action.opening });
-					break;
-				case 'open':
-					this.#frames.openSession(action.open.codec);
-					this.#post({ t: 'status', status: { s: 'waiting' } }, []);
-					this.#post({ t: 'open', codec: action.open.codec }, []);
 					break;
 				case 'send':
 					conn.socket.send({ kind: 'up', up: action.up });

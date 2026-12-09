@@ -3,9 +3,7 @@
 //! Every invariant enforced at the wire boundary holds by construction on these types.
 
 use super::uri::parse_rfc3986_uri;
-use super::{
-    CAPABILITY_LEN, MAX_SELECTION_BYTES, ProtocolError, SCHEMA_DIGEST, SCHEMA_DIGEST_LEN,
-};
+use super::{ProtocolError, CAPABILITY_LEN, MAX_SELECTION_BYTES, SCHEMA_DIGEST, SCHEMA_DIGEST_LEN};
 use crate::keys::KeyUsage;
 use std::collections::HashSet;
 
@@ -270,7 +268,11 @@ fn is_mime_first(b: u8) -> bool {
 }
 
 fn is_mime_rest(b: u8) -> bool {
-    is_mime_first(b) || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+    is_mime_first(b)
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+        )
 }
 
 fn is_valid_mime(s: &str) -> bool {
@@ -507,7 +509,10 @@ impl Selection {
     }
 
     pub fn total_bytes(&self) -> usize {
-        self.representations.iter().map(Representation::byte_len).sum()
+        self.representations
+            .iter()
+            .map(Representation::byte_len)
+            .sum()
     }
 }
 

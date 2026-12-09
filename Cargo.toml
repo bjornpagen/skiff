@@ -6,14 +6,13 @@ edition = "2021"
 # The Rust that CI's Linux job builds with (nixpkgs 25.05), so clippy flags anything newer
 # on every platform.
 license = "MIT"
-description = "Low-latency desktop streaming for the browser: an X11 display as AV1, sent over a stream through a tunnel and joined in the browser by a relay"
+description = "Low-latency single-seat desktop streaming: AV1 video and 48 kHz Opus audio over Edition 2023 protobuf Unix sockets"
 repository = "https://github.com/bjornpagen/voxl"
 readme = "README.md"
-keywords = ["remote-desktop", "streaming", "x11", "av1"]
+keywords = ["remote-desktop", "streaming", "av1", "opus", "protobuf"]
 categories = ["command-line-utilities", "multimedia::video"]
-# What `cargo publish` uploads: the sources build.rs and the server need.
-# The two files of apple/Fixtures are what the crate's own tests hold the Apple viewer's
-# vectors to.
+# What `cargo publish` uploads: everything build.rs, the server, and the crate's tests need
+# to build and test offline with zero node_modules.
 include = [
 	"/Cargo.toml",
 	"/Cargo.lock",
@@ -21,12 +20,12 @@ include = [
 	"/proto",
 	"/src",
 	"/web",
-	"/apple/Fixtures/wire.jsonl",
-	"/apple/Fixtures/av1.jsonl",
 	"/apple/Fixtures/wire.binpb",
 	"/apple/Fixtures/keys.binpb",
 	"/apple/Fixtures/av1.binpb",
+	"/apple/Fixtures/sessions.binpb",
 	"/README.md",
+	"/SECURITY.md",
 	"/LICENSE",
 ]
 

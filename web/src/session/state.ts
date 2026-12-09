@@ -8,7 +8,6 @@ import type {
 	Down,
 	Frame,
 	LaneOpening,
-	Open,
 	RefusalRule,
 	RelayEnded,
 	Selection,
@@ -42,9 +41,12 @@ export type End =
 			readonly rule: RefusalRule;
 			readonly detail: string;
 	  }
-	| { readonly kind: 'secondOpen' }
+	| { readonly kind: 'beforeOpen' }
+	| { readonly kind: 'unexpectedOpen' }
+	| { readonly kind: 'unexpectedLaneAttached' }
 	| { readonly kind: 'unexpectedMessage'; readonly detail: string }
 	| { readonly kind: 'laneRefused'; readonly detail: string }
+	| { readonly kind: 'laneUnattached'; readonly detail: string }
 	| { readonly kind: 'laneEndedBeforeAttached'; readonly detail: string }
 	| { readonly kind: 'deltaBeforeKeyframe' }
 	| { readonly kind: 'decoderFailed'; readonly detail: string };
@@ -92,7 +94,6 @@ export type SessionEvent =
 export type SessionAction =
 	| { readonly kind: 'connectLane' }
 	| { readonly kind: 'attachLane'; readonly opening: LaneOpening }
-	| { readonly kind: 'open'; readonly open: Open }
 	| { readonly kind: 'send'; readonly up: Up }
 	| { readonly kind: 'decode'; readonly frame: Frame }
 	| { readonly kind: 'play'; readonly packet: AudioPacket }
@@ -102,6 +103,44 @@ export type SessionAction =
 	| { readonly kind: 'selection'; readonly selection: Selection }
 	| { readonly kind: 'link'; readonly url: string }
 	| { readonly kind: 'end'; readonly end: End };
+
+/** Stable machine-readable tag matching `apple/Fixtures/sessions.binpb`. */
+export function codeOfEnd(end: End): string {
+	switch (end.kind) {
+		case 'closed':
+			return 'closed';
+		case 'displaced':
+			return 'displaced';
+		case 'refused':
+			return `refused:${end.detail}`;
+		case 'mismatch':
+			return 'mismatch';
+		case 'relay':
+			return `relay:${end.ended.kind}`;
+		case 'controlEnded':
+			return `control_ended:${end.detail}`;
+		case 'wire':
+			return `wire:${end.rule}:${end.detail}`;
+		case 'beforeOpen':
+			return 'before_open';
+		case 'unexpectedOpen':
+			return 'unexpected_open';
+		case 'unexpectedLaneAttached':
+			return 'unexpected_lane_attached';
+		case 'unexpectedMessage':
+			return `unexpected_message:${end.detail}`;
+		case 'laneRefused':
+			return `lane_refused:${end.detail}`;
+		case 'laneUnattached':
+			return `lane_unattached:${end.detail}`;
+		case 'laneEndedBeforeAttached':
+			return `lane_ended:${end.detail}`;
+		case 'deltaBeforeKeyframe':
+			return 'delta_before_keyframe';
+		case 'decoderFailed':
+			return `decoder:${end.detail}`;
+	}
+}
 
 /** Displaced and schema-mismatch ends are terminal and must never auto-retry. */
 export function isTerminalEnd(end: End): boolean {
@@ -114,9 +153,12 @@ export function isTerminalEnd(end: End): boolean {
 		case 'relay':
 		case 'controlEnded':
 		case 'wire':
-		case 'secondOpen':
+		case 'beforeOpen':
+		case 'unexpectedOpen':
+		case 'unexpectedLaneAttached':
 		case 'unexpectedMessage':
 		case 'laneRefused':
+		case 'laneUnattached':
 		case 'laneEndedBeforeAttached':
 		case 'deltaBeforeKeyframe':
 		case 'decoderFailed':
@@ -155,12 +197,18 @@ export function describeEnd(end: End): string {
 			return end.detail;
 		case 'wire':
 			return `wire violation (${end.rule}): ${end.detail}`;
-		case 'secondOpen':
+		case 'beforeOpen':
+			return 'daemon sent a control message before Open';
+		case 'unexpectedOpen':
 			return 'daemon sent a second Open message';
+		case 'unexpectedLaneAttached':
+			return 'daemon sent an unexpected LaneAttached';
 		case 'unexpectedMessage':
 			return end.detail;
 		case 'laneRefused':
 			return `lane refused: ${end.detail}`;
+		case 'laneUnattached':
+			return `lane opening could not be sent: ${end.detail}`;
 		case 'laneEndedBeforeAttached':
 			return `lane ended before attachment: ${end.detail}`;
 		case 'deltaBeforeKeyframe':

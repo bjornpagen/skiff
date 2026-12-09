@@ -15,6 +15,9 @@ pub(crate) mod ffi {
     include!(concat!(env!("OUT_DIR"), "/aom.rs"));
 }
 
-pub use config::{Level, Shape, Stream, Unleveled};
+#[cfg(test)]
+pub use config::Level;
+pub use config::{Shape, Stream, Unleveled};
 pub use encoder::{Encoder, Failed, Planes};
-pub use obu::{undelimited, Configuration, Undelimited, TEMPORAL_DELIMITER};
+#[cfg(test)]
+pub use obu::{undelimited, Undelimited, TEMPORAL_DELIMITER};

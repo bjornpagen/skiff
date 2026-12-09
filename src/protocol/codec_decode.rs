@@ -5,10 +5,10 @@ use super::{
     Answer, AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Button, ButtonChange,
     ButtonState, Capability, Codec, Coding, ContinuousScroll, Cursor, CursorImage, DiscreteScroll,
     DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage,
-    KeyboardEnter, LaneOpening, Link, Lock, MAX_MESSAGE, MicWish, MimeType, Open, Opening, Png,
-    Point, PointerFrame, ProtocolError, RelayEnded, Representation, RepresentationPayload,
-    SchemaDigest, Scroll, ScrollPhase, Selection, StatsJson, TextCommit, TextDelete, ToPage, Told,
-    Took, Up, Watch,
+    KeyboardEnter, LaneOpening, Link, Lock, MicWish, MimeType, Open, Opening, Png, Point,
+    PointerFrame, ProtocolError, RelayEnded, Representation, RepresentationPayload, SchemaDigest,
+    Scroll, ScrollPhase, Selection, StatsJson, TextCommit, TextDelete, ToPage, Told, Took, Up,
+    Watch, MAX_MESSAGE,
 };
 use crate::proto::voxl as pb;
 use crate::proto::voxl::__buffa::oneof;
@@ -138,7 +138,9 @@ fn decode_open(m: pb::Open) -> Result<Open, ProtocolError> {
     let cap_bytes = m
         .capability
         .ok_or(ProtocolError::MissingRequired("open.capability"))?;
-    let codec_str = m.codec.ok_or(ProtocolError::MissingRequired("open.codec"))?;
+    let codec_str = m
+        .codec
+        .ok_or(ProtocolError::MissingRequired("open.codec"))?;
     let schema_bytes = m
         .schema
         .ok_or(ProtocolError::MissingRequired("open.schema"))?;
@@ -283,7 +285,9 @@ fn decode_audio_status(m: pb::AudioStatus) -> Result<AudioStatus, ProtocolError>
             check_unknown(o.as_ref())?;
             Ok(AudioStatus::Active)
         }
-        oneof::audio_status::Is::Unavailable(f) => Ok(AudioStatus::Unavailable(decode_failure(*f)?)),
+        oneof::audio_status::Is::Unavailable(f) => {
+            Ok(AudioStatus::Unavailable(decode_failure(*f)?))
+        }
     }
 }
 
@@ -310,12 +314,10 @@ fn decode_button_change(m: pb::ButtonChange) -> Result<ButtonChange, ProtocolErr
 
 fn decode_continuous_scroll(m: pb::ContinuousScroll) -> Result<ContinuousScroll, ProtocolError> {
     check_unknown(&m)?;
-    let dx = m
-        .dx
-        .ok_or(ProtocolError::MissingRequired("continuous_scroll.dx"))?;
-    let dy = m
-        .dy
-        .ok_or(ProtocolError::MissingRequired("continuous_scroll.dy"))?;
+    let dx =
+        m.dx.ok_or(ProtocolError::MissingRequired("continuous_scroll.dx"))?;
+    let dy =
+        m.dy.ok_or(ProtocolError::MissingRequired("continuous_scroll.dy"))?;
     let phase = m.phase.map(decode_scroll_phase);
     ContinuousScroll::new(dx, dy, phase)
 }
@@ -334,9 +336,7 @@ fn decode_discrete_scroll(m: pb::DiscreteScroll) -> Result<DiscreteScroll, Proto
 fn decode_scroll(m: pb::Scroll) -> Result<Scroll, ProtocolError> {
     check_unknown(&m)?;
     match m.kind.ok_or(ProtocolError::MissingOneof("scroll.kind"))? {
-        oneof::scroll::Kind::Continuous(c) => {
-            Ok(Scroll::Continuous(decode_continuous_scroll(*c)?))
-        }
+        oneof::scroll::Kind::Continuous(c) => Ok(Scroll::Continuous(decode_continuous_scroll(*c)?)),
         oneof::scroll::Kind::Discrete(d) => Ok(Scroll::Discrete(decode_discrete_scroll(*d)?)),
     }
 }
@@ -442,7 +442,10 @@ fn decode_took(m: pb::Took) -> Result<Took, ProtocolError> {
 
 fn decode_relay_ended(m: pb::RelayEnded) -> Result<RelayEnded, ProtocolError> {
     check_unknown(&m)?;
-    match m.why.ok_or(ProtocolError::MissingOneof("relay_ended.why"))? {
+    match m
+        .why
+        .ok_or(ProtocolError::MissingOneof("relay_ended.why"))?
+    {
         oneof::relay_ended::Why::NoDoor(n) => {
             check_unknown(n.as_ref())?;
             Ok(RelayEnded::NoDoor)
@@ -451,9 +454,7 @@ fn decode_relay_ended(m: pb::RelayEnded) -> Result<RelayEnded, ProtocolError> {
         oneof::relay_ended::Why::ControlEnded(f) => {
             Ok(RelayEnded::ControlEnded(decode_failure(*f)?))
         }
-        oneof::relay_ended::Why::LaneRefused(f) => {
-            Ok(RelayEnded::LaneRefused(decode_failure(*f)?))
-        }
+        oneof::relay_ended::Why::LaneRefused(f) => Ok(RelayEnded::LaneRefused(decode_failure(*f)?)),
         oneof::relay_ended::Why::Malformed(f) => Ok(RelayEnded::Malformed(decode_failure(*f)?)),
     }
 }

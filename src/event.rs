@@ -103,48 +103,6 @@ fn coalesce(events: impl Iterator<Item = DesktopInput>) -> impl Iterator<Item = 
     })
 }
 
-// Temporary compatibility types kept ONLY under #[cfg(test)] for legacy src/relay/ tests
-// until the parallel relay cutover PR merges and removes src/wire.rs.
-#[cfg(test)]
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bin {
-    Cursor,
-    ClipImage,
-}
-
-#[cfg(test)]
-impl crate::wire::Byte for Bin {
-    const ALL: &'static [Bin] = &[Bin::Cursor, Bin::ClipImage];
-
-    fn byte(self) -> u8 {
-        match self {
-            Bin::Cursor => 0x03,
-            Bin::ClipImage => 0x04,
-        }
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinUp {
-    ClipImage,
-    MicOpus,
-}
-
-#[cfg(test)]
-impl crate::wire::Byte for BinUp {
-    const ALL: &'static [BinUp] = &[BinUp::ClipImage, BinUp::MicOpus];
-
-    fn byte(self) -> u8 {
-        match self {
-            BinUp::ClipImage => 0x11,
-            BinUp::MicOpus => 0x12,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

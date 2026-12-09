@@ -66,10 +66,6 @@ impl Link {
         }
     }
 
-    pub fn text(&self) -> &str {
-        &self.0
-    }
-
     /// Normalizes the scheme to lowercase and converts into a strict [`crate::protocol::Link`].
     pub fn to_protocol(&self) -> Result<crate::protocol::Link, crate::protocol::ProtocolError> {
         let (s, rest) = self

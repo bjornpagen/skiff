@@ -1,7 +1,7 @@
 //! PipeWire virtual microphone source node (`Audio/Source/Virtual`, 48 kHz mono).
 //!
 //! Feeds decoded PCM frames from [`JitterBuffer`] into a virtual PipeWire microphone
-//! that desktop applications can select directly, with zero PulseAudio or FIFO plumbing.
+//! that desktop applications can select directly without FIFO plumbing.
 
 use super::ffi::{raw, RawAudioPod, PW_ID_ANY};
 use crate::audio::constants::{channel_count, MIC_CHANNELS, MIC_MONO_SAMPLES, SAMPLE_RATE};

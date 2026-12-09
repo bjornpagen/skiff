@@ -3,47 +3,85 @@
 ## Reporting a vulnerability
 
 Report vulnerabilities privately on GitHub: open the repository's **Security** tab and
-choose **Report a vulnerability**. Please don't
-open a public issue. Say which version (`voxl --version`) and platform you found it on,
-and how to reproduce it. We'll confirm we got it and keep you posted while we fix it.
+choose **Report a vulnerability**. Please do not open a public issue. Include the version
+(`voxl --version`), platform, and reproduction steps.
 
 ## Supported versions
 
-Fixes go into the latest release, so upgrade to get them.
+Security fixes are delivered on `main` and in the latest release.
 
-## What voxl protects, and what it leaves to you
+## Security model
 
-Whoever gets a session gets the desktop voxl streams: they see the screen, type, click,
-use the clipboard. voxl's one door is ssh, and it adds no login or
-encryption of its own: ssh already decides who gets in and encrypts the control stream,
-the tunnel the lane crosses encrypts it, and every other hop is on one machine. So:
+Whoever holds an attached session has full interactive control of the streamed desktop
+(screen, input, clipboard, audio, microphone). `voxl` adds no authentication or transport
+encryption of its own: **SSH** authenticates and encrypts the control stream, an external
+encrypted tunnel carries the video lane, and every other hop stays on localhost or local
+Unix sockets.
 
-- **ssh is the door:** a session starts as `ssh <host> voxl attach`, and whoever ssh lets
-  in as the daemon's user gets the desktop. Keep that account's keys as you would its
-  shell.
-- **The daemon listens on no network port:** its two sockets are unix sockets. The
-  control socket is mode 0600 and takes a connection only from the daemon's own user
-  (checked by the peer's uid); anything else is closed unread. The lane socket is mode
-  0660, for a group the tunnel's server end runs in, which carries each lane to it.
-- **Lanes:** for each control connection the daemon makes a 256-bit capability from the
-  system's random source and sends it as the session's first control message, over ssh.
-  A lane's first bytes must present it; a wrong or stale one gets the lane closed without
-  a reply, and the daemon reads nothing else a lane sends. A lane that presents it replaces
-  the session's lane before. The lane carries video and audio one way, from the daemon to
-  the relay: input, clipboard, the microphone and the relay's word of each update
-  the page took go only over ssh. The capability is never in
-  argv, the environment, a file or a log line, is compared in constant time and zeroed
-  when it drops, and both ends turn core dumps off. When the control stream closes, the
-  capability is forgotten and the lane attached with it is dropped.
-- **Agent commands:** `voxl stats`, `voxl screenshot` and `voxl record`, run over ssh,
-  ask the daemon through the same control socket, so the same uid rule admits them. Each
-  is answered once on its own connection; none gets a capability or reaches a lane.
-- **Malformed input:** every reader of a frame or a control message checks lengths
-  before it reads, has a fixed maximum, and returns a typed error; none allocates by a
-  length it read.
-- **The relay:** `voxl relay` serves the page on `127.0.0.1` only, and answers only
-  requests for `127.0.0.1` or `localhost` at its own port, from its own page, turning
-  away other sites' pages (and DNS rebinding), and pages at a name under `localhost`, that
-  browsers would let connect to it. Anyone who can reach
-  127.0.0.1 on the viewer's machine can use its session, so run the relay on a machine
-  only you use.
+### Daemon & local Unix sockets
+
+- **No listening network ports**: the daemon binds only two Unix domain sockets inside its
+  runtime directory (`--runtime`, default `/run/voxl`), which must be owned by the daemon's
+  user and not group/world-writable.
+- **Control socket (`$RUNTIME/control`)**: mode `0600`, additionally verified on every
+  accepted connection via `SO_PEERCRED` (Linux) / `getpeereid` (macOS) so only the daemon's
+  own UID is admitted even if filesystem permissions are widened.
+- **`voxl attach` isolates local queries**: every connection to `$RUNTIME/control` begins
+  with a framed `Opening` message (`Join`, `Stats`, `Screenshot`, or `Open`). `voxl attach`
+  writes `Opening::Join` itself before splicing stdin/stdout, so remote viewers speak pure
+  `Down`/`Up` from byte 0 and can never issue local control queries (`stats`, `screenshot`,
+  `open`).
+- **Single-seat displacement**: at most one session occupies the daemon's seat at a time.
+  Displacement synchronously releases all held keys/buttons and stops audio/microphone
+  streams before the new session begins, flushes `Down::Ended(Displaced)` to the outgoing
+  viewer, and cancels the outgoing reader behind a private `SeatToken` so stale buffered
+  bytes can never mutate or release inputs for the incoming session.
+
+### Capability tokens & video lane
+
+- **Lane socket (`$RUNTIME/lane-stream`)**: mode `0660`, accessible to the tunnel's local
+  group. The lane carries video `Frame`s strictly one way (daemon to viewer) after a single
+  `LaneOpening` handshake.
+- **256-bit capability**: for each seated session, the daemon mints a 32-byte capability
+  from the OS CSPRNG (`getrandom`) and sends it in `Down::Open` over SSH. A lane connection
+  must present the exact capability in `LaneOpening`; mismatches are closed silently without
+  reading further bytes.
+- **Memory & dump hygiene**: capabilities are compared in constant time, redacted in `Debug`
+  formatting, never passed in `argv`, environment variables, files, or logs, and cleared
+  with volatile writes on drop (including temporary `LaneOpening` decode buffers). Both the
+  daemon and relay disable core dumps at startup (`RLIMIT_CORE = 0`).
+
+### Strict protobuf boundary
+
+- **Edition 2023 schema with `CLOSED` enums & recursive unknown-field rejection**: all three
+  language boundaries (`src/protocol/`, `apple/Sources/VoxlWire/`, `web/src/wire/`) reject
+  unknown fields and unknown closed-enum values recursively across every message and
+  submessage. Both peers pin the exact SHA-256 of `proto/voxl.proto` in `Open.schema`;
+  schema mismatches end immediately without retrying.
+- **Bounded framing & allocations**: every length-delimited reader enforces a 5-byte varint
+  cap and a hard `MAX_MESSAGE` ceiling (64 MiB) before allocating or reading the body.
+  Clipboard `Selection` payloads are capped at 16 MiB total across representations; `Link`
+  URLs require `http://` or `https://` with valid RFC 3986 URI syntax and a non-empty host.
+- **Synchronous input state validation**: the daemon validates every `KeyboardEnter`, `Key`,
+  and `PointerFrame` transition against `InputState` before touching the desktop backend.
+  Protocol violations emit `Down::Ended(Refused)`, release all held inputs, and close the
+  session atomically.
+- **Bounded control output**: `ControlSink` coalesces cursor/selection slots, caps queued
+  audio packets, and bounds discrete control messages so a stalled peer cannot exhaust
+  daemon memory.
+
+### Local relay (`voxl relay`)
+
+- **Loopback only**: binds `127.0.0.1` only. Anyone able to connect to `127.0.0.1` on the
+  viewer machine can reach the relay, so run `voxl relay` only on a single-user local host.
+- **`Host` and `Origin` enforcement**: middleware rejects any request whose `Host` is not
+  `127.0.0.1` or `localhost` at the relay's exact port (blocking DNS rebinding and
+  `<label>.localhost` subdomains), and rejects any browser request whose `Origin` does not
+  match that exact host and port.
+- **Cross-origin isolation**: every HTTP response sets
+  `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`, isolating the page's origin and enabling
+  `SharedArrayBuffer` / `AudioWorklet`.
+- **Minimal attack surface**: WebSocket text messages and malformed envelopes are refused
+  with `RelayEnded::Malformed`; no legacy HTTP proxy hooks, `VOXL_DEBUG_*` environment
+  backdoors, or unauthenticated endpoints exist.

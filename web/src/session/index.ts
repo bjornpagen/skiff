@@ -23,6 +23,7 @@ export {
 
 export {
 	bytesEqual,
+	codeOfEnd,
 	describeEnd,
 	describeRelayEnd,
 	isTerminalEnd,

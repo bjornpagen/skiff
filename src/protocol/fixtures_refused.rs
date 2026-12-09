@@ -9,11 +9,19 @@ use crate::protocol::*;
 use buffa::{Enumeration as _, Message as _, MessageField};
 
 fn wrap_down(is: oneof::down::Is) -> Vec<u8> {
-    pb::Down { is: Some(is), ..Default::default() }.encode_to_vec()
+    pb::Down {
+        is: Some(is),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 fn wrap_up(is: oneof::up::Is) -> Vec<u8> {
-    pb::Up { is: Some(is), ..Default::default() }.encode_to_vec()
+    pb::Up {
+        is: Some(is),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 fn wrap_opening_link(url: &str) -> Vec<u8> {
@@ -33,12 +41,28 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     let mut v = Vec::with_capacity(96);
 
     // 1. TRUNCATED
-    v.push(refused_framed_case("refused/framed/truncated_varint_1", vec![0x80], R::REFUSAL_RULE_TRUNCATED));
-    v.push(refused_framed_case("refused/framed/truncated_varint_2", vec![0x81, 0x80], R::REFUSAL_RULE_TRUNCATED));
-    v.push(refused_framed_case("refused/framed/truncated_body", vec![0x05, 0x0a, 0x0b], R::REFUSAL_RULE_TRUNCATED));
+    v.push(refused_framed_case(
+        "refused/framed/truncated_varint_1",
+        vec![0x80],
+        R::REFUSAL_RULE_TRUNCATED,
+    ));
+    v.push(refused_framed_case(
+        "refused/framed/truncated_varint_2",
+        vec![0x81, 0x80],
+        R::REFUSAL_RULE_TRUNCATED,
+    ));
+    v.push(refused_framed_case(
+        "refused/framed/truncated_body",
+        vec![0x05, 0x0a, 0x0b],
+        R::REFUSAL_RULE_TRUNCATED,
+    ));
 
     // 2. OVERLONG_VARINT
-    v.push(refused_framed_case("refused/framed/overlong_varint_zero", vec![0x80, 0x00], R::REFUSAL_RULE_OVERLONG_VARINT));
+    v.push(refused_framed_case(
+        "refused/framed/overlong_varint_zero",
+        vec![0x80, 0x00],
+        R::REFUSAL_RULE_OVERLONG_VARINT,
+    ));
     v.push(refused_framed_case(
         "refused/framed/overlong_varint_nonzero",
         vec![0x83, 0x00, 0x01, 0x02, 0x03],
@@ -46,21 +70,41 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     ));
     v.push(refused_framed_case(
         "refused/framed/overlong_varint_11_bytes",
-        vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        vec![
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+        ],
         R::REFUSAL_RULE_OVERLONG_VARINT,
     ));
 
     // 3. OVER_MAX_MESSAGE
     let mut over_max = Vec::new();
     encode_varint((MAX_MESSAGE + 1) as u64, &mut over_max);
-    v.push(refused_framed_case("refused/framed/over_max_plus_one", over_max, R::REFUSAL_RULE_OVER_MAX_MESSAGE));
+    v.push(refused_framed_case(
+        "refused/framed/over_max_plus_one",
+        over_max,
+        R::REFUSAL_RULE_OVER_MAX_MESSAGE,
+    ));
     let mut u32_max = Vec::new();
     encode_varint(u64::from(u32::MAX), &mut u32_max);
-    v.push(refused_framed_case("refused/framed/over_max_u32", u32_max, R::REFUSAL_RULE_OVER_MAX_MESSAGE));
+    v.push(refused_framed_case(
+        "refused/framed/over_max_u32",
+        u32_max,
+        R::REFUSAL_RULE_OVER_MAX_MESSAGE,
+    ));
 
     // 4. WIRE_DECODE
-    v.push(refused_msg_case("refused/wire/invalid_wire_type_6", K::MESSAGE_KIND_DOWN, vec![0x0e], R::REFUSAL_RULE_WIRE_DECODE));
-    v.push(refused_msg_case("refused/wire/field_number_zero", K::MESSAGE_KIND_UP, vec![0x00], R::REFUSAL_RULE_WIRE_DECODE));
+    v.push(refused_msg_case(
+        "refused/wire/invalid_wire_type_6",
+        K::MESSAGE_KIND_DOWN,
+        vec![0x0e],
+        R::REFUSAL_RULE_WIRE_DECODE,
+    ));
+    v.push(refused_msg_case(
+        "refused/wire/field_number_zero",
+        K::MESSAGE_KIND_UP,
+        vec![0x00],
+        R::REFUSAL_RULE_WIRE_DECODE,
+    ));
     v.push(refused_msg_case(
         "refused/wire/truncated_submessage",
         K::MESSAGE_KIND_OPENING,
@@ -83,25 +127,50 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     // 5. UNKNOWN_FIELD (top-level, nested empty, nested struct, and closed enums)
     let mut top_unk = Down::LaneAttached.encode();
     append_varint_field(99, 1, &mut top_unk);
-    v.push(refused_msg_case("refused/unknown/top_level_field", K::MESSAGE_KIND_DOWN, top_unk, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/top_level_field",
+        K::MESSAGE_KIND_DOWN,
+        top_unk,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
     let mut leave_unk_inner = Vec::new();
     append_varint_field(1, 42, &mut leave_unk_inner);
     let mut leave_unk = Vec::new();
     append_bytes_field(4, &leave_unk_inner, &mut leave_unk);
-    v.push(refused_msg_case("refused/unknown/nested_empty_leave", K::MESSAGE_KIND_UP, leave_unk, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/nested_empty_leave",
+        K::MESSAGE_KIND_UP,
+        leave_unk,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
-    let mut point_unk_inner = pb::Point { x: Some(10), y: Some(20), ..Default::default() }.encode_to_vec();
+    let mut point_unk_inner = pb::Point {
+        x: Some(10),
+        y: Some(20),
+        ..Default::default()
+    }
+    .encode_to_vec();
     append_varint_field(9, 1, &mut point_unk_inner);
     let mut pf_unk = Vec::new();
     append_bytes_field(1, &point_unk_inner, &mut pf_unk);
     let mut up_pf_unk = Vec::new();
     append_bytes_field(1, &pf_unk, &mut up_pf_unk);
-    v.push(refused_msg_case("refused/unknown/nested_point", K::MESSAGE_KIND_UP, up_pf_unk, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/nested_point",
+        K::MESSAGE_KIND_UP,
+        up_pf_unk,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
     let mut ans_bad_told = Vec::new();
     append_varint_field(3, 99, &mut ans_bad_told);
-    v.push(refused_msg_case("refused/unknown/enum_answer_told", K::MESSAGE_KIND_ANSWER, ans_bad_told, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/enum_answer_told",
+        K::MESSAGE_KIND_ANSWER,
+        ans_bad_told,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
     let mut bad_audio_pkt = Vec::new();
     append_varint_field(1, 1000, &mut bad_audio_pkt);
@@ -110,9 +179,20 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     append_bytes_field(4, &[0xAA], &mut bad_audio_pkt);
     let mut down_bad_chan = Vec::new();
     append_bytes_field(7, &bad_audio_pkt, &mut down_bad_chan);
-    v.push(refused_msg_case("refused/unknown/enum_audio_channels", K::MESSAGE_KIND_DOWN, down_bad_chan, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/enum_audio_channels",
+        K::MESSAGE_KIND_DOWN,
+        down_bad_chan,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
-    let mut bad_cs = pb::ContinuousScroll { dx: Some(10), dy: Some(0), phase: None, ..Default::default() }.encode_to_vec();
+    let mut bad_cs = pb::ContinuousScroll {
+        dx: Some(10),
+        dy: Some(0),
+        phase: None,
+        ..Default::default()
+    }
+    .encode_to_vec();
     append_varint_field(3, 99, &mut bad_cs); // unknown ScrollPhase
     let mut bad_scroll = Vec::new();
     append_bytes_field(1, &bad_cs, &mut bad_scroll);
@@ -120,7 +200,12 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     append_bytes_field(3, &bad_scroll, &mut bad_pf_scroll);
     let mut up_bad_phase = Vec::new();
     append_bytes_field(1, &bad_pf_scroll, &mut up_bad_phase);
-    v.push(refused_msg_case("refused/unknown/enum_scroll_phase", K::MESSAGE_KIND_UP, up_bad_phase, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/enum_scroll_phase",
+        K::MESSAGE_KIND_UP,
+        up_bad_phase,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
     let mut ke_bad_packed = Vec::new();
     append_bytes_field(1, &[0x04, 0x32], &mut ke_bad_packed); // 0x32 is gap in KeyUsage
@@ -149,15 +234,50 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     append_varint_field(2, 3, &mut bad_frame_coding); // unknown Coding
     append_varint_field(3, 100, &mut bad_frame_coding);
     append_bytes_field(4, &[0x12, 0x00], &mut bad_frame_coding);
-    v.push(refused_msg_case("refused/unknown/enum_frame_coding", K::MESSAGE_KIND_FRAME, bad_frame_coding, R::REFUSAL_RULE_UNKNOWN_FIELD));
+    v.push(refused_msg_case(
+        "refused/unknown/enum_frame_coding",
+        K::MESSAGE_KIND_FRAME,
+        bad_frame_coding,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
 
     // 6. MISSING_ONEOF
-    v.push(refused_msg_case("refused/missing_oneof/opening", K::MESSAGE_KIND_OPENING, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
-    v.push(refused_msg_case("refused/missing_oneof/answer", K::MESSAGE_KIND_ANSWER, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
-    v.push(refused_msg_case("refused/missing_oneof/down", K::MESSAGE_KIND_DOWN, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
-    v.push(refused_msg_case("refused/missing_oneof/up", K::MESSAGE_KIND_UP, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
-    v.push(refused_msg_case("refused/missing_oneof/from_page", K::MESSAGE_KIND_FROM_PAGE, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
-    v.push(refused_msg_case("refused/missing_oneof/to_page", K::MESSAGE_KIND_TO_PAGE, vec![], R::REFUSAL_RULE_MISSING_ONEOF));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/opening",
+        K::MESSAGE_KIND_OPENING,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/answer",
+        K::MESSAGE_KIND_ANSWER,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/down",
+        K::MESSAGE_KIND_DOWN,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/up",
+        K::MESSAGE_KIND_UP,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/from_page",
+        K::MESSAGE_KIND_FROM_PAGE,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/to_page",
+        K::MESSAGE_KIND_TO_PAGE,
+        vec![],
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
     v.push(refused_msg_case(
         "refused/missing_oneof/cursor",
         K::MESSAGE_KIND_DOWN,
@@ -682,7 +802,10 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
                 },
                 pb::Representation {
                     mime: Some("image/png".to_owned()),
-                    content: Some(oneof::representation::Content::Data(vec![0u8; (8 << 20) + 1])),
+                    content: Some(oneof::representation::Content::Data(vec![
+                        0u8;
+                        (8 << 20) + 1
+                    ])),
                     ..Default::default()
                 },
             ],
@@ -720,19 +843,64 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     ));
 
     // 17. LINK_SCHEME
-    v.push(refused_msg_case("refused/link_scheme/ftp", K::MESSAGE_KIND_OPENING, wrap_opening_link("ftp://example.com/file"), R::REFUSAL_RULE_LINK_SCHEME));
-    v.push(refused_msg_case("refused/link_scheme/javascript", K::MESSAGE_KIND_OPENING, wrap_opening_link("javascript:alert(1)"), R::REFUSAL_RULE_LINK_SCHEME));
-    v.push(refused_msg_case("refused/link_scheme/uppercase_https", K::MESSAGE_KIND_OPENING, wrap_opening_link("HTTPS://example.com"), R::REFUSAL_RULE_LINK_SCHEME));
+    v.push(refused_msg_case(
+        "refused/link_scheme/ftp",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("ftp://example.com/file"),
+        R::REFUSAL_RULE_LINK_SCHEME,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_scheme/javascript",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("javascript:alert(1)"),
+        R::REFUSAL_RULE_LINK_SCHEME,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_scheme/uppercase_https",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("HTTPS://example.com"),
+        R::REFUSAL_RULE_LINK_SCHEME,
+    ));
 
     // 18. LINK_URI
-    v.push(refused_msg_case("refused/link_uri/space_in_path", K::MESSAGE_KIND_OPENING, wrap_opening_link("https://example.com/a b"), R::REFUSAL_RULE_LINK_URI));
-    v.push(refused_msg_case("refused/link_uri/unclosed_ipv6", K::MESSAGE_KIND_OPENING, wrap_opening_link("https://[::1/path"), R::REFUSAL_RULE_LINK_URI));
-    v.push(refused_msg_case("refused/link_uri/bad_percent", K::MESSAGE_KIND_OPENING, wrap_opening_link("http://example.com/%ZZ"), R::REFUSAL_RULE_LINK_URI));
+    v.push(refused_msg_case(
+        "refused/link_uri/space_in_path",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("https://example.com/a b"),
+        R::REFUSAL_RULE_LINK_URI,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_uri/unclosed_ipv6",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("https://[::1/path"),
+        R::REFUSAL_RULE_LINK_URI,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_uri/bad_percent",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("http://example.com/%ZZ"),
+        R::REFUSAL_RULE_LINK_URI,
+    ));
 
     // 19. LINK_WITHOUT_HOST
-    v.push(refused_msg_case("refused/link_without_host/empty", K::MESSAGE_KIND_OPENING, wrap_opening_link("https://"), R::REFUSAL_RULE_LINK_WITHOUT_HOST));
-    v.push(refused_msg_case("refused/link_without_host/triple_slash", K::MESSAGE_KIND_OPENING, wrap_opening_link("https:///path"), R::REFUSAL_RULE_LINK_WITHOUT_HOST));
-    v.push(refused_msg_case("refused/link_without_host/port_only", K::MESSAGE_KIND_OPENING, wrap_opening_link("http://:8080/path"), R::REFUSAL_RULE_LINK_WITHOUT_HOST));
+    v.push(refused_msg_case(
+        "refused/link_without_host/empty",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("https://"),
+        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_without_host/triple_slash",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("https:///path"),
+        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+    ));
+    v.push(refused_msg_case(
+        "refused/link_without_host/port_only",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_link("http://:8080/path"),
+        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+    ));
 
     // 20. POINTER_EMPTY
     v.push(refused_msg_case(

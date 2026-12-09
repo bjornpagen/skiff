@@ -15,14 +15,11 @@ mod flags;
 mod help;
 #[cfg(any(target_os = "linux", test))]
 mod histogram;
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "relay_compat.rs"]
-mod hub;
 pub mod keys;
 mod logging;
 #[cfg(any(target_os = "linux", test))]
 mod open;
+#[rustfmt::skip]
 #[allow(
     clippy::all,
     clippy::wildcard_enum_match_arm,
@@ -37,7 +34,6 @@ mod seat;
 mod session;
 #[cfg(any(target_os = "linux", test))]
 mod video;
-pub mod wire;
 #[cfg(any(target_os = "linux", test))]
 mod x11;
 #[cfg(test)]

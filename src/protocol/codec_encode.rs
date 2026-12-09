@@ -136,7 +136,11 @@ fn encode_representation(v: &Representation) -> pb::Representation {
 
 fn encode_selection(v: &Selection) -> pb::Selection {
     pb::Selection {
-        representations: v.representations().iter().map(encode_representation).collect(),
+        representations: v
+            .representations()
+            .iter()
+            .map(encode_representation)
+            .collect(),
         ..Default::default()
     }
 }
@@ -244,7 +248,12 @@ fn encode_pointer_frame(v: &PointerFrame) -> pb::PointerFrame {
             Some(p) => MessageField::some(encode_point(p)),
             None => MessageField::default(),
         },
-        buttons: v.buttons().iter().copied().map(encode_button_change).collect(),
+        buttons: v
+            .buttons()
+            .iter()
+            .copied()
+            .map(encode_button_change)
+            .collect(),
         scroll: match v.scroll() {
             Some(s) => MessageField::some(encode_scroll(s)),
             None => MessageField::default(),
@@ -370,9 +379,7 @@ pub(crate) fn to_proto_down(v: &Down) -> pb::Down {
             Down::Link(l) => oneof::down::Is::from(encode_link(l)),
             Down::Ended(e) => oneof::down::Is::from(encode_ended(e)),
             Down::Audio(a) => oneof::down::Is::from(encode_audio_packet(a)),
-            Down::AudioStatus(s) => {
-                oneof::down::Is::AudioStatus(Box::new(encode_audio_status(s)))
-            }
+            Down::AudioStatus(s) => oneof::down::Is::AudioStatus(Box::new(encode_audio_status(s))),
             Down::MicStatus(s) => oneof::down::Is::MicStatus(Box::new(encode_audio_status(s))),
         }),
         ..Default::default()

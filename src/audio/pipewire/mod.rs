@@ -1,6 +1,4 @@
 //! PipeWire-only Linux audio backend (desktop sink monitor capture + virtual microphone).
-//!
-//! Replaces legacy PulseAudio (`libpulse-simple`) completely.
 
 mod capture;
 mod ffi;

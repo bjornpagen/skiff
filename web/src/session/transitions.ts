@@ -45,12 +45,6 @@ function keep(
 	return { next: ctx, actions };
 }
 
-function initialWatchUp(wantsVideo: boolean): Up {
-	return wantsVideo
-		? { kind: 'watch', watch: { holds: { kind: 'nothing' } } }
-		: { kind: 'unwatch' };
-}
-
 function handleDownUnkeyed(
 	ctx: SessionContext,
 	lane: 'asking' | 'connected',
@@ -61,11 +55,7 @@ function handleDownUnkeyed(
 			if (!bytesEqual(down.open.schema, ctx.expectedSchema)) {
 				return endWith(ctx, { kind: 'mismatch' });
 			}
-			const actions: SessionAction[] = [
-				{ kind: 'open', open: down.open },
-				{ kind: 'send', up: initialWatchUp(ctx.wantsVideo) },
-				{ kind: 'send', up: { kind: 'audio', audio: ctx.wantsAudio } },
-			];
+			const actions: SessionAction[] = [];
 			let nextLane: LaneState;
 			if (lane === 'connected') {
 				nextLane = { kind: 'free', standing: 'unconfirmed' };
@@ -78,6 +68,15 @@ function handleDownUnkeyed(
 				});
 			} else {
 				nextLane = { kind: 'opening' };
+			}
+			if (ctx.wantsVideo) {
+				actions.push({
+					kind: 'send',
+					up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+				});
+			}
+			if (ctx.wantsAudio === 'on') {
+				actions.push({ kind: 'send', up: { kind: 'audio', audio: 'on' } });
 			}
 			return {
 				next: {
@@ -94,12 +93,6 @@ function handleDownUnkeyed(
 			};
 		}
 		case 'ended':
-			return endWith(
-				ctx,
-				down.ended.kind === 'displaced'
-					? { kind: 'displaced' }
-					: { kind: 'refused', detail: down.ended.detail }
-			);
 		case 'laneAttached':
 		case 'cursor':
 		case 'selection':
@@ -107,10 +100,7 @@ function handleDownUnkeyed(
 		case 'audio':
 		case 'audioStatus':
 		case 'micStatus':
-			return endWith(ctx, {
-				kind: 'unexpectedMessage',
-				detail: `received Down.${down.kind} before Open`,
-			});
+			return endWith(ctx, { kind: 'beforeOpen' });
 	}
 }
 
@@ -137,14 +127,11 @@ function handleDownKeyed(
 ): StepResult {
 	switch (down.kind) {
 		case 'open':
-			return endWith(ctx, { kind: 'secondOpen' });
+			return endWith(ctx, { kind: 'unexpectedOpen' });
 		case 'laneAttached': {
 			const confirmed = confirmLane(state.lane);
 			if (confirmed === undefined) {
-				return endWith(ctx, {
-					kind: 'unexpectedMessage',
-					detail: 'received unexpected LaneAttached',
-				});
+				return endWith(ctx, { kind: 'unexpectedLaneAttached' });
 			}
 			return keep({ ...ctx, state: { ...state, lane: confirmed } });
 		}
@@ -420,7 +407,7 @@ export function stepSession(
 				(ctx.state.lane.kind === 'free' || ctx.state.lane.kind === 'held')
 			) {
 				return endWith(ctx, {
-					kind: 'laneEndedBeforeAttached',
+					kind: 'laneUnattached',
 					detail: event.detail,
 				});
 			}

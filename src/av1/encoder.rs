@@ -7,40 +7,6 @@ use super::obu::Configuration;
 use crate::protocol::Coding;
 use std::sync::Arc;
 
-/// Frame coding kind passed to [`Encoder::encode`].
-pub trait Av1Coding: Copy + Eq {
-    fn to_protocol(self) -> Coding;
-    fn from_protocol(coding: Coding) -> Self;
-}
-
-impl Av1Coding for Coding {
-    fn to_protocol(self) -> Coding {
-        self
-    }
-
-    fn from_protocol(coding: Coding) -> Self {
-        coding
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-impl Av1Coding for crate::wire::Coding {
-    fn to_protocol(self) -> Coding {
-        match self {
-            crate::wire::Coding::Key => Coding::Key,
-            crate::wire::Coding::Delta => Coding::Delta,
-        }
-    }
-
-    fn from_protocol(coding: Coding) -> Self {
-        match coding {
-            Coding::Key => crate::wire::Coding::Key,
-            Coding::Delta => crate::wire::Coding::Delta,
-        }
-    }
-}
-
 /// Planes of an I420 picture handed to [`Encoder`].
 pub struct Planes<'a> {
     pub y: &'a [u8],
@@ -104,16 +70,14 @@ impl Encoder {
     }
 
     /// Encodes `p` as a keyframe or delta, appending its AV1 temporal unit to `out`.
-    pub fn encode<C: Av1Coding>(
+    pub fn encode(
         &mut self,
         p: &Planes<'_>,
-        coding: C,
+        coding: Coding,
         out: &mut Vec<u8>,
-    ) -> Result<C, Failed> {
+    ) -> Result<Coding, Failed> {
         let at = (self.configuration.shape, self.frame);
         self.frame += 1;
-        self.ctx
-            .encode(at, p, coding.to_protocol(), out)
-            .map(C::from_protocol)
+        self.ctx.encode(at, p, coding, out)
     }
 }

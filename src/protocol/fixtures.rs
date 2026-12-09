@@ -1,8 +1,8 @@
-//! Deterministic fixture generators and conformance tests for `apple/Fixtures/av1.binpb`
-//! and `apple/Fixtures/wire.binpb` (plus streaming framer & round-trip tests).
+//! Deterministic fixture generator and conformance tests for `apple/Fixtures/wire.binpb`
+//! and `apple/Fixtures/av1.binpb` (plus streaming framer & round-trip tests).
 //!
 //! Run `VOXL_WRITE_FIXTURES=1 cargo test -j 4 write_fixtures` (and `write_keys_fixture` in
-//! `src/keys.rs`) to regenerate all `.binpb` fixtures deterministically.
+//! `src/keys.rs`) to regenerate `wire.binpb` and `keys.binpb` deterministically.
 
 #[path = "fixtures_refused.rs"]
 mod refused;
@@ -135,9 +135,7 @@ fn error_rule(err: &ProtocolError) -> fpb::RefusalRule {
         ProtocolError::ContinuousScrollEmpty => {
             fpb::RefusalRule::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY
         }
-        ProtocolError::DiscreteScrollEmpty => {
-            fpb::RefusalRule::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY
-        }
+        ProtocolError::DiscreteScrollEmpty => fpb::RefusalRule::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY,
         ProtocolError::TextCommitNul => fpb::RefusalRule::REFUSAL_RULE_TEXT_COMMIT_NUL,
         ProtocolError::TextDeleteEmpty => fpb::RefusalRule::REFUSAL_RULE_TEXT_DELETE_EMPTY,
         ProtocolError::AudioSamples(_) => fpb::RefusalRule::REFUSAL_RULE_AUDIO_SAMPLES,
@@ -157,42 +155,6 @@ fn decode_and_reencode(kind: fpb::MessageKind, payload: &[u8]) -> Result<Vec<u8>
     }
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    assert_eq!(s.len() % 2, 0, "odd hex length");
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
-        .collect()
-}
-
-fn build_av1_clip() -> fpb::Av1Clip {
-    let text = std::fs::read_to_string(fixture_path("av1.jsonl")).expect("read av1.jsonl");
-    let streams = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line).expect("av1.jsonl line is JSON");
-            fpb::Av1Stream {
-                width: Some(v["width"].as_u64().expect("width") as u32),
-                height: Some(v["height"].as_u64().expect("height") as u32),
-                codec: Some(v["codec"].as_str().expect("codec").to_owned()),
-                level: Some(v["level"].as_u64().expect("level") as u32),
-                sequence_header: Some(unhex(
-                    v["sequenceHeader"].as_str().expect("sequenceHeader"),
-                )),
-                av1c: Some(unhex(v["av1C"].as_str().expect("av1C"))),
-                key: Some(unhex(v["key"].as_str().expect("key"))),
-                delta: Some(unhex(v["delta"].as_str().expect("delta"))),
-                ..Default::default()
-            }
-        })
-        .collect();
-    fpb::Av1Clip {
-        streams,
-        ..Default::default()
-    }
-}
-
 fn build_wire_cases() -> fpb::WireCases {
     let mut cases = valid::build_valid_cases();
     cases.extend(refused::build_refused_cases());
@@ -207,29 +169,25 @@ fn write_fixtures() {
     if std::env::var_os("VOXL_WRITE_FIXTURES").is_none() {
         return;
     }
-    let av1_bytes = build_av1_clip().encode_to_vec();
-    std::fs::write(fixture_path("av1.binpb"), av1_bytes).expect("write av1.binpb");
-
     let wire_bytes = build_wire_cases().encode_to_vec();
     std::fs::write(fixture_path("wire.binpb"), wire_bytes).expect("write wire.binpb");
 }
 
 #[test]
-fn av1_fixture_decodes_and_matches_jsonl() {
-    let bytes = std::fs::read(fixture_path("av1.binpb"))
-        .expect("apple/Fixtures/av1.binpb (regenerate with VOXL_WRITE_FIXTURES=1)");
+fn av1_fixture_decodes_and_validates() {
+    let bytes = std::fs::read(fixture_path("av1.binpb")).expect("apple/Fixtures/av1.binpb");
     let clip: fpb::Av1Clip = DecodeOptions::new()
         .with_unknown_field_limit(0)
         .decode_from_slice(&bytes)
         .expect("av1.binpb decodes with zero unknown fields");
-    let expected = build_av1_clip();
     assert_eq!(clip.streams.len(), 6);
-    assert_eq!(clip, expected);
-    assert_eq!(bytes, expected.encode_to_vec());
+    assert_eq!(bytes, clip.encode_to_vec());
     for s in &clip.streams {
         assert!(s.width.unwrap() >= 1);
         assert!(s.height.unwrap() >= 1);
         Codec::parse(s.codec.as_deref().unwrap()).expect("valid AV1 codec string");
+        assert!(!s.sequence_header.as_deref().unwrap().is_empty());
+        assert!(!s.av1c.as_deref().unwrap().is_empty());
         assert!(s.key.as_deref().unwrap().starts_with(&[0x12, 0x00]));
         assert!(s.delta.as_deref().unwrap().starts_with(&[0x12, 0x00]));
     }
@@ -305,8 +263,14 @@ fn wire_fixture_conformance_and_full_rule_coverage() {
         }
     }
 
-    assert!(valid_count >= 80, "expected rich valid suite, got {valid_count}");
-    assert!(refused_count >= 70, "expected rich refused suite, got {refused_count}");
+    assert!(
+        valid_count >= 80,
+        "expected rich valid suite, got {valid_count}"
+    );
+    assert!(
+        refused_count >= 70,
+        "expected rich refused suite, got {refused_count}"
+    );
 
     // Assert every single RefusalRule (1..=26) is exercised by wire.binpb.
     for raw in 1..=26 {

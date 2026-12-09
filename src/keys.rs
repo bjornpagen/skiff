@@ -1109,8 +1109,7 @@ mod tests {
             .into_iter()
             .map(|k| fpb::KeyRow {
                 usage: Some(
-                    pb::KeyUsage::from_i32(k.hid() as i32)
-                        .expect("every KeyUsage exists in proto"),
+                    pb::KeyUsage::from_i32(k.hid() as i32).expect("every KeyUsage exists in proto"),
                 ),
                 dom_code: Some(k.dom_code().to_string()),
                 evdev: Some(u32::from(k.evdev())),
