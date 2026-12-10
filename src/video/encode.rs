@@ -16,7 +16,7 @@ use std::time::Instant;
 /// Number of ping-pong frame slots shared between the capture and encode threads.
 ///
 /// @limitKind derived
-/// @owner voxl: src/video/encode.rs (`SLOT_COUNT`)
+/// @owner skiff: src/video/encode.rs (`SLOT_COUNT`)
 /// @unit recycled frame slots
 /// @scope capture-to-encode pipeline depth (`1` encoding + `1` converting/ready)
 /// @derivation 1 slot serializes BGRX -> I420 conversion with libaom encode; 2 slots overlap
@@ -27,7 +27,6 @@ pub(crate) const SLOT_COUNT: usize = 2;
 /// Recycled picture + active-map buffers passed back and forth between the capture and
 /// encode threads with zero per-frame heap allocations.
 pub(crate) struct FrameSlot {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub id: SlotId,
     pub i420: I420,
     pub active_map: ActiveMap,
@@ -42,7 +41,6 @@ impl FrameSlot {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn clone_i420_as(id: SlotId, src: &I420, width: u32, height: u32) -> Self {
         Self {
             id,
@@ -161,10 +159,10 @@ impl Coder {
 
 fn planes(buf: &I420) -> av1::Planes<'_> {
     av1::Planes {
-        y: &buf.y,
-        u: &buf.u,
-        v: &buf.v,
-        stride_y: buf.width,
+        y: buf.y(),
+        u: buf.u(),
+        v: buf.v(),
+        stride_y: buf.stride_y(),
         stride_uv: buf.stride_uv(),
     }
 }

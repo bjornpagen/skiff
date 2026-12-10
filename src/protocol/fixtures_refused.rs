@@ -1,10 +1,10 @@
-//! Deterministic refused conformance vectors covering all 26 `RefusalRule`s.
+//! Deterministic refused conformance vectors covering all 28 `RefusalRule`s.
 //! Every vector violates exactly one rule so refusal classification is order-independent.
 
 use super::{append_bytes_field, append_varint_field, refused_framed_case, refused_msg_case};
-use crate::proto::voxl as pb;
-use crate::proto::voxl::__buffa::oneof;
-use crate::proto::voxl::fixtures as fpb;
+use crate::proto::skiff as pb;
+use crate::proto::skiff::__buffa::oneof;
+use crate::proto::skiff::fixtures as fpb;
 use crate::protocol::*;
 use buffa::{Enumeration as _, Message as _, MessageField};
 
@@ -66,6 +66,11 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     v.push(refused_framed_case(
         "refused/framed/overlong_varint_nonzero",
         vec![0x83, 0x00, 0x01, 0x02, 0x03],
+        R::REFUSAL_RULE_OVERLONG_VARINT,
+    ));
+    v.push(refused_framed_case(
+        "refused/framed/overlong_varint_6_bytes",
+        vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
         R::REFUSAL_RULE_OVERLONG_VARINT,
     ));
     v.push(refused_framed_case(
@@ -1013,6 +1018,173 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
             R::REFUSAL_RULE_AUDIO_SAMPLES,
         ));
     }
+
+    // Tablet bounds, required fields, unknown enum, and length checks
+    let valid_pb_sample = || pb::TabletSample {
+        at: MessageField::some(pb::Point {
+            x: Some(256),
+            y: Some(512),
+            ..Default::default()
+        }),
+        pressure: Some(1024),
+        distance: Some(0),
+        tilt_x_256: Some(0),
+        tilt_y_256: Some(0),
+        rotation_256: Some(0),
+        dt_us: Some(0),
+        ..Default::default()
+    };
+    v.push(refused_msg_case(
+        "refused/missing_oneof/tablet_frame",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame::default())),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    let mut bad_tablet_tool_in = Vec::new();
+    append_varint_field(1, 99, &mut bad_tablet_tool_in); // unknown TabletTool
+    append_bytes_field(
+        2,
+        &valid_pb_sample().encode_to_vec(),
+        &mut bad_tablet_tool_in,
+    );
+    let mut bad_tablet_frame = Vec::new();
+    append_bytes_field(1, &bad_tablet_tool_in, &mut bad_tablet_frame);
+    let mut up_bad_tablet_tool = Vec::new();
+    append_bytes_field(15, &bad_tablet_frame, &mut up_bad_tablet_tool);
+    v.push(refused_msg_case(
+        "refused/unknown/enum_tablet_tool",
+        K::MESSAGE_KIND_UP,
+        up_bad_tablet_tool,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/tablet_pressure_65536",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletSample {
+                    pressure: Some(65_536),
+                    ..valid_pb_sample()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/tablet_distance_65536",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletSample {
+                    distance: Some(65_536),
+                    ..valid_pb_sample()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/tablet_tilt_x_low",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletSample {
+                    tilt_x_256: Some(TabletSample::MIN_TILT_256 - 1),
+                    ..valid_pb_sample()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/tablet_rotation_92160",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletSample {
+                    rotation_256: Some(TabletSample::MAX_ROTATION_256 + 1),
+                    ..valid_pb_sample()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/tablet_dt_us_100001",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletSample {
+                    dt_us: Some(TabletSample::MAX_DT_US + 1),
+                    ..valid_pb_sample()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/tablet_motion_65_samples",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion {
+                samples: vec![valid_pb_sample(); TabletMotion::MAX_SAMPLES + 1],
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+
+    // 27. TABLET_MOTION_EMPTY
+    v.push(refused_msg_case(
+        "refused/tablet_motion_empty/empty",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion::default())),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_TABLET_MOTION_EMPTY,
+    ));
+
+    // 28. TABLET_BUTTONS_UNIQUE
+    v.push(refused_msg_case(
+        "refused/tablet_buttons_unique/duplicate_stylus",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion {
+                buttons: vec![
+                    pb::TabletButtonChange {
+                        button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
+                        state: Some(pb::ButtonState::BUTTON_STATE_PRESSED),
+                        ..Default::default()
+                    },
+                    pb::TabletButtonChange {
+                        button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
+                        state: Some(pb::ButtonState::BUTTON_STATE_RELEASED),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
+    ));
 
     v
 }

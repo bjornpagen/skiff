@@ -1,33 +1,148 @@
-//! X11 screen capture: direct XShm framebuffer read from Xvfb `-shmem`, driven by XDamage.
+//! Standard X11 screen capture: MIT-SHM `XShmGetImage` into one reusable attached SHM
+//! segment, driven by `XDamage` (`ReportLevel::DELTA_RECTANGLES` + `damage_subtract` +
+//! `XFixesFetchRegion`).
 //!
-//! Refuses startup without MIT-SHM, XDamage, XFixes, and Xvfb's shared memory framebuffer.
+//! Works uniformly on headless `Xorg` (`xf86-video-dummy`), GPU `Xorg`, and `Xvfb` with
+//! zero server-specific hacks and zero live-framebuffer aliasing UB.
 
-use super::xvfb::{self, Framebuffer, ShmBuf};
+use crate::backend::{Capture, CaptureFactory};
 use crate::convert::{Rows, I420};
 use crate::seat::Waitable;
-use crate::video::capture::Capture;
 use crate::video::{ActiveMap, Band, Damage, Pending};
 use std::os::fd::AsFd;
 use std::time::Instant;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
-use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
-/// Xvfb direct-SHM capturer driven by XDamage raw rectangles.
+/// Factory creating fresh X11 MIT-SHM [`Capturer`]s on startup and after resolution changes.
+pub struct X11CaptureFactory {
+    display: String,
+}
+
+impl X11CaptureFactory {
+    pub fn new(display: String) -> Self {
+        Self { display }
+    }
+}
+
+impl CaptureFactory for X11CaptureFactory {
+    type Capturer = Capturer;
+
+    fn build(&mut self, convert_threads: usize) -> Result<Self::Capturer, String> {
+        Capturer::new(&self.display, convert_threads)
+    }
+}
+
+/// Reusable SysV SHM pixel buffer attached to both this process and the X server.
+struct ShmSegment {
+    seg: shm::Seg,
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: `ShmSegment` owns the process mapping exclusively; X server writes only occur
+// during synchronous `shm_get_image().reply()` calls while `&mut self` is held.
+unsafe impl Send for ShmSegment {}
+
+impl ShmSegment {
+    fn attach(conn: &RustConnection, len: usize) -> Result<Self, String> {
+        let alloc_len = len.max(4);
+        // SAFETY: `shmget` with `IPC_PRIVATE` creates a private SysV shared memory segment.
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, alloc_len, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return Err(format!(
+                "MIT-SHM shmget({alloc_len}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `shmid` is valid; attaching read-write at kernel-chosen address.
+        let addr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        if addr == (-1isize) as *mut libc::c_void {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: removing failed segment immediately.
+            unsafe {
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return Err(format!("MIT-SHM shmat: {err}"));
+        }
+
+        let seg = match conn.generate_id() {
+            Ok(id) => id,
+            Err(e) => {
+                // SAFETY: cleaning up mapping and segment before returning error.
+                unsafe {
+                    libc::shmdt(addr);
+                    libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+                }
+                return Err(format!("MIT-SHM generate_id: {e}"));
+            }
+        };
+
+        let attach_res = conn
+            .shm_attach(seg, shmid as u32, false)
+            .map_err(|e| format!("MIT-SHM shm_attach send: {e}"))
+            .and_then(|cookie| {
+                cookie
+                    .check()
+                    .map_err(|e| format!("MIT-SHM shm_attach: {e}"))
+            });
+
+        // Mark segment for automatic kernel removal once both processes detach (prevents
+        // SysV SHM leaks even on SIGKILL).
+        // SAFETY: `shmid` is valid; Linux keeps the segment alive while attached.
+        unsafe {
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+        }
+
+        if let Err(e) = attach_res {
+            // SAFETY: X server never attached; release our mapping.
+            unsafe {
+                libc::shmdt(addr);
+            }
+            return Err(e);
+        }
+
+        Ok(Self {
+            seg,
+            ptr: addr.cast::<u8>(),
+            len,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` bytes and no X11 write is in flight
+        // whenever callers read after `shm_get_image().reply()`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmSegment {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `shmat` and is detached exactly once here.
+        unsafe {
+            libc::shmdt(self.ptr.cast::<libc::c_void>());
+        }
+    }
+}
+
+/// Standard MIT-SHM + `XDamage` (`DELTA_RECTANGLES` + `XFixesFetchRegion`) capturer.
 pub struct Capturer {
     conn: RustConnection,
     root: u32,
     pub width: u32,
     pub height: u32,
-    resize_pending: bool,
     stride: usize,
-    fb: ShmBuf,
-    offset: usize,
-    _damage: u32,
+    resize_pending: bool,
+    shm: ShmSegment,
+    damage_id: Option<damage::Damage>,
+    parts_region: xfixes::Region,
     damage: Damage,
     rows: Rows,
 }
@@ -38,6 +153,9 @@ impl Capturer {
             RustConnection::connect(Some(display)).map_err(|e| format!("X connect: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
+        if screen.root_depth != 24 && screen.root_depth != 32 {
+            return Err(format!("unsupported root depth {}", screen.root_depth));
+        }
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
@@ -45,6 +163,7 @@ impl Capturer {
         .map_err(|e| e.to_string())?
         .check()
         .map_err(|e| e.to_string())?;
+
         let geometry = conn
             .get_geometry(root)
             .map_err(|e| e.to_string())?
@@ -52,12 +171,13 @@ impl Capturer {
             .map_err(|e| e.to_string())?;
         let width = u32::from(geometry.width);
         let height = u32::from(geometry.height);
-        if screen.root_depth != 24 && screen.root_depth != 32 {
-            return Err(format!("unsupported root depth {}", screen.root_depth));
+        if width == 0 || height == 0 {
+            return Err(format!("invalid X11 root geometry {width}x{height}"));
         }
+
         conn.extension_information(shm::X11_EXTENSION_NAME)
             .map_err(|e| e.to_string())?
-            .ok_or("no MIT-SHM")?;
+            .ok_or("no MIT-SHM extension")?;
         conn.shm_query_version()
             .map_err(|e| e.to_string())?
             .reply()
@@ -70,49 +190,89 @@ impl Capturer {
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?;
-        let Framebuffer { fb, offset, stride } =
-            xvfb::xserver_pid(display).and_then(|pid| xvfb::framebuffer(pid, width, height))?;
-        log::info!(
-            "capturing directly from Xvfb framebuffer (shmid {})",
-            fb.shmid
-        );
-        let damage = conn.generate_id().map_err(|e| e.to_string())?;
-        conn.damage_create(damage, root, damage::ReportLevel::RAW_RECTANGLES)
+
+        let stride = (width as usize)
+            .checked_mul(4)
+            .ok_or("X11 stride overflow")?;
+        let fb_len = stride
+            .checked_mul(height as usize)
+            .ok_or("X11 framebuffer size overflow")?;
+        let shm = ShmSegment::attach(&conn, fb_len)?;
+
+        let parts_region = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.xfixes_create_region(parts_region, &[])
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| e.to_string())?;
+
+        let damage_id = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.damage_create(damage_id, root, damage::ReportLevel::DELTA_RECTANGLES)
+            .map_err(|e| e.to_string())?
+            .check()
             .map_err(|e| e.to_string())?;
         conn.flush().map_err(|e| e.to_string())?;
+
+        log::info!("X11 MIT-SHM + XDamage (DELTA_RECTANGLES) capture ready ({width}x{height})");
         Ok(Self {
             conn,
             root,
             width,
             height,
-            resize_pending: false,
             stride,
-            fb,
-            offset,
-            _damage: damage,
+            resize_pending: false,
+            shm,
+            damage_id: Some(damage_id),
+            parts_region,
             damage: Damage::new(width, height),
             rows: Rows::new(convert_threads)?,
         })
     }
 
-    fn pixels(&self) -> &[u8] {
-        let image = self.fb.as_slice();
-        &image[self.offset..self.offset + self.stride * (self.height as usize)]
-    }
-
-    fn snapshot_grabbed(&mut self) -> Result<Vec<u8>, String> {
-        self.conn
-            .get_input_focus()
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        self.pump()?;
-        let (row, h) = (self.width as usize * 4, self.height as usize);
-        let mut out = Vec::with_capacity(row * h);
-        for line in self.pixels().chunks_exact(self.stride).take(h) {
-            out.extend_from_slice(&line[..row]);
+    fn grab_strips(&mut self, strips: &[(u32, u32)]) -> Result<(), String> {
+        if strips.is_empty() {
+            return Ok(());
         }
-        Ok(out)
+        let mut cookies = Vec::with_capacity(strips.len());
+        for &(y0, y1) in strips {
+            let h = y1.saturating_sub(y0);
+            if h == 0 {
+                continue;
+            }
+            let offset = u32::try_from((y0 as usize) * self.stride)
+                .map_err(|_| "MIT-SHM offset exceeds u32".to_string())?;
+            let cookie = self
+                .conn
+                .shm_get_image(
+                    self.root,
+                    0,
+                    y0 as i16,
+                    self.width as u16,
+                    h as u16,
+                    !0u32,
+                    u8::from(ImageFormat::Z_PIXMAP),
+                    self.shm.seg,
+                    offset,
+                )
+                .map_err(|e| format!("XShmGetImage send: {e}"))?;
+            cookies.push(cookie);
+        }
+        for cookie in cookies {
+            cookie
+                .reply()
+                .map_err(|e| format!("XShmGetImage reply: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Capturer {
+    fn drop(&mut self) {
+        if let Some(id) = self.damage_id.take() {
+            let _ = self.conn.damage_destroy(id);
+        }
+        let _ = self.conn.xfixes_destroy_region(self.parts_region);
+        let _ = self.conn.shm_detach(self.shm.seg);
+        let _ = self.conn.flush();
     }
 }
 
@@ -121,11 +281,12 @@ impl Capture for Capturer {
         (self.width, self.height)
     }
 
-    fn fd(&self) -> Waitable<'_> {
-        self.conn.stream().as_fd()
+    fn fd(&self) -> Option<Waitable<'_>> {
+        Some(self.conn.stream().as_fd())
     }
 
     fn pump(&mut self) -> Result<(), String> {
+        let mut saw_damage = false;
         while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
             if let Event::ConfigureNotify(e) = &ev {
                 if e.window == self.root
@@ -135,12 +296,58 @@ impl Capture for Capturer {
                 }
             }
             if let Event::DamageNotify(e) = ev {
-                let (top, bot) = on_screen(e.area.y, e.area.height, self.height);
-                let (left, right) = on_screen(e.area.x, e.area.width, self.width);
-                if bot > top && right > left {
-                    self.damage.add_rect(left, top, right, bot, Instant::now());
+                if Some(e.damage) == self.damage_id {
+                    saw_damage = true;
                 }
             }
+        }
+        if saw_damage {
+            if let Some(dmg_id) = self.damage_id {
+                self.conn
+                    .damage_subtract(dmg_id, x11rb::NONE, self.parts_region)
+                    .map_err(|e| format!("damage_subtract: {e}"))?;
+                let reply = self
+                    .conn
+                    .xfixes_fetch_region(self.parts_region)
+                    .map_err(|e| format!("xfixes_fetch_region send: {e}"))?
+                    .reply()
+                    .map_err(|e| format!("xfixes_fetch_region reply: {e}"))?;
+                let now = Instant::now();
+                if !reply.rectangles.is_empty() {
+                    for rect in &reply.rectangles {
+                        let (left, right) = on_screen(rect.x, rect.width, self.width);
+                        let (top, bot) = on_screen(rect.y, rect.height, self.height);
+                        if right > left && bot > top {
+                            self.damage.add_rect(left, top, right, bot, now);
+                        }
+                    }
+                } else if reply.extents.width > 0 && reply.extents.height > 0 {
+                    let (left, right) = on_screen(reply.extents.x, reply.extents.width, self.width);
+                    let (top, bot) = on_screen(reply.extents.y, reply.extents.height, self.height);
+                    if right > left && bot > top {
+                        self.damage.add_rect(left, top, right, bot, now);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_active(&mut self, active: bool) -> Result<(), String> {
+        if active {
+            if self.damage_id.is_none() {
+                let id = self.conn.generate_id().map_err(|e| e.to_string())?;
+                self.conn
+                    .damage_create(id, self.root, damage::ReportLevel::DELTA_RECTANGLES)
+                    .map_err(|e| format!("damage_create send: {e}"))?
+                    .check()
+                    .map_err(|e| format!("damage_create: {e}"))?;
+                self.conn.flush().map_err(|e| e.to_string())?;
+                self.damage_id = Some(id);
+            }
+        } else if let Some(id) = self.damage_id.take() {
+            let _ = self.conn.damage_destroy(id);
+            self.conn.flush().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -171,28 +378,41 @@ impl Capture for Capturer {
     }
 
     fn snapshot(&mut self) -> Result<Vec<u8>, String> {
-        self.conn.grab_server().map_err(|e| e.to_string())?;
-        let shot = self.snapshot_grabbed();
-        self.conn.ungrab_server().map_err(|e| e.to_string())?;
-        self.conn.flush().map_err(|e| e.to_string())?;
-        shot
+        self.grab_strips(&[(0, self.height)])?;
+        Ok(self.shm.as_slice().to_vec())
     }
 
-    fn grab(&mut self, _band: Band) -> Result<(), String> {
-        Ok(())
+    fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+        if bands.is_empty() {
+            return Ok(());
+        }
+        let strips = merge_y_strips(bands, self.height);
+        self.grab_strips(&strips)?;
+        self.rows
+            .convert_bands(self.shm.as_slice(), self.stride, dst, bands)
     }
+}
 
-    fn convert(&self, dst: &mut I420, band: Band) -> Result<(), String> {
-        self.rows.convert(
-            self.pixels(),
-            self.stride,
-            dst,
-            band.x0 as usize,
-            band.y0 as usize,
-            band.x1 as usize,
-            band.y1 as usize,
-        )
+/// Merges `bands`' vertical `[y0, y1)` intervals into sorted, disjoint horizontal strips
+/// clamped to `0..=height`, ensuring pipelined `XShmGetImage` requests never overlap.
+fn merge_y_strips(bands: &[Band], height: u32) -> Vec<(u32, u32)> {
+    let mut intervals: Vec<(u32, u32)> = bands
+        .iter()
+        .filter_map(|b| {
+            let y0 = b.y0.min(height);
+            let y1 = b.y1.min(height);
+            (y1 > y0 && b.x1 > b.x0).then_some((y0, y1))
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|&(y0, _)| y0);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (y0, y1) in intervals {
+        match merged.last_mut() {
+            Some(last) if y0 <= last.1 => last.1 = last.1.max(y1),
+            Some(_) | None => merged.push((y0, y1)),
+        }
     }
+    merged
 }
 
 fn on_screen(at: i16, len: u16, end: u32) -> (u32, u32) {

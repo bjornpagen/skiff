@@ -1,8 +1,8 @@
 // Worker-side 48 kHz Opus AudioDecoder feeding planar stereo PCM to the AudioWorklet.
 // Supports both mono and stereo AudioPackets and recovers cleanly if the decoder errors.
 
-import { AUDIO_SAMPLE_RATE, type PcmChunk } from '../audio-format.ts';
-import type { AudioChannels, AudioPacket } from '../wire/index.ts';
+import { AUDIO_SAMPLE_RATE, type AudioStreamMsg } from '../audio-format.ts';
+import type { AudioChannels, AudioPacket } from '../wire/types.ts';
 
 type DecoderState =
 	| { readonly s: 'none' }
@@ -22,13 +22,15 @@ export class AudioPlayer {
 	}
 
 	setPort(port: MessagePort): void {
+		if (this.#port !== undefined && this.#port !== port) {
+			this.#port.close();
+		}
 		this.#port = port;
 	}
 
 	play(packet: AudioPacket): void {
-		const port = this.#port;
-		if (port === undefined) return;
-		const dec = this.#ensureDecoder(packet.channels, port);
+		if (this.#port === undefined) return;
+		const dec = this.#ensureDecoder(packet.channels);
 		if (dec === undefined) return;
 		try {
 			dec.decode(
@@ -50,12 +52,13 @@ export class AudioPlayer {
 			this.#state = { s: 'none' };
 			if (dec.state !== 'closed') dec.close();
 		}
+		if (this.#port !== undefined) {
+			const resetMsg: AudioStreamMsg = { t: 'reset' };
+			this.#port.postMessage(resetMsg, []);
+		}
 	}
 
-	#ensureDecoder(
-		channels: AudioChannels,
-		port: MessagePort
-	): AudioDecoder | undefined {
+	#ensureDecoder(channels: AudioChannels): AudioDecoder | undefined {
 		if (this.#state.s === 'open') {
 			if (
 				this.#state.channels === channels &&
@@ -65,21 +68,29 @@ export class AudioPlayer {
 			}
 			this.reset();
 		}
+		let dec: AudioDecoder | undefined = undefined;
 		try {
-			const dec = new AudioDecoder({
+			dec = new AudioDecoder({
 				output: (ad) => {
-					const n = ad.numberOfFrames;
-					const l = new Float32Array(n);
-					const r = new Float32Array(n);
-					ad.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
-					if (ad.numberOfChannels > 1) {
-						ad.copyTo(r, { planeIndex: 1, format: 'f32-planar' });
-					} else {
-						r.set(l);
+					const outPort = this.#port;
+					let l: Float32Array<ArrayBuffer>;
+					let r: Float32Array<ArrayBuffer>;
+					try {
+						if (outPort === undefined) return;
+						const n = ad.numberOfFrames;
+						l = new Float32Array(n);
+						r = new Float32Array(n);
+						ad.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
+						if (ad.numberOfChannels > 1) {
+							ad.copyTo(r, { planeIndex: 1, format: 'f32-planar' });
+						} else {
+							r.set(l);
+						}
+					} finally {
+						ad.close();
 					}
-					ad.close();
-					const chunk: PcmChunk = { l, r };
-					port.postMessage(chunk, [l.buffer, r.buffer]);
+					const msg: AudioStreamMsg = { t: 'pcm', l, r };
+					outPort.postMessage(msg, [l.buffer, r.buffer]);
 				},
 				error: (err) => {
 					if (this.#state.s === 'open' && this.#state.dec === dec) {
@@ -96,6 +107,7 @@ export class AudioPlayer {
 			this.#state = { s: 'open', dec, channels };
 			return dec;
 		} catch (err) {
+			if (dec !== undefined && dec.state !== 'closed') dec.close();
 			this.#onLog(`audio configure failed: ${String(err)}`);
 			return undefined;
 		}

@@ -7,5 +7,5 @@ apple/.build
 apple/.swiftpm
 apple/Smoke/Smoke.xcodeproj
 apple/Smoke/Local.xcconfig
-apple/App/Voxl.xcodeproj
+apple/App/Skiff.xcodeproj
 apple/App/Local.xcconfig

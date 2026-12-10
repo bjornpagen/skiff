@@ -1,5 +1,5 @@
 //! Daemon session transport: Unix domain sockets (`$RUNTIME/control` and
-//! `$RUNTIME/lane-stream`), `voxl attach`, local queries (`Opening`/`Answer`), and
+//! `$RUNTIME/lane-stream`), `skiff attach`, local queries (`Opening`/`Answer`), and
 //! single-seat control/lane handling over `crate::protocol`.
 
 pub mod attach;
@@ -12,10 +12,8 @@ pub mod sender;
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "linux")]
 use crate::seat::Desk;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 /// Trusted runtime directory (`--runtime`) holding the daemon's sockets and keymap file.
@@ -44,7 +42,7 @@ impl std::fmt::Display for Untrusted {
 
 impl Runtime {
     /// Validates `dir` (without following symlinks) as a directory owned by this user and
-    /// not world-writable.
+    /// neither group-writable nor world-writable (`mode & 0o022 == 0`).
     pub fn open(dir: PathBuf) -> Result<Runtime, Untrusted> {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::symlink_metadata(&dir).map_err(|e| Untrusted::Unread(e.to_string()))?;
@@ -56,7 +54,7 @@ impl Runtime {
         if md.uid() != me {
             return Err(Untrusted::NotOurs(md.uid()));
         }
-        if md.mode() & 0o002 != 0 {
+        if md.mode() & 0o022 != 0 {
             return Err(Untrusted::OthersWrite(md.mode() & 0o7777));
         }
         Ok(Runtime(dir))
@@ -73,12 +71,14 @@ impl Runtime {
         self.0.join("control")
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn keymap(&self) -> PathBuf {
         self.0.join("keymap")
     }
 }
 
-/// Writes `bytes` to `path` with strict `0600` permissions regardless of umask or prior mode.
+/// Writes `bytes` to `path` with strict `0600` permissions without following symlinks.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -87,6 +87,7 @@ pub fn private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)
@@ -99,7 +100,19 @@ pub struct Sockets {
     pub lane: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+impl Sockets {
+    /// Unlinks both socket paths cleanly on graceful shutdown, ignoring missing files.
+    pub fn unlink(&self) {
+        for path in [&self.control, &self.lane] {
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("failed to unlink {}: {e}", path.display());
+                }
+            }
+        }
+    }
+}
+
 /// Binds both Unix sockets and serves sessions and queries until the daemon exits.
 pub async fn serve(sockets: &Sockets, desk: Arc<Desk>) -> Result<(), listen::Unbound> {
     let control = listen::control(&sockets.control)?;

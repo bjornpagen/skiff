@@ -1,15 +1,16 @@
-//! Domain-to-protobuf encoding for `proto/voxl.proto`.
+//! Domain-to-protobuf encoding for `proto/skiff.proto`.
 
 use super::{
     Answer, AudioChannels, AudioPacket, AudioStatus, AudioWish, Button, ButtonChange, ButtonState,
-    Coding, ContinuousScroll, Cursor, CursorImage, DiscreteScroll, DisplayWish, Down, Ended,
-    Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage, KeyboardEnter, LaneOpening, Link,
-    Lock, MicWish, Open, Opening, Point, PointerFrame, ProtocolError, RelayEnded, Representation,
-    RepresentationPayload, Scroll, ScrollPhase, Selection, TextCommit, TextDelete, ToPage, Told,
-    Took, Up, Watch, WireMessage,
+    Capability, Coding, ContinuousScroll, Cursor, CursorImage, DiscreteScroll, DisplayWish, Down,
+    Ended, Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage, KeyboardEnter, LaneOpening,
+    Link, Lock, MicWish, Open, Opening, Point, PointerFrame, ProtocolError, RelayEnded,
+    Representation, RepresentationPayload, Scroll, ScrollPhase, Selection, TabletButton,
+    TabletButtonChange, TabletFrame, TabletMotion, TabletProximityIn, TabletSample, TabletTip,
+    TabletTool, TextCommit, TextDelete, ToPage, Told, Took, Up, Watch, WireMessage,
 };
-use crate::proto::voxl as pb;
-use crate::proto::voxl::__buffa::oneof;
+use crate::proto::skiff as pb;
+use crate::proto::skiff::__buffa::oneof;
 use buffa::{Enumeration as _, Message as _, MessageField};
 
 fn encode_key_usage(k: KeyUsage) -> pb::KeyUsage {
@@ -76,6 +77,91 @@ fn encode_coding(v: Coding) -> pb::Coding {
     match v {
         Coding::Key => pb::Coding::CODING_KEY,
         Coding::Delta => pb::Coding::CODING_DELTA,
+    }
+}
+
+fn encode_tablet_tool(v: TabletTool) -> pb::TabletTool {
+    match v {
+        TabletTool::Pen => pb::TabletTool::TABLET_TOOL_PEN,
+        TabletTool::Eraser => pb::TabletTool::TABLET_TOOL_ERASER,
+    }
+}
+
+fn encode_tablet_button(v: TabletButton) -> pb::TabletButton {
+    match v {
+        TabletButton::Stylus => pb::TabletButton::TABLET_BUTTON_STYLUS,
+        TabletButton::Stylus2 => pb::TabletButton::TABLET_BUTTON_STYLUS2,
+        TabletButton::Stylus3 => pb::TabletButton::TABLET_BUTTON_STYLUS3,
+    }
+}
+
+fn encode_tablet_tip(v: TabletTip) -> pb::TabletTip {
+    match v {
+        TabletTip::Up => pb::TabletTip::TABLET_TIP_UP,
+        TabletTip::Down => pb::TabletTip::TABLET_TIP_DOWN,
+    }
+}
+
+fn encode_tablet_button_change(v: TabletButtonChange) -> pb::TabletButtonChange {
+    pb::TabletButtonChange {
+        button: Some(encode_tablet_button(v.button)),
+        state: Some(encode_button_state(v.state)),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_sample(v: TabletSample) -> pb::TabletSample {
+    pb::TabletSample {
+        at: MessageField::some(encode_point(v.at())),
+        pressure: Some(u32::from(v.pressure())),
+        distance: Some(u32::from(v.distance())),
+        tilt_x_256: Some(v.tilt_x_256()),
+        tilt_y_256: Some(v.tilt_y_256()),
+        rotation_256: Some(v.rotation_256()),
+        dt_us: Some(v.dt_us()),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_proximity_in(v: TabletProximityIn) -> pb::TabletProximityIn {
+    pb::TabletProximityIn {
+        tool: Some(encode_tablet_tool(v.tool)),
+        pose: MessageField::some(encode_tablet_sample(v.pose)),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_motion(v: &TabletMotion) -> pb::TabletMotion {
+    pb::TabletMotion {
+        samples: v
+            .samples()
+            .iter()
+            .copied()
+            .map(encode_tablet_sample)
+            .collect(),
+        tip: v.tip().map(encode_tablet_tip),
+        buttons: v
+            .buttons()
+            .iter()
+            .copied()
+            .map(encode_tablet_button_change)
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_frame(v: &TabletFrame) -> pb::TabletFrame {
+    pb::TabletFrame {
+        event: Some(match v {
+            TabletFrame::ProximityIn(p) => {
+                oneof::tablet_frame::Event::from(encode_tablet_proximity_in(*p))
+            }
+            TabletFrame::Motion(m) => oneof::tablet_frame::Event::from(encode_tablet_motion(m)),
+            TabletFrame::ProximityOut => {
+                oneof::tablet_frame::Event::from(pb::TabletProximityOut::default())
+            }
+        }),
+        ..Default::default()
     }
 }
 
@@ -403,6 +489,7 @@ pub(crate) fn to_proto_up(v: &Up) -> pb::Up {
             Up::Audio(a) => oneof::up::Is::from(encode_audio_wish(*a)),
             Up::Mic(m) => oneof::up::Is::from(encode_mic_wish(*m)),
             Up::MicPacket(p) => oneof::up::Is::from(encode_audio_packet(p)),
+            Up::Tablet(t) => oneof::up::Is::from(encode_tablet_frame(t)),
         }),
         ..Default::default()
     }
@@ -448,6 +535,36 @@ pub(crate) fn to_proto_to_page(v: &ToPage) -> pb::ToPage {
     }
 }
 
+fn scrub_pb_open(m: &mut pb::Open) {
+    if let Some(cap) = m.capability.as_mut() {
+        Capability::scrub(cap);
+    }
+}
+
+fn scrub_pb_lane_opening(m: &mut pb::LaneOpening) {
+    if let Some(cap) = m.capability.as_mut() {
+        Capability::scrub(cap);
+    }
+}
+
+fn scrub_pb_down(m: &mut pb::Down) {
+    if let Some(oneof::down::Is::Open(o)) = m.is.as_mut() {
+        scrub_pb_open(o);
+    }
+}
+
+fn scrub_pb_from_page(m: &mut pb::FromPage) {
+    if let Some(oneof::from_page::Is::OpenLane(l)) = m.is.as_mut() {
+        scrub_pb_lane_opening(l);
+    }
+}
+
+fn scrub_pb_to_page(m: &mut pb::ToPage) {
+    if let Some(oneof::to_page::Is::Down(d)) = m.is.as_mut() {
+        scrub_pb_down(d);
+    }
+}
+
 macro_rules! impl_wire_message {
     ($domain:ty, $proto:ty, $to_proto:ident) => {
         impl WireMessage for $domain {
@@ -463,11 +580,79 @@ macro_rules! impl_wire_message {
     };
 }
 
+macro_rules! impl_wire_message_scrubbed {
+    ($domain:ty, $proto:ty, $to_proto:ident, $scrub:ident, $carries_cap:expr) => {
+        impl WireMessage for $domain {
+            fn encode(&self) -> Vec<u8> {
+                let mut raw = $to_proto(self);
+                let out = raw.encode_to_vec();
+                $scrub(&mut raw);
+                out
+            }
+
+            fn encode_into(&self, out: &mut Vec<u8>) {
+                let mut bytes = self.encode();
+                out.extend_from_slice(&bytes);
+                if $carries_cap(self) {
+                    Capability::scrub(&mut bytes);
+                }
+            }
+
+            fn encode_framed(&self) -> Result<Vec<u8>, ProtocolError> {
+                let mut bytes = self.encode();
+                let res = super::frame_bytes(&bytes);
+                if $carries_cap(self) {
+                    Capability::scrub(&mut bytes);
+                }
+                res
+            }
+
+            fn encode_framed_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+                let mut bytes = self.encode();
+                let res = super::write_framed_bytes(&bytes, out);
+                if $carries_cap(self) {
+                    Capability::scrub(&mut bytes);
+                }
+                res
+            }
+
+            fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+                let raw: $proto = super::codec_decode::decode_proto(bytes)?;
+                Self::try_from(raw)
+            }
+        }
+    };
+}
+
 impl_wire_message!(Opening, pb::Opening, to_proto_opening);
 impl_wire_message!(Answer, pb::Answer, to_proto_answer);
-impl_wire_message!(Down, pb::Down, to_proto_down);
+impl_wire_message_scrubbed!(
+    Down,
+    pb::Down,
+    to_proto_down,
+    scrub_pb_down,
+    |d: &Down| matches!(d, Down::Open(_))
+);
 impl_wire_message!(Up, pb::Up, to_proto_up);
-impl_wire_message!(LaneOpening, pb::LaneOpening, to_proto_lane_opening);
+impl_wire_message_scrubbed!(
+    LaneOpening,
+    pb::LaneOpening,
+    to_proto_lane_opening,
+    scrub_pb_lane_opening,
+    |_: &LaneOpening| true
+);
 impl_wire_message!(Frame, pb::Frame, to_proto_frame);
-impl_wire_message!(FromPage, pb::FromPage, to_proto_from_page);
-impl_wire_message!(ToPage, pb::ToPage, to_proto_to_page);
+impl_wire_message_scrubbed!(
+    FromPage,
+    pb::FromPage,
+    to_proto_from_page,
+    scrub_pb_from_page,
+    |fp: &FromPage| matches!(fp, FromPage::OpenLane(_))
+);
+impl_wire_message_scrubbed!(
+    ToPage,
+    pb::ToPage,
+    to_proto_to_page,
+    scrub_pb_to_page,
+    |tp: &ToPage| matches!(tp, ToPage::Down(Down::Open(_)))
+);

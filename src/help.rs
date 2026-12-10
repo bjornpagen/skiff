@@ -1,16 +1,17 @@
 //! `--help` and `--version`: printed instead of starting the daemon.
 
 const USAGE: &str = "
-Usage: voxl [--runtime DIR]
-       voxl attach [--runtime DIR]
-       voxl stats [--runtime DIR]           pipeline metrics and seated session, as JSON
-       voxl screenshot [--runtime DIR]      the screen as a PNG on stdout
-       voxl open [--runtime DIR] LINK       open a web link on the seated viewer
-       voxl relay ...
+Usage: skiff [--runtime DIR] [--backend auto|wayland|x11]
+       skiff attach [--runtime DIR]
+       skiff stats [--runtime DIR]           pipeline metrics and seated session, as JSON
+       skiff screenshot [--runtime DIR]      the screen as a PNG on stdout
+       skiff open [--runtime DIR] LINK       open a web link on the seated viewer
+       skiff relay ...
 
-Runs the single-seat daemon: streams the desktop as AV1 video and 48 kHz Opus audio
-(PipeWire on Linux) over protobuf Unix sockets. `voxl attach` opens a session control
-stream over ssh; a second viewer cleanly displaces the first.
+Runs the single-seat daemon: streams the desktop as 120 fps AV1 video, 48 kHz Opus audio,
+and Apple Pencil Pro stylus input over protobuf Unix sockets (Wayland or X11 on Linux;
+Quartz/ScreenCaptureKit on macOS). `skiff attach` opens a session control stream over ssh;
+a second viewer cleanly displaces the first.
 
 Flags:
 ";
@@ -22,7 +23,7 @@ const END: &str = "
 
 fn help(version: &str) -> String {
     format!(
-        "voxl {version}: low-latency single-seat desktop streaming.\n{USAGE}{}{END}",
+        "skiff {version}: low-latency single-seat desktop streaming.\n{USAGE}{}{END}",
         flags()
     )
 }
@@ -55,7 +56,6 @@ fn request(args: &[String]) -> Option<Request> {
         .min()
 }
 
-#[cfg(target_os = "linux")]
 pub fn print_if_asked(args: &[String]) -> bool {
     let version = env!("CARGO_PKG_VERSION");
     match request(args) {
@@ -84,7 +84,7 @@ mod tests {
             "-V",
             "--version",
             "--runtime",
-            "/run/voxl",
+            "/run/skiff",
             "-help",
             "--helpx",
             "-v",

@@ -1,22 +1,27 @@
 //! Tests for single-seat displacement, `Watch` state transitions, bounded `ControlSink`,
 //! and synchronous `InputState` reference-model validation.
 
-use super::sink::{self, MAX_AUDIO_PACKETS, MAX_DISCRETE};
+use super::sink::{self, MAX_AUDIO_PACKETS, MAX_AUDIO_STREAK, MAX_DISCRETE};
 use super::viewer::{planned, reattached, restarted, stopped, watching, Part, Viewer};
+use super::wake::{wait_any, wait_slice, Wake};
 use super::{Desk, InputRefused, InputState};
-use crate::audio::AudioCommand;
+use crate::audio::{AudioCommand, AudioSink};
+use crate::backend::{ClipboardSink, DesktopSink};
 use crate::event::DesktopInput;
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    AudioChannels, AudioPacket, AudioSamples, AudioWish, Button, ButtonChange, ButtonState, Codec,
-    Coding, ContinuousScroll, Cursor, DisplayWish, Down, Ended, Holds, Key, KeyState,
-    KeyboardEnter, LaneOpening, Link as WebLink, Lock, MicWish, MimeType, Point, PointerFrame,
-    Representation, Scroll, ScrollPhase, Selection, Told,
+    AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Button, ButtonChange,
+    ButtonState, Codec, Coding, ContinuousScroll, Cursor, DisplayWish, Down, Ended, Holds, Key,
+    KeyState, KeyboardEnter, LaneOpening, Link as WebLink, Lock, MicWish, MimeType, Point,
+    PointerFrame, Representation, Scroll, ScrollPhase, Selection, TabletButton, TabletButtonChange,
+    TabletFrame, TabletMotion, TabletProximityIn, TabletSample, TabletTip, TabletTool, Told,
 };
 use crate::session::link::Gate;
 use crate::xorshift::Xorshift;
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 pub(crate) fn test_codec() -> Codec {
     Codec::parse("av01.0.13M.08").unwrap()
@@ -36,14 +41,19 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
     };
     assert!(first_open.schema.is_current());
 
+    // Queue a pending resize on first; displacement must clear it synchronously.
+    desk.resize(first.token, DisplayWish::new(1280, 720, 120).unwrap());
+    assert!(desk.resize_req.lock().is_some());
+
     // Displace with a second session.
     let mut second = desk.join().unwrap();
 
-    // ReleaseAll and SessionEnded must ALREADY be queued synchronously before second acts.
+    // ReleaseAll, SessionEnded(first.token), and cleared resize_req must ALREADY be in place.
+    assert!(desk.resize_req.lock().is_none());
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::SessionEnded
+        AudioCommand::SessionEnded(tok) if tok == first.token
     ));
 
     // First session's reader cancel fires immediately.
@@ -73,6 +83,19 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
     desk.refuse(first.token, "stale");
     desk.leave(first.token);
 
+    // Stale AudioSink callbacks tagged with first.token must never reach second!
+    let stale_pkt =
+        AudioPacket::new(1, AudioSamples::Ms10, AudioChannels::Stereo, vec![0xAA]).unwrap();
+    desk.set_audio(second.token, AudioWish::On);
+    let _ = au_rx.try_recv();
+    desk.on_audio_packet(first.token, stale_pkt);
+    desk.on_audio_status(first.token, AudioStatus::Off);
+    desk.on_mic_status(first.token, AudioStatus::Off);
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(second.control_rx.recv()),
+        None
+    );
+
     assert!(!desk.is_empty());
     assert!(in_rx.try_recv().is_err());
     assert!(au_rx.try_recv().is_err());
@@ -88,13 +111,61 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
 }
 
 #[test]
+fn desktop_sink_and_clipboard_sink_enforce_seat_token() {
+    struct RecClip(Mutex<Vec<Selection>>);
+    impl ClipboardSink for RecClip {
+        fn set_selection(&self, selection: Selection) {
+            self.0.lock().push(selection);
+        }
+    }
+
+    let desk = Desk::new(test_codec()).unwrap();
+    let clip = Arc::new(RecClip(Mutex::new(Vec::new())));
+    desk.set_clipboard(Some(clip.clone()));
+
+    let first = desk.join().unwrap();
+    let mut second = desk.join().unwrap();
+    let sel = Selection::new(vec![Representation::text(
+        MimeType::parse("text/plain").unwrap(),
+        "hello",
+    )
+    .unwrap()])
+    .unwrap();
+
+    // Stale token clipboard write is ignored.
+    desk.send_selection(first.token, sel.clone());
+    assert!(clip.0.lock().is_empty());
+
+    // Current token clipboard write reaches ClipboardSink.
+    desk.send_selection(second.token, sel.clone());
+    assert_eq!(clip.0.lock().len(), 1);
+
+    // DesktopSink forwards cursor + selection to the seated viewer.
+    let sink: &dyn DesktopSink = desk.as_ref();
+    sink.set_cursor(Cursor::Hidden);
+    assert!(sink.set_selection(sel.clone()));
+    assert!(matches!(
+        futures_util::FutureExt::now_or_never(second.control_rx.recv()).flatten(),
+        Some(Down::Open(_))
+    ));
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(second.control_rx.recv()).flatten(),
+        Some(Down::Cursor(Cursor::Hidden))
+    );
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(second.control_rx.recv()).flatten(),
+        Some(Down::Selection(sel))
+    );
+}
+
+#[test]
 fn watch_transitions_from_all_states_including_promised_mid_encode() {
     let all_states = [
         Viewer::NotWatching(Holds::Nothing),
         Viewer::NotWatching(Holds::Through(4)),
         Viewer::Watching(Holds::Nothing),
         Viewer::Watching(Holds::Through(7)),
-        Viewer::Promised,
+        Viewer::Promised(0),
         Viewer::Started { through: 9 },
     ];
     for state in all_states {
@@ -103,7 +174,8 @@ fn watch_transitions_from_all_states_including_promised_mid_encode() {
         }
     }
 
-    // Mid-encode Watch(Holds::Nothing) while Promised prevents stale delivery.
+    // Mid-encode Watch(Holds::Nothing) while Promised prevents stale delivery,
+    // EVEN when a newer keyframe v1 is immediately planned under 2-slot pipelining!
     let desk = Desk::new(test_codec()).unwrap();
     let joined = desk.join().unwrap();
     let mut rx = joined.control_rx;
@@ -121,24 +193,26 @@ fn watch_transitions_from_all_states_including_promised_mid_encode() {
         .unwrap();
     desk.watch(joined.token, Holds::Nothing);
     assert_eq!(desk.plan(Gate::Open, None), Part::Starts);
-    assert_eq!(desk.viewer(), Some(Viewer::Promised));
+    assert_eq!(desk.viewer(), Some(Viewer::Promised(0)));
 
     // Decoder lost mid-encode: viewer sends Watch(Holds::Nothing).
     desk.watch(joined.token, Holds::Nothing);
     assert_eq!(desk.viewer(), Some(Viewer::Watching(Holds::Nothing)));
 
-    // Stale in-flight keyframe/delta completes: must NOT promote or deliver!
+    // Second slot immediately plans v1 while v0 is still encoding!
+    let mut chain = super::Chain { head: Some(0) };
+    assert_eq!(chain.audience(desk.look()), super::Audience::Starting);
+    assert_eq!(desk.plan(Gate::Open, chain.head), Part::Starts);
+    assert_eq!(desk.viewer(), Some(Viewer::Promised(1)));
+
+    // Stale in-flight v0 keyframe finishes AFTER v1 was promised: must NOT promote or deliver!
     assert_eq!(
         desk.deliver_frame(0, Coding::Key, 100, &[0x12, 0x00, 0x01], true),
         None
     );
-    assert_eq!(desk.viewer(), Some(Viewer::Watching(Holds::Nothing)));
+    assert_eq!(desk.viewer(), Some(Viewer::Promised(1)));
 
-    // Next capture plans a fresh keyframe and delivers it cleanly.
-    let mut chain = super::Chain { head: Some(0) };
-    assert_eq!(chain.audience(desk.look()), super::Audience::Starting);
-    assert_eq!(desk.plan(Gate::Open, chain.head), Part::Starts);
-    assert_eq!(desk.viewer(), Some(Viewer::Promised));
+    // Now v1 finishes encoding: delivers cleanly and promotes to Started { through: 1 }.
     let v1 = chain.name(1);
     assert!(desk
         .deliver_frame(v1, Coding::Key, 120, &[0x12, 0x00, 0x02], true)
@@ -182,7 +256,7 @@ fn viewer_pure_transitions_match_single_seat_contract() {
         Viewer::NotWatching(Holds::Through(5))
     );
     assert_eq!(
-        stopped(Viewer::Promised),
+        stopped(Viewer::Promised(3)),
         Viewer::NotWatching(Holds::Nothing)
     );
     assert_eq!(
@@ -191,7 +265,7 @@ fn viewer_pure_transitions_match_single_seat_contract() {
     );
     assert_eq!(
         planned(Viewer::Watching(Holds::Through(4)), Gate::Open, Some(5)),
-        (Part::Starts, Viewer::Promised)
+        (Part::Starts, Viewer::Promised(6))
     );
     assert_eq!(
         planned(Viewer::Started { through: 5 }, Gate::Late, Some(5)),
@@ -229,15 +303,47 @@ async fn control_sink_coalesces_cursor_selection_caps_audio_and_bounds_discrete(
         tx.send(Down::Audio(pkt));
     }
 
-    // Drain audio first (priority over cursor/selection), verifying oldest 4 were shed.
-    for expected_pts in 4..(MAX_AUDIO_PACKETS as u64 + 4) {
+    // Drain audio with fairness yielding: after MAX_AUDIO_STREAK (4) audio packets, cursor
+    // yields, then 4 more audio packets, then selection. Oldest 4 audio packets were shed.
+    for expected_pts in 4..(4 + u64::from(MAX_AUDIO_STREAK)) {
         let Some(Down::Audio(pkt)) = rx.recv().await else {
             panic!("expected audio packet");
         };
         assert_eq!(pkt.pts_us(), expected_pts);
     }
     assert_eq!(rx.recv().await, Some(Down::Cursor(Cursor::Hidden)));
+    for expected_pts in (4 + u64::from(MAX_AUDIO_STREAK))..(MAX_AUDIO_PACKETS as u64 + 4) {
+        let Some(Down::Audio(pkt)) = rx.recv().await else {
+            panic!("expected audio packet");
+        };
+        assert_eq!(pkt.pts_us(), expected_pts);
+    }
+    assert_eq!(rx.recv().await, Some(Down::Selection(s2.clone())));
+
+    // Sustained audio + continuous cursor updates must not starve selection:
+    // the next yield emits cursor, and even if cursor is replenished immediately alongside
+    // another burst of audio, the alternating yield delivers selection.
+    tx.send(Down::Cursor(Cursor::Hidden));
+    tx.send(Down::Selection(s2.clone()));
+    for i in 0..u64::from(MAX_AUDIO_STREAK) {
+        let pkt = AudioPacket::new(i, AudioSamples::Ms10, AudioChannels::Stereo, vec![2]).unwrap();
+        tx.send(Down::Audio(pkt));
+    }
+    for _ in 0..MAX_AUDIO_STREAK {
+        assert!(matches!(rx.recv().await, Some(Down::Audio(_))));
+    }
+    assert_eq!(rx.recv().await, Some(Down::Cursor(Cursor::Hidden)));
+
+    tx.send(Down::Cursor(Cursor::Hidden));
+    for i in 0..u64::from(MAX_AUDIO_STREAK) {
+        let pkt = AudioPacket::new(i, AudioSamples::Ms10, AudioChannels::Stereo, vec![3]).unwrap();
+        tx.send(Down::Audio(pkt));
+    }
+    for _ in 0..MAX_AUDIO_STREAK {
+        assert!(matches!(rx.recv().await, Some(Down::Audio(_))));
+    }
     assert_eq!(rx.recv().await, Some(Down::Selection(s2)));
+    assert_eq!(rx.recv().await, Some(Down::Cursor(Cursor::Hidden)));
 
     // Discrete overflow disconnects stalled viewer.
     for _ in 0..MAX_DISCRETE {
@@ -414,4 +520,115 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
             }
         }
     }
+}
+
+#[test]
+fn input_state_validates_tablet_proximity_tip_buttons_and_resets_on_leave() {
+    let sample =
+        TabletSample::new(Point::new(512, 768).unwrap(), 1000, 0, 128, -256, 512, 0).unwrap();
+    let mut st = InputState::new();
+
+    // Motion & ProximityOut outside proximity are refused atomically.
+    let motion_hover = TabletFrame::Motion(TabletMotion::new(vec![sample], None, vec![]).unwrap());
+    assert_eq!(
+        st.on_tablet(&motion_hover),
+        Err(InputRefused("tablet motion outside proximity"))
+    );
+    assert_eq!(
+        st.on_tablet(&TabletFrame::ProximityOut),
+        Err(InputRefused("tablet proximity_out outside proximity"))
+    );
+
+    // Enter proximity -> hover (tip up, no buttons).
+    let prox_in = TabletFrame::ProximityIn(TabletProximityIn {
+        tool: TabletTool::Pen,
+        pose: sample,
+    });
+    assert_eq!(st.on_tablet(&prox_in), Ok(()));
+    assert!(st.is_tablet_in_proximity());
+    assert_eq!(st.tablet_tool(), Some(TabletTool::Pen));
+    assert!(!st.is_tablet_tip_down());
+
+    // Duplicate ProximityIn refused.
+    assert_eq!(
+        st.on_tablet(&prox_in),
+        Err(InputRefused("tablet already in proximity"))
+    );
+
+    // Tip up while already up refused.
+    let tip_up =
+        TabletFrame::Motion(TabletMotion::new(vec![], Some(TabletTip::Up), vec![]).unwrap());
+    assert_eq!(
+        st.on_tablet(&tip_up),
+        Err(InputRefused("tablet tip already up"))
+    );
+
+    // Tip down + Stylus press succeeds.
+    let tip_down_btn = TabletFrame::Motion(
+        TabletMotion::new(
+            vec![sample],
+            Some(TabletTip::Down),
+            vec![TabletButtonChange {
+                button: TabletButton::Stylus,
+                state: ButtonState::Pressed,
+            }],
+        )
+        .unwrap(),
+    );
+    assert_eq!(st.on_tablet(&tip_down_btn), Ok(()));
+    assert!(st.is_tablet_tip_down());
+    assert!(st.is_tablet_button_held(TabletButton::Stylus));
+
+    // Atomic refusal: valid tip up paired with invalid unheld Stylus2 release mutates NOTHING.
+    let snap = st.clone();
+    let bad_atomic = TabletFrame::Motion(
+        TabletMotion::new(
+            vec![],
+            Some(TabletTip::Up),
+            vec![TabletButtonChange {
+                button: TabletButton::Stylus2,
+                state: ButtonState::Released,
+            }],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        st.on_tablet(&bad_atomic),
+        Err(InputRefused("release of unheld tablet button"))
+    );
+    assert_eq!(st, snap);
+
+    // Duplicate tip down refused.
+    let tip_down =
+        TabletFrame::Motion(TabletMotion::new(vec![], Some(TabletTip::Down), vec![]).unwrap());
+    assert_eq!(
+        st.on_tablet(&tip_down),
+        Err(InputRefused("tablet tip already down"))
+    );
+
+    // ProximityOut clears tip and held buttons cleanly.
+    assert_eq!(st.on_tablet(&TabletFrame::ProximityOut), Ok(()));
+    assert!(!st.is_tablet_in_proximity());
+    assert!(!st.is_tablet_tip_down());
+    assert!(!st.is_tablet_button_held(TabletButton::Stylus));
+
+    // Leave while in proximity resets tablet state cleanly.
+    assert_eq!(st.on_tablet(&prox_in), Ok(()));
+    assert_eq!(st.on_tablet(&tip_down_btn), Ok(()));
+    st.on_leave();
+    assert!(!st.is_tablet_in_proximity());
+    assert!(!st.is_tablet_tip_down());
+    assert!(!st.is_tablet_button_held(TabletButton::Stylus));
+}
+
+#[test]
+fn wake_wait_any_and_wait_slice_return_on_signal_and_timeout() {
+    let wake = Wake::new().unwrap();
+    // Timeout path returns Ok.
+    wait_any([wake.waitable()], Some(Duration::from_millis(2))).unwrap();
+    wait_slice(&[wake.waitable()], Some(Duration::from_millis(2))).unwrap();
+    // Signaled path returns immediately without blocking.
+    wake.signal();
+    wait_slice(&[wake.waitable()], Some(Duration::from_secs(5))).unwrap();
+    wake.drain();
 }

@@ -102,4 +102,31 @@ function run(seed: number) {
 for (let seed = 1; seed <= RUNS; seed++) run(seed);
 for (const [clause, n] of Object.entries(reached))
 	if (!n) throw new Error(`no run reached ${clause}`);
+
+function assert(cond: boolean, why: string): void {
+	if (!cond) throw new Error(why);
+}
+
+// Ring.clear() drops buffered samples immediately and accepts subsequent pushes cleanly.
+{
+	const ring = new Ring(8);
+	ring.push(new Float32Array([1, 2, 3, 4]), new Float32Array([-1, -2, -3, -4]));
+	assert(ring.fill === 4, 'expected fill 4 before clear');
+	ring.clear();
+	assert(ring.fill === 0, 'expected fill 0 after clear');
+	const l = new Float32Array(2).fill(UNTOUCHED);
+	const r = new Float32Array(2).fill(UNTOUCHED);
+	ring.play(l, r);
+	assert(
+		l.every((x) => x === UNTOUCHED) && r.every((x) => x === UNTOUCHED),
+		'clear() must prevent playback of dropped samples'
+	);
+	ring.push(new Float32Array([9, 10]), new Float32Array([-9, -10]));
+	ring.play(l, r);
+	assert(
+		l.join() === '9,10' && r.join() === '-9,-10',
+		'push/play after clear() failed'
+	);
+}
+
 console.log(`${RUNS} runs, each clause reached: ${JSON.stringify(reached)}`);

@@ -1,6 +1,6 @@
 //! Raw FFI declarations and ASBD helpers for macOS `AudioToolbox.framework`.
 
-use crate::audio::constants::{channel_count, SAMPLE_RATE};
+use crate::audio::constants::{channel_count, DECODED_MAX_SAMPLES, SAMPLE_RATE};
 use crate::protocol::AudioChannels;
 use std::ffi::c_void;
 
@@ -15,9 +15,16 @@ pub(crate) const K_AUDIO_FORMAT_OPUS: u32 = u32::from_be_bytes(*b"opus");
 pub(crate) const K_AUDIO_CONVERTER_ENCODE_BIT_RATE: u32 = u32::from_be_bytes(*b"brat");
 pub(crate) const K_AUDIO_CONVERTER_PRIME_METHOD: u32 = u32::from_be_bytes(*b"prmm");
 pub(crate) const K_AUDIO_CONVERTER_PRIME_INFO: u32 = u32::from_be_bytes(*b"prim");
+pub(crate) const K_AUDIO_CODEC_PROPERTY_DELAY_MODE: u32 = u32::from_be_bytes(*b"dmod");
+pub(crate) const K_AUDIO_CODEC_PROPERTY_BIT_RATE_CONTROL_MODE: u32 = u32::from_be_bytes(*b"acbf");
+pub(crate) const K_AUDIO_CODEC_DELAY_MODE_MINIMUM: u32 = 1;
+pub(crate) const K_AUDIO_CODEC_BIT_RATE_CONTROL_MODE_VBR_CONSTRAINED: u32 = 2;
 pub(crate) const K_CONVERTER_PRIME_METHOD_NONE: u32 = 2;
+
+pub(crate) const K_LINEAR_PCM_FLAG_FLOAT: u32 = 1 << 0;
 pub(crate) const K_LINEAR_PCM_FLAG_SIGNED_INT: u32 = 1 << 2;
 pub(crate) const K_LINEAR_PCM_FLAG_PACKED: u32 = 1 << 3;
+pub(crate) const K_LINEAR_PCM_FLAG_NON_INTERLEAVED: u32 = 1 << 5;
 
 #[repr(C)]
 pub(crate) struct AudioConverterPrimeInfo {
@@ -108,6 +115,24 @@ pub(crate) fn pcm_i16_asbd(channels: AudioChannels) -> AudioStreamBasicDescripti
     }
 }
 
+pub(crate) fn pcm_f32_interleaved_asbd(
+    sample_rate: f64,
+    channels: u32,
+) -> AudioStreamBasicDescription {
+    let bytes_per_frame = channels * 4;
+    AudioStreamBasicDescription {
+        m_sample_rate: sample_rate,
+        m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+        m_format_flags: K_LINEAR_PCM_FLAG_FLOAT | K_LINEAR_PCM_FLAG_PACKED,
+        m_bytes_per_packet: bytes_per_frame,
+        m_frames_per_packet: 1,
+        m_bytes_per_frame: bytes_per_frame,
+        m_channels_per_frame: channels,
+        m_bits_per_channel: 32,
+        m_reserved: 0,
+    }
+}
+
 pub(crate) fn opus_asbd(
     channels: AudioChannels,
     frames_per_packet: u32,
@@ -125,11 +150,12 @@ pub(crate) fn opus_asbd(
     }
 }
 
-/// Parses RFC 6716 §3.1 TOC byte to determine the frame duration (in 48 kHz samples/ch).
+/// Parses RFC 6716 §3.1 TOC byte to determine the frame duration (in 48 kHz samples/ch),
+/// enforcing RFC 6716 §3.2.5's maximum packet duration of 120 ms (`5760` samples @ 48 kHz).
 pub(crate) fn opus_packet_samples_48k(packet: &[u8]) -> Option<u32> {
     let toc = *packet.first()?;
     let config = toc >> 3;
-    let single_frame = match config {
+    let single_frame: u32 = match config {
         0 | 4 | 8 | 12 => 480,
         1 | 5 | 9 | 13 => 960,
         2 | 6 | 10 | 14 => 1920,
@@ -142,11 +168,15 @@ pub(crate) fn opus_packet_samples_48k(packet: &[u8]) -> Option<u32> {
         23 | 27 | 31 => 960,
         32.. => unreachable!("5-bit Opus TOC config is always 0..=31"),
     };
-    let count = match toc & 0x03 {
+    let count: u32 = match toc & 0x03 {
         0 => 1,
         1 | 2 => 2,
-        3 => (*packet.get(1)? & 0x3F) as u32,
+        3 => u32::from(*packet.get(1)? & 0x3F),
         _ => return None,
     };
-    (count > 0).then_some(single_frame * count)
+    if count == 0 {
+        return None;
+    }
+    let total = single_frame.checked_mul(count)?;
+    (total <= DECODED_MAX_SAMPLES as u32).then_some(total)
 }

@@ -142,6 +142,8 @@ pub enum RefusalRule {
     REFUSAL_RULE_TEXT_COMMIT_NUL = 24i32,
     REFUSAL_RULE_TEXT_DELETE_EMPTY = 25i32,
     REFUSAL_RULE_AUDIO_SAMPLES = 26i32,
+    REFUSAL_RULE_TABLET_MOTION_EMPTY = 27i32,
+    REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 28i32,
 }
 impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TRUNCATED`]; `Debug` prints the variant name.
@@ -222,6 +224,12 @@ impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_AUDIO_SAMPLES`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const AudioSamples: Self = Self::REFUSAL_RULE_AUDIO_SAMPLES;
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_TABLET_MOTION_EMPTY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TabletMotionEmpty: Self = Self::REFUSAL_RULE_TABLET_MOTION_EMPTY;
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TabletButtonsUnique: Self = Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE;
 }
 impl ::core::default::Default for RefusalRule {
     fn default() -> Self {
@@ -263,6 +271,10 @@ impl ::buffa::Enumeration for RefusalRule {
             24i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_COMMIT_NUL),
             25i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_DELETE_EMPTY),
             26i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_AUDIO_SAMPLES),
+            27i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_MOTION_EMPTY),
+            28i32 => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -303,6 +315,10 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_TEXT_COMMIT_NUL => "REFUSAL_RULE_TEXT_COMMIT_NUL",
             Self::REFUSAL_RULE_TEXT_DELETE_EMPTY => "REFUSAL_RULE_TEXT_DELETE_EMPTY",
             Self::REFUSAL_RULE_AUDIO_SAMPLES => "REFUSAL_RULE_AUDIO_SAMPLES",
+            Self::REFUSAL_RULE_TABLET_MOTION_EMPTY => "REFUSAL_RULE_TABLET_MOTION_EMPTY",
+            Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE => {
+                "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE"
+            }
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -385,6 +401,12 @@ impl ::buffa::Enumeration for RefusalRule {
             "REFUSAL_RULE_AUDIO_SAMPLES" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_AUDIO_SAMPLES)
             }
+            "REFUSAL_RULE_TABLET_MOTION_EMPTY" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_MOTION_EMPTY)
+            }
+            "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -416,6 +438,8 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_TEXT_COMMIT_NUL,
             Self::REFUSAL_RULE_TEXT_DELETE_EMPTY,
             Self::REFUSAL_RULE_AUDIO_SAMPLES,
+            Self::REFUSAL_RULE_TABLET_MOTION_EMPTY,
+            Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
         ]
     }
 }
@@ -440,14 +464,14 @@ impl KeyTable {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyTable";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyTable";
 }
 ::buffa::impl_default_instance!(KeyTable);
 impl ::buffa::MessageName for KeyTable {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "KeyTable";
-    const FULL_NAME: &'static str = "voxl.fixtures.KeyTable";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyTable";
+    const FULL_NAME: &'static str = "skiff.fixtures.KeyTable";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyTable";
 }
 impl ::buffa::Message for KeyTable {
     /// Returns the total encoded size in bytes.
@@ -526,7 +550,7 @@ impl ::buffa::Message for KeyTable {
     }
 }
 impl ::buffa::ExtensionSet for KeyTable {
-    const PROTO_FQN: &'static str = "voxl.fixtures.KeyTable";
+    const PROTO_FQN: &'static str = "skiff.fixtures.KeyTable";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -565,7 +589,7 @@ impl KeyRow {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyRow";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyRow";
 }
 impl KeyRow {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
@@ -602,10 +626,10 @@ impl KeyRow {
 }
 ::buffa::impl_default_instance!(KeyRow);
 impl ::buffa::MessageName for KeyRow {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "KeyRow";
-    const FULL_NAME: &'static str = "voxl.fixtures.KeyRow";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyRow";
+    const FULL_NAME: &'static str = "skiff.fixtures.KeyRow";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyRow";
 }
 impl ::buffa::Message for KeyRow {
     /// Returns the total encoded size in bytes.
@@ -732,7 +756,7 @@ impl ::buffa::Message for KeyRow {
     }
 }
 impl ::buffa::ExtensionSet for KeyRow {
-    const PROTO_FQN: &'static str = "voxl.fixtures.KeyRow";
+    const PROTO_FQN: &'static str = "skiff.fixtures.KeyRow";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -759,14 +783,14 @@ impl WireCases {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCases";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCases";
 }
 ::buffa::impl_default_instance!(WireCases);
 impl ::buffa::MessageName for WireCases {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireCases";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireCases";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCases";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireCases";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCases";
 }
 impl ::buffa::Message for WireCases {
     /// Returns the total encoded size in bytes.
@@ -845,7 +869,7 @@ impl ::buffa::Message for WireCases {
     }
 }
 impl ::buffa::ExtensionSet for WireCases {
-    const PROTO_FQN: &'static str = "voxl.fixtures.WireCases";
+    const PROTO_FQN: &'static str = "skiff.fixtures.WireCases";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -875,7 +899,7 @@ impl WireMessage {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireMessage";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireMessage";
 }
 impl WireMessage {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
@@ -898,10 +922,10 @@ impl WireMessage {
 }
 ::buffa::impl_default_instance!(WireMessage);
 impl ::buffa::MessageName for WireMessage {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireMessage";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireMessage";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireMessage";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireMessage";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireMessage";
 }
 impl ::buffa::Message for WireMessage {
     /// Returns the total encoded size in bytes.
@@ -994,7 +1018,7 @@ impl ::buffa::Message for WireMessage {
     }
 }
 impl ::buffa::ExtensionSet for WireMessage {
-    const PROTO_FQN: &'static str = "voxl.fixtures.WireMessage";
+    const PROTO_FQN: &'static str = "skiff.fixtures.WireMessage";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1025,7 +1049,7 @@ impl WireCase {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCase";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCase";
 }
 impl WireCase {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
@@ -1041,10 +1065,10 @@ impl WireCase {
 }
 ::buffa::impl_default_instance!(WireCase);
 impl ::buffa::MessageName for WireCase {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireCase";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireCase";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCase";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireCase";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCase";
 }
 impl ::buffa::Message for WireCase {
     /// Returns the total encoded size in bytes.
@@ -1226,7 +1250,7 @@ impl ::buffa::Message for WireCase {
     }
 }
 impl ::buffa::ExtensionSet for WireCase {
-    const PROTO_FQN: &'static str = "voxl.fixtures.WireCase";
+    const PROTO_FQN: &'static str = "skiff.fixtures.WireCase";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1265,14 +1289,14 @@ impl Av1Clip {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Clip";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Clip";
 }
 ::buffa::impl_default_instance!(Av1Clip);
 impl ::buffa::MessageName for Av1Clip {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "Av1Clip";
-    const FULL_NAME: &'static str = "voxl.fixtures.Av1Clip";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Clip";
+    const FULL_NAME: &'static str = "skiff.fixtures.Av1Clip";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Clip";
 }
 impl ::buffa::Message for Av1Clip {
     /// Returns the total encoded size in bytes.
@@ -1351,7 +1375,7 @@ impl ::buffa::Message for Av1Clip {
     }
 }
 impl ::buffa::ExtensionSet for Av1Clip {
-    const PROTO_FQN: &'static str = "voxl.fixtures.Av1Clip";
+    const PROTO_FQN: &'static str = "skiff.fixtures.Av1Clip";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1399,7 +1423,7 @@ impl Av1Stream {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Stream";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Stream";
 }
 impl Av1Stream {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
@@ -1467,10 +1491,10 @@ impl Av1Stream {
 }
 ::buffa::impl_default_instance!(Av1Stream);
 impl ::buffa::MessageName for Av1Stream {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "Av1Stream";
-    const FULL_NAME: &'static str = "voxl.fixtures.Av1Stream";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Stream";
+    const FULL_NAME: &'static str = "skiff.fixtures.Av1Stream";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Stream";
 }
 impl ::buffa::Message for Av1Stream {
     /// Returns the total encoded size in bytes.
@@ -1655,7 +1679,7 @@ impl ::buffa::Message for Av1Stream {
     }
 }
 impl ::buffa::ExtensionSet for Av1Stream {
-    const PROTO_FQN: &'static str = "voxl.fixtures.Av1Stream";
+    const PROTO_FQN: &'static str = "skiff.fixtures.Av1Stream";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1682,14 +1706,14 @@ impl SessionTraces {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTraces";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTraces";
 }
 ::buffa::impl_default_instance!(SessionTraces);
 impl ::buffa::MessageName for SessionTraces {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionTraces";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionTraces";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTraces";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionTraces";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTraces";
 }
 impl ::buffa::Message for SessionTraces {
     /// Returns the total encoded size in bytes.
@@ -1768,7 +1792,7 @@ impl ::buffa::Message for SessionTraces {
     }
 }
 impl ::buffa::ExtensionSet for SessionTraces {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionTraces";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionTraces";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1804,7 +1828,7 @@ impl SessionTrace {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTrace";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTrace";
 }
 impl SessionTrace {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
@@ -1834,10 +1858,10 @@ impl SessionTrace {
 }
 ::buffa::impl_default_instance!(SessionTrace);
 impl ::buffa::MessageName for SessionTrace {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionTrace";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionTrace";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTrace";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionTrace";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTrace";
 }
 impl ::buffa::Message for SessionTrace {
     /// Returns the total encoded size in bytes.
@@ -1965,7 +1989,7 @@ impl ::buffa::Message for SessionTrace {
     }
 }
 impl ::buffa::ExtensionSet for SessionTrace {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionTrace";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionTrace";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -1995,14 +2019,14 @@ impl SessionStep {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionStep";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionStep";
 }
 ::buffa::impl_default_instance!(SessionStep);
 impl ::buffa::MessageName for SessionStep {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionStep";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionStep";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionStep";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionStep";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionStep";
 }
 impl ::buffa::Message for SessionStep {
     /// Returns the total encoded size in bytes.
@@ -2109,7 +2133,7 @@ impl ::buffa::Message for SessionStep {
     }
 }
 impl ::buffa::ExtensionSet for SessionStep {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionStep";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionStep";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -2133,14 +2157,14 @@ impl SessionEvent {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionEvent";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionEvent";
 }
 ::buffa::impl_default_instance!(SessionEvent);
 impl ::buffa::MessageName for SessionEvent {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionEvent";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionEvent";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionEvent";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionEvent";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionEvent";
 }
 impl ::buffa::Message for SessionEvent {
     /// Returns the total encoded size in bytes.
@@ -2532,7 +2556,7 @@ impl ::buffa::Message for SessionEvent {
     }
 }
 impl ::buffa::ExtensionSet for SessionEvent {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionEvent";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionEvent";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -2563,14 +2587,14 @@ impl LaneConnected {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.LaneConnected";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.LaneConnected";
 }
 ::buffa::impl_default_instance!(LaneConnected);
 impl ::buffa::MessageName for LaneConnected {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "LaneConnected";
-    const FULL_NAME: &'static str = "voxl.fixtures.LaneConnected";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.LaneConnected";
+    const FULL_NAME: &'static str = "skiff.fixtures.LaneConnected";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.LaneConnected";
 }
 impl ::buffa::Message for LaneConnected {
     /// Returns the total encoded size in bytes.
@@ -2620,7 +2644,7 @@ impl ::buffa::Message for LaneConnected {
     }
 }
 impl ::buffa::ExtensionSet for LaneConnected {
-    const PROTO_FQN: &'static str = "voxl.fixtures.LaneConnected";
+    const PROTO_FQN: &'static str = "skiff.fixtures.LaneConnected";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -2643,14 +2667,14 @@ impl SessionClose {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionClose";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionClose";
 }
 ::buffa::impl_default_instance!(SessionClose);
 impl ::buffa::MessageName for SessionClose {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionClose";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionClose";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionClose";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionClose";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionClose";
 }
 impl ::buffa::Message for SessionClose {
     /// Returns the total encoded size in bytes.
@@ -2700,7 +2724,7 @@ impl ::buffa::Message for SessionClose {
     }
 }
 impl ::buffa::ExtensionSet for SessionClose {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionClose";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionClose";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -2724,14 +2748,14 @@ impl SessionAction {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionAction";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionAction";
 }
 ::buffa::impl_default_instance!(SessionAction);
 impl ::buffa::MessageName for SessionAction {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionAction";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionAction";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionAction";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionAction";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionAction";
 }
 impl ::buffa::Message for SessionAction {
     /// Returns the total encoded size in bytes.
@@ -3167,7 +3191,7 @@ impl ::buffa::Message for SessionAction {
     }
 }
 impl ::buffa::ExtensionSet for SessionAction {
-    const PROTO_FQN: &'static str = "voxl.fixtures.SessionAction";
+    const PROTO_FQN: &'static str = "skiff.fixtures.SessionAction";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3198,14 +3222,14 @@ impl ConnectLane {
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.ConnectLane";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.ConnectLane";
 }
 ::buffa::impl_default_instance!(ConnectLane);
 impl ::buffa::MessageName for ConnectLane {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "ConnectLane";
-    const FULL_NAME: &'static str = "voxl.fixtures.ConnectLane";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.ConnectLane";
+    const FULL_NAME: &'static str = "skiff.fixtures.ConnectLane";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.ConnectLane";
 }
 impl ::buffa::Message for ConnectLane {
     /// Returns the total encoded size in bytes.
@@ -3255,7 +3279,7 @@ impl ::buffa::Message for ConnectLane {
     }
 }
 impl ::buffa::ExtensionSet for ConnectLane {
-    const PROTO_FQN: &'static str = "voxl.fixtures.ConnectLane";
+    const PROTO_FQN: &'static str = "skiff.fixtures.ConnectLane";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }

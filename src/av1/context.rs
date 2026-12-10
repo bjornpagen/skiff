@@ -3,8 +3,7 @@
 use super::color::cicp;
 use super::config::{
     Shape, Stream, CDF_UPDATE_MODE, COST_UPDATES, ENABLE_CDEF, INTRA_BLOCK_COPY,
-    LOOPFILTER_CONTROL, PALETTE, QUANTISER, REFERENCE_MOTION_VECTORS, ROW_MT, SPEED,
-    SUPERBLOCK_SIZE,
+    LOOPFILTER_CONTROL, PALETTE, QUANTISER, REFERENCE_MOTION_VECTORS, SPEED, SUPERBLOCK_SIZE,
 };
 use super::encoder::{Failed, FrameCoding, Planes};
 use super::ffi;
@@ -182,7 +181,16 @@ impl Context {
                 ffi::AV1E_SET_SUPERBLOCK_SIZE,
                 SUPERBLOCK_SIZE as c_int,
             )?;
-            e.control("row threads", ffi::AV1E_SET_ROW_MT, ROW_MT)?;
+            e.control(
+                "row threads",
+                ffi::AV1E_SET_ROW_MT,
+                c_int::from(stream.tiling.row_mt),
+            )?;
+            e.control(
+                "target seq level",
+                ffi::AV1E_SET_TARGET_SEQ_LEVEL_IDX,
+                c_int::from(stream.level.0),
+            )?;
             e.control(
                 "tile columns",
                 ffi::AV1E_SET_TILE_COLUMNS,
@@ -204,6 +212,7 @@ impl Context {
         coding: FrameCoding<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Coding, Failed> {
+        validate_planes(shape, p)?;
         let mb_rows = shape.height.div_ceil(ACTIVE_MAP_BLOCK);
         let mb_cols = shape.width.div_ceil(ACTIVE_MAP_BLOCK);
         let (expected, flags, mut active_map) = match coding {
@@ -248,10 +257,11 @@ impl Context {
         self.set_active_map(&mut active_map)?;
 
         let mut got = Out::Nothing;
-        // SAFETY: `img` points into `p`'s planes only during `aom_codec_encode`.
+        // SAFETY: `p`'s strides and slice lengths were validated above; `img` borrows `p`
+        // strictly for the duration of `aom_codec_encode`.
         unsafe {
             let mut img: ffi::AomImage = std::mem::zeroed();
-            ffi::aom_img_wrap(
+            let wrapped = ffi::aom_img_wrap(
                 &mut img,
                 ffi::AOM_IMG_FMT_I420,
                 shape.width,
@@ -259,6 +269,9 @@ impl Context {
                 1,
                 p.y.as_ptr() as *mut u8,
             );
+            if wrapped.is_null() {
+                return Err(broken("aom_img_wrap"));
+            }
             img.planes[0] = p.y.as_ptr() as *mut u8;
             img.planes[1] = p.u.as_ptr() as *mut u8;
             img.planes[2] = p.v.as_ptr() as *mut u8;
@@ -277,7 +290,12 @@ impl Context {
                 }
                 if (*pkt).kind == ffi::AOM_CODEC_CX_FRAME_PKT {
                     let f = &(*pkt).data.frame;
-                    out.extend_from_slice(std::slice::from_raw_parts(f.buf as *const u8, f.sz));
+                    if f.sz > 0 {
+                        if f.buf.is_null() {
+                            return Err(broken("non-null frame buffer"));
+                        }
+                        out.extend_from_slice(std::slice::from_raw_parts(f.buf as *const u8, f.sz));
+                    }
                     let is = match f.flags & ffi::AOM_FRAME_IS_KEY {
                         0 => Coding::Delta,
                         _ => Coding::Key,
@@ -297,6 +315,7 @@ impl Context {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sequence_header(&mut self) -> Result<Vec<u8>, Failed> {
         // SAFETY: live context; libaom allocates `headers` and `headers->buf` via malloc.
         unsafe {
@@ -305,10 +324,47 @@ impl Context {
                 return Err(broken("the sequence header"));
             }
             let h = &*headers;
-            let header = std::slice::from_raw_parts(h.buf as *const u8, h.sz).to_vec();
-            libc::free(h.buf);
+            let result = if h.sz == 0 {
+                Ok(Vec::new())
+            } else if h.buf.is_null() {
+                Err(broken("non-null sequence header buffer"))
+            } else {
+                Ok(std::slice::from_raw_parts(h.buf as *const u8, h.sz).to_vec())
+            };
+            if !h.buf.is_null() {
+                libc::free(h.buf);
+            }
             libc::free(headers.cast());
-            Ok(header)
+            result
         }
     }
+}
+
+fn validate_planes(shape: Shape, p: &Planes<'_>) -> Result<(), Failed> {
+    let w = shape.width as usize;
+    let h = shape.height as usize;
+    if w == 0 || h == 0 {
+        return Err(broken("non-zero picture dimensions"));
+    }
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if p.stride_y < w
+        || p.stride_uv < cw
+        || c_int::try_from(p.stride_y).is_err()
+        || c_int::try_from(p.stride_uv).is_err()
+    {
+        return Err(broken("valid I420 strides"));
+    }
+    let y_need = (h - 1)
+        .checked_mul(p.stride_y)
+        .and_then(|o| o.checked_add(w))
+        .ok_or_else(|| broken("luma plane bounds"))?;
+    let uv_need = (ch - 1)
+        .checked_mul(p.stride_uv)
+        .and_then(|o| o.checked_add(cw))
+        .ok_or_else(|| broken("chroma plane bounds"))?;
+    if p.y.len() < y_need || p.u.len() < uv_need || p.v.len() < uv_need {
+        return Err(broken("I420 plane slice lengths match shape and stride"));
+    }
+    Ok(())
 }

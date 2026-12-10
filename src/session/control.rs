@@ -1,23 +1,31 @@
 //! Control socket acceptor and per-session `Down`/`Up` protobuf loop.
 //!
 //! Each connection begins with one varint-framed `Opening`:
-//! - `Opening::Join` (written by `voxl attach`) takes the single [`Desk`] seat.
+//! - `Opening::Join` (written by `skiff attach`) takes the single [`Desk`] seat.
 //! - `Opening::Stats | Screenshot | Open` receives one `Answer` and closes.
 //!
 //! On displacement, the old reader exits immediately via `cancel_rx` **without aborting
 //! its writer task**, so `Down::Ended(Displaced)` is guaranteed to flush before close.
+//! Conversely, if the writer exits first (`ControlSink::Overflowed` or write error), the
+//! reader is cancelled immediately and `desk.leave(token)` vacates the seat.
 
 use crate::event::DesktopInput;
-use crate::protocol::{Down, Framer, Opening, Up, WireMessage as _};
+use crate::protocol::{
+    Capability, Down, Framer, Opening, Up, WireMessage as _, MAX_OPENING, MAX_UP,
+};
 use crate::seat::{ControlReceiver, Desk, InputState, SeatToken};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(target_os = "linux")]
-use tokio::net::UnixListener;
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
-#[cfg(target_os = "linux")]
+/// Handshake deadline for reading the initial `Opening` frame on `$RUNTIME/control`.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Backoff after a transient `accept` error (e.g. `EMFILE` / `ENFILE`) to avoid busy-spinning.
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+
 /// Accepts control connections on `listener` until the daemon ends.
 pub async fn serve(listener: UnixListener, desk: Arc<Desk>) {
     loop {
@@ -25,7 +33,10 @@ pub async fn serve(listener: UnixListener, desk: Arc<Desk>) {
             Ok((stream, _)) => {
                 tokio::spawn(connection(stream, desk.clone()));
             }
-            Err(e) => log::warn!("control accept: {e}"),
+            Err(e) => {
+                log::warn!("control accept: {e}");
+                tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
+            }
         }
     }
 }
@@ -45,17 +56,25 @@ pub(super) async fn connection(stream: UnixStream, desk: Arc<Desk>) {
     }
 
     let (mut read, write) = stream.into_split();
-    let mut framer = Framer::new();
-    let opening = match read_opening(&mut read, &mut framer).await {
-        Ok(o) => o,
-        Err(e) => {
-            log::warn!("control connection opened without valid Opening: {e}");
-            return;
-        }
-    };
+    let mut framer = Framer::with_max_message(MAX_OPENING);
+    let opening =
+        match tokio::time::timeout(OPENING_TIMEOUT, read_opening(&mut read, &mut framer)).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                log::warn!("control connection opened without valid Opening: {e}");
+                return;
+            }
+            Err(_) => {
+                log::warn!("control connection timed out waiting for Opening");
+                return;
+            }
+        };
 
     match opening {
-        Opening::Join => session(read, write, framer, desk).await,
+        Opening::Join => {
+            framer.set_max_message(MAX_UP);
+            session(read, write, framer, desk).await;
+        }
         other @ (Opening::Stats | Opening::Screenshot | Opening::Open(_)) => {
             super::query::answer(other, write, desk).await;
         }
@@ -68,7 +87,7 @@ async fn read_opening(
 ) -> Result<Opening, String> {
     let mut buf = [0u8; 4096];
     loop {
-        match framer.next_frame() {
+        match framer.next_frame_max(MAX_OPENING) {
             Ok(Some(payload)) => return Opening::decode(payload).map_err(|e| e.to_string()),
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
@@ -81,7 +100,7 @@ async fn read_opening(
     }
 }
 
-/// Runs one seated session from `Opening::Join` until disconnect, refusal, or displacement.
+/// Runs one seated session from `Opening::Join` until disconnect, refusal, write failure, or displacement.
 async fn session(
     mut read: tokio::net::unix::OwnedReadHalf,
     write: tokio::net::unix::OwnedWriteHalf,
@@ -98,24 +117,33 @@ async fn session(
     let token = joined.token;
     log::info!("session opened");
 
-    let writer = tokio::spawn(control_writer(joined.control_rx, write));
-    let why = read_control(&mut read, &mut framer, &desk, token, joined.cancel_rx).await;
-
-    match &why {
-        ReadEnd::Displaced => {
-            // Displacement already queued Down::Ended(Displaced), released inputs, and
-            // vacated/replaced the seat; await writer so Displaced flushes cleanly.
+    let mut writer = tokio::spawn(control_writer(joined.control_rx, write));
+    let why = tokio::select! {
+        why = read_control(&mut read, &mut framer, &desk, token, joined.cancel_rx) => {
+            match &why {
+                ReadEnd::Displaced => {
+                    // Displacement already queued Down::Ended(Displaced), released inputs, and
+                    // vacated/replaced the seat; await writer so Displaced flushes cleanly.
+                }
+                ReadEnd::Refused(detail) => {
+                    desk.refuse(token, detail);
+                }
+                ReadEnd::Closed | ReadEnd::Io(_) | ReadEnd::WriteEnded => {
+                    desk.leave(token);
+                }
+            }
+            // Never abort the writer: let it flush Down::Ended(Displaced | Refused) before closing.
+            let _ = writer.await;
+            why
         }
-        ReadEnd::Refused(detail) => {
-            desk.refuse(token, detail);
-        }
-        ReadEnd::Closed | ReadEnd::Io(_) => {
+        _ = &mut writer => {
+            // Writer exited first (ControlSink::Overflowed, socket write error, or completed
+            // flush after displacement): cancel reader and vacate the seat if still seated.
             desk.leave(token);
+            ReadEnd::WriteEnded
         }
-    }
+    };
 
-    // Never abort the writer: let it flush Down::Ended(Displaced | Refused) before closing.
-    let _ = writer.await;
     log::info!("session closed: {why}");
 }
 
@@ -124,16 +152,16 @@ async fn control_writer(mut rx: ControlReceiver, mut write: tokio::net::unix::Ow
     while let Some(msg) = rx.recv().await {
         let is_open = matches!(msg, Down::Open(_));
         out.clear();
-        if msg.encode_framed_into(&mut out).is_err() {
+        let encoded = msg.encode_framed_into(&mut out);
+        if encoded.is_err() {
+            if is_open {
+                Capability::scrub(&mut out);
+            }
             continue;
         }
         let res = write.write_all(&out).await;
         if is_open {
-            for b in &mut out {
-                // SAFETY: volatile zeroing of serialized capability bytes before buffer reuse.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            Capability::scrub(&mut out);
         }
         if res.is_err() {
             return;
@@ -146,6 +174,7 @@ async fn control_writer(mut rx: ControlReceiver, mut write: tokio::net::unix::Ow
 enum ReadEnd {
     Displaced,
     Closed,
+    WriteEnded,
     Io(std::io::Error),
     Refused(String),
 }
@@ -155,6 +184,7 @@ impl std::fmt::Display for ReadEnd {
         match self {
             ReadEnd::Displaced => write!(f, "displaced by a newer session"),
             ReadEnd::Closed => write!(f, "control stream closed"),
+            ReadEnd::WriteEnded => write!(f, "control output closed or overflowed"),
             ReadEnd::Io(e) => write!(f, "control read error: {e}"),
             ReadEnd::Refused(detail) => write!(f, "refused: {detail}"),
         }
@@ -251,7 +281,7 @@ fn dispatch_up(
             desk.send_input(token, DesktopInput::TextDelete(delete));
         }
         Up::Selection(sel) => {
-            desk.send_input(token, DesktopInput::Selection(sel));
+            desk.send_selection(token, sel);
         }
         Up::Display(wish) => {
             desk.resize(token, wish);
@@ -273,6 +303,12 @@ fn dispatch_up(
         }
         Up::MicPacket(pkt) => {
             desk.mic_packet(token, pkt);
+        }
+        Up::Tablet(frame) => {
+            input
+                .on_tablet(&frame)
+                .map_err(|e| e.detail().to_string())?;
+            desk.send_input(token, DesktopInput::Tablet(frame));
         }
     }
     Ok(())

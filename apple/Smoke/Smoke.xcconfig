@@ -6,7 +6,7 @@
 //
 //   DEVELOPMENT_TEAM = <your team's ten characters>
 //   PRODUCT_BUNDLE_IDENTIFIER = <an identifier of your own>
-PRODUCT_BUNDLE_IDENTIFIER = com.example.voxl-smoke
+PRODUCT_BUNDLE_IDENTIFIER = com.example.skiff-smoke
 CODE_SIGN_STYLE = Automatic
 DEVELOPMENT_TEAM =
 #include? "Local.xcconfig"

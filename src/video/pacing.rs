@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// aliasing against the nominal frame cadence).
 ///
 /// @limitKind provisional
-/// @owner voxl: src/video/pacing.rs (`MIN_INTERVAL_SHARE`)
+/// @owner skiff: src/video/pacing.rs (`MIN_INTERVAL_SHARE`)
 /// @unit fraction of one frame interval (`1 / FRAMERATE`)
 /// @scope minimum spacing between two capture starts
 /// @guards without a floor below 1.0, wake jitter near 1/FRAMERATE misses every other beat;
@@ -73,7 +73,7 @@ pub struct Look {
     pub audience: Audience,
     pub pending: Pending,
     pub now: Instant,
-    pub captured: Instant,
+    pub captured: Option<Instant>,
     pub min_interval: Duration,
 }
 
@@ -103,14 +103,16 @@ pub fn step<S, B>(look: Look, encoder: Encoder<S, B>) -> Step<S, B> {
         )
         | (Audience::Chain, Pending::Dirty { .. }, Encoder::Running(_)) => {}
     }
-    let since = now.saturating_duration_since(captured);
-    if since < min_interval {
-        return Step::Wait(
-            Wait::Interval {
-                rest: min_interval - since,
-            },
-            encoder,
-        );
+    if let Some(captured) = captured {
+        let since = now.saturating_duration_since(captured);
+        if since < min_interval {
+            return Step::Wait(
+                Wait::Interval {
+                    rest: min_interval - since,
+                },
+                encoder,
+            );
+        }
     }
     match encoder {
         Encoder::Stopped(with) => Step::Start(with),

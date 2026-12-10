@@ -1,6 +1,7 @@
-//! Spawning `ssh <destination> voxl attach [--runtime=DIR]` for a relay session's control stream.
+//! Spawning `ssh -T -e none -o BatchMode=yes -- <destination> skiff attach [--runtime=DIR]`
+//! for a relay session's control stream.
 //!
-//! `voxl attach` itself writes `Opening::Join` on the daemon's local control socket before
+//! `skiff attach` itself writes `Opening::Join` on the daemon's local control socket before
 //! splicing stdin/stdout, so this stream speaks pure varint-framed `Up` / `Down` from byte 0.
 
 use super::session::{Control, ControlStage};
@@ -33,16 +34,19 @@ impl fmt::Display for Destination {
     }
 }
 
-/// A remote daemon runtime directory (`--runtime`): any non-empty path string.
+/// A remote daemon runtime directory (`--runtime`): non-empty path without control characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime(String);
 
 impl Runtime {
     pub fn parse(v: &str) -> Result<Runtime, String> {
-        match v.as_bytes() {
-            [] => Err("--runtime \"\": not a folder's path".to_string()),
-            [_, ..] => Ok(Runtime(v.to_string())),
+        if v.is_empty() {
+            return Err("--runtime \"\": not a folder's path".to_string());
         }
+        if v.chars().any(char::is_control) {
+            return Err(format!("--runtime {v:?}: contains control characters"));
+        }
+        Ok(Runtime(v.to_string()))
     }
 
     /// `--runtime=<dir>` works even when `<dir>` begins with `--`.
@@ -51,7 +55,7 @@ impl Runtime {
     }
 }
 
-/// Which daemon on the remote host `voxl attach` connects to.
+/// Which daemon on the remote host `skiff attach` connects to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Daemon {
     Default,
@@ -84,9 +88,9 @@ fn quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-/// Formats `voxl <args...>` as one shell command string passed to `ssh`.
+/// Formats `skiff <args...>` as one shell command string passed to `ssh`.
 pub(super) fn line(args: &[&str]) -> String {
-    let mut out = String::from("voxl");
+    let mut out = String::from("skiff");
     for arg in args {
         out.push(' ');
         out.push_str(&quote(arg));
@@ -94,7 +98,7 @@ pub(super) fn line(args: &[&str]) -> String {
     out
 }
 
-/// Arguments passed to `voxl` on the remote host.
+/// Arguments passed to `skiff` on the remote host.
 pub(super) fn attach_args(daemon: &Daemon) -> Vec<String> {
     match daemon {
         Daemon::Default => vec!["attach".to_string()],
@@ -102,12 +106,14 @@ pub(super) fn attach_args(daemon: &Daemon) -> Vec<String> {
     }
 }
 
-/// Spawns `ssh <to> voxl attach [--runtime=DIR]` with piped stdin/stdout and inherited stderr.
+/// Spawns `ssh -T -e none -o BatchMode=yes -- <to> skiff attach [--runtime=DIR]` with piped
+/// stdin/stdout and inherited stderr.
 pub fn attach(to: &Destination, daemon: &Daemon) -> std::io::Result<(SshControl, ChildStdin)> {
     let args = attach_args(daemon);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = Command::new("ssh");
-    cmd.arg(&to.0)
+    cmd.args(["-T", "-e", "none", "-o", "BatchMode=yes", "--"])
+        .arg(&to.0)
         .arg(line(&refs))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -120,7 +126,7 @@ pub fn attach(to: &Destination, daemon: &Daemon) -> std::io::Result<(SshControl,
     Ok((SshControl { stdout, child }, stdin))
 }
 
-/// Control stream backed by a spawned `ssh ... voxl attach` child process.
+/// Control stream backed by a spawned `ssh ... skiff attach` child process.
 pub struct SshControl {
     stdout: ChildStdout,
     child: Child,

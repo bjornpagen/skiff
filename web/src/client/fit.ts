@@ -1,7 +1,7 @@
 // Pure desktop-to-viewport layout geometry, DisplayWish computation, and 1/256th
 // picture-pixel coordinate mapping. Arithmetic matches Swift's Fit operation for operation.
 
-import type { DisplayWish, Point } from '../wire/index.ts';
+import type { DisplayWish, Point } from '../wire/types.ts';
 
 /** Wayland wl_fixed_t spatial unit: 256 sub-pixels per picture pixel. */
 export const SUBPIXEL_SCALE = 256;
@@ -110,20 +110,31 @@ export function clientToPoint(
 	clientY: number,
 	rect: SurfaceRect = fit.surface
 ): Point {
-	if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-	const px = clamp(
-		((clientX - rect.left) / rect.width) * fit.desk.width,
-		0,
-		fit.desk.width
+	if (
+		rect.width <= 0 ||
+		rect.height <= 0 ||
+		!Number.isFinite(clientX) ||
+		!Number.isFinite(clientY)
+	) {
+		return { x: 0, y: 0 };
+	}
+	const maxX = Math.min(
+		MAX_POINT_COORD,
+		Math.max(0, fit.desk.width * SUBPIXEL_SCALE - 1)
 	);
-	const py = clamp(
-		((clientY - rect.top) / rect.height) * fit.desk.height,
-		0,
-		fit.desk.height
+	const maxY = Math.min(
+		MAX_POINT_COORD,
+		Math.max(0, fit.desk.height * SUBPIXEL_SCALE - 1)
+	);
+	const x = Math.round(
+		((clientX - rect.left) / rect.width) * fit.desk.width * SUBPIXEL_SCALE
+	);
+	const y = Math.round(
+		((clientY - rect.top) / rect.height) * fit.desk.height * SUBPIXEL_SCALE
 	);
 	return {
-		x: clamp(Math.round(px * SUBPIXEL_SCALE), 0, MAX_POINT_COORD),
-		y: clamp(Math.round(py * SUBPIXEL_SCALE), 0, MAX_POINT_COORD),
+		x: clamp(x, 0, maxX),
+		y: clamp(y, 0, maxY),
 	};
 }
 

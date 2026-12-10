@@ -12,7 +12,7 @@ const post = (m: FromWorker, transfer: Transferable[]) =>
 
 self.addEventListener('message', function onInit(e: MessageEvent<ToWorker>) {
 	if (e.data.t !== 'init') {
-		throw new Error(`voxl worker: ${e.data.t} before init`);
+		throw new Error(`skiff worker: ${e.data.t} before init`);
 	}
 	self.removeEventListener('message', onInit);
 	const runtime = new WorkerRuntime(e.data, post);

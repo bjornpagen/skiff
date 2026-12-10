@@ -75,6 +75,7 @@ impl Encoder {
     ) -> Result<Encoder, Failed> {
         let mut ctx = Context::open(stream)?;
         ctx.encode((stream.shape, 0), first, FrameCoding::Key, out)?;
+        #[cfg(test)]
         let sequence_header = ctx.sequence_header()?;
         Ok(Encoder {
             ctx,
@@ -82,6 +83,7 @@ impl Encoder {
             configuration: Arc::new(Configuration {
                 shape: stream.shape,
                 level: stream.level,
+                #[cfg(test)]
                 sequence_header,
             }),
         })

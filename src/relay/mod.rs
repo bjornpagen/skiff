@@ -1,10 +1,10 @@
-//! `voxl relay`: viewer-side HTTP and WebSocket transport for a voxl desktop session.
+//! `skiff relay`: viewer-side HTTP and WebSocket transport for a skiff desktop session.
 //!
 //! Serves the embedded web page on `127.0.0.1` behind Host/Origin checks and cross-origin
 //! isolation headers (COOP/COEP). Each WebSocket connection is one independent session:
-//! `ssh <dest> voxl attach [--runtime=DIR]` carries varint-framed `Down` / `Up` control
-//! (including 48 kHz Opus audio) and `--lane-socket` carries on-demand video `Frame`s
-//! behind a 1-frame `Took` gate.
+//! `ssh -T -e none -o BatchMode=yes -- <dest> skiff attach [--runtime=DIR]` carries
+//! varint-framed `Down` / `Up` control (including 48 kHz Opus audio) and `--lane-socket`
+//! carries on-demand video `Frame`s behind a 1-frame `Took` gate.
 
 mod access;
 mod envelope;
@@ -21,7 +21,7 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-/// Parsed `voxl relay` command-line flags.
+/// Parsed `skiff relay` command-line flags.
 #[derive(Debug, PartialEq, Eq)]
 struct Flags {
     lane: lane::Socket,
@@ -34,7 +34,7 @@ struct Flags {
 const FLAGS: [&str; 4] = ["--lane-socket", "--ssh", "--port", "--runtime"];
 
 const USAGE: &str =
-    "usage: voxl relay --lane-socket PATH --ssh DESTINATION --port PORT [--runtime DIR]";
+    "usage: skiff relay --lane-socket PATH --ssh DESTINATION --port PORT [--runtime DIR]";
 
 impl Flags {
     /// Parses `--name value` or `--name=value`, requiring `--lane-socket`, `--ssh`, and `--port`
@@ -53,7 +53,7 @@ impl Flags {
                 ),
             };
             let Some(index) = FLAGS.iter().position(|flag| *flag == name) else {
-                return Err(format!("{name}: not a flag of voxl relay"));
+                return Err(format!("{name}: not a flag of skiff relay"));
             };
             if given[index].replace(value).is_some() {
                 return Err(format!("{name} is given twice"));
@@ -78,28 +78,28 @@ impl Flags {
     }
 }
 
-/// Runs `voxl relay` with the arguments following `relay` until stopped.
+/// Runs `skiff relay` with the arguments following `relay` until stopped.
 pub fn run(args: &[String]) -> ! {
     let flags = match Flags::parse(args) {
         Ok(flags) => flags,
         Err(e) => {
-            eprintln!("voxl relay: {e}\n{USAGE}");
+            eprintln!("skiff relay: {e}\n{USAGE}");
             std::process::exit(2)
         }
     };
     let env = crate::env::Env::read(|name| std::env::var_os(name)).unwrap_or_else(|e| {
-        eprintln!("voxl relay: {e}");
+        eprintln!("skiff relay: {e}");
         std::process::exit(2)
     });
     crate::logging::init(env.log.logger());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("a runtime for voxl relay");
+        .expect("a runtime for skiff relay");
     match rt.block_on(serve(flags)) {
         Ok(()) => crate::logging::exit(0),
         Err(e) => {
-            log::error!("voxl relay: {e}");
+            log::error!("skiff relay: {e}");
             crate::logging::exit(1)
         }
     }
@@ -108,15 +108,11 @@ pub fn run(args: &[String]) -> ! {
 async fn serve(flags: Flags) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, flags.port)).await?;
     log::info!(
-        "voxl relay: the page is at http://127.0.0.1:{}/, the desktop through ssh {}",
+        "skiff relay: the page is at http://127.0.0.1:{}/, the desktop through ssh {}",
         flags.port,
         flags.ssh
     );
-    let sessions = Arc::new(session::Config {
-        lane: flags.lane,
-        ssh: flags.ssh,
-        daemon: flags.daemon,
-    });
+    let sessions = Arc::new(session::Config::new(flags.lane, flags.ssh, flags.daemon));
     let app = http::router(sessions, flags.port);
     use axum::serve::ListenerExt;
     let listener = listener.tap_io(|tcp| {

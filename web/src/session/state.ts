@@ -1,5 +1,6 @@
 // Session state, events, actions, and typed terminal/retryable end causes.
 
+import type { RefusalRule } from '../wire/errors.ts';
 import type {
 	AudioPacket,
 	AudioStatus,
@@ -8,11 +9,10 @@ import type {
 	Down,
 	Frame,
 	LaneOpening,
-	RefusalRule,
 	RelayEnded,
 	Selection,
 	Up,
-} from '../wire/index.ts';
+} from '../wire/types.ts';
 import type { Expecting } from './expecting.ts';
 
 export type Standing = 'unconfirmed' | 'attached';

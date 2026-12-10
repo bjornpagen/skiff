@@ -1,7 +1,7 @@
 // Pure state transitions for the viewer Session state machine.
 // Zero I/O, zero clocks, zero timers: events in, next context + ordered actions out.
 
-import type { AudioWish, Down, Frame, Up } from '../wire/index.ts';
+import type { AudioWish, Down, Frame, Up } from '../wire/types.ts';
 import {
 	FIRST_KEY,
 	afterDecoded,

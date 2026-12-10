@@ -52,25 +52,21 @@ type VarintStep =
 			readonly consumed: number;
 	  };
 
+const MAX_VARINT_BYTES = 5;
+
 function parseCanonicalVarint(buf: Uint8Array): VarintStep {
 	let value = 0n;
 	for (let i = 0; i < buf.byteLength; i++) {
 		const byte = buf[i];
-		if (i === 9) {
-			// 10th byte of a u64 varint can only carry bit 63 (0x01); 0x00 is non-canonical,
-			// >= 0x02 overflows u64 or sets the continuation bit (>10 bytes).
-			if (byte !== 0x01) {
-				throw new ProtocolError('OVERLONG_VARINT', 'varint exceeds u64');
-			}
-			value |= 1n << 63n;
-			return { kind: 'ready', value, consumed: 10 };
-		}
 		if (byte < 0x80) {
 			if (i > 0 && byte === 0) {
 				throw new ProtocolError('OVERLONG_VARINT', 'non-canonical varint');
 			}
 			value |= BigInt(byte) << BigInt(i * 7);
 			return { kind: 'ready', value, consumed: i + 1 };
+		}
+		if (i + 1 >= MAX_VARINT_BYTES) {
+			throw new ProtocolError('OVERLONG_VARINT', 'varint exceeds 5 bytes');
 		}
 		value |= BigInt(byte & 0x7f) << BigInt(i * 7);
 	}

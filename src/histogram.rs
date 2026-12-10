@@ -1,5 +1,5 @@
 //! How long the pipeline's steps took, as distributions: every time is counted in the bucket
-//! it falls in, so `voxl stats` says a step's median and its tail, which a sum hides (one
+//! it falls in, so `skiff stats` says a step's median and its tail, which a sum hides (one
 //! frame that waited an hour and 3,600 that waited a second have the same sum).
 //!
 //! A bucket is a time's leading bits: every time under [`STEPS`] microseconds has a bucket
@@ -19,7 +19,7 @@ use std::time::Duration;
 /// 2^-BITS of its times wide.
 ///
 /// @limitKind derived
-/// @owner the daemon's `voxl stats`
+/// @owner the daemon's `skiff stats`
 /// @unit bits
 /// @scope every histogram
 /// @constraint a quantile read off a bucket is its lower bound, under the true one by less
@@ -82,7 +82,7 @@ struct Share {
 
 /// The median.
 const HALF: Share = Share { of: 1, in_all: 2 };
-/// The tail `voxl stats` says: the time 99 in 100 are within.
+/// The tail `skiff stats` says: the time 99 in 100 are within.
 const TAIL: Share = Share {
     of: 99,
     in_all: 100,
@@ -109,7 +109,7 @@ impl Reading {
     }
 }
 
-/// What a histogram's values are, as `voxl stats` names its fields: `sum_us` and the rest
+/// What a histogram's values are, as `skiff stats` names its fields: `sum_us` and the rest
 /// of times in microseconds, `sum_bytes` and the rest of sizes in bytes.
 #[derive(Clone, Copy, Debug)]
 enum Unit {
@@ -139,12 +139,12 @@ impl Histogram {
         self.sum.fetch_add(value, Ordering::Relaxed);
     }
 
-    /// What `voxl stats` says of it: `together` of it alone.
+    /// What `skiff stats` says of it: `together` of it alone.
     pub fn stats(&self) -> serde_json::Value {
         Histogram::together(&[self])
     }
 
-    /// What `voxl stats` says of the times counted in `parts`, all together: how many times,
+    /// What `skiff stats` says of the times counted in `parts`, all together: how many times,
     /// their sum, the median and the time 99 in 100 are within (each the least time of its
     /// bucket, so under the true one by less than a sixteenth; null of no times), and every
     /// bucket that holds any, as its least time and its count.
@@ -152,7 +152,7 @@ impl Histogram {
         Histogram::read(parts, Unit::Micros)
     }
 
-    /// What `voxl stats` says of the values counted in `parts`, all together, each field
+    /// What `skiff stats` says of the values counted in `parts`, all together, each field
     /// named for `unit` (`together`).
     fn read(parts: &[&Histogram], unit: Unit) -> serde_json::Value {
         serde_json::Value::Object(Histogram::fields(parts, unit))
@@ -194,7 +194,7 @@ impl Sizes {
         self.0.count(bytes);
     }
 
-    /// What `voxl stats` says of it: as of a [`Histogram`], each field in bytes
+    /// What `skiff stats` says of it: as of a [`Histogram`], each field in bytes
     /// (`count`, `sum_bytes`, `p50_bytes`, `p99_bytes`, `buckets_bytes`).
     pub fn stats(&self) -> serde_json::Value {
         Histogram::read(&[&self.0], Unit::Bytes)
@@ -206,7 +206,7 @@ impl Sizes {
 /// class more, of nothing at all. So every `u64` of bytes has a class, and none is clamped.
 ///
 /// @limitKind derived
-/// @owner the daemon's `voxl stats`
+/// @owner the daemon's `skiff stats`
 /// @unit classes
 /// @scope a frame's time to its took, by its size (`seat::stats::Tooks`)
 /// @constraint the classes must tell apart sizes that cost the transport a different number
@@ -260,7 +260,7 @@ impl ByOctave {
         classes.filter_map(|(class, h)| h.get().map(|h| (octave_from(class), &**h)))
     }
 
-    /// What `voxl stats` says of it: each class that holds any time, smallest first, as a
+    /// What `skiff stats` says of it: each class that holds any time, smallest first, as a
     /// [`Histogram`]'s reading with `from_bytes`, the class's least size, beside it (it holds
     /// the sizes under twice that, or nothing but 0 at 0).
     pub fn stats(&self) -> serde_json::Value {
@@ -336,7 +336,7 @@ mod tests {
         assert!(reached.iter().filter(|r| **r).count() > BUCKETS * 9 / 10);
     }
 
-    /// What `voxl stats` says of a histogram is what was counted: over generated runs of
+    /// What `skiff stats` says of a histogram is what was counted: over generated runs of
     /// times of every size (none, one, and up to 400, some runs all in a narrow band), kept
     /// apart in order, the count is theirs, the sum theirs, the median and the 99th
     /// percentile are the leading bits of the times at places `ceil(n/2)` and

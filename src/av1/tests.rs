@@ -79,9 +79,13 @@ fn shapes_at_the_bounds(rng: &mut Xorshift) -> Vec<Shape> {
 #[test]
 fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
     let cores_64 = NonZeroUsize::new(64).unwrap();
+    let cores_16 = NonZeroUsize::new(16).unwrap();
     let cores_8 = NonZeroUsize::new(8).unwrap();
 
-    // Portrait iPad Pro 13" M5 @ 120 fps -> Level 5.2 (14), 4x8 = 32 tiles / 16 threads on 64 cores.
+    // Level 6.3 (19) is present as the highest Annex A level entry.
+    assert_eq!(LEVELS.last().unwrap().level, Level(19));
+
+    // Portrait iPad Pro 13" M5 @ 120 fps -> Level 5.2 (14), 4x8 = 32 tiles / 16 threads, row_mt=false.
     let ipad_portrait = Stream::new(
         Shape {
             width: 2064,
@@ -96,12 +100,13 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
         (
             ipad_portrait.tiling.cols(),
             ipad_portrait.tiling.rows(),
-            ipad_portrait.tiling.threads
+            ipad_portrait.tiling.threads,
+            ipad_portrait.tiling.row_mt
         ),
-        (4, 8, 16)
+        (4, 8, 16, false)
     );
 
-    // Landscape MacBook Pro @ 120 fps -> Level 5.2 (14), 8x4 = 32 tiles / 16 threads on 64 cores.
+    // Landscape MacBook Pro @ 120 fps -> Level 5.2 (14), 8x4 = 32 tiles / 16 threads, row_mt=false.
     let mbp = Stream::new(
         Shape {
             width: 3024,
@@ -112,11 +117,16 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
     .unwrap();
     assert_eq!(mbp.codec(), "av01.0.14M.08");
     assert_eq!(
-        (mbp.tiling.cols(), mbp.tiling.rows(), mbp.tiling.threads),
-        (8, 4, 16)
+        (
+            mbp.tiling.cols(),
+            mbp.tiling.rows(),
+            mbp.tiling.threads,
+            mbp.tiling.row_mt
+        ),
+        (8, 4, 16, false)
     );
 
-    // Same landscape size on 8 cores -> balanced 4x2 = 8 tiles / 8 threads.
+    // Same landscape size on 8 cores -> 4x4 = 16 tiles / 8 threads (2 tiles/thread!), row_mt=false.
     let mbp_8 = Stream::new(
         Shape {
             width: 3024,
@@ -129,9 +139,48 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
         (
             mbp_8.tiling.cols(),
             mbp_8.tiling.rows(),
-            mbp_8.tiling.threads
+            mbp_8.tiling.threads,
+            mbp_8.tiling.row_mt
         ),
-        (4, 2, 8)
+        (4, 4, 8, false)
+    );
+
+    // 16-core host at 2064x2070 gets 4x8 = 32 tiles (2 tiles/thread) with row_mt=false.
+    let ipad_16 = Stream::new(
+        Shape {
+            width: 2064,
+            height: 2070,
+        },
+        cores_16,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            ipad_16.tiling.cols(),
+            ipad_16.tiling.rows(),
+            ipad_16.tiling.threads,
+            ipad_16.tiling.row_mt
+        ),
+        (4, 8, 16, false)
+    );
+
+    // 16-core host at 1920x1080 hits resolution tile cap (4x4 = 16 < 32), so row_mt=true.
+    let fhd_16 = Stream::new(
+        Shape {
+            width: 1920,
+            height: 1080,
+        },
+        cores_16,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            fhd_16.tiling.cols(),
+            fhd_16.tiling.rows(),
+            fhd_16.tiling.threads,
+            fhd_16.tiling.row_mt
+        ),
+        (4, 4, 16, true)
     );
 
     // Portrait iPad Pro 13" M5 + on-screen keyboard @ 120 fps -> Level 5.1 (13), 4x8 = 32 tiles / 16 threads.
@@ -214,6 +263,10 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
                             .min(cores.get())
                             .min(MAX_ENCODE_THREADS as usize)
                     );
+                    assert_eq!(
+                        stream.tiling.row_mt,
+                        stream.tiling.threads > 1 && tiles < stream.tiling.threads * 2
+                    );
                     row
                 }
                 (Err(Unleveled(s)), None) => {
@@ -226,11 +279,67 @@ fn a_stream_is_the_lowest_level_and_balanced_2d_tiling() {
             levels.insert(row.level);
         }
     }
+    // Level 6.3 shares (picture, width, height, display_rate) with 6.2 (higher bitrate tier),
+    // so every geometrically distinct level in LEVELS is reached.
+    let distinct_geometric = LEVELS
+        .iter()
+        .map(|r| (r.picture, r.width, r.height, r.display_rate))
+        .collect::<BTreeSet<_>>()
+        .len();
     assert!(
-        levels.len() == LEVELS.len() && refused > 0,
-        "reached {levels:?} ({}/{}), {refused} refused",
+        levels.len() == distinct_geometric && refused > 0,
+        "reached {levels:?} ({}/{distinct_geometric}), {refused} refused",
         levels.len(),
-        LEVELS.len()
+    );
+}
+
+#[test]
+fn stream_clamped_handles_oversized_xorg_and_multimonitor_bounds() {
+    let cores = NonZeroUsize::new(16).unwrap();
+    for shape in [
+        Shape {
+            width: 32_767,
+            height: 32_767,
+        },
+        Shape {
+            width: u32::MAX,
+            height: u32::MAX,
+        },
+        Shape {
+            width: 20_000,
+            height: 100,
+        },
+        Shape {
+            width: 100,
+            height: 20_000,
+        },
+        Shape {
+            width: 1920,
+            height: 1080,
+        },
+    ] {
+        let s = Stream::clamped(shape, cores);
+        assert!(
+            Stream::new(s.shape, cores).is_ok(),
+            "clamped {shape:?} -> {:?} must be valid",
+            s.shape
+        );
+        let _ = s.protocol_codec();
+    }
+    // In-range shapes are preserved untouched.
+    let exact = Stream::clamped(
+        Shape {
+            width: 2064,
+            height: 2752,
+        },
+        cores,
+    );
+    assert_eq!(
+        exact.shape,
+        Shape {
+            width: 2064,
+            height: 2752
+        }
     );
 }
 
@@ -322,9 +431,11 @@ impl TestDecoder {
 }
 
 fn fill_rect(buf: &mut I420, x0: usize, y0: usize, x1: usize, y1: usize, val: u8) {
+    let w = buf.width();
+    let y_plane = buf.y_mut();
     for y in y0..y1 {
         for x in x0..x1 {
-            buf.y[y * buf.width + x] = val;
+            y_plane[y * w + x] = val;
         }
     }
 }
@@ -355,10 +466,10 @@ fn real_libaom_roundtrip_full_range_and_activemap_key_delta_reset() {
         fill_rect(&mut buf, 0, 0, w as usize, h as usize, 20);
         fn planes(b: &I420) -> Planes<'_> {
             Planes {
-                y: &b.y,
-                u: &b.u,
-                v: &b.v,
-                stride_y: b.width,
+                y: b.y(),
+                u: b.u(),
+                v: b.v(),
+                stride_y: b.stride_y(),
                 stride_uv: b.stride_uv(),
             }
         }
@@ -424,4 +535,57 @@ fn real_libaom_roundtrip_full_range_and_activemap_key_delta_reset() {
         );
         assert!((avg_rect(&pic3, 36, 36, w as usize, h as usize) - 80.0).abs() <= 3.0);
     }
+}
+
+#[test]
+fn encoder_rejects_short_planes_or_invalid_strides_without_ub() {
+    let shape = Shape {
+        width: 64,
+        height: 64,
+    };
+    let stream = Stream::new(shape, NonZeroUsize::MIN).unwrap();
+    let short_y = vec![0u8; 64 * 63];
+    let full_y = vec![0u8; 64 * 64];
+    let full_uv = vec![128u8; 32 * 32];
+    let short_uv = vec![128u8; 32 * 31];
+    let mut out = Vec::new();
+
+    assert!(Encoder::start(
+        &stream,
+        &Planes {
+            y: &short_y,
+            u: &full_uv,
+            v: &full_uv,
+            stride_y: 64,
+            stride_uv: 32,
+        },
+        &mut out
+    )
+    .is_err());
+
+    assert!(Encoder::start(
+        &stream,
+        &Planes {
+            y: &full_y,
+            u: &short_uv,
+            v: &full_uv,
+            stride_y: 64,
+            stride_uv: 32,
+        },
+        &mut out
+    )
+    .is_err());
+
+    assert!(Encoder::start(
+        &stream,
+        &Planes {
+            y: &full_y,
+            u: &full_uv,
+            v: &full_uv,
+            stride_y: 32,
+            stride_uv: 32,
+        },
+        &mut out
+    )
+    .is_err());
 }

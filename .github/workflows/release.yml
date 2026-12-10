@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes to crates.io when a version tag (v0.2.0, ...) is pushed, then creates the
+# Publishes to crates.io when a version tag (v0.4.0, ...) is pushed, then creates the
 # GitHub release: GitHub's generated notes (the pull requests merged since the previous
 # tag), with the published crate attached.
 # Bump `version` in Cargo.toml on main first; the tag has to match it.
@@ -24,12 +24,15 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
             exit 1
           fi
-      # Same toolchain and native libraries as CI: `cargo publish` builds the packaged
-      # crate before uploading it.
+      # Same toolchain and native libraries as CI: verify clippy and tests before publishing.
       - run: rustup toolchain install
       - uses: cachix/install-nix-action@v31
         with:
           nix_path: nixpkgs=channel:nixos-25.05
+      - name: Clippy
+        run: nix-shell --run 'cargo clippy --all-targets --locked -- -D warnings'
+      - name: Test
+        run: nix-shell --run 'cargo test --locked'
       - name: Publish
         run: nix-shell --run 'cargo publish --locked'
         env:
@@ -38,7 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: crate
-          path: target/package/voxl-server-*.crate
+          path: target/package/skiff-*.crate
           if-no-files-found: error
 
   github-release:
@@ -60,7 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          args=(--verify-tag --title "voxl ${GITHUB_REF_NAME#v}" --generate-notes)
+          args=(--verify-tag --title "skiff ${GITHUB_REF_NAME#v}" --generate-notes)
           # The notes list what was merged since the previous version tag.
           prev=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
           if [ -n "$prev" ]; then

@@ -274,7 +274,6 @@ impl ActiveMap {
     }
 
     /// Borrows this map's per-row horizontal dirty spans.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn row_spans(&self) -> &RowSpans {
         &self.row_spans
     }
@@ -303,6 +302,26 @@ pub struct DirtyBands<'a> {
     next_row: usize,
 }
 
+impl DirtyBands<'_> {
+    #[inline]
+    fn row_pixels(&self, row: usize, c0: u16, c1: u16) -> u64 {
+        let y0 = (row as u32) * ACTIVE_MAP_BLOCK;
+        let y1 = (((row + 1) as u32) * ACTIVE_MAP_BLOCK).min(self.height);
+        let x0 = u32::from(c0) * ACTIVE_MAP_BLOCK;
+        let x1 = (u32::from(c1) * ACTIVE_MAP_BLOCK).min(self.width);
+        u64::from(y1.saturating_sub(y0)) * u64::from(x1.saturating_sub(x0))
+    }
+
+    #[inline]
+    fn box_pixels(&self, start_row: usize, end_row: usize, c0: u16, c1: u16) -> u64 {
+        let y0 = (start_row as u32) * ACTIVE_MAP_BLOCK;
+        let y1 = ((end_row as u32) * ACTIVE_MAP_BLOCK).min(self.height);
+        let x0 = u32::from(c0) * ACTIVE_MAP_BLOCK;
+        let x1 = (u32::from(c1) * ACTIVE_MAP_BLOCK).min(self.width);
+        u64::from(y1.saturating_sub(y0)) * u64::from(x1.saturating_sub(x0))
+    }
+}
+
 impl Iterator for DirtyBands<'_> {
     type Item = Band;
 
@@ -316,14 +335,25 @@ impl Iterator for DirtyBands<'_> {
         }
         let start = self.next_row;
         let (mut c0, mut c1) = self.spans[start];
+        let mut span_pixels = self.row_pixels(start, c0, c1);
         self.next_row += 1;
         while self.next_row < len {
             let (nc0, nc1) = self.spans[self.next_row];
             if nc0 == nc1 || nc0 > c1 || nc1 < c0 {
                 break;
             }
-            c0 = c0.min(nc0);
-            c1 = c1.max(nc1);
+            let merged_c0 = c0.min(nc0);
+            let merged_c1 = c1.max(nc1);
+            let next_span_pixels = span_pixels + self.row_pixels(self.next_row, nc0, nc1);
+            let merged_pixels = self.box_pixels(start, self.next_row + 1, merged_c0, merged_c1);
+            // Prevent L-shaped full-screen band degeneration by refusing merges that inflate
+            // converted pixels beyond 2x the sum of individual row spans.
+            if merged_pixels > next_span_pixels.saturating_mul(2) {
+                break;
+            }
+            c0 = merged_c0;
+            c1 = merged_c1;
+            span_pixels = next_span_pixels;
             self.next_row += 1;
         }
         Some(Band {
@@ -344,7 +374,6 @@ pub struct Damage {
 }
 
 impl Damage {
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             pending: Pending::Clean,
@@ -353,26 +382,22 @@ impl Damage {
     }
 
     /// Records damage on pixel rectangle `[left, right) x [top, bot)` at `now`.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn add_rect(&mut self, left: u32, top: u32, right: u32, bot: u32, now: Instant) {
         if self.map.mark_rect(left, top, right, bot) && self.pending == Pending::Clean {
             self.pending = Pending::Dirty { first: now };
         }
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn pending(&self) -> Pending {
         self.pending
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn clear(&mut self) {
         self.pending = Pending::Clean;
         self.map.clear();
     }
 
     /// Consumes accumulated damage into `dst` via an O(1) buffer swap (zero heap allocations).
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn take_into(&mut self, dst: &mut ActiveMap) -> Pending {
         debug_assert_eq!(
             (self.map.width, self.map.height),

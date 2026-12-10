@@ -5,10 +5,10 @@
 		<meta
 			name="viewport"
 			content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-		<meta name="application-name" content="Voxl Computer Stream" />
-		<meta name="apple-mobile-web-app-title" content="Voxl Computer Stream" />
+		<meta name="application-name" content="Skiff" />
+		<meta name="apple-mobile-web-app-title" content="Skiff" />
 		<link rel="icon" href="favicon.ico" />
-		<title>Voxl Computer Stream</title>
+		<title>Skiff Desktop</title>
 		<style>
 			:root {
 				--surface-raised: #212121;
@@ -60,6 +60,9 @@
 				display: block;
 				pointer-events: none;
 				object-fit: fill;
+			}
+			.stream.inactive {
+				opacity: 0;
 			}
 			/* Hidden focus target for physical keys, clipboard paste, and settled text edits. */
 			#kbd {
@@ -142,6 +145,13 @@
 			.ib.on svg.i {
 				color: var(--icon-title);
 			}
+			.ib:disabled {
+				opacity: 0.45;
+				cursor: not-allowed;
+			}
+			.ib:disabled:hover {
+				background: transparent;
+			}
 			#audio-btn .on,
 			#audio-btn.on .off {
 				display: none;
@@ -198,6 +208,60 @@
 			#status.ended {
 				pointer-events: auto;
 				cursor: pointer;
+			}
+
+			/* Popup-blocked link pill for `skiff open`. */
+			#link-banner {
+				position: fixed;
+				left: 50%;
+				bottom: 16px;
+				transform: translateX(-50%);
+				z-index: 4;
+				display: none;
+				align-items: center;
+				gap: 8px;
+				max-width: min(560px, calc(100vw - 32px));
+				padding: 6px 8px 6px 12px;
+				background: color-mix(in srgb, var(--surface-raised) 94%, transparent);
+				border: 1.5px solid var(--border-default);
+				border-radius: 12px;
+				box-shadow:
+					0 20px 25px -5px rgba(0, 0, 0, 0.25),
+					0 8px 10px -6px rgba(0, 0, 0, 0.2);
+				backdrop-filter: blur(30px);
+				-webkit-backdrop-filter: blur(30px);
+				font: 500 13px/18px var(--font);
+				color: var(--text-default);
+			}
+			#link-banner.show {
+				display: flex;
+			}
+			#link-banner a {
+				color: var(--accent);
+				text-decoration: none;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+			}
+			#link-banner a:hover {
+				text-decoration: underline;
+			}
+			#link-close {
+				width: 24px;
+				height: 24px;
+				border: 0;
+				padding: 0;
+				border-radius: 6px;
+				background: transparent;
+				color: var(--icon-default);
+				cursor: pointer;
+				flex: none;
+				font-size: 16px;
+				line-height: 1;
+			}
+			#link-close:hover {
+				background: var(--state-hover);
+				color: var(--icon-title);
 			}
 		</style>
 	</head>
@@ -287,6 +351,17 @@
 			</button>
 		</div>
 		<div id="status">Connecting…</div>
+		<div id="link-banner" role="status" aria-live="polite">
+			<span>Open link:</span>
+			<a id="link-anchor" target="_blank" rel="noopener noreferrer"></a>
+			<button
+				id="link-close"
+				type="button"
+				title="Dismiss"
+				aria-label="Dismiss link">
+				&times;
+			</button>
+		</div>
 		<script src="client.js"></script>
 	</body>
 </html>

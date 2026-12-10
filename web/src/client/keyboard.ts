@@ -1,9 +1,15 @@
 // DOM keyboard, paste, and text-input bridge over the physical HID KeyboardState machine.
 
-import type { Up } from '../wire/index.ts';
+import type { Up } from '../wire/types.ts';
 import type { ClientHost } from './app.ts';
 import { readPasteSelection, type ClipboardController } from './clipboard.ts';
 import { KeyboardState, type DomKeyEvent } from './keyboard-state.ts';
+
+/** Maximum time to wait for a browser `paste` event after deferring Cmd/Ctrl+V. */
+const PASTE_WAIT_MS = 150;
+
+/** Window to suppress duplicate `insertText` events fired immediately after `compositionend`. */
+const COMPOSITION_DEDUP_MS = 50;
 
 function toDomKeyEvent(e: KeyboardEvent): DomKeyEvent {
 	return {
@@ -32,6 +38,17 @@ export function setupKeyboard(
 ): KeyboardController {
 	const { kbd, surface, isMac } = host;
 	const state = new KeyboardState(isMac);
+	let pasteTimer: number | undefined = undefined;
+	let lastComposition:
+		| { readonly text: string; readonly at: number }
+		| undefined = undefined;
+
+	function clearPasteTimer(): void {
+		if (pasteTimer !== undefined) {
+			window.clearTimeout(pasteTimer);
+			pasteTimer = undefined;
+		}
+	}
 
 	function emit(ups: readonly Up[]): void {
 		for (const up of ups) host.sendUp(up);
@@ -41,12 +58,24 @@ export function setupKeyboard(
 		if (!e.isComposing) onInteract();
 		const res = state.keyDown(toDomKeyEvent(e));
 		emit(res.ups);
-		if (res.consumed) e.preventDefault();
+		if (res.consumed) {
+			e.preventDefault();
+		} else if (state.hasPendingPaste) {
+			clearPasteTimer();
+			const gen = state.pasteGeneration;
+			pasteTimer = window.setTimeout(() => {
+				pasteTimer = undefined;
+				emit(state.flushAwaitingPaste(gen));
+			}, PASTE_WAIT_MS);
+		}
 	}
 
 	function onKeyUp(e: KeyboardEvent): void {
+		if (e.isComposing) return;
 		e.preventDefault();
-		emit(state.keyUp(toDomKeyEvent(e)));
+		const ups = state.keyUp(toDomKeyEvent(e));
+		if (!state.hasPendingPaste) clearPasteTimer();
+		emit(ups);
 	}
 
 	for (const target of [kbd, surface]) {
@@ -68,14 +97,16 @@ export function setupKeyboard(
 				host.sendUp({ kind: 'selection', selection });
 			}
 		} catch (err) {
-			console.warn('[voxl] paste read failed', err);
+			console.warn('[skiff] paste read failed', err);
 		} finally {
 			emit(state.finishPaste(generation));
 		}
 	}
 
-	kbd.addEventListener('paste', (e: ClipboardEvent) => {
+	// Listen on document so paste succeeds even if focus briefly landed on #surface or body.
+	document.addEventListener('paste', (e: ClipboardEvent) => {
 		e.preventDefault();
+		clearPasteTimer();
 		const generation = state.beginClipboardRead();
 		const dt = e.clipboardData;
 		if (dt === null) {
@@ -87,7 +118,10 @@ export function setupKeyboard(
 
 	// Settled IME / dictation / input-method edits travel cleanly as TextCommit / TextDelete.
 	kbd.addEventListener('compositionend', (e: CompositionEvent) => {
-		if (e.data.length > 0) emit(state.textCommit(e.data));
+		if (e.data.length > 0) {
+			lastComposition = { text: e.data, at: performance.now() };
+			emit(state.textCommit(e.data));
+		}
 		kbd.value = '';
 	});
 
@@ -96,17 +130,29 @@ export function setupKeyboard(
 		switch (e.inputType) {
 			case 'insertText':
 				if (e.data !== null && e.data.length > 0) {
+					if (
+						lastComposition !== undefined &&
+						lastComposition.text === e.data &&
+						performance.now() - lastComposition.at < COMPOSITION_DEDUP_MS
+					) {
+						lastComposition = undefined;
+						break;
+					}
+					lastComposition = undefined;
 					emit(state.textCommit(e.data));
 				}
 				break;
 			case 'insertLineBreak':
 			case 'insertParagraph':
+				lastComposition = undefined;
 				emit(state.textCommit('\n'));
 				break;
 			case 'deleteContentBackward':
+				lastComposition = undefined;
 				emit(state.textDelete(1, 0));
 				break;
 			case 'deleteContentForward':
+				lastComposition = undefined;
 				emit(state.textDelete(0, 1));
 				break;
 			default:
@@ -123,6 +169,8 @@ export function setupKeyboard(
 
 	return {
 		resetLocal() {
+			clearPasteTimer();
+			lastComposition = undefined;
 			state.resetLocal();
 		},
 	};

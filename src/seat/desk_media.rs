@@ -2,12 +2,15 @@
 
 use super::desk::Desk;
 use super::seat::Seat;
+use super::token::SeatToken;
 use super::viewer::{Part, Viewer};
 use crate::audio::AudioSink;
+use crate::backend::DesktopSink;
 use crate::protocol::{
     AudioPacket, AudioStatus, AudioWish, Coding, Cursor, Down, Link as WebLink, Selection, Told,
 };
 use crate::session::link::Gate;
+use crate::session::sender::encode_framed_video;
 #[cfg(test)]
 use crate::session::sender::Lane;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,14 +28,16 @@ impl Desk {
 
     /// Plans the seated viewer's part in a capture.
     pub fn plan(&self, gate: Gate, head: Option<u32>) -> Part {
+        let next_ver = self.peek_version();
         let mut seat = self.seat.lock();
         match &mut *seat {
             Seat::Empty => Part::Skipped,
-            Seat::Taken(s) => s.link.plan(gate, head),
+            Seat::Taken(s) => s.link.plan(gate, head, next_ver),
         }
     }
 
-    /// Writes a newly encoded AV1 frame directly into the seated lane's spare buffer.
+    /// Writes a newly encoded AV1 frame directly into a recycled lane spare buffer without
+    /// holding `Desk::seat` (or `Lane`) across the keyframe/delta wire-framing memcpy.
     pub fn deliver_frame(
         &self,
         version: u32,
@@ -41,17 +46,43 @@ impl Desk {
         av1: &[u8],
         was_key_for_seat: bool,
     ) -> Option<usize> {
-        let mut seat = self.seat.lock();
-        match &mut *seat {
-            Seat::Empty => None,
-            Seat::Taken(s) => s.link.deliver_frame(
-                version,
-                coding,
-                pipe_us,
-                av1,
-                was_key_for_seat,
-                Instant::now(),
-            ),
+        // 1. Check eligibility and clone the attached lane handle under a brief seat lock.
+        let (token, lane_arc) = {
+            let seat = self.seat.lock();
+            let Seat::Taken(s) = &*seat else {
+                return None;
+            };
+            let lane = s.link.target_lane_for_frame(version, was_key_for_seat)?;
+            (s.token, lane)
+        };
+
+        // 2. Encode the varint-framed protobuf Frame outside every lock.
+        let mut buf = lane_arc.lock().take_spare();
+        buf.clear();
+        let body_len = encode_framed_video(version, coding, pipe_us, av1, &mut buf);
+
+        // 3. Re-verify seat, lane, and viewer state before committing the pre-encoded buffer.
+        let committed = {
+            let mut seat = self.seat.lock();
+            match seat.matching(token) {
+                Some(s) => s.link.commit_encoded_frame(
+                    &lane_arc,
+                    version,
+                    coding,
+                    body_len,
+                    buf,
+                    was_key_for_seat,
+                    Instant::now(),
+                ),
+                None => Err(buf),
+            }
+        };
+        match committed {
+            Ok(written) => Some(written),
+            Err(unused_buf) => {
+                lane_arc.lock().recycle_spare(unused_buf);
+                None
+            }
         }
     }
 
@@ -63,10 +94,11 @@ impl Desk {
         }
     }
 
-    /// Updates cached cursor and pushes to the seated session's latest-cursor slot.
+    /// Updates cached cursor and pushes to the seated session's latest-cursor slot under the
+    /// canonical `seat -> latest_cursor` lock order so `join()` never misses a cursor update.
     pub fn set_cursor(&self, cursor: Cursor) {
-        *self.latest_cursor.lock() = Some(cursor.clone());
         let seat = self.seat.lock();
+        *self.latest_cursor.lock() = Some(cursor.clone());
         if let Seat::Taken(s) = &*seat {
             s.control.send(Down::Cursor(cursor));
         }
@@ -74,7 +106,6 @@ impl Desk {
 
     /// Pushes a clipboard selection update to the seated session's latest-selection slot,
     /// returning `true` iff a viewer was seated and accepted it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_selection(&self, selection: Selection) -> bool {
         let seat = self.seat.lock();
         match &*seat {
@@ -83,7 +114,7 @@ impl Desk {
         }
     }
 
-    /// Forwards `voxl open` link to the seated viewer (if any).
+    /// Forwards `skiff open` link to the seated viewer (if any).
     pub fn open_link(&self, link: WebLink) -> Told {
         let seat = self.seat.lock();
         match &*seat {
@@ -92,7 +123,7 @@ impl Desk {
         }
     }
 
-    /// Returns JSON stats for `voxl stats`.
+    /// Returns JSON stats for `skiff stats`.
     pub fn stats(&self) -> serde_json::Value {
         let st = &self.stats;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -135,11 +166,15 @@ impl Desk {
 
     #[cfg(test)]
     pub fn with_lane_mut<R>(&self, f: impl FnOnce(&mut Lane) -> R) -> Option<R> {
-        let mut seat = self.seat.lock();
-        let Seat::Taken(s) = &mut *seat else {
-            return None;
-        };
-        s.link.lane_mut().map(f)
+        let lane = {
+            let seat = self.seat.lock();
+            match &*seat {
+                Seat::Taken(s) => s.link.lane_arc(),
+                Seat::Empty => None,
+            }
+        }?;
+        let mut g = lane.lock();
+        Some(f(&mut g))
     }
 
     #[cfg(test)]
@@ -148,27 +183,41 @@ impl Desk {
     }
 }
 
+impl DesktopSink for Desk {
+    fn set_cursor(&self, cursor: Cursor) {
+        Desk::set_cursor(self, cursor);
+    }
+
+    fn set_selection(&self, selection: Selection) -> bool {
+        Desk::set_selection(self, selection)
+    }
+}
+
 impl AudioSink for Desk {
-    fn on_audio_packet(&self, packet: AudioPacket) {
+    fn on_audio_packet(&self, token: SeatToken, packet: AudioPacket) {
         let seat = self.seat.lock();
         if let Seat::Taken(s) = &*seat {
-            if s.audio == AudioWish::On {
+            if s.token == token && s.audio == AudioWish::On {
                 s.control.send(Down::Audio(packet));
             }
         }
     }
 
-    fn on_audio_status(&self, status: AudioStatus) {
+    fn on_audio_status(&self, token: SeatToken, status: AudioStatus) {
         let seat = self.seat.lock();
         if let Seat::Taken(s) = &*seat {
-            s.control.send(Down::AudioStatus(status));
+            if s.token == token {
+                s.control.send(Down::AudioStatus(status));
+            }
         }
     }
 
-    fn on_mic_status(&self, status: AudioStatus) {
+    fn on_mic_status(&self, token: SeatToken, status: AudioStatus) {
         let seat = self.seat.lock();
         if let Seat::Taken(s) = &*seat {
-            s.control.send(Down::MicStatus(status));
+            if s.token == token {
+                s.control.send(Down::MicStatus(status));
+            }
         }
     }
 }

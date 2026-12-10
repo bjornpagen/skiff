@@ -1,29 +1,18 @@
-//! Capture-loop coordination, double-buffered ping-pong slot ownership (`Slots`), and
-//! platform capture/resize seams.
+//! Platform-neutral capture-loop coordination and double-buffered ping-pong slot ownership (`Slots`).
 
-#[cfg(target_os = "linux")]
-use super::damage::{ActiveMap, Band, Pending, SlotId, SlotSync};
-#[cfg(target_os = "linux")]
+use super::damage::{Band, Pending, SlotId, SlotSync};
 use super::encode::{FramePlan, FrameSlot, Job, Stream};
-#[cfg(target_os = "linux")]
 use super::pacing::{
     decide, step, Buffer, CaptureAction, ContinueWork, Decision, Encoder, Hold, Look, On, Step,
     Wait,
 };
-#[cfg(target_os = "linux")]
 use super::stats::counted;
-#[cfg(target_os = "linux")]
 use super::{VideoConfig, FRAMERATE};
-#[cfg(target_os = "linux")]
 use crate::av1;
-#[cfg(target_os = "linux")]
-use crate::convert::I420;
+pub use crate::backend::{Capture, CaptureFactory, Resize};
 use crate::protocol::DisplayWish;
-#[cfg(target_os = "linux")]
-use crate::seat::{wait_any, Chain, Desk, Waitable};
-#[cfg(target_os = "linux")]
+use crate::seat::{wait_slice, Chain, Desk};
 use std::sync::{mpsc, Arc};
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 /// Ownership of the capture loop's two ping-pong frame slots (`0`, `1`, or `2` currently home).
@@ -31,7 +20,6 @@ use std::time::{Duration, Instant};
 /// Returned slots are placed at the head (LIFO) so when encoding finishes within one frame
 /// interval the capture loop reuses the freshest slot with zero stale-row work, while under
 /// sustained 120 fps motion the second slot overlaps conversion with the active encode.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Slots<B> {
     Zero,
@@ -39,7 +27,6 @@ pub enum Slots<B> {
     Two(B, B),
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 impl<B> Slots<B> {
     /// Returns a freshly encoded slot to the head of the home pool.
     pub fn give_back(self, slot: B) -> Self {
@@ -70,48 +57,23 @@ impl<B> Slots<B> {
     }
 
     /// Whether at least one frame slot is currently home.
-    #[cfg(target_os = "linux")]
     pub fn has_home(&self) -> bool {
         !matches!(self, Slots::Zero)
     }
 
     /// Returns a freshly encoded slot to the head of the home pool in place.
-    #[cfg(target_os = "linux")]
     pub fn give_back_in_place(&mut self, slot: B) {
         let prev = std::mem::replace(self, Slots::Zero);
         *self = prev.give_back(slot);
     }
 
     /// Takes the head home slot in place, if one is currently home.
-    #[cfg(target_os = "linux")]
     pub fn take_home(&mut self) -> Option<B> {
         let prev = std::mem::replace(self, Slots::Zero);
         let (taken, rest) = prev.take_one();
         *self = rest;
         taken
     }
-}
-
-/// Platform screen-capture abstraction implemented by `src/x11::Capturer` (and future
-/// Quartz/Wayland backends).
-#[cfg(target_os = "linux")]
-pub trait Capture {
-    fn size(&self) -> (u32, u32);
-    fn fd(&self) -> Waitable<'_>;
-    fn pump(&mut self) -> Result<(), String>;
-    fn needs_rebuild(&self) -> bool;
-    fn pending(&self) -> Pending;
-    fn clear_damage(&mut self);
-    fn take_damage_into(&mut self, dst: &mut ActiveMap) -> Pending;
-    fn full(&self) -> Band;
-    fn snapshot(&mut self) -> Result<Vec<u8>, String>;
-    fn grab(&mut self, band: Band) -> Result<(), String>;
-    fn convert(&self, dst: &mut I420, band: Band) -> Result<(), String>;
-}
-
-/// Platform dynamic-resolution resize abstraction accepting a scale-aware [`DisplayWish`].
-pub trait Resize {
-    fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String>;
 }
 
 /// Applies a viewer's [`DisplayWish`] to `screen`; returns `true` iff the desktop's actual
@@ -131,87 +93,80 @@ pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32,
     }
 }
 
-#[cfg(target_os = "linux")]
 fn wait_for(wait: Wait, cap: &impl Capture, desk: &Desk) -> Result<(), String> {
     let mut waited = Ok(());
     wait.through(|on, timeout| {
-        waited = match on {
-            On::Event => wait_any([cap.fd(), desk.waker.waitable()], timeout),
-            On::Wake => wait_any([desk.waker.waitable()], timeout),
+        waited = match (on, cap.fd()) {
+            (On::Event, Some(fd)) => wait_slice(&[fd, desk.waker.waitable()], timeout),
+            (On::Event, None) | (On::Wake, _) => wait_slice(&[desk.waker.waitable()], timeout),
         };
     });
     waited.map_err(|e| format!("the capture loop's wait: {e}"))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn build(
+pub(crate) fn build<F: CaptureFactory>(
     cfg: &VideoConfig,
     desk: &Arc<Desk>,
-) -> Result<(crate::x11::Capturer, av1::Stream), String> {
-    let cap = crate::x11::Capturer::new(&cfg.display, cfg.convert_threads)?;
-    let shape = av1::Shape {
-        width: cap.width,
-        height: cap.height,
-    };
+    factory: &mut F,
+) -> Result<(F::Capturer, av1::Stream), String> {
+    let cap = factory.build(cfg.convert_threads)?;
+    let (width, height) = cap.size();
+    let shape = av1::Shape { width, height };
     let coded =
         av1::Stream::new(shape, cfg.cores).map_err(|e| format!("no AV1 level holds {:?}", e.0))?;
     log::info!(
-        "capturing {}x{} @ {FRAMERATE} fps as {}, {}x{} tiles, {} threads",
-        cap.width,
-        cap.height,
+        "capturing {}x{} @ {FRAMERATE} fps as {}, {}x{} tiles, {} threads, row_mt={}",
+        width,
+        height,
         coded.codec(),
         coded.tiling.cols(),
         coded.tiling.rows(),
-        coded.tiling.threads
+        coded.tiling.threads,
+        coded.tiling.row_mt
     );
     desk.restart();
     Ok((cap, coded))
 }
 
-#[cfg(target_os = "linux")]
 fn capture_dirty(
     cap: &mut impl Capture,
     hold: &mut Hold,
     slot: &mut FrameSlot,
     sync: &mut SlotSync,
-) -> Result<(super::pacing::Waited, Instant, Instant), String> {
+    bands: &mut Vec<Band>,
+) -> Result<(super::pacing::Waited, Instant), String> {
     let t0 = Instant::now();
     let taken = cap.take_damage_into(&mut slot.active_map);
     let waited = hold.take(taken, t0);
     let to_convert = sync.prepare_delta(slot.id, slot.active_map.row_spans());
-    for band in to_convert.bands() {
-        cap.grab(band)?;
-    }
-    let t1 = Instant::now();
-    for band in to_convert.bands() {
-        cap.convert(&mut slot.i420, band)?;
+    bands.clear();
+    bands.extend(to_convert.bands());
+    if !bands.is_empty() {
+        cap.capture_into(&mut slot.i420, bands)?;
     }
     sync.converted(slot.id);
-    Ok((waited, t0, t1))
+    Ok((waited, t0))
 }
 
-#[cfg(target_os = "linux")]
 fn flush_clean_slot(
     cap: &mut impl Capture,
     hold: &mut Hold,
     slot: &mut FrameSlot,
     sync: &mut SlotSync,
-) -> Result<(super::pacing::Waited, Instant, Instant), String> {
+    bands: &mut Vec<Band>,
+) -> Result<(super::pacing::Waited, Instant), String> {
     let t0 = Instant::now();
     let waited = hold.take(Pending::Clean, t0);
     let stale = sync.prepare_clean(slot.id);
-    for band in stale.bands() {
-        cap.grab(band)?;
-    }
-    let t1 = Instant::now();
-    for band in stale.bands() {
-        cap.convert(&mut slot.i420, band)?;
+    bands.clear();
+    bands.extend(stale.bands());
+    if !bands.is_empty() {
+        cap.capture_into(&mut slot.i420, bands)?;
     }
     sync.converted(slot.id);
-    Ok((waited, t0, t1))
+    Ok((waited, t0))
 }
 
-#[cfg(target_os = "linux")]
 enum Pipeline {
     Stopped,
     Running {
@@ -220,7 +175,6 @@ enum Pipeline {
     },
 }
 
-#[cfg(target_os = "linux")]
 impl Pipeline {
     fn encoder_view(&self) -> Encoder<(), ()> {
         match self {
@@ -236,7 +190,6 @@ impl Pipeline {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn capture_loop(
     cap: &mut impl Capture,
     coded: av1::Stream,
@@ -246,11 +199,13 @@ pub(crate) fn capture_loop(
     let (w, h) = cap.size();
     let interval = Duration::from_secs_f64(1.0 / f64::from(FRAMERATE));
     let min_interval = interval.mul_f64(super::pacing::MIN_INTERVAL_SHARE);
-    let mut captured = Instant::now() - interval;
+    let mut captured: Option<Instant> = None;
     let stream = Stream::start(&desk, coded)?;
     let mut pipeline = Pipeline::Stopped;
     let mut chain = Chain::default();
     let mut hold = Hold::new();
+    let mut cap_active: Option<bool> = None;
+    let mut bands: Vec<Band> = Vec::with_capacity(16);
 
     loop {
         desk.drain_wake();
@@ -294,13 +249,23 @@ pub(crate) fn capture_loop(
         let now = Instant::now();
         let seen = desk.look();
         let audience = chain.audience(seen);
-        let pending = cap.pending();
-        hold.look(audience, pending, now);
-        // Zero timer wakes when seat is empty or viewer is not watching.
+        // Zero timer wakes and pause backend damage tracking when seat is empty or unwatched.
         let Some((_, gate)) = seen else {
+            if cap_active != Some(false) {
+                cap.set_active(false)?;
+                cap_active = Some(false);
+            }
+            let pending = cap.pending();
+            hold.look(audience, pending, now);
             wait_for(Wait::Change, cap, &desk)?;
             continue;
         };
+        if cap_active != Some(true) {
+            cap.set_active(true)?;
+            cap_active = Some(true);
+        }
+        let pending = cap.pending();
+        hold.look(audience, pending, now);
 
         let look = Look {
             audience,
@@ -321,23 +286,21 @@ pub(crate) fn capture_loop(
         // Commit viewer participation BEFORE consuming damage or hold timers so
         // `Part::Skipped` never discards accumulated dirty rows.
         let part = desk.plan(gate, chain.head);
-        let (slot, plan, waited, t0, t1) = match (&mut pipeline, decide(action, part, pending)) {
+        let (slot, plan, waited, t0) = match (&mut pipeline, decide(action, part, pending)) {
             (_, Decision::Abort(_)) => continue,
             (_, Decision::StartKey) => {
                 let t0 = Instant::now();
                 let waited = hold.take(cap.pending(), t0);
                 cap.clear_damage();
-                let full = cap.full();
-                cap.grab(full)?;
-                let t1 = Instant::now();
+                let full = [cap.full()];
                 let mut slot_a = Box::new(FrameSlot::new(SlotId::A, w, h));
-                cap.convert(&mut slot_a.i420, full)?;
+                cap.capture_into(&mut slot_a.i420, &full)?;
                 let slot_b = Box::new(FrameSlot::clone_i420_as(SlotId::B, &slot_a.i420, w, h));
                 pipeline = Pipeline::Running {
                     slots: Slots::One(slot_b),
                     sync: SlotSync::clean(w, h),
                 };
-                (slot_a, FramePlan::Key, waited, t0, t1)
+                (slot_a, FramePlan::Key, waited, t0)
             }
             (Pipeline::Running { slots, sync }, Decision::Continue((), work)) => {
                 let Some(mut slot) = slots.take_home() else {
@@ -345,24 +308,27 @@ pub(crate) fn capture_loop(
                 };
                 match work {
                     ContinueWork::KeyClean => {
-                        let (waited, t0, t1) = flush_clean_slot(cap, &mut hold, &mut slot, sync)?;
-                        (slot, FramePlan::Key, waited, t0, t1)
+                        let (waited, t0) =
+                            flush_clean_slot(cap, &mut hold, &mut slot, sync, &mut bands)?;
+                        (slot, FramePlan::Key, waited, t0)
                     }
                     ContinueWork::KeyWithDamage => {
-                        let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, sync)?;
-                        (slot, FramePlan::Key, waited, t0, t1)
+                        let (waited, t0) =
+                            capture_dirty(cap, &mut hold, &mut slot, sync, &mut bands)?;
+                        (slot, FramePlan::Key, waited, t0)
                     }
                     ContinueWork::Delta => {
-                        let (waited, t0, t1) = capture_dirty(cap, &mut hold, &mut slot, sync)?;
-                        (slot, FramePlan::Delta, waited, t0, t1)
+                        let (waited, t0) =
+                            capture_dirty(cap, &mut hold, &mut slot, sync, &mut bands)?;
+                        (slot, FramePlan::Delta, waited, t0)
                     }
                 }
             }
             (Pipeline::Stopped, Decision::Continue(..)) => continue,
         };
 
-        counted(&desk.stats, waited, [t0, t1, Instant::now()]);
-        captured = t0;
+        counted(&desk.stats, waited, [t0, Instant::now()]);
+        captured = Some(t0);
         let version = chain.name(desk.next_version());
         if stream
             .job_tx

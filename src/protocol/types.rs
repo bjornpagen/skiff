@@ -1,4 +1,4 @@
-//! Representation-first Rust domain types for every message in `proto/voxl.proto`.
+//! Representation-first Rust domain types for every message in `proto/skiff.proto`.
 //!
 //! Every invariant enforced at the wire boundary holds by construction on these types.
 
@@ -35,6 +35,15 @@ impl Capability {
     pub fn as_bytes(&self) -> &[u8; CAPABILITY_LEN] {
         &self.0
     }
+
+    /// Volatile-zeroes a slice holding secret capability material before drop or reuse.
+    pub fn scrub(bytes: &mut [u8]) {
+        for b in bytes {
+            // SAFETY: `b` is a valid, aligned, exclusive reference into `bytes`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl PartialEq for Capability {
@@ -57,15 +66,11 @@ impl std::fmt::Debug for Capability {
 
 impl Drop for Capability {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            // SAFETY: `b` is a valid, aligned, exclusive reference into `self.0`.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Self::scrub(&mut self.0);
     }
 }
 
-/// SHA-256 digest of `proto/voxl.proto`, distinct from [`Capability`].
+/// SHA-256 digest of `proto/skiff.proto`, distinct from [`Capability`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SchemaDigest([u8; SCHEMA_DIGEST_LEN]);
 
@@ -654,6 +659,178 @@ pub enum Up {
     Audio(AudioWish),
     Mic(MicWish),
     MicPacket(AudioPacket),
+    Tablet(TabletFrame),
+}
+
+// ---------------------------------------------------------------------------
+// Stylus / graphics tablet input (Apple Pencil Pro, Wacom, pen PointerEvent).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TabletTool {
+    Pen = 0,
+    Eraser = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TabletButton {
+    Stylus = 0,
+    Stylus2 = 1,
+    Stylus3 = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabletButtonChange {
+    pub button: TabletButton,
+    pub state: ButtonState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabletTip {
+    Up,
+    Down,
+}
+
+/// One high-rate (up to 240 Hz) stylus telemetry sample using native hardware/OS units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabletSample {
+    at: Point,
+    pressure: u16,
+    distance: u16,
+    tilt_x_256: i32,
+    tilt_y_256: i32,
+    rotation_256: u32,
+    dt_us: u32,
+}
+
+impl TabletSample {
+    pub const MAX_PRESSURE: u16 = 65_535;
+    pub const MAX_DISTANCE: u16 = 65_535;
+    pub const MIN_TILT_256: i32 = -23_040;
+    pub const MAX_TILT_256: i32 = 23_040;
+    pub const MAX_ROTATION_256: u32 = 92_159;
+    pub const MAX_DT_US: u32 = 100_000;
+
+    pub fn new(
+        at: Point,
+        pressure: u16,
+        distance: u16,
+        tilt_x_256: i32,
+        tilt_y_256: i32,
+        rotation_256: u32,
+        dt_us: u32,
+    ) -> Result<Self, ProtocolError> {
+        if !(Self::MIN_TILT_256..=Self::MAX_TILT_256).contains(&tilt_x_256) {
+            return Err(ProtocolError::OutOfRange("tablet_sample.tilt_x_256"));
+        }
+        if !(Self::MIN_TILT_256..=Self::MAX_TILT_256).contains(&tilt_y_256) {
+            return Err(ProtocolError::OutOfRange("tablet_sample.tilt_y_256"));
+        }
+        if rotation_256 > Self::MAX_ROTATION_256 {
+            return Err(ProtocolError::OutOfRange("tablet_sample.rotation_256"));
+        }
+        if dt_us > Self::MAX_DT_US {
+            return Err(ProtocolError::OutOfRange("tablet_sample.dt_us"));
+        }
+        Ok(Self {
+            at,
+            pressure,
+            distance,
+            tilt_x_256,
+            tilt_y_256,
+            rotation_256,
+            dt_us,
+        })
+    }
+
+    pub const fn at(self) -> Point {
+        self.at
+    }
+    pub const fn pressure(self) -> u16 {
+        self.pressure
+    }
+    pub const fn distance(self) -> u16 {
+        self.distance
+    }
+    pub const fn tilt_x_256(self) -> i32 {
+        self.tilt_x_256
+    }
+    pub const fn tilt_y_256(self) -> i32 {
+        self.tilt_y_256
+    }
+    pub const fn rotation_256(self) -> u32 {
+        self.rotation_256
+    }
+    pub const fn dt_us(self) -> u32 {
+        self.dt_us
+    }
+}
+
+/// Stylus entered digitizer proximity with its initial hover or contact pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabletProximityIn {
+    pub tool: TabletTool,
+    pub pose: TabletSample,
+}
+
+/// Motion batch (`<= 64` samples), optional tip contact change, and/or unique barrel buttons (`<= 3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabletMotion {
+    samples: Vec<TabletSample>,
+    tip: Option<TabletTip>,
+    buttons: Vec<TabletButtonChange>,
+}
+
+impl TabletMotion {
+    pub const MAX_SAMPLES: usize = 64;
+    pub const MAX_BUTTONS: usize = 3;
+
+    pub fn new(
+        samples: Vec<TabletSample>,
+        tip: Option<TabletTip>,
+        buttons: Vec<TabletButtonChange>,
+    ) -> Result<Self, ProtocolError> {
+        if samples.len() > Self::MAX_SAMPLES {
+            return Err(ProtocolError::InvalidLength("tablet_motion.samples"));
+        }
+        if buttons.len() > Self::MAX_BUTTONS {
+            return Err(ProtocolError::InvalidLength("tablet_motion.buttons"));
+        }
+        if samples.is_empty() && tip.is_none() && buttons.is_empty() {
+            return Err(ProtocolError::TabletMotionEmpty);
+        }
+        let mut seen = 0u8;
+        for change in &buttons {
+            let bit = 1u8 << (change.button as u8);
+            if seen & bit != 0 {
+                return Err(ProtocolError::TabletButtonsUnique);
+            }
+            seen |= bit;
+        }
+        Ok(Self {
+            samples,
+            tip,
+            buttons,
+        })
+    }
+
+    pub fn samples(&self) -> &[TabletSample] {
+        &self.samples
+    }
+    pub const fn tip(&self) -> Option<TabletTip> {
+        self.tip
+    }
+    pub fn buttons(&self) -> &[TabletButtonChange] {
+        &self.buttons
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabletFrame {
+    ProximityIn(TabletProximityIn),
+    Motion(TabletMotion),
+    ProximityOut,
 }
 
 /// Position in 1/256ths of a picture pixel (`0..=16_777_216`).
@@ -811,11 +988,13 @@ impl PointerFrame {
         if at.is_none() && buttons.is_empty() && scroll.is_none() {
             return Err(ProtocolError::PointerEmpty);
         }
-        let mut seen = HashSet::with_capacity(buttons.len());
+        let mut seen = 0u8;
         for change in &buttons {
-            if !seen.insert(change.button) {
+            let bit = 1u8 << (change.button as u8);
+            if seen & bit != 0 {
                 return Err(ProtocolError::PointerButtonsUnique);
             }
+            seen |= bit;
         }
         Ok(Self {
             at,
@@ -855,17 +1034,23 @@ impl KeyboardEnter {
         if pressed.len() > Self::MAX_PRESSED {
             return Err(ProtocolError::InvalidLength("keyboard_enter.pressed"));
         }
-        let mut seen_keys = HashSet::with_capacity(pressed.len());
+        let mut seen_keys = [0u64; 4];
         for &k in &pressed {
-            if !seen_keys.insert(k) {
+            let hid = k.hid() as usize;
+            let word = &mut seen_keys[hid >> 6];
+            let bit = 1u64 << (hid & 63);
+            if *word & bit != 0 {
                 return Err(ProtocolError::DuplicateItem("keyboard_enter.pressed"));
             }
+            *word |= bit;
         }
-        let mut seen_locks = HashSet::with_capacity(locked.len());
+        let mut seen_locks = 0u8;
         for &l in &locked {
-            if !seen_locks.insert(l) {
+            let bit = 1u8 << (l as u8);
+            if seen_locks & bit != 0 {
                 return Err(ProtocolError::DuplicateItem("keyboard_enter.locked"));
             }
+            seen_locks |= bit;
         }
         Ok(Self { pressed, locked })
     }

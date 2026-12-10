@@ -2,32 +2,32 @@
 import PackageDescription
 
 let package = Package(
-    name: "Voxl",
+    name: "Skiff",
     platforms: [.iOS(.v26), .macOS(.v15)],
     products: [
-        .library(name: "Voxl", targets: ["Voxl"]),
-        .library(name: "VoxlWire", targets: ["VoxlWire"]),
-        .library(name: "VoxlVideoToolbox", targets: ["VoxlVideoToolbox"]),
-        .library(name: "VoxlView", targets: ["VoxlView"]),
-        .library(name: "VoxlSockets", targets: ["VoxlSockets"]),
+        .library(name: "Skiff", targets: ["Skiff"]),
+        .library(name: "SkiffWire", targets: ["SkiffWire"]),
+        .library(name: "SkiffVideoToolbox", targets: ["SkiffVideoToolbox"]),
+        .library(name: "SkiffView", targets: ["SkiffView"]),
+        .library(name: "SkiffSockets", targets: ["SkiffSockets"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.39.0"),
     ],
     targets: [
-        .target(name: "Voxl", dependencies: ["VoxlWire"]),
+        .target(name: "Skiff", dependencies: ["SkiffWire"]),
         .target(
-            name: "VoxlWire",
+            name: "SkiffWire",
             dependencies: [.product(name: "SwiftProtobuf", package: "swift-protobuf")]
         ),
-        .target(name: "VoxlVideoToolbox", dependencies: ["Voxl", "VoxlWire"]),
-        .target(name: "VoxlView", dependencies: ["Voxl", "VoxlWire", "VoxlVideoToolbox"]),
-        .target(name: "VoxlSockets", dependencies: ["Voxl", "VoxlWire"]),
+        .target(name: "SkiffVideoToolbox", dependencies: ["Skiff", "SkiffWire"]),
+        .target(name: "SkiffView", dependencies: ["Skiff", "SkiffWire", "SkiffVideoToolbox"]),
+        .target(name: "SkiffSockets", dependencies: ["Skiff", "SkiffWire"]),
         .testTarget(
-            name: "VoxlTests",
-            dependencies: ["Voxl", "VoxlWire", "VoxlSockets", "VoxlVideoToolbox"]
+            name: "SkiffTests",
+            dependencies: ["Skiff", "SkiffWire", "SkiffSockets", "SkiffVideoToolbox", "SkiffView"]
         ),
-        .testTarget(name: "VoxlWireTests", dependencies: ["VoxlWire"]),
+        .testTarget(name: "SkiffWireTests", dependencies: ["SkiffWire"]),
     ],
     swiftLanguageModes: [.v6]
 )

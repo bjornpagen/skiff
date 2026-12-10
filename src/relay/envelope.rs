@@ -42,15 +42,17 @@ pub fn parse_from_page(bytes: &[u8]) -> Result<PageFrame<'_>, ProtocolError> {
     let (field, payload) = read_single_len_field(bytes, "from_page.is", 1..=2)?;
     match field {
         1 => {
-            let (up_field, up_payload) = read_single_len_field(payload, "up.is", 1..=14)?;
+            let (up_field, up_payload) = read_single_len_field(payload, "up.is", 1..=15)?;
             let took = match up_field {
                 UP_FIELD_TOOK => Some(inspect_took(up_payload)?),
-                1..=10 | 12..=14 => None,
-                0 | 15.. => return Err(ProtocolError::UnknownField),
+                1..=10 | 12..=15 => None,
+                0 | 16.. => return Err(ProtocolError::UnknownField),
             };
             Ok(PageFrame::Up { raw: payload, took })
         }
         2 => {
+            // `decode_lane_opening` validates and volatile-zeroes both its temporary protobuf
+            // capability buffer and the returned `Capability` on drop.
             let _validated = decode_lane_opening(payload)?;
             Ok(PageFrame::OpenLane { raw: payload })
         }

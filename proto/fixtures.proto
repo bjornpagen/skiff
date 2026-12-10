@@ -1,9 +1,9 @@
 edition = "2023";
 
-package voxl.fixtures;
+package skiff.fixtures;
 
 import "buf/validate/validate.proto";
-import "voxl.proto";
+import "skiff.proto";
 
 option features.enum_type = CLOSED;
 
@@ -17,7 +17,7 @@ message KeyTable {
 }
 
 message KeyRow {
-  voxl.KeyUsage usage = 1 [(buf.validate.field).required = true];
+  skiff.KeyUsage usage = 1 [(buf.validate.field).required = true];
   string dom_code = 2 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
   uint32 evdev = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 247}];
   // Absent when macOS has no virtual key code (e.g. PrintScreen, F21..F24).
@@ -70,6 +70,8 @@ enum RefusalRule {
   REFUSAL_RULE_TEXT_COMMIT_NUL = 24;
   REFUSAL_RULE_TEXT_DELETE_EMPTY = 25;
   REFUSAL_RULE_AUDIO_SAMPLES = 26;
+  REFUSAL_RULE_TABLET_MOTION_EMPTY = 27;
+  REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 28;
 }
 
 message WireMessage {
@@ -131,17 +133,17 @@ message SessionStep {
 message SessionEvent {
   oneof is {
     option (buf.validate.oneof).required = true;
-    voxl.Down down = 1;
+    skiff.Down down = 1;
     string control_ended = 2;
     LaneConnected lane_connected = 3;
     string lane_refused = 4;
     string lane_unattached = 5;
-    voxl.Frame frame = 6;
+    skiff.Frame frame = 6;
     string lane_ended = 7;
     uint32 decoded = 8;
     uint32 decoder_lost = 9;
     string decoder_failed = 10;
-    voxl.Up say = 11;
+    skiff.Up say = 11;
     bool wants_video = 12;
     bool wants_audio = 13;
     SessionClose close = 14;
@@ -154,15 +156,15 @@ message SessionAction {
   oneof is {
     option (buf.validate.oneof).required = true;
     ConnectLane connect_lane = 1;
-    voxl.LaneOpening attach_lane = 2;
-    voxl.Up send = 3;
-    voxl.Frame decode = 4;
-    voxl.AudioPacket play = 5;
-    voxl.AudioStatus audio_status = 6;
-    voxl.AudioStatus mic_status = 7;
-    voxl.Cursor cursor = 8;
-    voxl.Selection selection = 9;
-    voxl.Link link = 10;
+    skiff.LaneOpening attach_lane = 2;
+    skiff.Up send = 3;
+    skiff.Frame decode = 4;
+    skiff.AudioPacket play = 5;
+    skiff.AudioStatus audio_status = 6;
+    skiff.AudioStatus mic_status = 7;
+    skiff.Cursor cursor = 8;
+    skiff.Selection selection = 9;
+    skiff.Link link = 10;
     string end = 11;
   }
 }

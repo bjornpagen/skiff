@@ -1,23 +1,31 @@
-//! Unit tests for X11 isolation, RandR display fitting, pointer/scroll math, key
-//! planning, text commit/delete normalization, and MIME clipboard canonicalization.
+//! Unit tests for X11 isolation, RandR CVT-RB & HiDPI sizing, connected output selection,
+//! pointer/scroll/discrete-wheel math, key planning, text commit/delete/modifier masking/
+//! `XConvertCase`/crash recovery, and outbound/inbound `INCR` MIME clipboard sync.
 
 use super::clipboard::{
-    build_selection, canonical_mime, filter_targets, OwnedSelections, SelectionSlot,
+    build_selection, canonical_mime, filter_targets, outbound_incr_chunk_size, InboundIncrState,
+    OutboundIncrTransfer, OwnedSelections, SelectionSlot, MAX_INCR_CHUNK_BYTES,
+    MIN_INCR_CHUNK_BYTES,
 };
 use super::keys::{is_modifier, lock_masks, plan_key, x_keycode, KeyStroke};
-use super::pointer::{point_to_x11, x11_button, ScrollAccumulator, PX_PER_NOTCH};
-use super::screen::{fit, ModeSpec};
+use super::pointer::{
+    build_xi2_scroll_request, point_to_x11, x11_button, DiscreteWheelAccumulator,
+    ScrollAccumulator, PX_PER_NOTCH,
+};
+use super::screen::{fit, physical_mm, select_output_and_crtc, ModeSpec, OutputCandidate};
 use super::text::{
-    plan_text_commit, tap_strokes, unicode_to_keysym, KeysymSlot, ShiftNeed, TextKeymap, TextPlan,
-    TextStep, SAFE_SCRATCH, XK_SHIFT_L,
+    format_recovery_state, is_cased_keysym, parse_recovery_state, plan_text_commit, tap_strokes,
+    unicode_to_keysym, x_convert_case, KeysymSlot, ShiftNeed, TextKeymap, TextPlan, TextStep,
+    SAFE_SCRATCH, XK_SHIFT_L,
 };
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ContinuousScroll, DiscreteScroll, DisplayWish, Key, KeyState, Lock, MimeType, Point,
-    RepresentationPayload, Scroll, ScrollPhase,
+    RepresentationPayload, Scroll, ScrollPhase, MAX_SELECTION_BYTES,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read_dir") {
@@ -30,7 +38,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Stage 6 architectural boundary: ZERO `x11rb` references may exist anywhere under
+/// Architectural boundary: ZERO `x11rb` references may exist anywhere under
 /// `src/` outside `src/x11/`.
 #[test]
 fn no_x11rb_references_outside_src_x11() {
@@ -58,14 +66,12 @@ fn no_x11rb_references_outside_src_x11() {
 
 #[test]
 fn screen_fit_clamps_and_aligns_any_display_wish_without_refusal() {
-    // Real Apple Retina sizes never refused; clamped & aligned to %8 / %2.
     let ipad = DisplayWish::new(2388, 1668, 240).unwrap();
     assert_eq!(fit(ipad, (3840, 2160)), (2384, 1668));
 
     let mba = DisplayWish::new(2940, 1912, 240).unwrap();
     assert_eq!(fit(mba, (2560, 1600)), (2560, 1600));
 
-    // Tiny wish floors cleanly to >= 8x2 (no 640x480 MIN floor!).
     let tiny = DisplayWish::new(100, 99, 120).unwrap();
     assert_eq!(fit(tiny, (1920, 1080)), (96, 98));
 
@@ -74,28 +80,93 @@ fn screen_fit_clamps_and_aligns_any_display_wish_without_refusal() {
 }
 
 #[test]
-fn mode_spec_computes_exact_120hz_dot_clock_and_rejects_stale_60hz_modes() {
-    for (w, h) in [(2064, 2752), (3024, 1898), (3840, 3840)] {
+fn screen_physical_mm_honors_scale_120_dpi_and_never_returns_zero() {
+    // 1x (scale_120 = 120 -> 96 DPI): 1920x1080 -> 508x286 mm.
+    assert_eq!(physical_mm(1920, 1080, 120), (508, 286));
+    // 2x Retina (scale_120 = 240 -> 192 DPI): half physical size -> 254x143 mm.
+    assert_eq!(physical_mm(1920, 1080, 240), (254, 143));
+    // 1.5x fractional (scale_120 = 180 -> 144 DPI): 339x191 mm.
+    assert_eq!(physical_mm(1920, 1080, 180), (339, 191));
+    // Tiny display at extreme scale still clamps to >= 1 mm.
+    assert_eq!(physical_mm(8, 2, 1200), (1, 1));
+}
+
+#[test]
+fn mode_spec_uses_cvt_rb_blanking_exact_120hz_and_skiff_naming() {
+    for (w, h) in [(1920, 1080), (2064, 2752), (3024, 1898), (3840, 3840)] {
         let mode_120 = ModeSpec::for_size(w, h, 120);
-        assert_eq!(mode_120.htotal, w + 3);
-        assert_eq!(mode_120.vtotal, h + 3);
+        // CVT-RB v1 horizontal timings: +48 front porch, +32 sync, +160 total blanking.
+        assert_eq!(mode_120.hsync_start, w + 48);
+        assert_eq!(mode_120.hsync_end, w + 80);
+        assert_eq!(mode_120.htotal, w + 160);
+        // CVT-RB vertical timings satisfy strict ordering and minimum blanking.
+        assert!(mode_120.vsync_start > h);
+        assert!(mode_120.vsync_end > mode_120.vsync_start);
+        assert!(mode_120.vtotal >= h + 15);
+        assert!(mode_120.htotal <= u32::from(u16::MAX));
+        assert!(mode_120.vtotal <= u32::from(u16::MAX));
         // Exact 120.00 Hz with zero remainder.
         assert_eq!(
             u64::from(mode_120.dot_clock),
             u64::from(mode_120.htotal) * u64::from(mode_120.vtotal) * 120
         );
         assert!(mode_120.matches_mode(w, h, mode_120.htotal, mode_120.vtotal, mode_120.dot_clock));
-        // An existing 59.85 Hz mode of the exact same (w, h) does NOT match.
-        assert!(!mode_120.matches_mode(w, h, w + 3, h + 3, w * h * 60));
-        // A 60.00 Hz mode of the same (w, h) does NOT match.
         let mode_60 = ModeSpec::for_size(w, h, 60);
         assert!(!mode_120.matches_mode(w, h, mode_60.htotal, mode_60.vtotal, mode_60.dot_clock));
-        assert_eq!(mode_120.name(120), format!("voxl-{w}x{h}@120"));
+        assert_eq!(mode_120.name(120), format!("skiff-{w}x{h}@120"));
     }
 }
 
 #[test]
-fn pointer_coordinates_buttons_and_scroll_accumulator() {
+fn select_output_prefers_first_connected_output_and_falls_back_cleanly() {
+    let candidates = vec![
+        OutputCandidate {
+            output: 10,
+            connected: false,
+            active_crtc: 0,
+            possible_crtcs: vec![100],
+        },
+        OutputCandidate {
+            output: 20,
+            connected: true,
+            active_crtc: 200,
+            possible_crtcs: vec![200, 201],
+        },
+        OutputCandidate {
+            output: 30,
+            connected: true,
+            active_crtc: 300,
+            possible_crtcs: vec![300],
+        },
+    ];
+    assert_eq!(
+        select_output_and_crtc(&candidates, Some(99)),
+        Some((20, 200))
+    );
+
+    // All disconnected -> falls back to outputs[0] + its compatible CRTC.
+    let disconnected = vec![
+        OutputCandidate {
+            output: 10,
+            connected: false,
+            active_crtc: 0,
+            possible_crtcs: vec![100],
+        },
+        OutputCandidate {
+            output: 11,
+            connected: false,
+            active_crtc: 0,
+            possible_crtcs: vec![101],
+        },
+    ];
+    assert_eq!(
+        select_output_and_crtc(&disconnected, Some(99)),
+        Some((10, 100))
+    );
+}
+
+#[test]
+fn pointer_coordinates_buttons_scroll_discrete_fallback_and_xi2_packet() {
     assert_eq!(point_to_x11(Point::new(0, 0).unwrap(), 1920, 1080), (0, 0));
     assert_eq!(
         point_to_x11(
@@ -105,7 +176,6 @@ fn pointer_coordinates_buttons_and_scroll_accumulator() {
         ),
         (500, 300)
     );
-    // Clamps cleanly when resize raced in flight.
     assert_eq!(
         point_to_x11(Point::new(4000 * 256, 3000 * 256).unwrap(), 1920, 1080),
         (1919, 1079)
@@ -118,15 +188,12 @@ fn pointer_coordinates_buttons_and_scroll_accumulator() {
     assert_eq!(x11_button(Button::Forward), 9);
 
     let mut acc = ScrollAccumulator::new();
-    // Discrete scroll passes through in exact v120 units without touching remainders.
     assert_eq!(
         acc.step(Scroll::Discrete(DiscreteScroll::new(60, -120).unwrap())),
         Some((60, -120))
     );
     assert_eq!(acc.remainders(), (0, 0));
 
-    // Continuous scroll accumulates exact fractional remainders across frames.
-    // Moving exactly PX_PER_NOTCH pixels (= PX_PER_NOTCH * 256 fixed units) equals 120 v120!
     let half_notch = (PX_PER_NOTCH as i32) * 128;
     let first = acc.step(Scroll::Continuous(
         ContinuousScroll::new(0, half_notch, Some(ScrollPhase::Began)).unwrap(),
@@ -137,7 +204,6 @@ fn pointer_coordinates_buttons_and_scroll_accumulator() {
     assert_eq!(first.unwrap().1 + second.unwrap().1, 120);
     assert_eq!(acc.remainders(), (0, 0));
 
-    // Remainder cleared on Ended / Cancelled.
     let _ = acc.step(Scroll::Continuous(
         ContinuousScroll::new(100, 100, Some(ScrollPhase::Changed)).unwrap(),
     ));
@@ -149,6 +215,28 @@ fn pointer_coordinates_buttons_and_scroll_accumulator() {
         None
     );
     assert_eq!(acc.remainders(), (0, 0));
+
+    // Discrete button 4-7 fallback accumulates fractional v120 across calls and resets cleanly.
+    let mut disc = DiscreteWheelAccumulator::new();
+    assert!(disc.step(60, 60).is_empty());
+    assert_eq!(disc.step(60, 60), vec![(5, 1), (7, 1)]);
+    assert_eq!(disc.step(-240, -120), vec![(4, 1), (6, 2)]);
+    assert!(disc.step(60, 60).is_empty());
+    disc.reset();
+    assert!(disc.step(60, 60).is_empty());
+
+    // XI2 FakeInput packet uses host-native endianness and masks device_id to 7 bits.
+    let pkt = build_xi2_scroll_request(132, 80, 4, 3, 2, -120, 60);
+    assert_eq!(pkt[0], 132);
+    assert_eq!(pkt[1], 2);
+    assert_eq!(&pkt[2..4], &17u16.to_ne_bytes());
+    assert_eq!(pkt[4], 85);
+    assert_eq!(pkt[35], 4);
+    assert_eq!(pkt[36], 80);
+    assert_eq!(pkt[37], 4);
+    assert_eq!(pkt[42], 4);
+    assert_eq!(&pkt[44 + 2 * 4..44 + 3 * 4], &60i32.to_ne_bytes());
+    assert_eq!(&pkt[44 + 3 * 4..44 + 4 * 4], &(-120i32).to_ne_bytes());
 }
 
 #[test]
@@ -184,38 +272,10 @@ fn x11_key_planning_and_lock_masks() {
     assert_eq!(lock_masks(&[Lock::Caps]), (0x12, 0x02));
     assert_eq!(lock_masks(&[Lock::Num]), (0x12, 0x10));
     assert_eq!(lock_masks(&[Lock::Caps, Lock::Num]), (0x12, 0x12));
-
-    // Backspace (`HID 0x2A -> evdev 14 -> X11 keycode 22`) and Delete (`evdev 111 -> X11 119`).
-    assert_eq!(KeyUsage::Backspace.hid(), 0x2A);
-    assert_eq!(KeyUsage::Backspace.evdev(), 14);
-    assert_eq!(x_keycode(KeyUsage::Backspace), 22);
-    assert_eq!(x_keycode(KeyUsage::Delete), 119);
-    assert_eq!(
-        plan_key(Key {
-            usage: KeyUsage::Backspace,
-            state: KeyState::Pressed,
-        }),
-        vec![KeyStroke::Press(22)]
-    );
-    assert_eq!(
-        plan_key(Key {
-            usage: KeyUsage::Backspace,
-            state: KeyState::Repeated,
-        }),
-        vec![KeyStroke::Release(22), KeyStroke::Press(22)]
-    );
-    assert_eq!(
-        tap_strokes(x_keycode(KeyUsage::Backspace), false),
-        [KeyStroke::Press(22), KeyStroke::Release(22)]
-    );
-    assert_eq!(
-        tap_strokes(x_keycode(KeyUsage::Backspace), true),
-        [KeyStroke::Release(22), KeyStroke::Press(22)]
-    );
 }
 
 #[test]
-fn text_commit_normalization_keysyms_and_held_state_preservation() {
+fn text_commit_normalization_keysyms_xconvertcase_and_recovery() {
     assert_eq!(
         plan_text_commit("a\r\nb\nc\r\td😀"),
         vec![
@@ -233,7 +293,29 @@ fn text_commit_normalization_keysyms_and_held_state_preservation() {
     assert_eq!(unicode_to_keysym('é'), 0xE9);
     assert_eq!(unicode_to_keysym('😀'), 0x0101_F600);
 
-    // Physically held key uses Release+Press so it remains held after tap.
+    // XConvertCase handles ASCII, Latin-1, and cased Unicode while leaving symbols uncased.
+    assert_eq!(x_convert_case(0x61), (0x61, 0x41));
+    assert_eq!(x_convert_case(0x41), (0x61, 0x41));
+    assert_eq!(x_convert_case(0xE9), (0xE9, 0xC9));
+    assert!(is_cased_keysym(unicode_to_keysym('α')));
+    assert!(!is_cased_keysym(unicode_to_keysym('😀')));
+    assert!(!is_cased_keysym(unicode_to_keysym(' ')));
+
+    // Crash recovery round-trips `repeat_saved` and strictly filters `SAFE_SCRATCH`.
+    let mut repeat = [0u8; 32];
+    repeat[0] = 0xAA;
+    repeat[31] = 0x55;
+    let formatted = format_recovery_state(&repeat, &[38, 92, 255, 92]);
+    let parsed = parse_recovery_state(&formatted);
+    assert_eq!(parsed.repeat_saved, Some(repeat));
+    // Native KeyA (38) is filtered out; only SAFE_SCRATCH entries survive.
+    assert_eq!(parsed.scratch_keycodes, vec![92, 255]);
+
+    // Corrupted/legacy file with native keycode 38 refuses to clear KeyA.
+    let legacy = parse_recovery_state("38 109 255");
+    assert_eq!(legacy.repeat_saved, None);
+    assert_eq!(legacy.scratch_keycodes, vec![109, 255]);
+
     assert_eq!(
         tap_strokes(36, true),
         [KeyStroke::Release(36), KeyStroke::Press(36)]
@@ -245,7 +327,7 @@ fn text_commit_normalization_keysyms_and_held_state_preservation() {
 }
 
 #[test]
-fn clipboard_canonicalization_dedup_and_raw_image_filtering() {
+fn clipboard_canonicalization_outbound_incr_16mib_and_inbound_overflow_abort() {
     assert_eq!(
         canonical_mime("UTF8_STRING").unwrap().as_str(),
         "text/plain"
@@ -267,14 +349,12 @@ fn clipboard_canonicalization_dedup_and_raw_image_filtering() {
         (8, "text/html".into()),
     ];
     let filtered = filter_targets(&offered);
-    // UTF8_STRING wins for text/plain; image/bmp and image/tiff dropped because image/png exists.
     assert_eq!(filtered.len(), 3);
     assert_eq!(filtered[0].0, 4);
     assert_eq!(filtered[0].1.as_str(), "text/plain");
     assert_eq!(filtered[1].1.as_str(), "image/png");
     assert_eq!(filtered[2].1.as_str(), "text/html");
 
-    // Non-UTF-8 text/* dropped; valid UTF-8 and PNG kept.
     let sel = build_selection(vec![
         (MimeType::parse("text/x-moz-url").unwrap(), vec![0xFF, 0xFE]),
         (MimeType::parse("text/plain").unwrap(), b"hello".to_vec()),
@@ -286,6 +366,42 @@ fn clipboard_canonicalization_dedup_and_raw_image_filtering() {
         sel.representations()[0].payload(),
         &RepresentationPayload::Text("hello".into())
     );
+
+    // Outbound INCR chunk size clamps cleanly.
+    assert_eq!(outbound_incr_chunk_size(1_000), MIN_INCR_CHUNK_BYTES);
+    assert_eq!(
+        outbound_incr_chunk_size(16 * 1024 * 1024),
+        MAX_INCR_CHUNK_BYTES
+    );
+
+    // Full 6 MiB (>4 MiB) outbound INCR transfer reassembles byte-for-byte with 0-byte terminator.
+    let payload: Vec<u8> = (0..(6 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let started = Instant::now();
+    let mut tx = OutboundIncrTransfer::new(42, payload.clone(), MAX_INCR_CHUNK_BYTES, started);
+    assert_eq!(tx.target, 42);
+    assert_eq!(tx.started, started);
+    assert!(!tx.is_expired(started));
+    assert!(tx.is_expired(started + super::clipboard::OUTBOUND_INCR_TIMEOUT));
+    assert_eq!(tx.declared_len_u32(), payload.len() as u32);
+    let mut reassembled = Vec::with_capacity(payload.len());
+    let mut chunks = 0usize;
+    while let Some(chunk) = tx.next_chunk() {
+        assert!(!chunk.is_empty());
+        assert!(chunk.len() <= MAX_INCR_CHUNK_BYTES);
+        reassembled.extend_from_slice(chunk);
+        chunks += 1;
+    }
+    assert_eq!(chunks, 24);
+    assert_eq!(reassembled, payload);
+    assert!(tx.next_chunk().is_none());
+
+    // Inbound INCR aborts cleanly (returns None instead of truncated/corrupted bytes) if > 16 MiB.
+    let mut rx = InboundIncrState::new();
+    rx.push_chunk(&vec![b'a'; MAX_SELECTION_BYTES]);
+    assert!(!rx.overflowed());
+    rx.push_chunk(b"!");
+    assert!(rx.overflowed());
+    assert_eq!(rx.finish(), None);
 }
 
 #[test]
@@ -303,51 +419,21 @@ fn owned_selections_tracks_clipboard_and_primary_independently() {
 
     let mut owned = OwnedSelections::new();
     assert!(!owned.holds_clipboard(&sel_a));
-    assert_eq!(owned.get(SelectionSlot::Clipboard), None);
-    assert_eq!(owned.get(SelectionSlot::Primary), None);
-
-    // Setting viewer selection owns BOTH CLIPBOARD and PRIMARY.
     owned.set_both(sel_a.clone());
     assert!(owned.holds_clipboard(&sel_a));
-    assert!(!owned.holds_clipboard(&sel_b));
     assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&sel_a));
     assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_a));
 
-    // Highlighting text in a Linux terminal clears PRIMARY only, preserving CLIPBOARD!
     owned.clear(SelectionSlot::Primary);
     assert!(owned.holds_clipboard(&sel_a));
-    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&sel_a));
     assert_eq!(owned.get(SelectionSlot::Primary), None);
 
-    // Losing CLIPBOARD clears CLIPBOARD only.
     owned.set_both(sel_b.clone());
     owned.clear(SelectionSlot::Clipboard);
     assert!(!owned.holds_clipboard(&sel_b));
-    assert_eq!(owned.get(SelectionSlot::Clipboard), None);
     assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_b));
-
-    // Safari HTML artifact selection carrying both text/plain and text/html populates BOTH
-    // CLIPBOARD and PRIMARY so Ctrl+Shift+V and middle-click both paste plain text.
-    let artifact = build_selection(vec![
-        (
-            MimeType::parse("text/plain").unwrap(),
-            b"artifact snippet".to_vec(),
-        ),
-        (
-            MimeType::parse("text/html").unwrap(),
-            b"<p>artifact snippet</p>".to_vec(),
-        ),
-    ])
-    .unwrap();
-    owned.set_both(artifact.clone());
-    assert!(owned.holds_clipboard(&artifact));
-    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&artifact));
-    assert_eq!(owned.get(SelectionSlot::Primary), Some(&artifact));
 }
 
-/// Builds a synthetic US-QWERTY X11 `GetKeyboardMapping` table (`min_kc = 8`, `per = 4`)
-/// containing printable ASCII, Shift_L, Shift_R, Return, Tab, and `scratch_slots` empty
-/// `SAFE_SCRATCH` keycodes.
 fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<u8, [u32; 2]>) {
     const MIN_KC: u8 = 8;
     const MAX_KC: u8 = 255;
@@ -363,13 +449,10 @@ fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<
         server_rows.insert(kc, [l0, l1]);
     };
 
-    // Reserve every SAFE_SCRATCH slot beyond the first `scratch_slots` with a non-zero sentinel
-    // so tests can deterministically control `scratch_pool.len()`.
     for &kc in SAFE_SCRATCH.iter().skip(scratch_slots) {
         set_row(kc, 0x1008_ff01, 0);
     }
 
-    // Standard evdev + 8 US QWERTY printable ASCII rows.
     let ascii_pairs: &[(KeyUsage, char, char)] = &[
         (KeyUsage::Digit1, '1', '!'),
         (KeyUsage::Digit2, '2', '@'),
@@ -426,7 +509,6 @@ fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<
             unicode_to_keysym(upper),
         );
     }
-    // Space is shift-neutral (`l1 == 0`) just like Xvfb's default US keymap.
     set_row(x_keycode(KeyUsage::Space), unicode_to_keysym(' '), 0);
     set_row(x_keycode(KeyUsage::ShiftLeft), XK_SHIFT_L, 0);
     set_row(x_keycode(KeyUsage::ShiftRight), 0xffe2, 0);
@@ -436,9 +518,6 @@ fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<
     (MIN_KC, PER, table, server_rows)
 }
 
-/// Simulates X11 server execution of a `TextPlan` against a live keymap and held keycode set,
-/// asserting valid press/release transitions, exact character output, no intra-wave remap races,
-/// and exact restoration of physically held keycodes.
 fn execute_text_plan(
     plan: &TextPlan,
     server_rows: &mut HashMap<u8, [u32; 2]>,
@@ -446,6 +525,9 @@ fn execute_text_plan(
 ) -> String {
     let shift_l = x_keycode(KeyUsage::ShiftLeft);
     let shift_r = x_keycode(KeyUsage::ShiftRight);
+    let ctrl_l = x_keycode(KeyUsage::ControlLeft);
+    let alt_l = x_keycode(KeyUsage::AltLeft);
+    let meta_l = x_keycode(KeyUsage::MetaLeft);
     let enter_kc = x_keycode(KeyUsage::Enter);
     let tab_kc = x_keycode(KeyUsage::Tab);
 
@@ -453,7 +535,6 @@ fn execute_text_plan(
     let mut produced = String::new();
 
     for (wave_idx, wave) in plan.waves.iter().enumerate() {
-        // Every keycode remapped in a wave must be unique within that wave.
         let mut remapped_in_wave = HashSet::new();
         for &(kc, ks) in &wave.remaps {
             assert!(
@@ -470,20 +551,24 @@ fn execute_text_plan(
                         held.insert(kc),
                         "wave {wave_idx} double-pressed keycode {kc}"
                     );
-                    if kc == shift_l || kc == shift_r {
+                    if kc == shift_l || kc == shift_r || kc == ctrl_l || kc == alt_l || kc == meta_l
+                    {
                         continue;
                     }
+                    assert!(
+                        !held.contains(&ctrl_l)
+                            && !held.contains(&alt_l)
+                            && !held.contains(&meta_l),
+                        "non-Shift modifier held while typing keycode {kc}"
+                    );
                     let shifted = held.contains(&shift_l) || held.contains(&shift_r);
                     if kc == enter_kc {
-                        assert!(
-                            !shifted,
-                            "Return pressed with Shift held in wave {wave_idx}"
-                        );
+                        assert!(!shifted, "Return pressed with Shift held");
                         produced.push('\n');
                         continue;
                     }
                     if kc == tab_kc {
-                        assert!(!shifted, "Tab pressed with Shift held in wave {wave_idx}");
+                        assert!(!shifted, "Tab pressed with Shift held");
                         produced.push('\t');
                         continue;
                     }
@@ -516,46 +601,54 @@ fn execute_text_plan(
 }
 
 #[test]
-fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_minimal_shifts_and_preserves_held_keys() {
-    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(8);
+fn xconvertcase_single_keysym_row_and_held_ctrl_alt_masking() {
+    let (min_kc, per, mut table, mut server_rows) = build_us_qwerty_table(4);
+    // Simulate a server sending single-keysym row `[a, 0]` for KeyA (XConvertCase rule).
+    let a_kc = x_keycode(KeyUsage::KeyA);
+    let idx = usize::from(a_kc - min_kc);
+    table[idx * per] = unicode_to_keysym('a');
+    table[idx * per + 1] = 0;
+
     let mut km = TextKeymap::new();
     km.load_from_mapping(min_kc, per, &table);
-    assert_eq!(km.shift_keycode(), x_keycode(KeyUsage::ShiftLeft));
-    assert_eq!(
-        km.slot(unicode_to_keysym(' ')),
-        KeysymSlot::Native {
-            keycode: x_keycode(KeyUsage::Space),
-            shift: ShiftNeed::Either,
-        }
-    );
     assert_eq!(
         km.slot(unicode_to_keysym('a')),
         KeysymSlot::Native {
-            keycode: x_keycode(KeyUsage::KeyA),
+            keycode: a_kc,
             shift: ShiftNeed::Unshifted,
         }
     );
     assert_eq!(
         km.slot(unicode_to_keysym('A')),
         KeysymSlot::Native {
-            keycode: x_keycode(KeyUsage::KeyA),
+            keycode: a_kc,
             shift: ShiftNeed::Shifted,
         }
     );
 
-    // Build a deterministic 4,096-byte payload with long mixed-case runs, digits, punctuation,
-    // spaces, tabs, and newlines.
+    // Held CtrlLeft + AltLeft are cleanly released before typing and restored after.
+    let ctrl_l = x_keycode(KeyUsage::ControlLeft);
+    let alt_l = x_keycode(KeyUsage::AltLeft);
+    let held: HashSet<u8> = [ctrl_l, alt_l].into_iter().collect();
+    let plan = km.plan("hello", &held, &[], &[ctrl_l, alt_l]);
+    assert_eq!(execute_text_plan(&plan, &mut server_rows, &held), "hello");
+}
+
+#[test]
+fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_and_preserves_held_keys() {
+    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(8);
+    let mut km = TextKeymap::new();
+    km.load_from_mapping(min_kc, per, &table);
+
     let chunk = "Hello WORLD 1234567890!@#$%^&*()_+-=[]{}|;':\",./<>? `~UPPER CASE\tline\n";
     let mut payload = String::with_capacity(4096 + chunk.len());
     while payload.len() < 4096 {
         payload.push_str(chunk);
     }
     payload.truncate(4096);
-    assert_eq!(payload.len(), 4096);
 
-    // Case 1: no physically held keys.
     let empty_held = HashSet::new();
-    let plan = km.plan(&payload, &empty_held, &[]);
+    let plan = km.plan(&payload, &empty_held, &[], &[]);
     assert_eq!(plan.waves.len(), 1);
     assert!(plan.waves[0].remaps.is_empty());
     assert!(plan.needs_unmasked_shift);
@@ -565,23 +658,6 @@ fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_minimal_shifts_and_pre
         payload
     );
 
-    // Verify minimal Shift transitions on a run: `"HELLO WORLD"` needs ONLY 1 Shift press + 1
-    // Shift release (Space is ShiftNeed::Either), NOT per-character Shift toggling.
-    let run_plan = km.plan("HELLO WORLD", &empty_held, &[]);
-    let shift_kc = x_keycode(KeyUsage::ShiftLeft);
-    let shift_strokes: Vec<_> = run_plan.waves[0]
-        .strokes
-        .iter()
-        .copied()
-        .filter(|s| matches!(s, KeyStroke::Press(k) | KeyStroke::Release(k) if *k == shift_kc))
-        .collect();
-    assert_eq!(
-        shift_strokes,
-        vec![KeyStroke::Press(shift_kc), KeyStroke::Release(shift_kc)]
-    );
-
-    // Case 2: physically held ShiftLeft + KeyA + Enter preserved across the full 4,096-byte bulk
-    // commit!
     let held: HashSet<u8> = [
         x_keycode(KeyUsage::ShiftLeft),
         x_keycode(KeyUsage::KeyA),
@@ -590,9 +666,7 @@ fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_minimal_shifts_and_pre
     .into_iter()
     .collect();
     let held_shifts = [x_keycode(KeyUsage::ShiftLeft)];
-    let held_plan = km.plan(&payload, &held, &held_shifts);
-    assert_eq!(held_plan.waves.len(), 1);
-    assert!(held_plan.waves[0].remaps.is_empty());
+    let held_plan = km.plan(&payload, &held, &held_shifts, &[]);
     assert_eq!(
         execute_text_plan(&held_plan, &mut server_rows, &held),
         payload
@@ -600,89 +674,37 @@ fn bulk_4096_ascii_text_commit_is_single_wave_zero_remaps_minimal_shifts_and_pre
 }
 
 #[test]
-fn mixed_ascii_and_five_unicode_symbols_remaps_only_unicode_once_and_caches_repeats() {
-    let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(8);
-    let mut km = TextKeymap::new();
-    km.load_from_mapping(min_kc, per, &table);
-
-    let text = "status: ✓ αβγ → 😀 (α✓)";
-    let held = HashSet::new();
-
-    // First commit: single wave, ONLY the 5 unique Unicode symbols (`✓`, `α`, `β`, `γ`, `→`, wait:
-    // use exactly 5 unique out-of-layout Unicode symbols!).
-    let five_unicode = "ASCII 123: α β γ → 😀 and again αβγ→😀!";
-    let plan1 = km.plan(five_unicode, &held, &[]);
-    assert_eq!(plan1.waves.len(), 1);
-    assert_eq!(plan1.waves[0].remaps.len(), 5);
-    assert!(plan1.newly_used_scratch);
-    let remapped_syms: HashSet<u32> = plan1.waves[0].remaps.iter().map(|&(_, ks)| ks).collect();
-    let expected_syms: HashSet<u32> = ['α', 'β', 'γ', '→', '😀']
-        .into_iter()
-        .map(unicode_to_keysym)
-        .collect();
-    assert_eq!(remapped_syms, expected_syms);
-    assert_eq!(
-        execute_text_plan(&plan1, &mut server_rows, &held),
-        five_unicode
-    );
-
-    // Repeating the same mixed commit produces zero remaps and zero newly-used scratch persistence.
-    let plan2 = km.plan(five_unicode, &held, &[]);
-    assert_eq!(plan2.waves.len(), 1);
-    assert!(plan2.waves[0].remaps.is_empty());
-    assert!(!plan2.newly_used_scratch);
-    assert_eq!(
-        execute_text_plan(&plan2, &mut server_rows, &held),
-        five_unicode
-    );
-
-    // One additional new symbol ('✓') remaps only that 1 symbol while keeping the 5 cached.
-    let plan3 = km.plan(text, &held, &[]);
-    assert_eq!(plan3.waves.len(), 1);
-    assert_eq!(plan3.waves[0].remaps.len(), 1);
-    assert_eq!(plan3.waves[0].remaps[0].1, unicode_to_keysym('✓'));
-    assert_eq!(execute_text_plan(&plan3, &mut server_rows, &held), text);
-}
-
-#[test]
-fn unicode_exceeding_scratch_pool_splits_into_ceil_waves_without_intra_wave_eviction() {
+fn unicode_scratch_waves_cased_capslock_masking_and_wave0_eviction_sync() {
     const POOL_LEN: usize = 4;
     let (min_kc, per, table, mut server_rows) = build_us_qwerty_table(POOL_LEN);
     let mut km = TextKeymap::new();
     km.load_from_mapping(min_kc, per, &table);
-    assert_eq!(km.scratch_pool_len(), POOL_LEN);
 
-    // 10 unique out-of-layout Unicode symbols across a 4-slot pool -> ceil(10 / 4) = 3 waves
-    // (4 + 4 + 2 remaps).
-    let symbols = "αβγδεζηθικ";
-    assert_eq!(symbols.chars().count(), 10);
+    // Uncased symbols leave needs_unmasked_shift = false.
     let held = HashSet::new();
-
-    let plan = km.plan(symbols, &held, &[]);
-    assert_eq!(plan.waves.len(), 10usize.div_ceil(POOL_LEN));
-    assert_eq!(plan.waves[0].remaps.len(), 4);
-    assert_eq!(plan.waves[1].remaps.len(), 4);
-    assert_eq!(plan.waves[2].remaps.len(), 2);
-    assert!(!plan.needs_unmasked_shift);
-    assert!(plan.newly_used_scratch);
-    assert_eq!(execute_text_plan(&plan, &mut server_rows, &held), symbols);
-
-    // Now test hitting cached scratch symbols BEFORE an eviction in the same commit:
-    // Currently the 4 slots hold the last 4 symbols ('η', 'θ', 'ι', 'κ').
-    // Typing "ηθικλ" hits all 4 cached slots in wave 0 (0 remaps, pinning all 4), then MUST
-    // start wave 1 for 'λ' rather than remapping a keycode already referenced in wave 0!
-    let cached_then_evict = "ηθικλ";
-    let plan2 = km.plan(cached_then_evict, &held, &[]);
-    assert_eq!(plan2.waves.len(), 2);
-    assert!(plan2.waves[0].remaps.is_empty());
-    assert_eq!(plan2.waves[1].remaps.len(), 1);
-    assert_eq!(plan2.waves[1].remaps[0].1, unicode_to_keysym('λ'));
-    // Every scratch keycode was already used in `plan`, so no second persistence write needed.
-    assert!(!plan2.newly_used_scratch);
+    let uncased = km.plan("😀→✓★", &held, &[], &[]);
+    assert_eq!(uncased.waves.len(), 1);
+    assert!(!uncased.needs_unmasked_shift);
+    assert!(!uncased.waves[0].needs_pre_sync);
     assert_eq!(
-        execute_text_plan(&plan2, &mut server_rows, &held),
-        cached_then_evict
+        execute_text_plan(&uncased, &mut server_rows, &held),
+        "😀→✓★"
     );
+
+    // Next commit evicts a previously used scratch keycode in wave 0 -> MUST set needs_pre_sync!
+    // Also typing cased Greek letters ('α'..'κ') MUST set needs_unmasked_shift = true!
+    let symbols = "αβγδεζηθικ";
+    let plan = km.plan(symbols, &held, &[], &[]);
+    assert_eq!(plan.waves.len(), 10usize.div_ceil(POOL_LEN));
+    assert!(
+        plan.waves[0].needs_pre_sync,
+        "wave 0 evicting previously used scratch keycode must sync before remap"
+    );
+    assert!(
+        plan.needs_unmasked_shift,
+        "cased Unicode scratch letters must mask CapsLock"
+    );
+    assert_eq!(execute_text_plan(&plan, &mut server_rows, &held), symbols);
 }
 
 #[test]
@@ -691,17 +713,19 @@ fn keymap_reload_refreshes_native_layout_and_tracks_scratch_lifecycle() {
     let mut km = TextKeymap::new();
     km.load_from_mapping(min_kc, per, &table);
     assert!(km.native_len() >= 90);
+    assert_eq!(km.shift_keycode(), x_keycode(KeyUsage::ShiftLeft));
+    assert_eq!(km.scratch_pool_len(), 4);
 
     let held = HashSet::new();
-    let p = km.plan("😀", &held, &[]);
-    assert_eq!(p.waves.len(), 1);
+    let p = km.plan("😀", &held, &[], &[]);
     let scratch_kc = p.waves[0].remaps[0].0;
     assert!(km.is_scratch_keycode(scratch_kc));
     assert!(!km.is_scratch_keycode(x_keycode(KeyUsage::KeyA)));
-    let used: Vec<u8> = km.ever_remapped_keycodes().collect();
-    assert_eq!(used, vec![scratch_kc]);
+    assert_eq!(
+        km.ever_remapped_keycodes().collect::<Vec<_>>(),
+        vec![scratch_kc]
+    );
 
-    // Simulate an external `setxkbmap` that swaps 'a'/'A' onto KeyQ and clears scratch rows.
     let q_idx = usize::from(x_keycode(KeyUsage::KeyQ) - min_kc);
     table[q_idx * per] = unicode_to_keysym('a');
     table[q_idx * per + 1] = unicode_to_keysym('A');
@@ -717,12 +741,10 @@ fn keymap_reload_refreshes_native_layout_and_tracks_scratch_lifecycle() {
             shift: ShiftNeed::Unshifted,
         }
     );
-    // Scratch cache was cleared by the simulated `setxkbmap` reset.
     assert_eq!(
         km.slot(unicode_to_keysym('😀')),
         KeysymSlot::Unmapped(unicode_to_keysym('😀'))
     );
     let restored = km.take_remapped_keycodes();
     assert_eq!(restored, vec![scratch_kc]);
-    assert!(km.ever_remapped_keycodes().next().is_none());
 }

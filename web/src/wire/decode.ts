@@ -1,6 +1,6 @@
-// Strict protobuf-to-domain decoding for all 8 top-level messages in proto/voxl.proto.
+// Strict protobuf-to-domain decoding for all 8 top-level messages in proto/skiff.proto.
 
-import * as pb from '../gen/voxl_pb.js';
+import * as pb from '../gen/skiff_pb.js';
 import {
 	decodeAudioChannels,
 	decodeButton,
@@ -10,6 +10,9 @@ import {
 	decodeKeyUsage,
 	decodeLock,
 	decodeScrollPhase,
+	decodeTabletButton,
+	decodeTabletTip,
+	decodeTabletTool,
 	decodeTold,
 } from './enums.ts';
 import { ProtocolError } from './errors.ts';
@@ -45,6 +48,11 @@ import type {
 	Representation,
 	Scroll,
 	Selection,
+	TabletButtonChange,
+	TabletFrame,
+	TabletMotion,
+	TabletProximityIn,
+	TabletSample,
 	TextCommit,
 	TextDelete,
 	ToPage,
@@ -74,6 +82,9 @@ import {
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
+	validateTabletMotion,
+	validateTabletProximityIn,
+	validateTabletSample,
 	validateTextCommit,
 	validateTextDelete,
 } from './validate.ts';
@@ -381,6 +392,125 @@ function decodeTookMsg(m: pb.Took): Took {
 	return { version: m.version };
 }
 
+function decodeTabletButtonChangeMsg(
+	m: pb.TabletButtonChange
+): TabletButtonChange {
+	checkUnknown(m);
+	requireField(
+		pb.TabletButtonChangeSchema,
+		m,
+		'button',
+		'tablet_button_change.button'
+	);
+	requireField(
+		pb.TabletButtonChangeSchema,
+		m,
+		'state',
+		'tablet_button_change.state'
+	);
+	return {
+		button: decodeTabletButton(m.button),
+		state: decodeButtonState(m.state),
+	};
+}
+
+function decodeTabletSampleMsg(m: pb.TabletSample): TabletSample {
+	checkUnknown(m);
+	if (m.at === undefined) {
+		throw new ProtocolError('MISSING_REQUIRED', 'tablet_sample.at');
+	}
+	requireField(pb.TabletSampleSchema, m, 'pressure', 'tablet_sample.pressure');
+	requireField(pb.TabletSampleSchema, m, 'distance', 'tablet_sample.distance');
+	requireField(
+		pb.TabletSampleSchema,
+		m,
+		'tiltX256',
+		'tablet_sample.tilt_x_256'
+	);
+	requireField(
+		pb.TabletSampleSchema,
+		m,
+		'tiltY256',
+		'tablet_sample.tilt_y_256'
+	);
+	requireField(
+		pb.TabletSampleSchema,
+		m,
+		'rotation256',
+		'tablet_sample.rotation_256'
+	);
+	requireField(pb.TabletSampleSchema, m, 'dtUs', 'tablet_sample.dt_us');
+	return validateTabletSample({
+		at: decodePointMsg(m.at),
+		pressure: m.pressure,
+		distance: m.distance,
+		tiltX256: m.tiltX256,
+		tiltY256: m.tiltY256,
+		rotation256: m.rotation256,
+		dtUs: m.dtUs,
+	});
+}
+
+function decodeTabletProximityInMsg(
+	m: pb.TabletProximityIn
+): TabletProximityIn {
+	checkUnknown(m);
+	requireField(
+		pb.TabletProximityInSchema,
+		m,
+		'tool',
+		'tablet_proximity_in.tool'
+	);
+	if (m.pose === undefined) {
+		throw new ProtocolError('MISSING_REQUIRED', 'tablet_proximity_in.pose');
+	}
+	return validateTabletProximityIn({
+		tool: decodeTabletTool(m.tool),
+		pose: decodeTabletSampleMsg(m.pose),
+	});
+}
+
+function decodeTabletMotionMsg(m: pb.TabletMotion): TabletMotion {
+	checkUnknown(m);
+	if (m.samples.length > 64) {
+		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.samples');
+	}
+	if (m.buttons.length > 3) {
+		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.buttons');
+	}
+	const samples = m.samples.map(decodeTabletSampleMsg);
+	const tip = hasField(pb.TabletMotionSchema, m, 'tip')
+		? decodeTabletTip(m.tip)
+		: undefined;
+	const buttons = m.buttons.map(decodeTabletButtonChangeMsg);
+	return validateTabletMotion({
+		samples,
+		...(tip !== undefined ? { tip } : {}),
+		buttons,
+	});
+}
+
+function decodeTabletFrameMsg(m: pb.TabletFrame): TabletFrame {
+	checkUnknown(m);
+	switch (m.event.case) {
+		case 'proximityIn':
+			return {
+				kind: 'proximityIn',
+				proximityIn: decodeTabletProximityInMsg(m.event.value),
+			};
+		case 'motion':
+			return {
+				kind: 'motion',
+				motion: decodeTabletMotionMsg(m.event.value),
+			};
+		case 'proximityOut':
+			checkUnknown(m.event.value);
+			return { kind: 'proximityOut' };
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'tablet_frame.event');
+	}
+}
+
 function decodeRelayEndedMsg(m: pb.RelayEnded): RelayEnded {
 	checkUnknown(m);
 	switch (m.why.case) {
@@ -506,6 +636,11 @@ function decodeUpMsg(m: pb.Up): Up {
 			return {
 				kind: 'micPacket',
 				micPacket: decodeAudioPacketMsg(m.is.value),
+			};
+		case 'tablet':
+			return {
+				kind: 'tablet',
+				tablet: decodeTabletFrameMsg(m.is.value),
 			};
 		case undefined:
 			throw new ProtocolError('MISSING_ONEOF', 'up.is');

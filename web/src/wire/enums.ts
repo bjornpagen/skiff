@@ -1,6 +1,6 @@
 // Closed-enum decoders and encoders between generated protobuf enums and domain vocabularies.
 
-import * as pb from '../gen/voxl_pb.js';
+import * as pb from '../gen/skiff_pb.js';
 import { ProtocolError } from './errors.ts';
 import { keyFromHid, type KeyUsage } from './keys.ts';
 import type {
@@ -11,6 +11,9 @@ import type {
 	KeyState,
 	Lock,
 	ScrollPhase,
+	TabletButton,
+	TabletTip,
+	TabletTool,
 	Told,
 } from './types.ts';
 
@@ -367,5 +370,80 @@ export function encodeCoding(v: Coding): pb.Coding {
 			return pb.Coding.KEY;
 		case 'delta':
 			return pb.Coding.DELTA;
+	}
+}
+
+const TABLET_TOOL_FROM_PB: Readonly<Record<pb.TabletTool, TabletTool>> = {
+	[pb.TabletTool.PEN]: 'pen',
+	[pb.TabletTool.ERASER]: 'eraser',
+};
+
+export function decodeTabletTool(raw: pb.TabletTool): TabletTool {
+	if (!Object.hasOwn(TABLET_TOOL_FROM_PB, raw)) {
+		throw new ProtocolError(
+			'UNKNOWN_FIELD',
+			`unknown TabletTool ${String(raw)}`
+		);
+	}
+	return TABLET_TOOL_FROM_PB[raw];
+}
+
+export function encodeTabletTool(v: TabletTool): pb.TabletTool {
+	switch (v) {
+		case 'pen':
+			return pb.TabletTool.PEN;
+		case 'eraser':
+			return pb.TabletTool.ERASER;
+	}
+}
+
+const TABLET_BUTTON_FROM_PB: Readonly<Record<pb.TabletButton, TabletButton>> = {
+	[pb.TabletButton.STYLUS]: 'stylus',
+	[pb.TabletButton.STYLUS2]: 'stylus2',
+	[pb.TabletButton.STYLUS3]: 'stylus3',
+};
+
+export function decodeTabletButton(raw: pb.TabletButton): TabletButton {
+	if (!Object.hasOwn(TABLET_BUTTON_FROM_PB, raw)) {
+		throw new ProtocolError(
+			'UNKNOWN_FIELD',
+			`unknown TabletButton ${String(raw)}`
+		);
+	}
+	return TABLET_BUTTON_FROM_PB[raw];
+}
+
+export function encodeTabletButton(v: TabletButton): pb.TabletButton {
+	switch (v) {
+		case 'stylus':
+			return pb.TabletButton.STYLUS;
+		case 'stylus2':
+			return pb.TabletButton.STYLUS2;
+		case 'stylus3':
+			return pb.TabletButton.STYLUS3;
+	}
+}
+
+const TABLET_TIP_FROM_PB: Readonly<Record<pb.TabletTip, TabletTip>> = {
+	[pb.TabletTip.UP]: 'up',
+	[pb.TabletTip.DOWN]: 'down',
+};
+
+export function decodeTabletTip(raw: pb.TabletTip): TabletTip {
+	if (!Object.hasOwn(TABLET_TIP_FROM_PB, raw)) {
+		throw new ProtocolError(
+			'UNKNOWN_FIELD',
+			`unknown TabletTip ${String(raw)}`
+		);
+	}
+	return TABLET_TIP_FROM_PB[raw];
+}
+
+export function encodeTabletTip(v: TabletTip): pb.TabletTip {
+	switch (v) {
+		case 'up':
+			return pb.TabletTip.UP;
+		case 'down':
+			return pb.TabletTip.DOWN;
 	}
 }

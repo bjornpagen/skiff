@@ -1,5 +1,5 @@
 // Shared invariant validation for both wire decoding and encoding.
-// Every boundary rule from proto/voxl.proto and src/protocol/types.rs lives here once.
+// Every boundary rule from proto/skiff.proto and src/protocol/types.rs lives here once.
 
 import {
 	CAPABILITY_LEN,
@@ -21,6 +21,9 @@ import type {
 	Representation,
 	Scroll,
 	Selection,
+	TabletMotion,
+	TabletProximityIn,
+	TabletSample,
 	TextCommit,
 	TextDelete,
 } from './types.ts';
@@ -46,6 +49,13 @@ const MAX_TEXT_DELETE_SIDE = 1024;
 const MAX_DISPLAY_SIDE = 16_384;
 const MIN_DISPLAY_SCALE = 30;
 const MAX_DISPLAY_SCALE = 1200;
+const MAX_TABLET_PRESSURE = 65_535;
+const MAX_TABLET_DISTANCE = 65_535;
+const MAX_TABLET_TILT_256 = 23_040;
+const MAX_TABLET_ROTATION_256 = 92_159;
+const MAX_TABLET_DT_US = 100_000;
+const MAX_TABLET_SAMPLES = 64;
+const MAX_TABLET_BUTTONS = 3;
 
 export { validateLinkUrl };
 
@@ -444,4 +454,85 @@ export function validateFrame(frame: Frame): Frame {
 		throw new ProtocolError('INVALID_LENGTH', 'frame.av1');
 	}
 	return frame;
+}
+
+export function validateTabletSample(sample: TabletSample): TabletSample {
+	validatePoint(sample.at);
+	if (
+		!Number.isInteger(sample.pressure) ||
+		sample.pressure < 0 ||
+		sample.pressure > MAX_TABLET_PRESSURE
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.pressure');
+	}
+	if (
+		!Number.isInteger(sample.distance) ||
+		sample.distance < 0 ||
+		sample.distance > MAX_TABLET_DISTANCE
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.distance');
+	}
+	if (
+		!Number.isInteger(sample.tiltX256) ||
+		sample.tiltX256 < -MAX_TABLET_TILT_256 ||
+		sample.tiltX256 > MAX_TABLET_TILT_256
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.tilt_x_256');
+	}
+	if (
+		!Number.isInteger(sample.tiltY256) ||
+		sample.tiltY256 < -MAX_TABLET_TILT_256 ||
+		sample.tiltY256 > MAX_TABLET_TILT_256
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.tilt_y_256');
+	}
+	if (
+		!Number.isInteger(sample.rotation256) ||
+		sample.rotation256 < 0 ||
+		sample.rotation256 > MAX_TABLET_ROTATION_256
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.rotation_256');
+	}
+	if (
+		!Number.isInteger(sample.dtUs) ||
+		sample.dtUs < 0 ||
+		sample.dtUs > MAX_TABLET_DT_US
+	) {
+		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.dt_us');
+	}
+	return sample;
+}
+
+export function validateTabletProximityIn(
+	prox: TabletProximityIn
+): TabletProximityIn {
+	validateTabletSample(prox.pose);
+	return prox;
+}
+
+export function validateTabletMotion(motion: TabletMotion): TabletMotion {
+	if (motion.samples.length > MAX_TABLET_SAMPLES) {
+		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.samples');
+	}
+	if (motion.buttons.length > MAX_TABLET_BUTTONS) {
+		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.buttons');
+	}
+	for (const sample of motion.samples) {
+		validateTabletSample(sample);
+	}
+	if (
+		motion.samples.length === 0 &&
+		motion.tip === undefined &&
+		motion.buttons.length === 0
+	) {
+		throw new ProtocolError('TABLET_MOTION_EMPTY', 'tablet_motion');
+	}
+	const seen = new Set<string>();
+	for (const change of motion.buttons) {
+		if (seen.has(change.button)) {
+			throw new ProtocolError('TABLET_BUTTONS_UNIQUE', 'tablet_motion.buttons');
+		}
+		seen.add(change.button);
+	}
+	return motion;
 }

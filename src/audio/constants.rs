@@ -24,7 +24,7 @@ pub const MIC_CHANNELS: AudioChannels = AudioChannels::Mono;
 /// Microphone frame duration: 20 ms (960 samples at 48 kHz).
 pub const MIC_FRAME_SAMPLES: AudioSamples = AudioSamples::Ms20;
 
-/// Maximum Opus packet payload bytes (matches `proto/voxl.proto`).
+/// Maximum Opus packet payload bytes (matches `proto/skiff.proto`).
 pub const MAX_OPUS_PACKET: usize = AudioPacket::MAX_OPUS_BYTES;
 
 /// Maximum PCM samples decoded from any single RFC 6716 Opus packet (120 ms at 48 kHz).

@@ -1,4 +1,4 @@
-//! voxl's log is written by a thread of its own, and every other thread only hands it lines.
+//! skiff's log is written by a thread of its own, and every other thread only hands it lines.
 //!
 //! Writing a line waits for whatever reads stderr. Under systemd that is a stream socket to
 //! journald, and when journald falls behind (writing its own files on a busy disk, say) the
@@ -14,13 +14,20 @@ use log::Log as _;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Maximum time [`exit`] waits for pending log lines to flush before terminating.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Saved wake handle installed by [`init`] so [`exit`] can flush with a bounded timeout.
+static LOG_WAKE: OnceLock<mpsc::SyncSender<Wake>> = OnceLock::new();
 
 /// Lines the queue holds while the log thread cannot write. Provisional: measured on a week
-/// of a live desktop's journal, which was not kept; `journalctl --user -u voxl` over a week
+/// of a live desktop's journal, which was not kept; `journalctl --user -u skiff` over a week
 /// measures it again (its busiest minute's lines). The busiest minute of a week of
 /// a live desktop's journal logged 1,683 lines (a resize failing over and over, 39 a
-/// second). Each line is a slot of `LINE` bytes, made when voxl starts, so the queue is
+/// second). Each line is a slot of `LINE` bytes, made when skiff starts, so the queue is
 /// half a megabyte. At 1,024 that minute's lines would be dropped after 26 s of a stalled
 /// writer; at 4,096 the memory doubles for more than any minute of that week logged.
 const QUEUED: usize = 2048;
@@ -28,7 +35,7 @@ const QUEUED: usize = 2048;
 /// The longest line kept, target and message, in bytes; a longer one is cut at a character
 /// and ends in `CUT`. Provisional, measured as `QUEUED` was (the week's longest line). The
 /// longest a week of a live desktop's journal held was 236: a RandR
-/// error of 225 under `voxl::video`. At 128 that line and every other X error would be cut;
+/// error of 225 under `skiff::video`. At 128 that line and every other X error would be cut;
 /// at 512 the queue doubles and no line of that week needed it.
 const LINE: usize = 256;
 
@@ -114,7 +121,7 @@ impl Line {
 }
 
 /// What wakes the log thread: lines are queued (each line in place, in a slot of the line
-/// queue made when voxl starts, so no line logged is an allocation), or a thread waits for
+/// queue made when skiff starts, so no line logged is an allocation), or a thread waits for
 /// every line it queued to be written.
 enum Wake {
     Lines,
@@ -199,19 +206,23 @@ impl log::Log for Logger {
 impl Writer {
     /// Writes lines as they come, until the `Logger` is gone.
     ///
-    /// Every line queued is followed by a wake, or by one already waiting, and the wakes are
-    /// read in order: so the lines a thread logged are written when the wake after them is
-    /// read, before a flush it asks for after them, and before the end, which comes only
-    /// once every wake is read.
+    /// Drains pending lines on `Wake::Lines`, BEFORE answering `Wake::Flush`, and on
+    /// `RecvError` (logger drop) so no queued lines are ever skipped or lost on flush/exit.
     fn run(self) {
         loop {
             match self.wake.recv() {
                 Ok(Wake::Lines) => self.drain(),
-                // A flush whose thread has stopped waiting is answered to nobody.
-                Ok(Wake::Flush(done)) => match done.send(()) {
-                    Ok(()) | Err(mpsc::SendError(())) => {}
-                },
-                Err(mpsc::RecvError) => return,
+                Ok(Wake::Flush(done)) => {
+                    self.drain();
+                    // A flush whose thread has stopped waiting is answered to nobody.
+                    match done.send(()) {
+                        Ok(()) | Err(mpsc::SendError(())) => {}
+                    }
+                }
+                Err(mpsc::RecvError) => {
+                    self.drain();
+                    return;
+                }
             }
         }
     }
@@ -247,24 +258,55 @@ impl Writer {
     }
 }
 
-/// Makes `writer` voxl's log, written by a thread of its own. A program that embeds voxl and
+/// Sends a bounded flush request to `wake` and waits at most `timeout` for completion.
+fn flush_within(wake: &mpsc::SyncSender<Wake>, timeout: Duration) -> bool {
+    let (done, written) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + timeout;
+    let mut pending = Some(Wake::Flush(done));
+    loop {
+        match wake.try_send(pending.take().expect("flush request")) {
+            Ok(()) => break,
+            Err(TrySendError::Full(returned)) => {
+                pending = Some(returned);
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2).min(deadline - now));
+            }
+            Err(TrySendError::Disconnected(_)) => return true,
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    written.recv_timeout(remaining).is_ok()
+}
+
+/// Makes `writer` skiff's log, written by a thread of its own. A program that embeds skiff and
 /// has set a logger keeps its own.
 pub fn init(writer: env_logger::Logger) {
     let max = writer.filter();
     let (logger, writer) = queue(writer, QUEUED);
+    let wake_for_exit = logger.wake.clone();
     std::thread::Builder::new()
         .name("log".into())
         .spawn(move || writer.run())
         .expect("the log thread");
     // Refused, the logger is dropped, and with it the log thread's queue: the thread ends.
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        let _ = LOG_WAKE.set(wake_for_exit);
         log::set_max_level(max);
     }
 }
 
-/// Ends the process once every line logged before is written.
+/// Ends the process once pending log lines flush (bounded to 200 ms so a stalled stderr
+/// pipe can never hang shutdown).
 pub fn exit(code: i32) -> ! {
-    log::logger().flush();
+    match LOG_WAKE.get() {
+        Some(wake) => {
+            let _ = flush_within(wake, EXIT_FLUSH_TIMEOUT);
+        }
+        None => log::logger().flush(),
+    }
     std::process::exit(code)
 }
 
@@ -311,7 +353,7 @@ mod tests {
         logger.log(
             &log::Record::builder()
                 .level(log::Level::Info)
-                .target("voxl::video")
+                .target("skiff::video")
                 .args(format_args!("{message}"))
                 .build(),
         );
@@ -319,11 +361,11 @@ mod tests {
 
     /// The writer's text for `message`, logged by `info`.
     fn written(message: &str) -> String {
-        format!("INFO voxl::video {message}\n")
+        format!("INFO skiff::video {message}\n")
     }
 
     fn dropped(n: usize) -> String {
-        format!("WARN voxl::logging {n} log lines dropped: the log was not being written\n")
+        format!("WARN skiff::logging {n} log lines dropped: the log was not being written\n")
     }
 
     /// A stream thread logs while nothing writes the log: in bursts, into a queue whose
@@ -451,5 +493,39 @@ mod tests {
             );
             assert_eq!(line.level, log::Level::Warn);
         }
+    }
+
+    #[test]
+    fn flush_and_drop_always_drain_queued_lines_and_bounded_flush_does_not_hang() {
+        // 1. Even if a line is pushed while the 1-slot wake channel holds a Flush (no Wake::Lines
+        //    delivered after the line), Wake::Flush MUST drain the line before acknowledging.
+        let sink = Sink::default();
+        let (logger, writer) = queue(writer(&sink), 8);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        logger.wake.send(Wake::Flush(done_tx)).unwrap();
+        info(&logger, "raced-with-flush");
+        let t = std::thread::spawn(move || writer.run());
+        done_rx.recv().unwrap();
+        assert_eq!(sink.text(), written("raced-with-flush"));
+
+        // 2. Dropping logger drains any line queued without an accompanying wake.
+        info(&logger, "final-on-drop");
+        drop(logger);
+        t.join().unwrap();
+        assert_eq!(
+            sink.text(),
+            format!(
+                "{}{}",
+                written("raced-with-flush"),
+                written("final-on-drop")
+            )
+        );
+
+        // 3. Bounded flush returns false promptly when the log writer is stalled.
+        let (wake_tx, _wake_rx) = mpsc::sync_channel(1);
+        wake_tx.send(Wake::Lines).unwrap();
+        let t0 = Instant::now();
+        assert!(!flush_within(&wake_tx, Duration::from_millis(30)));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

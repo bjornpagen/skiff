@@ -13,6 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  proto:
+    name: Protobuf (lint + codegen drift check)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: brew install buf swift-protobuf esbuild
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/protoc-gen-buffa
+            ~/.cargo/bin/protoc-gen-buffa-packaging
+          key: buffa-codegen-${{ runner.os }}-0.9.2
+      - name: Install buffa codegen plugins
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/protoc-gen-buffa" ]; then
+            cargo install --locked --version 0.9.2 protoc-gen-buffa
+          fi
+          if [ ! -x "$HOME/.cargo/bin/protoc-gen-buffa-packaging" ]; then
+            cargo install --locked --version 0.9.2 protoc-gen-buffa-packaging
+          fi
+      - name: Check proto lint & committed generated code
+        run: ./proto/check
+
   web:
     name: Web (oxfmt, oxlint, tsgo, tests)
     runs-on: ubuntu-latest
@@ -41,7 +71,7 @@ jobs:
       - uses: actions/checkout@v4
       # The toolchain rust-toolchain.toml names, by the runner's rustup.
       - run: rustup toolchain install
-      # The native libraries (libaom, libyuv, Opus, PipeWire, xcb) and esbuild for build.rs
+      # The native libraries (libaom, libyuv, Opus, PipeWire) and esbuild for build.rs
       # come from shell.nix.
       - uses: cachix/install-nix-action@v31
         with:
@@ -66,9 +96,9 @@ jobs:
       - name: Package
         run: nix-shell --run 'cargo package --locked'
 
-  # The relay, daemon core tests, and Swift package (`apple/`) on macOS.
+  # The daemon, relay, and Swift package (`apple/`) on macOS.
   macos:
-    name: macOS (relay, Swift)
+    name: macOS (daemon, relay, Swift)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

@@ -1,6 +1,7 @@
 // Stateful wrapper around the pure viewer Session state machine.
 
-import { SCHEMA_DIGEST, type AudioWish } from '../wire/index.ts';
+import { SCHEMA_DIGEST } from '../wire/errors.ts';
+import type { AudioWish } from '../wire/types.ts';
 import type {
 	SessionAction,
 	SessionContext,

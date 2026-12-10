@@ -13,7 +13,7 @@ import {
 } from '@bufbuild/protobuf/reflect';
 import { createValidator } from '@bufbuild/protovalidate';
 import * as fpb from './gen/fixtures_pb.js';
-import * as pb from './gen/voxl_pb.js';
+import * as pb from './gen/skiff_pb.js';
 import {
 	Session,
 	codeOfEnd,

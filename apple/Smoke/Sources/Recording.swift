@@ -1,6 +1,6 @@
 import Foundation
-import Voxl
-import VoxlWire
+import Skiff
+import SkiffWire
 
 /// One recorded AV1 stream loaded from `apple/Fixtures/av1.binpb`.
 struct Recording: Sendable {
@@ -39,7 +39,7 @@ struct Recording: Sendable {
     }
 }
 
-/// Replays one recorded AV1 stream over in-memory `VoxlWire` streams.
+/// Replays one recorded AV1 stream over in-memory `SkiffWire` streams.
 actor RecordingPlayer {
     static let endedDetail = "the recording ended"
 
@@ -87,7 +87,7 @@ actor RecordingPlayer {
     }
 }
 
-// MARK: Minimal protobuf wire decoder for `voxl.fixtures.Av1Clip`
+// MARK: Minimal protobuf wire decoder for `skiff.fixtures.Av1Clip`
 
 private struct WireCursor {
     let bytes: [UInt8]

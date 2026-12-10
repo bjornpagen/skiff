@@ -1,7 +1,7 @@
-# The app's Xcode project, as xcodegen makes it: `xcodegen` here writes Voxl.xcodeproj,
+# The app's Xcode project, as xcodegen makes it: `xcodegen` here writes Skiff.xcodeproj,
 # which is not in the repository. Whose app it is, and which app group it reads, are no
 # part of it either (App.xcconfig).
-name: Voxl
+name: Skiff
 options:
   deploymentTarget:
     iOS: "26.0"
@@ -9,10 +9,10 @@ configFiles:
   Debug: App.xcconfig
   Release: App.xcconfig
 packages:
-  Voxl:
+  Skiff:
     path: ..
 targets:
-  VoxlApp:
+  SkiffApp:
     type: application
     platform: iOS
     sources:
@@ -21,27 +21,27 @@ targets:
       - path: AppIcon.icon
       - path: Settings.bundle
     dependencies:
-      - package: Voxl
-        product: Voxl
-      - package: Voxl
-        product: VoxlWire
-      - package: Voxl
-        product: VoxlSockets
-      - package: Voxl
-        product: VoxlView
+      - package: Skiff
+        product: Skiff
+      - package: Skiff
+        product: SkiffWire
+      - package: Skiff
+        product: SkiffSockets
+      - package: Skiff
+        product: SkiffView
     settings:
       base:
-        PRODUCT_NAME: Voxl
-        PRODUCT_MODULE_NAME: VoxlApp
+        PRODUCT_NAME: Skiff
+        PRODUCT_MODULE_NAME: SkiffApp
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         MARKETING_VERSION: "1"
         CURRENT_PROJECT_VERSION: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        CODE_SIGN_ENTITLEMENTS: Voxl.entitlements
+        CODE_SIGN_ENTITLEMENTS: Skiff.entitlements
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Voxl
+        INFOPLIST_KEY_CFBundleDisplayName: Skiff
         INFOPLIST_KEY_UIStatusBarHidden: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

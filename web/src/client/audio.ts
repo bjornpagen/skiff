@@ -2,14 +2,22 @@
 // Sets up the AudioContext + AudioWorklet + direct worker MessageChannel, syncs AudioWish
 // with browser autoplay unlock and the toolbar speaker toggle, and reflects AudioStatus.
 
-import { AUDIO_SAMPLE_RATE, type PlayerOptions } from '../audio-format.ts';
-import type { AudioStatus, AudioWish } from '../wire/index.ts';
+import {
+	AUDIO_SAMPLE_RATE,
+	type PlayerControlMsg,
+	type PlayerOptions,
+} from '../audio-format.ts';
+import type { AudioStatus, AudioWish } from '../wire/types.ts';
 import { button, type ClientHost } from './app.ts';
 
 type PlayerState =
 	| { readonly s: 'idle' }
 	| { readonly s: 'starting' }
-	| { readonly s: 'ready'; readonly ac: AudioContext }
+	| {
+			readonly s: 'ready';
+			readonly ac: AudioContext;
+			readonly node: AudioWorkletNode;
+	  }
 	| { readonly s: 'unavailable'; readonly detail: string };
 
 export interface AudioController {
@@ -29,6 +37,12 @@ export function createAudio(host: ClientHost): AudioController {
 	let desired: AudioWish = 'on';
 	let sentWish: AudioWish = 'off';
 	let remoteStatus: AudioStatus = { kind: 'off' };
+
+	function resetWorklet(): void {
+		if (player.s !== 'ready') return;
+		const msg: PlayerControlMsg = { t: 'reset' };
+		player.node.port.postMessage(msg, []);
+	}
 
 	function syncWish(): void {
 		const effective: AudioWish =
@@ -71,7 +85,17 @@ export function createAudio(host: ClientHost): AudioController {
 		try {
 			await ac.resume();
 		} catch (err) {
-			console.warn('[voxl] audio resume failed', err);
+			console.warn('[skiff] audio resume failed', err);
+		}
+		syncWish();
+		renderButton();
+	}
+
+	async function suspendContext(ac: AudioContext): Promise<void> {
+		try {
+			await ac.suspend();
+		} catch (err) {
+			console.warn('[skiff] audio suspend failed', err);
 		}
 		syncWish();
 		renderButton();
@@ -96,8 +120,12 @@ export function createAudio(host: ClientHost): AudioController {
 			return;
 		}
 
+		const baseLatency =
+			Number.isFinite(ac.baseLatency) && ac.baseLatency > 0
+				? ac.baseLatency
+				: 0;
 		const options: PlayerOptions = {
-			deviceFrames: Math.round(ac.baseLatency * ac.sampleRate),
+			deviceFrames: Math.round(baseLatency * ac.sampleRate),
 		};
 		const node = new AudioWorkletNode(ac, 'pcm-player', {
 			outputChannelCount: [2],
@@ -105,7 +133,8 @@ export function createAudio(host: ClientHost): AudioController {
 		});
 		node.connect(ac.destination);
 		const ch = new MessageChannel();
-		node.port.postMessage({ port: ch.port2 }, [ch.port2]);
+		const portMsg: PlayerControlMsg = { t: 'port', port: ch.port2 };
+		node.port.postMessage(portMsg, [ch.port2]);
 		host.post({ t: 'audioPort', port: ch.port1 }, [ch.port1]);
 
 		ac.addEventListener('statechange', () => {
@@ -113,9 +142,12 @@ export function createAudio(host: ClientHost): AudioController {
 			renderButton();
 		});
 
-		player = { s: 'ready', ac };
+		player = { s: 'ready', ac, node };
 		if (desired === 'on' && ac.state !== 'running') {
 			await resumeContext(ac);
+		} else if (desired === 'off' && ac.state === 'running') {
+			resetWorklet();
+			await suspendContext(ac);
 		} else {
 			syncWish();
 			renderButton();
@@ -150,6 +182,11 @@ export function createAudio(host: ClientHost): AudioController {
 		desired = desired === 'on' ? 'off' : 'on';
 		if (desired === 'on') {
 			unlock();
+		} else {
+			resetWorklet();
+			if (player.s === 'ready' && player.ac.state === 'running') {
+				void suspendContext(player.ac);
+			}
 		}
 		syncWish();
 		renderButton();
@@ -165,6 +202,7 @@ export function createAudio(host: ClientHost): AudioController {
 		},
 		onClosed() {
 			remoteStatus = { kind: 'off' };
+			resetWorklet();
 			renderButton();
 		},
 		initialWish() {

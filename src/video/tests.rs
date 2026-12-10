@@ -37,7 +37,7 @@ fn make_job(
     rng: &mut Xorshift,
 ) -> Job {
     let mut slot = FrameSlot::new(SlotId::A, w, h);
-    for p in &mut slot.i420.y {
+    for p in slot.i420.y_mut() {
         *p = rng.below(256) as u8;
     }
     if let Some((l, t, r, b)) = partial_rect {
@@ -152,28 +152,31 @@ fn pacing_step_and_decide_obey_wait_priorities_and_preserve_damage_on_skip() {
         Encoder::Running(Buffer::Home(())),
         Encoder::Running(Buffer::Away),
     ];
-    let sinces = [
-        Duration::ZERO,
-        min_interval - Duration::from_nanos(1),
-        min_interval,
-        Duration::from_secs(1),
+    let captured_cases = [
+        (None, None),
+        (Some(Duration::ZERO), Some(min_interval)),
+        (
+            Some(min_interval - Duration::from_nanos(1)),
+            Some(Duration::from_nanos(1)),
+        ),
+        (Some(min_interval), None),
+        (Some(Duration::from_secs(1)), None),
     ];
 
     for pending in pendings {
-        for since in sinces {
+        for (since_opt, early) in captured_cases {
             for audience in [Audience::Nobody, Audience::Chain, Audience::Starting] {
                 for encoder in encoders {
                     let look = Look {
                         audience,
                         pending,
                         now,
-                        captured: now - since,
+                        captured: since_opt.map(|s| now - s),
                         min_interval,
                     };
                     let got = step(look, encoder);
                     let still = (pending == Pending::Clean || encoder == Encoder::Stopped(()))
                         && audience == Audience::Chain;
-                    let early = (since < min_interval).then(|| min_interval - since);
                     let want = match (audience, still, early, encoder) {
                         (Audience::Nobody, _, _, _) => Step::Wait(Wait::Gate, encoder),
                         (_, true, _, _) => Step::Wait(Wait::Change, encoder),
@@ -465,4 +468,182 @@ fn cursor_from_argb32_packs_premultiplied_le_bgra8_without_unpremultiplying() {
         img.bgra(),
         &[0x10, 0x20, 0x40, 0x80, 0x80, 0x00, 0xFF, 0xFF]
     );
+}
+
+#[test]
+fn dirty_bands_prevents_l_shape_fullscreen_inflation() {
+    let t0 = Instant::now();
+    // 1600x1600 (100x100 macroblocks): tall narrow vertical scrollbar touching a full-width
+    // bottom status bar forms an L-shape. Merging them would inflate pixels ~31x.
+    let mut d = Damage::new(1600, 1600);
+    d.add_rect(0, 0, 32, 1280, t0);
+    d.add_rect(0, 1280, 1600, 1296, t0);
+    let mut map = ActiveMap::new(1600, 1600);
+    d.take_into(&mut map);
+
+    let bands: Vec<Band> = map.dirty_bands().collect();
+    assert_eq!(
+        bands,
+        vec![
+            Band {
+                x0: 0,
+                y0: 0,
+                x1: 32,
+                y1: 1280,
+            },
+            Band {
+                x0: 0,
+                y0: 1280,
+                x1: 1600,
+                y1: 1296,
+            },
+        ]
+    );
+
+    // Inverted L-shape (full-width top bar touching narrow vertical strip) also stays <= 2x.
+    let mut d2 = Damage::new(1600, 1600);
+    d2.add_rect(0, 0, 1600, 16, t0);
+    d2.add_rect(0, 16, 32, 1296, t0);
+    d2.take_into(&mut map);
+    let inv_bands: Vec<Band> = map.dirty_bands().collect();
+    assert!(
+        inv_bands.len() >= 2,
+        "inverted L-shape should split instead of full-screen merge: {inv_bands:?}"
+    );
+    let converted_px: u64 = inv_bands
+        .iter()
+        .map(|b| u64::from(b.x1 - b.x0) * u64::from(b.y1 - b.y0))
+        .sum();
+    let true_dirty_px = 1600u64 * 16 + 32u64 * 1280;
+    assert!(
+        converted_px <= true_dirty_px * 2,
+        "converted {converted_px} px exceeded 2x true dirty {true_dirty_px} px"
+    );
+}
+
+#[test]
+fn capture_loop_supports_push_backend_set_active_and_single_call_capture_into() {
+    use super::capture::{capture_loop, Capture};
+    use crate::convert::I420;
+    use crate::seat::Waitable;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct PushMockCapture {
+        w: u32,
+        h: u32,
+        damage: Damage,
+        rebuild: Arc<AtomicBool>,
+        active_transitions: Arc<parking_lot::Mutex<Vec<bool>>>,
+        capture_into_calls: Arc<AtomicUsize>,
+    }
+
+    impl Capture for PushMockCapture {
+        fn size(&self) -> (u32, u32) {
+            (self.w, self.h)
+        }
+        fn fd(&self) -> Option<Waitable<'_>> {
+            None
+        }
+        fn pump(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_active(&mut self, active: bool) -> Result<(), String> {
+            self.active_transitions.lock().push(active);
+            Ok(())
+        }
+        fn needs_rebuild(&self) -> bool {
+            self.rebuild.load(Ordering::Acquire)
+        }
+        fn pending(&self) -> Pending {
+            self.damage.pending()
+        }
+        fn clear_damage(&mut self) {
+            self.damage.clear();
+        }
+        fn take_damage_into(&mut self, dst: &mut ActiveMap) -> Pending {
+            self.damage.take_into(dst)
+        }
+        fn full(&self) -> Band {
+            Band {
+                x0: 0,
+                y0: 0,
+                x1: self.w,
+                y1: self.h,
+            }
+        }
+        fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+            Ok(vec![0u8; (self.w * self.h * 4) as usize])
+        }
+        fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+            assert!(!bands.is_empty());
+            self.capture_into_calls.fetch_add(1, Ordering::AcqRel);
+            dst.y_mut().fill(128);
+            Ok(())
+        }
+    }
+
+    struct NoopResize;
+    impl Resize for NoopResize {
+        fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
+            Ok((wish.width(), wish.height()))
+        }
+    }
+
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let rebuild = Arc::new(AtomicBool::new(false));
+    let active_transitions = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let capture_into_calls = Arc::new(AtomicUsize::new(0));
+    let mut cap = PushMockCapture {
+        w: 64,
+        h: 64,
+        damage: Damage::new(64, 64),
+        rebuild: rebuild.clone(),
+        active_transitions: active_transitions.clone(),
+        capture_into_calls: capture_into_calls.clone(),
+    };
+    let coded = test_stream(64, 64);
+    let desk_t = desk.clone();
+    let handle = std::thread::spawn(move || {
+        let mut screen = NoopResize;
+        capture_loop(&mut cap, coded, desk_t, &mut screen)
+    });
+
+    // Wait briefly until idle capture loop sets `set_active(false)`.
+    for _ in 0..50 {
+        if active_transitions.lock().as_slice() == [false] {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(active_transitions.lock().as_slice(), &[false]);
+
+    // Seat and watch a viewer -> should call `set_active(true)` and capture keyframe via `capture_into`.
+    let mut joined = desk.join().unwrap();
+    let Down::Open(open) = futures_util::FutureExt::now_or_never(joined.control_rx.recv())
+        .flatten()
+        .unwrap()
+    else {
+        panic!("expected Open");
+    };
+    desk.attach(&LaneOpening {
+        capability: open.capability,
+        holds: Holds::Nothing,
+    })
+    .unwrap();
+    desk.watch(joined.token, Holds::Nothing);
+
+    for _ in 0..100 {
+        if capture_into_calls.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(capture_into_calls.load(Ordering::Acquire) >= 1);
+    assert_eq!(active_transitions.lock().as_slice(), &[false, true]);
+
+    // Signal rebuild -> capture_loop exits cleanly with Ok(()).
+    rebuild.store(true, Ordering::Release);
+    desk.wake();
+    handle.join().unwrap().unwrap();
 }

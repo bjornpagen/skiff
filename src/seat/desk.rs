@@ -7,10 +7,11 @@ use super::stats::Stats;
 use super::token::{SeatToken, TokenMint};
 use super::wake::Wake;
 use crate::audio::AudioCommand;
+use crate::backend::ClipboardSink;
 use crate::event::DesktopInput;
 use crate::protocol::{
     AudioPacket, AudioWish, Capability, Codec, Cursor, DisplayWish, Down, Failure, Holds,
-    LaneOpening, MicWish, Open, SchemaDigest,
+    LaneOpening, MicWish, Open, SchemaDigest, Selection,
 };
 use crate::session::query::Snapshot;
 use crate::session::sender::{Lane, Writer};
@@ -28,15 +29,20 @@ pub struct Joined {
 }
 
 /// Shared daemon core holding the single [`Seat`].
+///
+/// Lock hierarchy: `seat` is ALWAYS acquired before any of `latest_cursor`, `input`,
+/// `audio_cmd`, `clipboard`, `resize_req`, or a `Link`'s `Lane` mutex. None of those inner
+/// locks ever acquire `seat`.
 pub struct Desk {
     pub(super) seat: Mutex<Seat>,
     tokens: TokenMint,
     versions: AtomicU32,
-    codec: Codec,
+    codec: Mutex<Codec>,
     pub(super) latest_cursor: Mutex<Option<Cursor>>,
     pub waker: Wake,
     input: Mutex<Option<mpsc::Sender<DesktopInput>>>,
     audio_cmd: Mutex<Option<mpsc::Sender<AudioCommand>>>,
+    clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
     pub resize_req: Mutex<Option<DisplayWish>>,
     pub snapshots: Mutex<Vec<oneshot::Sender<Arc<Snapshot>>>>,
     pub stats: Stats,
@@ -50,11 +56,12 @@ impl Desk {
             seat: Mutex::new(Seat::Empty),
             tokens: TokenMint::new(),
             versions: AtomicU32::new(0),
-            codec,
+            codec: Mutex::new(codec),
             latest_cursor: Mutex::new(None),
             waker: Wake::new()?,
             input: Mutex::new(None),
             audio_cmd: Mutex::new(None),
+            clipboard: Mutex::new(None),
             resize_req: Mutex::new(None),
             snapshots: Mutex::new(Vec::new()),
             stats: Stats::default(),
@@ -70,6 +77,14 @@ impl Desk {
         *self.audio_cmd.lock() = tx;
     }
 
+    pub fn set_clipboard(&self, sink: Option<Arc<dyn ClipboardSink>>) {
+        *self.clipboard.lock() = sink;
+    }
+
+    pub fn set_codec(&self, codec: Codec) {
+        *self.codec.lock() = codec;
+    }
+
     pub fn wake(&self) {
         self.waker.signal();
     }
@@ -82,36 +97,45 @@ impl Desk {
         self.versions.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(super) fn peek_version(&self) -> u32 {
+        self.versions.load(Ordering::Relaxed)
+    }
+
     /// Seats a new session, displacing any previous occupant atomically and synchronously
-    /// releasing all inputs and audio before returning the new handle.
+    /// releasing all inputs, pending resizes, and audio before returning the new handle.
     pub fn join(&self) -> Result<Joined, getrandom::Error> {
         let capability = Capability::mint()?;
         let token = self.tokens.next();
         let (control, control_rx) = sink::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
+        let codec = self.codec.lock().clone();
         control.send(Down::Open(Open {
             capability: capability.clone(),
-            codec: self.codec.clone(),
+            codec,
             schema: SchemaDigest::CURRENT,
         }));
-        if let Some(cursor) = self.latest_cursor.lock().clone() {
-            control.send(Down::Cursor(cursor));
-        }
 
-        let session = Box::new(Session::new(token, control, cancel_tx, capability));
         let displaced = {
             let mut seat = self.seat.lock();
-            match std::mem::replace(&mut *seat, Seat::Taken(session)) {
+            if let Some(cursor) = self.latest_cursor.lock().clone() {
+                control.send(Down::Cursor(cursor));
+            }
+            let session = Box::new(Session::new(token, control, cancel_tx, capability));
+            let old = match std::mem::replace(&mut *seat, Seat::Taken(session)) {
                 Seat::Taken(old) => Some(*old),
                 Seat::Empty => None,
+            };
+            *self.resize_req.lock() = None;
+            if let Some(ref old) = old {
+                self.push_input(DesktopInput::ReleaseAll);
+                self.push_audio(AudioCommand::SessionEnded(old.token));
             }
+            old
         };
 
         if let Some(old) = displaced {
             old.displace();
-            self.push_input(DesktopInput::ReleaseAll);
-            self.push_audio(AudioCommand::SessionEnded);
         }
         self.wake();
 
@@ -139,16 +163,12 @@ impl Desk {
         Some((token, writer))
     }
 
-    pub fn with_writer_lane<R>(
-        &self,
-        token: SeatToken,
-        writer: &Writer,
-        f: impl FnOnce(&mut Lane) -> R,
-    ) -> Option<R> {
+    /// Returns a cloned handle to the seated lane matching `(token, writer)` so socket I/O
+    /// never holds `Desk::seat`.
+    pub fn lane_for_writer(&self, token: SeatToken, writer: &Writer) -> Option<Arc<Mutex<Lane>>> {
         let mut seat = self.seat.lock();
         let session = seat.matching(token)?;
-        let lane = session.link.lane_for_writer(writer)?;
-        Some(f(lane))
+        session.link.lane_for_writer(writer)
     }
 
     pub fn lose_lane(&self, token: SeatToken, writer: &Writer) {
@@ -205,12 +225,25 @@ impl Desk {
         }
     }
 
+    pub fn send_selection(&self, token: SeatToken, sel: Selection) {
+        let sink = {
+            let seat = self.seat.lock();
+            if matches!(&*seat, Seat::Taken(s) if s.token == token) {
+                self.clipboard.lock().clone()
+            } else {
+                None
+            }
+        };
+        if let Some(sink) = sink {
+            sink.set_selection(sel);
+        }
+    }
+
     pub fn set_audio(&self, token: SeatToken, wish: AudioWish) {
         let mut seat = self.seat.lock();
         if let Some(session) = seat.matching(token) {
             session.audio = wish;
-            drop(seat);
-            self.push_audio(AudioCommand::SetAudio(wish));
+            self.push_audio(AudioCommand::SetAudio(token, wish));
         }
     }
 
@@ -218,21 +251,28 @@ impl Desk {
         let mut seat = self.seat.lock();
         if let Some(session) = seat.matching(token) {
             session.mic = wish;
-            drop(seat);
-            self.push_audio(AudioCommand::SetMic(wish));
+            self.push_audio(AudioCommand::SetMic(token, wish));
         }
     }
 
     pub fn mic_packet(&self, token: SeatToken, packet: AudioPacket) {
         let seat = self.seat.lock();
         if matches!(&*seat, Seat::Taken(s) if s.token == token && s.mic == MicWish::On) {
-            drop(seat);
-            self.push_audio(AudioCommand::MicPacket(packet));
+            self.push_audio(AudioCommand::MicPacket(token, packet));
         }
     }
 
     pub fn refuse(&self, token: SeatToken, detail: &str) {
-        let removed = self.seat.lock().take_matching(token);
+        let removed = {
+            let mut seat = self.seat.lock();
+            let removed = seat.take_matching(token);
+            if removed.is_some() {
+                *self.resize_req.lock() = None;
+                self.push_input(DesktopInput::ReleaseAll);
+                self.push_audio(AudioCommand::SessionEnded(token));
+            }
+            removed
+        };
         if let Some(session) = removed {
             let trimmed: String = detail.chars().take(Failure::MAX_LEN).collect();
             let failure = Failure::new(if trimmed.is_empty() {
@@ -242,18 +282,23 @@ impl Desk {
             })
             .expect("non-empty bounded refusal");
             session.refuse(failure);
-            self.push_input(DesktopInput::ReleaseAll);
-            self.push_audio(AudioCommand::SessionEnded);
             self.wake();
         }
     }
 
     pub fn leave(&self, token: SeatToken) {
-        let removed = self.seat.lock().take_matching(token);
+        let removed = {
+            let mut seat = self.seat.lock();
+            let removed = seat.take_matching(token);
+            if removed.is_some() {
+                *self.resize_req.lock() = None;
+                self.push_input(DesktopInput::ReleaseAll);
+                self.push_audio(AudioCommand::SessionEnded(token));
+            }
+            removed
+        };
         if let Some(session) = removed {
             session.close();
-            self.push_input(DesktopInput::ReleaseAll);
-            self.push_audio(AudioCommand::SessionEnded);
             self.wake();
         }
     }

@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>VoxlAppGroup</key>
-	<string>$(VOXL_APP_GROUP)</string>
-	<key>VoxlMounterURL</key>
-	<string>$(VOXL_MOUNTER_URL)</string>
+	<key>SkiffAppGroup</key>
+	<string>$(SKIFF_APP_GROUP)</string>
+	<key>SkiffMounterURL</key>
+	<string>$(SKIFF_MOUNTER_URL)</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Stream microphone audio to the remote desktop when enabled.</string>
 	<key>CFBundleURLTypes</key>
@@ -15,7 +15,7 @@
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>voxl</string>
+				<string>skiff</string>
 			</array>
 		</dict>
 	</array>

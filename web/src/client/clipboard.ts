@@ -1,21 +1,34 @@
 // Browser clipboard integration for canonical bare-MIME Selection messages.
 // Supports text/plain, text/html, and image/png (converting other pasted images via OffscreenCanvas).
 
-import type { Representation, Selection } from '../wire/index.ts';
+import { MAX_SELECTION_BYTES } from '../wire/errors.ts';
+import type { Representation, Selection } from '../wire/types.ts';
 import { buildSelection, selectionsEqual } from './clipboard-codec.ts';
 
 const WEB_WRITABLE_MIMES = new Set(['text/plain', 'text/html', 'image/png']);
+const MAX_IMAGE_DIM = 8192;
 
 async function fileToPngBytes(file: File): Promise<Uint8Array> {
 	if (file.type === 'image/png') {
+		if (file.size > MAX_SELECTION_BYTES) {
+			throw new Error(
+				`skiff: pasted PNG (${file.size} bytes) exceeds ${MAX_SELECTION_BYTES} bytes`
+			);
+		}
 		return new Uint8Array(await file.arrayBuffer());
 	}
 	const bmp = await createImageBitmap(file);
 	try {
+		if (bmp.width > MAX_IMAGE_DIM || bmp.height > MAX_IMAGE_DIM) {
+			throw new Error(
+				`skiff: pasted image ${bmp.width}x${bmp.height} exceeds ${MAX_IMAGE_DIM}x${MAX_IMAGE_DIM}`
+			);
+		}
 		const canvas = new OffscreenCanvas(bmp.width, bmp.height);
 		const ctx = canvas.getContext('2d');
-		if (ctx === null)
-			throw new Error('voxl: OffscreenCanvas without 2D context');
+		if (ctx === null) {
+			throw new Error('skiff: OffscreenCanvas without 2D context');
+		}
 		ctx.drawImage(bmp, 0, 0);
 		const blob = await canvas.convertToBlob({ type: 'image/png' });
 		return new Uint8Array(await blob.arrayBuffer());
@@ -49,7 +62,7 @@ export async function readPasteSelection(
 				const png = await fileToPngBytes(file);
 				candidates.push({ kind: 'bytes', mime: 'image/png', data: png });
 			} catch (err) {
-				console.warn('[voxl] image paste conversion failed', err);
+				console.warn('[skiff] image paste conversion failed', err);
 			}
 		}
 	}
@@ -61,58 +74,104 @@ export interface ClipboardController {
 	flush(): void;
 	onRemote(selection: Selection): void;
 	noteLocal(selection: Selection): void;
+	onClosed(): void;
 }
+
+type WriteTrigger = 'remote' | 'focus' | 'gesture';
+type RetryMode = 'none' | 'focusOrGesture' | 'gestureOnly';
 
 export function createClipboard(): ClipboardController {
 	let last: Selection | undefined = undefined;
 	let pending: Selection | undefined = undefined;
+	let inFlight = false;
+	let retryMode: RetryMode = 'none';
 
-	async function write(selection: Selection): Promise<void> {
-		const items: Record<string, Blob> = {};
-		let plainText: string | undefined = undefined;
-		let count = 0;
-
-		for (const rep of selection.representations) {
-			if (!WEB_WRITABLE_MIMES.has(rep.mime)) continue;
-			if (rep.kind === 'text') {
-				if (rep.mime === 'text/plain') plainText = rep.text;
-				items[rep.mime] = new Blob([rep.text], { type: rep.mime });
-				count++;
-			} else {
-				items[rep.mime] = new Blob([new Uint8Array(rep.data)], {
-					type: rep.mime,
-				});
-				count++;
-			}
-		}
-
-		if (count === 0) {
-			if (pending === selection) pending = undefined;
-			return;
-		}
-
+	async function runWrite(trigger: WriteTrigger): Promise<void> {
+		if (inFlight || pending === undefined) return;
+		const selection = pending;
+		inFlight = true;
 		try {
-			if (count === 1 && plainText !== undefined) {
-				await navigator.clipboard.writeText(plainText);
-			} else {
-				await navigator.clipboard.write([new ClipboardItem(items)]);
+			const items: Record<string, Blob> = {};
+			let plainText: string | undefined = undefined;
+			let count = 0;
+
+			for (const rep of selection.representations) {
+				if (!WEB_WRITABLE_MIMES.has(rep.mime)) continue;
+				if (rep.kind === 'text') {
+					if (rep.mime === 'text/plain') plainText = rep.text;
+					items[rep.mime] = new Blob([rep.text], { type: rep.mime });
+					count++;
+				} else {
+					items[rep.mime] = new Blob([new Uint8Array(rep.data)], {
+						type: rep.mime,
+					});
+					count++;
+				}
 			}
-			if (pending === selection) pending = undefined;
-		} catch (err) {
-			// Browsers refuse clipboard writes without document focus; retry on next focus/gesture.
-			if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
-				console.warn('[voxl] clipboard write failed', err);
-				if (pending === selection) pending = undefined;
+
+			if (count === 0) {
+				if (pending === selection) {
+					pending = undefined;
+					retryMode = 'none';
+				}
+				return;
+			}
+
+			try {
+				if (count === 1 && plainText !== undefined) {
+					await navigator.clipboard.writeText(plainText);
+				} else {
+					await navigator.clipboard.write([new ClipboardItem(items)]);
+				}
+				if (pending === selection) {
+					pending = undefined;
+					retryMode = 'none';
+				}
+			} catch (err) {
+				if (err instanceof DOMException && err.name === 'NotAllowedError') {
+					if (pending === selection) {
+						// If a gesture-triggered write was denied, permission is blocked: drop pending
+						// so subsequent keystrokes never allocate multi-MiB Blobs in a tight loop.
+						if (trigger === 'gesture') {
+							pending = undefined;
+							retryMode = 'none';
+						} else if (trigger === 'focus') {
+							retryMode = 'gestureOnly';
+						} else {
+							retryMode = document.hasFocus()
+								? 'gestureOnly'
+								: 'focusOrGesture';
+						}
+					}
+				} else {
+					console.warn('[skiff] clipboard write failed', err);
+					if (pending === selection) {
+						pending = undefined;
+						retryMode = 'none';
+					}
+				}
+			}
+		} finally {
+			inFlight = false;
+			if (pending !== undefined && pending !== selection) {
+				void runWrite('remote');
 			}
 		}
 	}
 
 	function flush(): void {
-		if (pending === undefined) return;
-		void write(pending);
+		if (retryMode === 'none' || pending === undefined || inFlight) return;
+		retryMode = 'none';
+		void runWrite('gesture');
 	}
 
-	window.addEventListener('focus', flush);
+	window.addEventListener('focus', () => {
+		if (retryMode !== 'focusOrGesture' || pending === undefined || inFlight) {
+			return;
+		}
+		retryMode = 'none';
+		void runWrite('focus');
+	});
 
 	return {
 		flush,
@@ -120,10 +179,16 @@ export function createClipboard(): ClipboardController {
 			if (selectionsEqual(selection, last)) return;
 			last = selection;
 			pending = selection;
-			flush();
+			retryMode = 'none';
+			void runWrite('remote');
 		},
 		noteLocal(selection: Selection) {
 			last = selection;
+		},
+		onClosed() {
+			last = undefined;
+			pending = undefined;
+			retryMode = 'none';
 		},
 	};
 }

@@ -6,7 +6,7 @@
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ButtonState, Key, KeyState, KeyboardEnter, Lock, PointerFrame, Scroll, ScrollPhase,
-    TextCommit, TextDelete,
+    TabletButton, TabletFrame, TabletTip, TabletTool, TextCommit, TextDelete,
 };
 use std::collections::HashSet;
 
@@ -43,6 +43,26 @@ const fn lock_bit(lock: Lock) -> u8 {
     }
 }
 
+const fn tablet_button_bit(button: TabletButton) -> u8 {
+    match button {
+        TabletButton::Stylus => 1 << 0,
+        TabletButton::Stylus2 => 1 << 1,
+        TabletButton::Stylus3 => 1 << 2,
+    }
+}
+
+/// Stylus proximity, tip contact, and barrel button state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TabletState {
+    #[default]
+    OutOfProximity,
+    InProximity {
+        tool: TabletTool,
+        tip_down: bool,
+        held_buttons: u8,
+    },
+}
+
 /// Keyboard focus state: held keys and lock bitmask exist only while focused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum KeyboardFocus {
@@ -54,13 +74,14 @@ enum KeyboardFocus {
     },
 }
 
-/// Per-session synchronous model of keyboard focus, held keys, held buttons, locks, and
-/// continuous scroll gesture phase.
+/// Per-session synchronous model of keyboard focus, held keys, held buttons, locks,
+/// continuous scroll gesture phase, and stylus proximity/tip/barrel buttons.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputState {
     keyboard: KeyboardFocus,
     held_buttons: u8,
     scroll_active: bool,
+    tablet: TabletState,
 }
 
 impl InputState {
@@ -97,6 +118,34 @@ impl InputState {
     #[cfg(test)]
     pub fn is_scroll_active(&self) -> bool {
         self.scroll_active
+    }
+
+    #[cfg(test)]
+    pub fn is_tablet_in_proximity(&self) -> bool {
+        matches!(self.tablet, TabletState::InProximity { .. })
+    }
+
+    #[cfg(test)]
+    pub fn tablet_tool(&self) -> Option<TabletTool> {
+        match self.tablet {
+            TabletState::OutOfProximity => None,
+            TabletState::InProximity { tool, .. } => Some(tool),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_tablet_tip_down(&self) -> bool {
+        matches!(self.tablet, TabletState::InProximity { tip_down: true, .. })
+    }
+
+    #[cfg(test)]
+    pub fn is_tablet_button_held(&self, button: TabletButton) -> bool {
+        match self.tablet {
+            TabletState::OutOfProximity => false,
+            TabletState::InProximity { held_buttons, .. } => {
+                held_buttons & tablet_button_bit(button) != 0
+            }
+        }
     }
 
     /// Validates and applies `KeyboardEnter`. Refuses if already focused.
@@ -167,7 +216,73 @@ impl InputState {
         Ok(())
     }
 
-    /// Idempotent focus leave: releases all held keys, buttons, locks, and scroll phase.
+    /// Validates and applies a [`TabletFrame`] transition atomically before mutating state.
+    pub fn on_tablet(&mut self, frame: &TabletFrame) -> Result<(), InputRefused> {
+        match frame {
+            TabletFrame::ProximityIn(prox) => {
+                if matches!(self.tablet, TabletState::InProximity { .. }) {
+                    return Err(InputRefused("tablet already in proximity"));
+                }
+                self.tablet = TabletState::InProximity {
+                    tool: prox.tool,
+                    tip_down: false,
+                    held_buttons: 0,
+                };
+                Ok(())
+            }
+            TabletFrame::Motion(motion) => {
+                let TabletState::InProximity {
+                    tool,
+                    tip_down,
+                    held_buttons,
+                } = self.tablet
+                else {
+                    return Err(InputRefused("tablet motion outside proximity"));
+                };
+                let next_tip_down = match (motion.tip(), tip_down) {
+                    (None, cur) => cur,
+                    (Some(TabletTip::Down), false) => true,
+                    (Some(TabletTip::Down), true) => {
+                        return Err(InputRefused("tablet tip already down"));
+                    }
+                    (Some(TabletTip::Up), true) => false,
+                    (Some(TabletTip::Up), false) => {
+                        return Err(InputRefused("tablet tip already up"));
+                    }
+                };
+                let mut next_buttons = held_buttons;
+                for change in motion.buttons() {
+                    let bit = tablet_button_bit(change.button);
+                    let held = next_buttons & bit != 0;
+                    match (change.state, held) {
+                        (ButtonState::Pressed, true) => {
+                            return Err(InputRefused("tablet button already held"));
+                        }
+                        (ButtonState::Pressed, false) => next_buttons |= bit,
+                        (ButtonState::Released, false) => {
+                            return Err(InputRefused("release of unheld tablet button"));
+                        }
+                        (ButtonState::Released, true) => next_buttons &= !bit,
+                    }
+                }
+                self.tablet = TabletState::InProximity {
+                    tool,
+                    tip_down: next_tip_down,
+                    held_buttons: next_buttons,
+                };
+                Ok(())
+            }
+            TabletFrame::ProximityOut => {
+                if !matches!(self.tablet, TabletState::InProximity { .. }) {
+                    return Err(InputRefused("tablet proximity_out outside proximity"));
+                }
+                self.tablet = TabletState::OutOfProximity;
+                Ok(())
+            }
+        }
+    }
+
+    /// Idempotent focus leave: releases all held keys, buttons, locks, scroll phase, and tablet state.
     pub fn on_leave(&mut self) {
         self.reset();
     }
@@ -187,5 +302,6 @@ impl InputState {
         self.keyboard = KeyboardFocus::Unfocused;
         self.held_buttons = 0;
         self.scroll_active = false;
+        self.tablet = TabletState::OutOfProximity;
     }
 }

@@ -6,12 +6,8 @@
 //   and macOS Meta keyup swallowing are reconciled before reaching the wire.
 // - Paste shortcuts hold and queue subsequent key events in order until clipboard read completes.
 
-import {
-	keyFromDomCode,
-	type KeyUsage,
-	type Lock,
-	type Up,
-} from '../wire/index.ts';
+import { keyFromDomCode, type KeyUsage } from '../wire/keys.ts';
+import type { Lock, Up } from '../wire/types.ts';
 
 export interface DomKeyEvent {
 	readonly code: string;
@@ -165,6 +161,7 @@ export class KeyboardState {
 		}
 
 		if (allowPasteDefer && this.#isPasteShortcut(e)) {
+			this.#pasteGen++;
 			this.#paste = {
 				s: 'awaitingPaste',
 				trigger: usage,
@@ -179,6 +176,7 @@ export class KeyboardState {
 	}
 
 	keyUp(e: DomKeyEvent): readonly Up[] {
+		if (e.isComposing) return [];
 		const usage = keyFromDomCode(e.code);
 		if (usage === undefined) return [];
 
@@ -188,8 +186,10 @@ export class KeyboardState {
 		}
 		if (this.#paste.s === 'awaitingPaste') {
 			this.#paste.queued.push({ kind: 'up', event: e });
-			// If the paste trigger releases before any browser paste event fired, flush now.
-			if (this.#paste.trigger === usage) {
+			// If the paste trigger or its accelerator modifier releases before any browser
+			// paste event fired (e.g. macOS swallows KeyV keyup while Meta is held), flush now.
+			const accelFamily: ModFamily = this.#isMac ? 'meta' : 'ctrl';
+			if (this.#paste.trigger === usage || familyOf(usage) === accelFamily) {
 				return this.#flushQueuedPaste();
 			}
 			return [];
@@ -206,6 +206,14 @@ export class KeyboardState {
 			this.#paste = { s: 'readingClipboard', queued: this.#paste.queued };
 		}
 		return this.#pasteGen;
+	}
+
+	/** Bounded safety flush if a browser `paste` event never arrives for `awaitingPaste`. */
+	flushAwaitingPaste(generation: number): readonly Up[] {
+		if (generation !== this.#pasteGen || this.#paste.s !== 'awaitingPaste') {
+			return [];
+		}
+		return this.#flushQueuedPaste();
 	}
 
 	/** Flushes queued key events in order once clipboard reading settles (ignored if stale). */
@@ -244,9 +252,12 @@ export class KeyboardState {
 	}
 
 	#isPasteShortcut(e: DomKeyEvent): boolean {
-		if (e.repeat || e.altKey) return false;
-		const accel = this.#isMac ? e.metaKey : e.ctrlKey;
-		if (!accel) return false;
+		if (e.repeat || e.altKey || e.shiftKey) return false;
+		if (this.#isMac) {
+			if (!e.metaKey || e.ctrlKey) return false;
+		} else {
+			if (!e.ctrlKey || e.metaKey) return false;
+		}
 		return e.key === 'v' || e.key === 'V';
 	}
 
@@ -267,24 +278,37 @@ export class KeyboardState {
 		return ups;
 	}
 
-	#reconcileEnteredMods(
+	#reconcileHeldMods(
 		e: DomKeyEvent,
 		skipFamily: ModFamily | undefined,
 		ups: Up[]
 	): void {
-		for (const [family, synthUsage] of this.#enteredMods.entries()) {
-			if (family === skipFamily) continue;
+		const stale: KeyUsage[] = [];
+		let releaseMeta = false;
+		for (const held of this.#held) {
+			const family = familyOf(held);
+			if (family === undefined || family === skipFamily) continue;
 			if (!flagOf(e, family)) {
-				this.#enteredMods.delete(family);
-				if (this.#held.delete(synthUsage)) {
-					if (this.#isMac && family === 'meta') {
-						this.#releaseNonModifiers(ups);
-					}
-					ups.push({
-						kind: 'key',
-						key: { usage: synthUsage, state: 'released' },
-					});
+				stale.push(held);
+				if (this.#isMac && family === 'meta') {
+					releaseMeta = true;
 				}
+			}
+		}
+		if (stale.length === 0) return;
+		if (releaseMeta) {
+			this.#releaseNonModifiers(ups);
+		}
+		for (const mod of stale) {
+			if (this.#held.delete(mod)) {
+				const family = familyOf(mod);
+				if (family !== undefined && this.#enteredMods.get(family) === mod) {
+					this.#enteredMods.delete(family);
+				}
+				ups.push({
+					kind: 'key',
+					key: { usage: mod, state: 'released' },
+				});
 			}
 		}
 	}
@@ -311,16 +335,23 @@ export class KeyboardState {
 					this.#enteredMods.set(family, mod);
 				}
 			}
+			// Browsers toggle getModifierState('CapsLock'/'NumLock') to the post-press state
+			// on the keydown event itself; send the pre-press lock state in KeyboardEnter so
+			// the following Key(pressed) toggles the daemon to match rather than inverting it.
+			const capsBefore =
+				usage === 'CapsLock' && !e.repeat ? !e.capsLock : e.capsLock;
+			const numBefore =
+				usage === 'NumLock' && !e.repeat ? !e.numLock : e.numLock;
 			const locked: Lock[] = [];
-			if (e.capsLock) locked.push('caps');
-			if (e.numLock) locked.push('num');
+			if (capsBefore) locked.push('caps');
+			if (numBefore) locked.push('num');
 			this.#entered = true;
 			ups.push({
 				kind: 'keyboardEnter',
 				keyboardEnter: { pressed, locked },
 			});
 		} else {
-			this.#reconcileEnteredMods(e, ownFamily, ups);
+			this.#reconcileHeldMods(e, ownFamily, ups);
 			// Explicit non-repeat press of a modifier family replaces any synthesized entry for that family.
 			if (!e.repeat && ownFamily !== undefined) {
 				const synth = this.#enteredMods.get(ownFamily);
@@ -390,6 +421,6 @@ export class KeyboardState {
 			}
 		}
 
-		this.#reconcileEnteredMods(e, undefined, ups);
+		this.#reconcileHeldMods(e, undefined, ups);
 	}
 }

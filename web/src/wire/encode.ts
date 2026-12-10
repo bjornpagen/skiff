@@ -1,7 +1,7 @@
-// Strict domain-to-protobuf encoding for all 8 top-level messages in proto/voxl.proto.
+// Strict domain-to-protobuf encoding for all 8 top-level messages in proto/skiff.proto.
 
 import { create, toBinary } from '@bufbuild/protobuf';
-import * as pb from '../gen/voxl_pb.js';
+import * as pb from '../gen/skiff_pb.js';
 import {
 	encodeAudioChannels,
 	encodeButton,
@@ -11,6 +11,9 @@ import {
 	encodeKeyUsage,
 	encodeLock,
 	encodeScrollPhase,
+	encodeTabletButton,
+	encodeTabletTip,
+	encodeTabletTool,
 	encodeTold,
 } from './enums.ts';
 import { MAX_MESSAGE, ProtocolError } from './errors.ts';
@@ -40,6 +43,11 @@ import type {
 	Representation,
 	Scroll,
 	Selection,
+	TabletButtonChange,
+	TabletFrame,
+	TabletMotion,
+	TabletProximityIn,
+	TabletSample,
 	TextCommit,
 	TextDelete,
 	ToPage,
@@ -65,6 +73,9 @@ import {
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
+	validateTabletMotion,
+	validateTabletProximityIn,
+	validateTabletSample,
 	validateTextCommit,
 	validateTextDelete,
 } from './validate.ts';
@@ -319,6 +330,71 @@ function toTookProto(v: Took): pb.Took {
 	return create(pb.TookSchema, { version: v.version });
 }
 
+function toTabletButtonChangeProto(
+	v: TabletButtonChange
+): pb.TabletButtonChange {
+	return create(pb.TabletButtonChangeSchema, {
+		button: encodeTabletButton(v.button),
+		state: encodeButtonState(v.state),
+	});
+}
+
+function toTabletSampleProto(v: TabletSample): pb.TabletSample {
+	validateTabletSample(v);
+	return create(pb.TabletSampleSchema, {
+		at: toPointProto(v.at),
+		pressure: v.pressure,
+		distance: v.distance,
+		tiltX256: v.tiltX256,
+		tiltY256: v.tiltY256,
+		rotation256: v.rotation256,
+		dtUs: v.dtUs,
+	});
+}
+
+function toTabletProximityInProto(v: TabletProximityIn): pb.TabletProximityIn {
+	validateTabletProximityIn(v);
+	return create(pb.TabletProximityInSchema, {
+		tool: encodeTabletTool(v.tool),
+		pose: toTabletSampleProto(v.pose),
+	});
+}
+
+function toTabletMotionProto(v: TabletMotion): pb.TabletMotion {
+	validateTabletMotion(v);
+	return create(pb.TabletMotionSchema, {
+		samples: v.samples.map(toTabletSampleProto),
+		...(v.tip !== undefined ? { tip: encodeTabletTip(v.tip) } : {}),
+		buttons: v.buttons.map(toTabletButtonChangeProto),
+	});
+}
+
+function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
+	switch (v.kind) {
+		case 'proximityIn':
+			return create(pb.TabletFrameSchema, {
+				event: {
+					case: 'proximityIn',
+					value: toTabletProximityInProto(v.proximityIn),
+				},
+			});
+		case 'motion':
+			return create(pb.TabletFrameSchema, {
+				event: {
+					case: 'motion',
+					value: toTabletMotionProto(v.motion),
+				},
+			});
+		case 'proximityOut':
+			return create(pb.TabletFrameSchema, {
+				event: {
+					case: 'proximityOut',
+					value: create(pb.TabletProximityOutSchema),
+				},
+			});
+	}
+}
+
 function toRelayEndedProto(v: RelayEnded): pb.RelayEnded {
 	switch (v.kind) {
 		case 'noDoor':
@@ -445,6 +521,10 @@ function toUpProto(v: Up): pb.Up {
 		case 'micPacket':
 			return create(pb.UpSchema, {
 				is: { case: 'micPacket', value: toAudioPacketProto(v.micPacket) },
+			});
+		case 'tablet':
+			return create(pb.UpSchema, {
+				is: { case: 'tablet', value: toTabletFrameProto(v.tablet) },
 			});
 	}
 }

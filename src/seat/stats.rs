@@ -1,4 +1,4 @@
-//! Pipeline statistics reported by `voxl stats`.
+//! Pipeline statistics reported by `skiff stats`.
 
 use crate::histogram::{ByOctave, Histogram, Sizes};
 use crate::protocol::Coding;

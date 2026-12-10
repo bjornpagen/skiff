@@ -1,5 +1,5 @@
 // SharedArrayBuffer counters and 4-bit log-linear histograms between worker and page.
-// Exposed on the main thread via `window.voxlStats`.
+// Exposed on the main thread via `window.skiffStats`.
 
 /** Running totals in the shared array, wrapping at 2^32. */
 export const Count = {
@@ -110,15 +110,15 @@ function spread(from: Reading, to: Reading, time: Time): Spread | null {
 		if (p50 < 0 && before >= half) p50 = least(i) / US_PER_MS;
 		if (before >= tail) return { p50, p99: least(i) / US_PER_MS };
 	}
-	throw new Error('voxl stats: a spread whose times are in no bucket');
+	throw new Error('skiff stats: a spread whose times are in no bucket');
 }
 
 function between(from: Reading, to: Reading): Rates {
 	const moved = (c: Counter) => (to.totals[c] - from.totals[c]) >>> 0;
 	const seconds = (to.at - from.at) / 1000;
 	return {
-		fps: moved(Count.Frames) / seconds,
-		kbps: (moved(Count.Bytes) * 8) / 1000 / seconds,
+		fps: seconds > 0 ? moved(Count.Frames) / seconds : 0,
+		kbps: seconds > 0 ? (moved(Count.Bytes) * 8) / 1000 / seconds : 0,
 		decodeKeyMs: spread(from, to, Timed.DecodeKey),
 		decodeDeltaMs: spread(from, to, Timed.DecodeDelta),
 		pipeMs: spread(from, to, Timed.Pipe),
@@ -149,6 +149,9 @@ export class Meter {
 		if (Atomics.load(this.counts, HOLDS) === 0) return { s: 'idle' };
 		const at = Math.floor(now);
 		const back = ((at >>> 0) - Atomics.load(this.counts, SINCE)) >>> 0;
+		// Guard against cross-thread timeOrigin skew (worker slightly ahead of page clock),
+		// which would otherwise underflow unsigned 32-bit subtraction to ~49.7 days.
+		if (back >= 0x8000_0000) return { s: 'decoding', since: at };
 		return { s: 'decoding', since: at - back };
 	}
 }

@@ -180,9 +180,10 @@ mod linux {
                 return Err(format!("opus_encoder_create failed: {err}"));
             }
             let enc = Self(raw);
+            let bitrate_c = c_int::try_from(bitrate)
+                .map_err(|_| format!("opus bitrate out of c_int range: {bitrate}"))?;
             // SAFETY: valid encoder handle and bitrate integer argument.
-            let ctl =
-                unsafe { opus_encoder_ctl(enc.0, OPUS_SET_BITRATE_REQUEST, bitrate as c_int) };
+            let ctl = unsafe { opus_encoder_ctl(enc.0, OPUS_SET_BITRATE_REQUEST, bitrate_c) };
             if ctl != OPUS_OK {
                 return Err(format!("opus bitrate control failed: {ctl}"));
             }
@@ -195,12 +196,14 @@ mod linux {
             frame_samples: usize,
             out: &mut [u8],
         ) -> Result<usize, String> {
+            let frame_size = c_int::try_from(frame_samples)
+                .map_err(|_| format!("opus frame_samples out of c_int range: {frame_samples}"))?;
             // SAFETY: valid encoder, `pcm` has `frame_samples * channels` samples, `out` is writable.
             let n = unsafe {
                 opus_encode(
                     self.0,
                     pcm.as_ptr(),
-                    frame_samples as c_int,
+                    frame_size,
                     out.as_mut_ptr(),
                     out.len().min(i32::MAX as usize) as i32,
                 )
@@ -244,7 +247,7 @@ mod linux {
             out: &mut [i16],
             channels: usize,
         ) -> Result<usize, String> {
-            let max_frame_samples = (out.len() / channels) as c_int;
+            let max_frame_samples = (out.len() / channels).min(c_int::MAX as usize) as c_int;
             // SAFETY: valid decoder, packet slice, and output PCM buffer of `max_frame_samples * channels`.
             let n = unsafe {
                 opus_decode(

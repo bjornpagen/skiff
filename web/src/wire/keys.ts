@@ -1,5 +1,5 @@
 // Physical USB HID Keyboard/Keypad usages (usage page 0x07).
-// Exactly the 144 usages in 0x04..0xE7 matching proto/voxl.proto KeyUsage and
+// Exactly the 144 usages in 0x04..0xE7 matching proto/skiff.proto KeyUsage and
 // Chromium ui/events/keycodes/dom/dom_code_data.inc.
 
 const KEY_ENTRIES = [

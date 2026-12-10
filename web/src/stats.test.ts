@@ -244,4 +244,33 @@ for (let seed = 1; seed <= RUNS; seed++) run(seed);
 for (const [clause, n] of Object.entries(reached)) {
 	if (!n) throw new Error(`stats.test: no run reached ${clause}`);
 }
+
+// Explicit regression checks: zero/negative elapsed time and cross-thread clock skew.
+{
+	const meter = new Meter(1000);
+	Atomics.add(meter.counts, Count.Frames, 5);
+	Atomics.add(meter.counts, Count.Bytes, 4000);
+	const zeroDelta = meter.read(1000);
+	if (zeroDelta.fps !== 0 || zeroDelta.kbps !== 0) {
+		throw new Error(
+			`zero-delta read must return 0 fps/kbps, got ${JSON.stringify(zeroDelta)}`
+		);
+	}
+	const negDelta = meter.read(950);
+	if (negDelta.fps !== 0 || negDelta.kbps !== 0) {
+		throw new Error(
+			`negative-delta read must return 0 fps/kbps, got ${JSON.stringify(negDelta)}`
+		);
+	}
+
+	// Worker timestamp 5 ms ahead of main-thread clock must clamp to `now` instead of 49.7d underflow.
+	holds(meter.counts, { s: 'decoding', since: 1_700_000_000_005 });
+	const skewed = meter.decoder(1_700_000_000_000);
+	if (skewed.s !== 'decoding' || skewed.since !== 1_700_000_000_000) {
+		throw new Error(
+			`clock skew underflowed decoder.since: ${JSON.stringify(skewed)}`
+		);
+	}
+}
+
 console.log(`stats: ${RUNS} runs ok`, reached);

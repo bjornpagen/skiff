@@ -1,14 +1,15 @@
 //! The daemon's two unix sockets, bound where the flags say, each with the mode its callers
 //! need: the control socket only for this user, the lane socket also for the tunnel's group.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::net::{UnixListener, UnixStream};
 
 /// Who may connect to a socket, as its file's mode says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
-    /// The daemon's own user (`voxl attach` over ssh): 0600. The peer's uid is checked
+    /// The daemon's own user (`skiff attach` over ssh): 0600. The peer's uid is checked
     /// as well (`peer`), so a mode loosened by hand lets nobody else in.
     User,
     /// The user and the socket's group, which the tunnel's user is in: 0660.
@@ -93,6 +94,34 @@ fn clear(path: &Path) -> std::io::Result<Before> {
     }
 }
 
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Creates a private `0700` staging subdirectory inside `parent` so the bound socket
+/// receives its final `chmod` BEFORE being atomically renamed to `path` (zero window where
+/// the socket exists with umask-default permissions, without mutating process-wide `umask`).
+fn create_staging_dir(parent: &Path) -> std::io::Result<StagingDir> {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..64 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".b{n}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(StagingDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate staging directory for socket bind",
+    ))
+}
+
 fn listener(what: &'static str, path: &Path, mode: Mode) -> Result<UnixListener, Unbound> {
     if clear(path).map_err(unbound(what, path))? == Before::Left {
         log::info!(
@@ -100,8 +129,16 @@ fn listener(what: &'static str, path: &Path, mode: Mode) -> Result<UnixListener,
             path.display()
         );
     }
-    let l = UnixListener::bind(path).map_err(unbound(what, path))?;
-    chmod(path, mode).map_err(unbound(what, path))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = create_staging_dir(parent).map_err(unbound(what, path))?;
+    let staged = stage.0.join("s");
+    let l = UnixListener::bind(&staged).map_err(unbound(what, path))?;
+    chmod(&staged, mode).map_err(unbound(what, path))?;
+    std::fs::rename(&staged, path).map_err(unbound(what, path))?;
+    drop(stage);
     Ok(l)
 }
 
@@ -167,7 +204,7 @@ mod tests {
     /// was. Over the two sockets, each in each state its path can be in.
     #[tokio::test]
     async fn a_socket_binds_over_only_what_a_stopped_daemon_left() {
-        let dir = std::env::temp_dir().join(format!("voxl-listen-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("skiff-listen-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let folder = Folder(dir);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;

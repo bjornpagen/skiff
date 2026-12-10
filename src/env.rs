@@ -1,19 +1,40 @@
-//! The environment voxl runs in: the variables that configure it, read once when voxl
+//! The environment skiff runs in: the variables that configure it, read once when skiff
 //! starts and handed to what each one changes.
 
 use std::ffi::OsString;
 
-/// The environment every part of voxl reads: how it logs.
+/// The environment every part of skiff reads: how it logs.
 pub struct Env {
     /// What env_logger logs, and how.
     pub log: Log,
 }
 
-/// The environment the daemon reads besides: the desktop it streams.
+/// Optional explicit display backend selector on Linux (`--backend auto|wayland|x11`).
 #[cfg(any(target_os = "linux", test))]
-pub struct Desktop {
-    /// `DISPLAY`: the X display.
-    pub display: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendChoice {
+    Auto,
+    Wayland,
+    X11,
+}
+
+/// Representation-first desktop backend selected for the daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    #[cfg(target_os = "linux")]
+    Wayland { display: String },
+    #[cfg(target_os = "linux")]
+    X11 { display: String },
+    #[cfg(target_os = "macos")]
+    Quartz,
+}
+
+/// Pure Linux desktop selection model testable on both Linux and macOS.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxDesktop {
+    Wayland { display: String },
+    X11 { display: String },
 }
 
 /// env_logger's two variables, as `env_logger::Builder::from_env` would read them.
@@ -45,7 +66,7 @@ impl Log {
 
 impl Env {
     /// Reads every variable through `var`, which gives a variable's value if it is set:
-    /// `std::env::var_os` for voxl's own environment. A variable that is set to what it
+    /// `std::env::var_os` for skiff's own environment. A variable that is set to what it
     /// cannot take (not text, or a style that is none of [`STYLES`]) is the error, the line
     /// that says so.
     pub fn read(var: impl Fn(&str) -> Option<OsString>) -> Result<Env, String> {
@@ -74,24 +95,62 @@ impl Env {
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl Desktop {
-    /// Reads the daemon's variables through `var`, as [`Env::read`] does: a variable it
-    /// needs that is unset, or one that holds what it cannot take, is the error, the line
-    /// that says so.
-    pub fn read(var: impl Fn(&str) -> Option<OsString>) -> Result<Desktop, String> {
-        let needed = |name: &str| {
-            var(name)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("${name} is not set; the daemon needs it"))
-        };
-        let text = |name: &str| {
-            needed(name)?
+impl LinuxDesktop {
+    pub(crate) fn read(
+        choice: BackendChoice,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<LinuxDesktop, String> {
+        let opt_text = |name: &str| match var(name) {
+            None => Ok(None),
+            Some(v) if v.is_empty() => Ok(None),
+            Some(v) => v
                 .into_string()
-                .map_err(|v| format!("${name}={v:?}: not text"))
+                .map(Some)
+                .map_err(|bad| format!("${name}={bad:?}: not text")),
         };
-        Ok(Desktop {
-            display: text("DISPLAY")?,
-        })
+        match choice {
+            BackendChoice::Wayland => {
+                let display = opt_text("WAYLAND_DISPLAY")?.ok_or_else(|| {
+                    "$WAYLAND_DISPLAY is not set; --backend wayland needs it".to_string()
+                })?;
+                Ok(LinuxDesktop::Wayland { display })
+            }
+            BackendChoice::X11 => {
+                let display = opt_text("DISPLAY")?
+                    .ok_or_else(|| "$DISPLAY is not set; --backend x11 needs it".to_string())?;
+                Ok(LinuxDesktop::X11 { display })
+            }
+            BackendChoice::Auto => {
+                if let Some(display) = opt_text("WAYLAND_DISPLAY")? {
+                    return Ok(LinuxDesktop::Wayland { display });
+                }
+                if let Some(display) = opt_text("DISPLAY")? {
+                    return Ok(LinuxDesktop::X11 { display });
+                }
+                Err(
+                    "neither $WAYLAND_DISPLAY nor $DISPLAY is set; the daemon needs a desktop"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+impl Desktop {
+    #[cfg(target_os = "linux")]
+    pub fn read(
+        choice: BackendChoice,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Desktop, String> {
+        match LinuxDesktop::read(choice, var)? {
+            LinuxDesktop::Wayland { display } => Ok(Desktop::Wayland { display }),
+            LinuxDesktop::X11 { display } => Ok(Desktop::X11 { display }),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn read(_var: impl Fn(&str) -> Option<OsString>) -> Result<Desktop, String> {
+        Ok(Desktop::Quartz)
     }
 }
 
@@ -99,23 +158,75 @@ impl Desktop {
 mod tests {
     use super::*;
 
-    /// The daemon's environment is read as it was set, and a display that is unset, empty
-    /// or not text is the error naming it.
+    /// Linux backend selection prefers WAYLAND_DISPLAY over DISPLAY in `Auto` mode, honors
+    /// explicit `--backend wayland|x11`, and refuses unset, empty, or non-UTF-8 display vars.
     #[test]
-    fn the_desktop_needs_its_display() {
+    fn linux_desktop_selects_wayland_or_x11_and_refuses_bad_env() {
         use std::os::unix::ffi::OsStringExt;
-        let set = |v: Option<OsString>| {
-            move |name: &str| (name == "DISPLAY").then(|| v.clone()).flatten()
+        let both = |wl: Option<OsString>, x: Option<OsString>| {
+            move |name: &str| match name {
+                "WAYLAND_DISPLAY" => wl.clone(),
+                "DISPLAY" => x.clone(),
+                _ => None,
+            }
         };
-        let d = Desktop::read(set(Some(":1".into()))).expect("a display is all it needs");
-        assert_eq!(d.display, ":1");
-        for missing in [
-            None,
+        assert_eq!(
+            LinuxDesktop::read(
+                BackendChoice::Auto,
+                both(Some("wayland-1".into()), Some(":1".into()))
+            ),
+            Ok(LinuxDesktop::Wayland {
+                display: "wayland-1".into()
+            })
+        );
+        assert_eq!(
+            LinuxDesktop::read(BackendChoice::Auto, both(None, Some(":1".into()))),
+            Ok(LinuxDesktop::X11 {
+                display: ":1".into()
+            })
+        );
+        assert_eq!(
+            LinuxDesktop::read(
+                BackendChoice::X11,
+                both(Some("wayland-1".into()), Some(":2".into()))
+            ),
+            Ok(LinuxDesktop::X11 {
+                display: ":2".into()
+            })
+        );
+        assert_eq!(
+            LinuxDesktop::read(BackendChoice::Wayland, both(Some("wayland-0".into()), None)),
+            Ok(LinuxDesktop::Wayland {
+                display: "wayland-0".into()
+            })
+        );
+        assert!(LinuxDesktop::read(BackendChoice::Auto, both(None, None)).is_err());
+        assert!(
+            LinuxDesktop::read(BackendChoice::Wayland, both(None, Some(":1".into())))
+                .is_err_and(|e| e.contains("WAYLAND_DISPLAY"))
+        );
+        assert!(
+            LinuxDesktop::read(BackendChoice::X11, both(Some("wayland-0".into()), None))
+                .is_err_and(|e| e.contains("DISPLAY"))
+        );
+        for bad in [
             Some(OsString::new()),
             Some(OsString::from_vec(b":1\xff".to_vec())),
         ] {
-            assert!(Desktop::read(set(missing)).is_err_and(|e| e.contains("DISPLAY")));
+            assert!(LinuxDesktop::read(BackendChoice::X11, both(None, bad))
+                .is_err_and(|e| e.contains("DISPLAY")));
         }
+        assert!(LinuxDesktop::read(
+            BackendChoice::Auto,
+            both(
+                Some(OsString::from_vec(b"wl\xff".to_vec())),
+                Some(":1".into())
+            )
+        )
+        .is_err_and(|e| e.contains("WAYLAND_DISPLAY")));
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(Desktop::read(|_| None), Ok(Desktop::Quartz));
     }
 
     /// The log's variables are read as they were set, and one set to what it cannot take is
@@ -134,7 +245,7 @@ mod tests {
             "",
             "on",
             "info",
-            "debug,voxl=trace",
+            "debug,skiff=trace",
         ];
         // What env_logger's documentation says each style word is.
         const MODEL: [(&str, env_logger::WriteStyle); 3] = [

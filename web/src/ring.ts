@@ -55,4 +55,10 @@ export class Ring {
 		}
 		this.#fill -= n;
 	}
+
+	/** Drops all buffered samples immediately (e.g. on mute or session close). */
+	clear(): void {
+		this.#wr = 0;
+		this.#fill = 0;
+	}
 }

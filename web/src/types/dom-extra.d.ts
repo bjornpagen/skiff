@@ -1,4 +1,4 @@
-// Browser APIs voxl uses that TypeScript's DOM library doesn't include yet.
+// Browser APIs skiff uses that TypeScript's DOM library doesn't include yet.
 
 // Insertable streams for video (Chromium): write VideoFrames into a MediaStreamTrack.
 interface MediaStreamTrackGenerator extends MediaStreamTrack {
@@ -25,5 +25,5 @@ interface Navigator {
 
 // Read by the bench tools (measure.mjs) and handy in the console: computed when read.
 interface Window {
-	readonly voxlStats: import('../stats').Stats;
+	readonly skiffStats: import('../stats').Stats;
 }

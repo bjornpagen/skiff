@@ -17,7 +17,7 @@ export const MIC_FRAME_SAMPLES = 960;
 /** Microphone frame duration in microseconds (20 ms). */
 export const MIC_FRAME_MICROS = 20_000;
 
-/** Maximum encoded Opus packet byte length allowed by proto/voxl.proto AudioPacket. */
+/** Maximum encoded Opus packet byte length allowed by proto/skiff.proto AudioPacket. */
 export const MAX_OPUS_PACKET_BYTES = 4096;
 
 /** Page -> desktop audio worklet (`processorOptions`). */
@@ -26,8 +26,16 @@ export interface PlayerOptions {
 	readonly deviceFrames: number;
 }
 
-/** Worker -> desktop audio worklet: one decoded stereo planar PCM chunk. */
-export interface PcmChunk {
-	readonly l: Float32Array;
-	readonly r: Float32Array;
-}
+/** Page -> desktop audio worklet control messages over `node.port`. */
+export type PlayerControlMsg =
+	| { readonly t: 'port'; readonly port: MessagePort }
+	| { readonly t: 'reset' };
+
+/** Worker -> desktop audio worklet messages over the transferred MessagePort. */
+export type AudioStreamMsg =
+	| {
+			readonly t: 'pcm';
+			readonly l: Float32Array;
+			readonly r: Float32Array;
+	  }
+	| { readonly t: 'reset' };

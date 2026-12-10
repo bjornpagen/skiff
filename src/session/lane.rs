@@ -3,67 +3,74 @@
 //! the non-blocking socket writer task.
 
 use super::sender::{Next, Writer};
-use crate::protocol::{Framer, LaneOpening, WireMessage as _};
+use crate::protocol::{Capability, Framer, LaneOpening, WireMessage as _, MAX_LANE_OPENING};
 use crate::seat::{Desk, SeatToken};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::OwnedWriteHalf;
-#[cfg(target_os = "linux")]
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Maximum reasonable size of a framed `LaneOpening` (32-byte capability + small `Holds`).
-const MAX_OPENING_READ: usize = 256;
+/// Handshake deadline for reading `LaneOpening` on `$RUNTIME/lane-stream`.
+const LANE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[cfg(target_os = "linux")]
+/// Maximum concurrent unauthenticated `LaneOpening` handshakes on `$RUNTIME/lane-stream`.
+const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+
+/// Backoff after a transient `accept` error (e.g. `EMFILE` / `ENFILE`).
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// RAII wrapper ensuring `Framer`'s buffered capability bytes are volatile-zeroed on every
+/// return path (success, decode error, EOF, timeout, or task cancellation).
+struct ScrubbingFramer(Framer);
+
+impl Drop for ScrubbingFramer {
+    fn drop(&mut self) {
+        self.0.scrub();
+    }
+}
+
 /// Accepts lane connections on `listener` until the daemon ends.
 pub async fn lanes(listener: UnixListener, desk: Arc<Desk>) {
+    let handshakes = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
-                tokio::spawn(lane(stream, desk.clone()));
+            Ok((stream, _)) => match handshakes.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    tokio::spawn(lane_with_permit(stream, desk.clone(), Some(permit)));
+                }
+                Err(_) => {
+                    log::warn!("lane handshake concurrency cap reached; closing connection");
+                    drop(stream);
+                }
+            },
+            Err(e) => {
+                log::warn!("lane accept: {e}");
+                tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
             }
-            Err(e) => log::warn!("lane accept: {e}"),
         }
     }
 }
 
 /// Handles one incoming lane connection: reads `LaneOpening`, attaches, and writes frames.
-pub(super) async fn lane(mut stream: tokio::net::UnixStream, desk: Arc<Desk>) {
-    let mut framer = Framer::new();
-    let mut buf = [0u8; MAX_OPENING_READ];
-    let mut total = 0usize;
-    let opening = loop {
-        match framer.next_frame() {
-            Ok(Some(payload)) => {
-                let res = LaneOpening::decode(payload);
-                zero(&mut buf);
-                match res {
-                    Ok(o) => break o,
-                    Err(_) => return,
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                zero(&mut buf);
-                return;
-            }
-        }
-        if total >= MAX_OPENING_READ {
-            zero(&mut buf);
-            return;
-        }
-        let n = match stream.read(&mut buf[..MAX_OPENING_READ - total]).await {
-            Ok(0) | Err(_) => {
-                zero(&mut buf);
-                return;
-            }
-            Ok(n) => n,
+#[cfg(test)]
+pub(super) async fn lane(stream: UnixStream, desk: Arc<Desk>) {
+    lane_with_permit(stream, desk, None).await;
+}
+
+async fn lane_with_permit(
+    mut stream: UnixStream,
+    desk: Arc<Desk>,
+    permit: Option<OwnedSemaphorePermit>,
+) {
+    let opening =
+        match tokio::time::timeout(LANE_HANDSHAKE_TIMEOUT, read_lane_opening(&mut stream)).await {
+            Ok(Some(o)) => o,
+            Ok(None) | Err(_) => return,
         };
-        total += n;
-        framer.push(&buf[..n]);
-        zero(&mut buf[..n]);
-    };
-    drop(framer);
+    // Release the handshake slot before entering long-lived streaming.
+    drop(permit);
 
     let Some((token, writer)) = desk.attach(&opening) else {
         return;
@@ -77,34 +84,58 @@ pub(super) async fn lane(mut stream: tokio::net::UnixStream, desk: Arc<Desk>) {
     }
 }
 
-fn zero(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: valid mutable reference into caller-owned buffer; volatile prevents elision.
-        unsafe { std::ptr::write_volatile(b, 0) };
+async fn read_lane_opening(stream: &mut UnixStream) -> Option<LaneOpening> {
+    let mut framer = ScrubbingFramer(Framer::with_max_message(MAX_LANE_OPENING));
+    let mut buf = [0u8; MAX_LANE_OPENING];
+    let mut total = 0usize;
+    loop {
+        match framer.0.next_frame_max(MAX_LANE_OPENING) {
+            Ok(Some(payload)) => {
+                let res = LaneOpening::decode(payload);
+                Capability::scrub(&mut buf);
+                return res.ok();
+            }
+            Ok(None) => {}
+            Err(_) => {
+                Capability::scrub(&mut buf);
+                return None;
+            }
+        }
+        if total >= MAX_LANE_OPENING {
+            Capability::scrub(&mut buf);
+            return None;
+        }
+        let n = match stream.read(&mut buf[..MAX_LANE_OPENING - total]).await {
+            Ok(0) | Err(_) => {
+                Capability::scrub(&mut buf);
+                return None;
+            }
+            Ok(n) => n,
+        };
+        total += n;
+        framer.0.push(&buf[..n]);
+        Capability::scrub(&mut buf[..n]);
     }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 async fn write_lane(desk: &Desk, token: SeatToken, writer: &Writer, socket: &OwnedWriteHalf) {
     loop {
-        let step = desk.with_writer_lane(token, writer, |lane| {
-            match lane.write(|bytes| socket.try_write(bytes)) {
-                Ok(next) => Ok(next),
-                Err(_) => Err(()),
-            }
-        });
+        let Some(lane) = desk.lane_for_writer(token, writer) else {
+            return;
+        };
+        let step = lane.lock().write(|bytes| socket.try_write(bytes));
+        drop(lane);
         match step {
-            Some(Ok(Next::Write)) => {}
-            Some(Ok(Next::Writable)) => tokio::select! {
+            Ok(Next::Write) => {}
+            Ok(Next::Writable) => tokio::select! {
                 ready = socket.writable() => if ready.is_err() {
                     desk.lose_lane(token, writer);
                     return;
                 },
                 () = writer.woken() => {}
             },
-            Some(Ok(Next::Idle)) => writer.woken().await,
-            None => return,
-            Some(Err(())) => {
+            Ok(Next::Idle) => writer.woken().await,
+            Err(_) => {
                 desk.lose_lane(token, writer);
                 return;
             }

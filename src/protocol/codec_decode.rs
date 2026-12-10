@@ -7,11 +7,12 @@ use super::{
     DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage,
     KeyboardEnter, LaneOpening, Link, Lock, MicWish, MimeType, Open, Opening, Png, Point,
     PointerFrame, ProtocolError, RelayEnded, Representation, RepresentationPayload, SchemaDigest,
-    Scroll, ScrollPhase, Selection, StatsJson, TextCommit, TextDelete, ToPage, Told, Took, Up,
-    Watch, MAX_MESSAGE,
+    Scroll, ScrollPhase, Selection, StatsJson, TabletButton, TabletButtonChange, TabletFrame,
+    TabletMotion, TabletProximityIn, TabletSample, TabletTip, TabletTool, TextCommit, TextDelete,
+    ToPage, Told, Took, Up, Watch, MAX_MESSAGE,
 };
-use crate::proto::voxl as pb;
-use crate::proto::voxl::__buffa::oneof;
+use crate::proto::skiff as pb;
+use crate::proto::skiff::__buffa::oneof;
 use buffa::{DecodeError, DecodeOptions, Enumeration as _, ExtensionSet, Message};
 
 pub(crate) fn decode_proto<M: Message>(bytes: &[u8]) -> Result<M, ProtocolError> {
@@ -119,6 +120,171 @@ fn decode_coding(v: pb::Coding) -> Coding {
     }
 }
 
+fn decode_tablet_tool(v: pb::TabletTool) -> TabletTool {
+    match v {
+        pb::TabletTool::TABLET_TOOL_PEN => TabletTool::Pen,
+        pb::TabletTool::TABLET_TOOL_ERASER => TabletTool::Eraser,
+    }
+}
+
+fn decode_tablet_button(v: pb::TabletButton) -> TabletButton {
+    match v {
+        pb::TabletButton::TABLET_BUTTON_STYLUS => TabletButton::Stylus,
+        pb::TabletButton::TABLET_BUTTON_STYLUS2 => TabletButton::Stylus2,
+        pb::TabletButton::TABLET_BUTTON_STYLUS3 => TabletButton::Stylus3,
+    }
+}
+
+fn decode_tablet_tip(v: pb::TabletTip) -> TabletTip {
+    match v {
+        pb::TabletTip::TABLET_TIP_UP => TabletTip::Up,
+        pb::TabletTip::TABLET_TIP_DOWN => TabletTip::Down,
+    }
+}
+
+fn decode_tablet_button_change(
+    m: pb::TabletButtonChange,
+) -> Result<TabletButtonChange, ProtocolError> {
+    check_unknown(&m)?;
+    let button = m.button.ok_or(ProtocolError::MissingRequired(
+        "tablet_button_change.button",
+    ))?;
+    let state = m
+        .state
+        .ok_or(ProtocolError::MissingRequired("tablet_button_change.state"))?;
+    Ok(TabletButtonChange {
+        button: decode_tablet_button(button),
+        state: decode_button_state(state),
+    })
+}
+
+fn decode_tablet_sample(m: pb::TabletSample) -> Result<TabletSample, ProtocolError> {
+    check_unknown(&m)?;
+    let at =
+        m.at.into_option()
+            .ok_or(ProtocolError::MissingRequired("tablet_sample.at"))?;
+    let at = decode_point(at)?;
+    let pressure = m
+        .pressure
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.pressure"))?;
+    let distance = m
+        .distance
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.distance"))?;
+    let tilt_x_256 = m
+        .tilt_x_256
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.tilt_x_256"))?;
+    let tilt_y_256 = m
+        .tilt_y_256
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.tilt_y_256"))?;
+    let rotation_256 = m
+        .rotation_256
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.rotation_256"))?;
+    let dt_us = m
+        .dt_us
+        .ok_or(ProtocolError::MissingRequired("tablet_sample.dt_us"))?;
+    let pressure =
+        u16::try_from(pressure).map_err(|_| ProtocolError::OutOfRange("tablet_sample.pressure"))?;
+    let distance =
+        u16::try_from(distance).map_err(|_| ProtocolError::OutOfRange("tablet_sample.distance"))?;
+    TabletSample::new(
+        at,
+        pressure,
+        distance,
+        tilt_x_256,
+        tilt_y_256,
+        rotation_256,
+        dt_us,
+    )
+}
+
+fn decode_tablet_proximity_in(
+    m: pb::TabletProximityIn,
+) -> Result<TabletProximityIn, ProtocolError> {
+    check_unknown(&m)?;
+    let tool = m
+        .tool
+        .ok_or(ProtocolError::MissingRequired("tablet_proximity_in.tool"))?;
+    let pose = m
+        .pose
+        .into_option()
+        .ok_or(ProtocolError::MissingRequired("tablet_proximity_in.pose"))?;
+    Ok(TabletProximityIn {
+        tool: decode_tablet_tool(tool),
+        pose: decode_tablet_sample(pose)?,
+    })
+}
+
+fn decode_tablet_motion(m: pb::TabletMotion) -> Result<TabletMotion, ProtocolError> {
+    check_unknown(&m)?;
+    if m.samples.len() > TabletMotion::MAX_SAMPLES {
+        return Err(ProtocolError::InvalidLength("tablet_motion.samples"));
+    }
+    if m.buttons.len() > TabletMotion::MAX_BUTTONS {
+        return Err(ProtocolError::InvalidLength("tablet_motion.buttons"));
+    }
+    let samples = m
+        .samples
+        .into_iter()
+        .map(decode_tablet_sample)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tip = m.tip.map(decode_tablet_tip);
+    let buttons = m
+        .buttons
+        .into_iter()
+        .map(decode_tablet_button_change)
+        .collect::<Result<Vec<_>, _>>()?;
+    TabletMotion::new(samples, tip, buttons)
+}
+
+fn decode_tablet_frame(m: pb::TabletFrame) -> Result<TabletFrame, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .event
+        .ok_or(ProtocolError::MissingOneof("tablet_frame.event"))?
+    {
+        oneof::tablet_frame::Event::ProximityIn(p) => {
+            Ok(TabletFrame::ProximityIn(decode_tablet_proximity_in(*p)?))
+        }
+        oneof::tablet_frame::Event::Motion(motion) => {
+            Ok(TabletFrame::Motion(decode_tablet_motion(*motion)?))
+        }
+        oneof::tablet_frame::Event::ProximityOut(po) => {
+            check_unknown(po.as_ref())?;
+            Ok(TabletFrame::ProximityOut)
+        }
+    }
+}
+
+fn scrub_pb_open(m: &mut pb::Open) {
+    if let Some(cap) = m.capability.as_mut() {
+        Capability::scrub(cap);
+    }
+}
+
+fn scrub_pb_lane_opening(m: &mut pb::LaneOpening) {
+    if let Some(cap) = m.capability.as_mut() {
+        Capability::scrub(cap);
+    }
+}
+
+fn scrub_pb_down(m: &mut pb::Down) {
+    if let Some(oneof::down::Is::Open(o)) = m.is.as_mut() {
+        scrub_pb_open(o);
+    }
+}
+
+fn scrub_pb_from_page(m: &mut pb::FromPage) {
+    if let Some(oneof::from_page::Is::OpenLane(l)) = m.is.as_mut() {
+        scrub_pb_lane_opening(l);
+    }
+}
+
+fn scrub_pb_to_page(m: &mut pb::ToPage) {
+    if let Some(oneof::to_page::Is::Down(d)) = m.is.as_mut() {
+        scrub_pb_down(d);
+    }
+}
+
 fn decode_link(m: pb::Link) -> Result<Link, ProtocolError> {
     check_unknown(&m)?;
     let url = m.url.ok_or(ProtocolError::MissingRequired("link.url"))?;
@@ -133,22 +299,31 @@ fn decode_failure(m: pb::Failure) -> Result<Failure, ProtocolError> {
     Failure::new(detail)
 }
 
-fn decode_open(m: pb::Open) -> Result<Open, ProtocolError> {
-    check_unknown(&m)?;
-    let cap_bytes = m
-        .capability
-        .ok_or(ProtocolError::MissingRequired("open.capability"))?;
-    let codec_str = m
-        .codec
-        .ok_or(ProtocolError::MissingRequired("open.codec"))?;
-    let schema_bytes = m
-        .schema
-        .ok_or(ProtocolError::MissingRequired("open.schema"))?;
-    Ok(Open {
-        capability: Capability::from_slice(&cap_bytes)?,
-        codec: Codec::parse(codec_str)?,
-        schema: SchemaDigest::from_slice(&schema_bytes)?,
-    })
+fn decode_open(mut m: pb::Open) -> Result<Open, ProtocolError> {
+    let cap_bytes = m.capability.take();
+    let res = (|| {
+        check_unknown(&m)?;
+        let cap_slice = cap_bytes
+            .as_deref()
+            .ok_or(ProtocolError::MissingRequired("open.capability"))?;
+        let codec_str = m
+            .codec
+            .take()
+            .ok_or(ProtocolError::MissingRequired("open.codec"))?;
+        let schema_bytes = m
+            .schema
+            .take()
+            .ok_or(ProtocolError::MissingRequired("open.schema"))?;
+        Ok(Open {
+            capability: Capability::from_slice(cap_slice)?,
+            codec: Codec::parse(codec_str)?,
+            schema: SchemaDigest::from_slice(&schema_bytes)?,
+        })
+    })();
+    if let Some(mut buf) = cap_bytes {
+        Capability::scrub(&mut buf);
+    }
+    res
 }
 
 fn decode_cursor_image(m: pb::CursorImage) -> Result<CursorImage, ProtocolError> {
@@ -499,8 +674,11 @@ impl TryFrom<pb::Answer> for Answer {
 impl TryFrom<pb::Down> for Down {
     type Error = ProtocolError;
 
-    fn try_from(m: pb::Down) -> Result<Self, Self::Error> {
-        check_unknown(&m)?;
+    fn try_from(mut m: pb::Down) -> Result<Self, Self::Error> {
+        if let Err(e) = check_unknown(&m) {
+            scrub_pb_down(&mut m);
+            return Err(e);
+        }
         match m.is.ok_or(ProtocolError::MissingOneof("down.is"))? {
             oneof::down::Is::Open(o) => Ok(Down::Open(decode_open(*o)?)),
             oneof::down::Is::LaneAttached(a) => {
@@ -544,6 +722,7 @@ impl TryFrom<pb::Up> for Up {
             oneof::up::Is::Audio(a) => Ok(Up::Audio(decode_audio_wish(*a)?)),
             oneof::up::Is::Mic(mw) => Ok(Up::Mic(decode_mic_wish(*mw)?)),
             oneof::up::Is::MicPacket(p) => Ok(Up::MicPacket(decode_audio_packet(*p)?)),
+            oneof::up::Is::Tablet(t) => Ok(Up::Tablet(decode_tablet_frame(*t)?)),
         }
     }
 }
@@ -551,19 +730,25 @@ impl TryFrom<pb::Up> for Up {
 impl TryFrom<pb::LaneOpening> for LaneOpening {
     type Error = ProtocolError;
 
-    fn try_from(m: pb::LaneOpening) -> Result<Self, Self::Error> {
-        check_unknown(&m)?;
-        let cap_bytes = m
-            .capability
-            .ok_or(ProtocolError::MissingRequired("lane_opening.capability"))?;
-        let holds = m
-            .holds
-            .into_option()
-            .ok_or(ProtocolError::MissingRequired("lane_opening.holds"))?;
-        Ok(LaneOpening {
-            capability: Capability::from_slice(&cap_bytes)?,
-            holds: decode_holds(holds)?,
-        })
+    fn try_from(mut m: pb::LaneOpening) -> Result<Self, Self::Error> {
+        let cap_bytes = m.capability.take();
+        let res = (|| {
+            check_unknown(&m)?;
+            let cap_slice = cap_bytes
+                .as_deref()
+                .ok_or(ProtocolError::MissingRequired("lane_opening.capability"))?;
+            let holds = std::mem::take(&mut m.holds)
+                .into_option()
+                .ok_or(ProtocolError::MissingRequired("lane_opening.holds"))?;
+            Ok(LaneOpening {
+                capability: Capability::from_slice(cap_slice)?,
+                holds: decode_holds(holds)?,
+            })
+        })();
+        if let Some(mut buf) = cap_bytes {
+            Capability::scrub(&mut buf);
+        }
+        res
     }
 }
 
@@ -589,8 +774,11 @@ impl TryFrom<pb::Frame> for Frame {
 impl TryFrom<pb::FromPage> for FromPage {
     type Error = ProtocolError;
 
-    fn try_from(m: pb::FromPage) -> Result<Self, Self::Error> {
-        check_unknown(&m)?;
+    fn try_from(mut m: pb::FromPage) -> Result<Self, Self::Error> {
+        if let Err(e) = check_unknown(&m) {
+            scrub_pb_from_page(&mut m);
+            return Err(e);
+        }
         match m.is.ok_or(ProtocolError::MissingOneof("from_page.is"))? {
             oneof::from_page::Is::Up(u) => Ok(FromPage::Up(Up::try_from(*u)?)),
             oneof::from_page::Is::OpenLane(l) => Ok(FromPage::OpenLane(LaneOpening::try_from(*l)?)),
@@ -601,8 +789,11 @@ impl TryFrom<pb::FromPage> for FromPage {
 impl TryFrom<pb::ToPage> for ToPage {
     type Error = ProtocolError;
 
-    fn try_from(m: pb::ToPage) -> Result<Self, Self::Error> {
-        check_unknown(&m)?;
+    fn try_from(mut m: pb::ToPage) -> Result<Self, Self::Error> {
+        if let Err(e) = check_unknown(&m) {
+            scrub_pb_to_page(&mut m);
+            return Err(e);
+        }
         match m.is.ok_or(ProtocolError::MissingOneof("to_page.is"))? {
             oneof::to_page::Is::Down(d) => Ok(ToPage::Down(Down::try_from(*d)?)),
             oneof::to_page::Is::Frame(f) => Ok(ToPage::Frame(Frame::try_from(*f)?)),

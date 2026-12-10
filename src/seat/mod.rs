@@ -25,11 +25,10 @@ pub use desk::Desk;
 pub use input_state::InputRefused;
 pub use input_state::InputState;
 pub use sink::ControlReceiver;
-#[cfg(target_os = "linux")]
 pub use stats::Stats;
 pub use token::SeatToken;
 #[cfg(test)]
 pub use viewer::Viewer;
 pub use viewer::{Audience, Chain, Part};
-#[cfg(target_os = "linux")]
-pub use wake::{wait_any, Waitable, Wake};
+#[allow(unused_imports)]
+pub use wake::{wait_any, wait_slice, Waitable, Wake};

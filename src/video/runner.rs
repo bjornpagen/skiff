@@ -1,17 +1,19 @@
-//! Spawns the Linux capture thread and handles seamless resolution rebuilds.
+//! Spawns the capture thread and handles seamless resolution rebuilds across any backend.
 
 use super::capture::{build, capture_loop};
 use super::VideoConfig;
+use crate::backend::{CaptureFactory, Resize};
 use crate::seat::Desk;
 use std::sync::Arc;
 
-/// Starts the video capture + encode pipeline against `screen`.
-pub fn spawn(
+/// Starts the video capture + encode pipeline using `factory` and `screen`.
+pub fn spawn<F: CaptureFactory, R: Resize>(
     cfg: VideoConfig,
     desk: Arc<Desk>,
-    mut screen: crate::x11::Screen,
+    mut factory: F,
+    mut screen: R,
 ) -> Result<(), String> {
-    let (mut cap, mut coded) = build(&cfg, &desk)?;
+    let (mut cap, mut coded) = build(&cfg, &desk, &mut factory)?;
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
@@ -20,7 +22,7 @@ pub fn spawn(
                 crate::logging::exit(1);
             }
             drop(cap);
-            (cap, coded) = match build(&cfg, &desk) {
+            (cap, coded) = match build(&cfg, &desk, &mut factory) {
                 Ok(built) => built,
                 Err(e) => {
                     log::error!("video restart failed: {e}");

@@ -2,19 +2,33 @@
 //!
 //! By construction a [`Viewer`] exists **only** when a [`Lane`] is attached.
 
-use super::viewer::{planned, reattached, restarted, stopped, watching, Part, Viewer};
+use super::viewer::{
+    planned_at, reattached, restarted, stopped, version_at_least, watching, Part, Viewer,
+};
 use crate::event::Switch;
 use crate::protocol::{Coding, Holds};
 use crate::session::link::{Gate, Taken};
 use crate::session::sender::{Lane, Writer};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Owned reference to the active [`Lane`] that wakes its writer task immediately when
+/// detached, displaced, or closed (even if a writer briefly holds a cloned `Arc`).
+pub(crate) struct OwnedLane(Arc<Mutex<Lane>>);
+
+impl Drop for OwnedLane {
+    fn drop(&mut self) {
+        self.0.lock().notify_writer();
+    }
+}
 
 /// Video attachment state of the seated session.
 pub enum Link {
     /// Control stream open, no video lane currently attached.
     Unattached { watching: Switch },
     /// Video lane attached alongside its stream [`Viewer`] state.
-    Attached { lane: Lane, viewer: Viewer },
+    Attached { lane: OwnedLane, viewer: Viewer },
 }
 
 impl Link {
@@ -38,7 +52,7 @@ impl Link {
             Link::Attached { viewer, .. } => reattached(*viewer, holds),
         };
         *self = Link::Attached {
-            lane,
+            lane: OwnedLane(Arc::new(Mutex::new(lane))),
             viewer: next_viewer,
         };
         writer
@@ -72,7 +86,7 @@ impl Link {
     /// whether the viewer was watching.
     pub fn lost(&mut self, writer: &Writer) {
         let is_current = match self {
-            Link::Attached { lane, .. } => lane.writer_matches(writer),
+            Link::Attached { lane, .. } => lane.0.lock().writer_matches(writer),
             Link::Unattached { .. } => false,
         };
         if !is_current {
@@ -97,66 +111,95 @@ impl Link {
             Link::Unattached { .. } => None,
             Link::Attached { lane, viewer } => match *viewer {
                 Viewer::NotWatching(_) => None,
-                v @ (Viewer::Watching(_) | Viewer::Promised | Viewer::Started { .. }) => {
-                    Some((v, lane.gate(now)))
+                v @ (Viewer::Watching(_) | Viewer::Promised(_) | Viewer::Started { .. }) => {
+                    Some((v, lane.0.lock().gate(now)))
                 }
             },
         }
     }
 
-    /// Applies one capture-loop plan decision against `gate` and current chain `head`.
-    pub fn plan(&mut self, gate: Gate, head: Option<u32>) -> Part {
+    /// Applies one capture-loop plan decision against `gate`, current chain `head`, and `next_version`.
+    pub fn plan(&mut self, gate: Gate, head: Option<u32>, next_version: u32) -> Part {
         match self {
             Link::Unattached { .. } => Part::Skipped,
             Link::Attached { viewer, .. } => {
-                let (part, next) = planned(*viewer, gate, head);
+                let (part, next) = planned_at(*viewer, gate, head, next_version);
                 *viewer = next;
                 part
             }
         }
     }
 
-    /// Delivers a coded AV1 frame directly into the attached lane's spare buffer.
-    ///
-    /// Returns `Some(encoded_frame_bytes)` if delivered, or `None` if the viewer is no
-    /// longer in a state that accepts this frame (e.g., `Watch(Holds::Nothing)` arrived
-    /// while `Promised`, cancelling delivery of the stale frame!).
-    pub fn deliver_frame(
-        &mut self,
+    /// Returns a cloned handle to the attached lane if the viewer is currently eligible to
+    /// receive `(version, was_key_for_seat)`.
+    pub fn target_lane_for_frame(
+        &self,
         version: u32,
-        coding: Coding,
-        pipe_us: u32,
-        av1: &[u8],
         was_key_for_seat: bool,
-        now: Instant,
-    ) -> Option<usize> {
+    ) -> Option<Arc<Mutex<Lane>>> {
         let Link::Attached { lane, viewer } = self else {
             return None;
         };
-        if was_key_for_seat && *viewer == Viewer::Promised {
-            *viewer = Viewer::Started { through: version };
+        if Self::viewer_accepts(*viewer, version, was_key_for_seat) {
+            Some(lane.0.clone())
+        } else {
+            None
         }
+    }
+
+    /// Commits a pre-encoded framed AV1 buffer to `expected_lane` if it is still attached and
+    /// the viewer still accepts `(version, was_key_for_seat)`. Returns `Err(buf)` if delivery
+    /// was cancelled while encoding outside the seat lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_encoded_frame(
+        &mut self,
+        expected_lane: &Arc<Mutex<Lane>>,
+        version: u32,
+        coding: Coding,
+        body_len: usize,
+        buf: Vec<u8>,
+        was_key_for_seat: bool,
+        now: Instant,
+    ) -> Result<usize, Vec<u8>> {
+        let Link::Attached { lane, viewer } = self else {
+            return Err(buf);
+        };
+        if !Arc::ptr_eq(&lane.0, expected_lane)
+            || !Self::viewer_accepts(*viewer, version, was_key_for_seat)
+        {
+            return Err(buf);
+        }
+        *viewer = Viewer::Started { through: version };
+        lane.0
+            .lock()
+            .push_encoded(version, coding, body_len, buf, now);
+        Ok(body_len)
+    }
+
+    const fn viewer_accepts(viewer: Viewer, version: u32, was_key_for_seat: bool) -> bool {
         match viewer {
-            Viewer::Started { through } => {
-                *through = version;
-                let written = lane.push_video(version, coding, pipe_us, av1, now);
-                Some(written)
+            Viewer::Started { .. } => true,
+            Viewer::Promised(min_version) => {
+                was_key_for_seat && version_at_least(version, min_version)
             }
-            Viewer::NotWatching(_) | Viewer::Watching(_) | Viewer::Promised => None,
+            Viewer::NotWatching(_) | Viewer::Watching(_) => false,
         }
     }
 
     /// Handles `Up::Took(version)` on the attached lane (never modifies `Viewer`).
     pub fn took(&mut self, version: u32, now: Instant, on_taken: impl FnMut(Taken)) {
         if let Link::Attached { lane, .. } = self {
-            lane.took(version, now, on_taken);
+            lane.0.lock().took(version, now, on_taken);
         }
     }
 
-    /// Borrows the attached lane mutably if it belongs to `writer`.
-    pub fn lane_for_writer(&mut self, writer: &Writer) -> Option<&mut Lane> {
+    /// Clones the attached lane handle if it belongs to `writer` (so socket writes never hold
+    /// `Desk::seat`).
+    pub fn lane_for_writer(&self, writer: &Writer) -> Option<Arc<Mutex<Lane>>> {
         match self {
-            Link::Attached { lane, .. } if lane.writer_matches(writer) => Some(lane),
+            Link::Attached { lane, .. } if lane.0.lock().writer_matches(writer) => {
+                Some(lane.0.clone())
+            }
             Link::Attached { .. } | Link::Unattached { .. } => None,
         }
     }
@@ -170,14 +213,14 @@ impl Link {
     }
 
     #[cfg(test)]
-    pub fn lane_mut(&mut self) -> Option<&mut Lane> {
+    pub fn lane_arc(&self) -> Option<Arc<Mutex<Lane>>> {
         match self {
-            Link::Attached { lane, .. } => Some(lane),
+            Link::Attached { lane, .. } => Some(lane.0.clone()),
             Link::Unattached { .. } => None,
         }
     }
 
-    /// JSON representation for `voxl stats`.
+    /// JSON representation for `skiff stats`.
     pub fn stats(&self, now: Instant) -> serde_json::Value {
         match self {
             Link::Unattached { watching } => serde_json::json!({
@@ -190,13 +233,13 @@ impl Link {
                     Viewer::NotWatching(Holds::Through(_)) => "not_watching_holding",
                     Viewer::Watching(Holds::Nothing) => "watching",
                     Viewer::Watching(Holds::Through(_)) => "watching_holding",
-                    Viewer::Promised => "promised",
+                    Viewer::Promised(_) => "promised",
                     Viewer::Started { .. } => "started",
                 };
                 serde_json::json!({
                     "state": "attached",
                     "viewer": viewer_str,
-                    "lane": lane.stats(now),
+                    "lane": lane.0.lock().stats(now),
                 })
             }
         }

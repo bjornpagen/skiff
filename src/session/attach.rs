@@ -1,16 +1,14 @@
-//! `voxl attach`: connects to `$RUNTIME/control`, writes varint-framed `Opening::Join`
+//! `skiff attach`: connects to `$RUNTIME/control`, writes varint-framed `Opening::Join`
 //! itself, and only then splices stdin/stdout.
 //!
-//! Because `voxl attach` owns `Opening::Join`, remote viewers speak pure `Down`/`Up`
+//! Because `skiff attach` owns `Opening::Join`, remote viewers speak pure `Down`/`Up`
 //! from byte 0 and can never issue local queries (`stats`, `screenshot`, `open`).
 
 use crate::protocol::{Opening, WireMessage as _};
-#[cfg(target_os = "linux")]
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-#[cfg(target_os = "linux")]
-/// Runs `voxl attach` against the daemon control socket `control` and exits.
+/// Runs `skiff attach` against the daemon control socket `control` and exits.
 pub fn run(control: &Path) -> ! {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -18,7 +16,7 @@ pub fn run(control: &Path) -> ! {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("voxl attach: no runtime: {e}");
+            eprintln!("skiff attach: no runtime: {e}");
             std::process::exit(1)
         }
     };
@@ -29,7 +27,7 @@ pub fn run(control: &Path) -> ! {
     match result {
         Ok(()) => std::process::exit(0),
         Err(e) => {
-            eprintln!("voxl attach: {}: {e}", control.display());
+            eprintln!("skiff attach: {}: {e}", control.display());
             std::process::exit(1)
         }
     }

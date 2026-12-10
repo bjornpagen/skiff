@@ -76,7 +76,7 @@ impl JitterBuffer {
     }
 
     /// Reads one output frame into `dst`. Returns `true` if audio samples were played or
-    /// `false` if silence was emitted while filling.
+    /// `false` if silence was emitted while filling or on full underrun.
     pub fn pop_frame(&mut self, dst: &mut [i16]) -> bool {
         if self.phase == JitterPhase::Filling && self.samples.len() >= PREFILL_SAMPLES {
             self.phase = JitterPhase::Playing;
@@ -93,7 +93,7 @@ impl JitterBuffer {
                     self.phase = JitterPhase::Filling;
                     self.stats.underruns += 1;
                 }
-                true
+                n > 0
             }
         }
     }

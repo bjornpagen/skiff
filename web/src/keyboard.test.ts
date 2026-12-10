@@ -1,6 +1,6 @@
 // Property-based & scenario tests for physical 144-key HID KeyboardState:
 //   node web/src/keyboard.test.ts
-// Runs against a strict daemon InputState oracle (proto/voxl.proto + Stage 3 rules) AND
+// Runs against a strict daemon InputState oracle (proto/skiff.proto + Stage 3 rules) AND
 // encodes every emitted Up through web/src/wire/index.ts to prove 100% wire validity.
 
 import {
@@ -236,6 +236,137 @@ for (const u of KEY_USAGES) {
 	const staleGen = kb.beginClipboardRead();
 	oracle.apply(kb.leave(), 'cancel-paste');
 	assert(kb.finishPaste(staleGen).length === 0, 'stale paste must not flush');
+}
+
+// 2g. Regression: Cmd+Shift+V / Ctrl+Cmd+V / Ctrl+Shift+V must NOT enter awaitingPaste deadlock.
+{
+	const mac = new KeyboardState(true);
+	const macOracle = new DaemonInputOracle();
+	for (const u of mac.keyDown(mkEvent('MetaLeft', { metaKey: true })).ups) {
+		macOracle.apply(u, 'cmd-shift-v-meta');
+	}
+	for (const u of mac.keyDown(
+		mkEvent('ShiftLeft', { metaKey: true, shiftKey: true })
+	).ups) {
+		macOracle.apply(u, 'cmd-shift-v-shift');
+	}
+	const shiftV = mac.keyDown(
+		mkEvent('KeyV', { metaKey: true, shiftKey: true, key: 'V' })
+	);
+	assert(
+		shiftV.consumed && !mac.hasPendingPaste,
+		'macOS Cmd+Shift+V must be consumed immediately, never awaitingPaste'
+	);
+	for (const u of shiftV.ups) macOracle.apply(u, 'cmd-shift-v-down');
+	assert(macOracle.held.has('KeyV'), 'KeyV pressed immediately on Cmd+Shift+V');
+
+	const ctrlCmdV = mac.keyDown(
+		mkEvent('KeyV', { metaKey: true, ctrlKey: true, key: 'v' })
+	);
+	assert(
+		ctrlCmdV.consumed && !mac.hasPendingPaste,
+		'macOS Ctrl+Cmd+V must not defer paste'
+	);
+	for (const u of ctrlCmdV.ups) macOracle.apply(u, 'ctrl-cmd-v');
+
+	const lin = new KeyboardState(false);
+	const linShiftV = lin.keyDown(
+		mkEvent('KeyV', { ctrlKey: true, shiftKey: true, key: 'V' })
+	);
+	assert(
+		linShiftV.consumed && !lin.hasPendingPaste,
+		'non-Mac Ctrl+Shift+V must not defer paste'
+	);
+	const linMetaV = lin.keyDown(
+		mkEvent('KeyV', { ctrlKey: true, metaKey: true, key: 'v' })
+	);
+	assert(
+		linMetaV.consumed && !lin.hasPendingPaste,
+		'non-Mac Ctrl+Meta+V must not defer paste'
+	);
+}
+
+// 2h. Regression: awaitingPaste flushes cleanly if Meta releases before paste fires (macOS swallowed KeyV keyup)
+//     and via bounded flushAwaitingPaste safety timer.
+{
+	const kb = new KeyboardState(true);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('MetaLeft', { metaKey: true })).ups) {
+		oracle.apply(u, 'meta-flush-down');
+	}
+	const defer = kb.keyDown(mkEvent('KeyV', { metaKey: true, key: 'v' }));
+	assert(!defer.consumed && kb.hasPendingPaste, 'Cmd+V deferred');
+	// macOS swallows KeyV keyup while Meta is held; releasing MetaLeft must flush awaitingPaste!
+	const flushed = kb.keyUp(mkEvent('MetaLeft', { metaKey: false }));
+	assert(!kb.hasPendingPaste, 'MetaLeft up must flush awaitingPaste');
+	for (const u of flushed) oracle.apply(u, 'meta-flush-up');
+	assert(oracle.held.size === 0, 'KeyV and MetaLeft both released cleanly');
+
+	// Bounded flushAwaitingPaste timer safety fallback:
+	for (const u of kb.keyDown(mkEvent('MetaLeft', { metaKey: true })).ups) {
+		oracle.apply(u, 'timer-meta');
+	}
+	kb.keyDown(mkEvent('KeyV', { metaKey: true, key: 'v' }));
+	const gen = kb.pasteGeneration;
+	const timerFlush = kb.flushAwaitingPaste(gen);
+	assert(
+		!kb.hasPendingPaste && timerFlush.length > 0,
+		'timer flushes awaitingPaste'
+	);
+	for (const u of timerFlush) oracle.apply(u, 'timer-flush');
+	assert(
+		kb.flushAwaitingPaste(gen).length === 0,
+		'second flushAwaitingPaste is a no-op'
+	);
+}
+
+// 2i. Regression: explicitly held modifiers (not synthesized) are reconciled when OS swallows their keyup.
+{
+	const kb = new KeyboardState(false);
+	const oracle = new DaemonInputOracle();
+	for (const u of kb.keyDown(mkEvent('ControlLeft', { ctrlKey: true })).ups) {
+		oracle.apply(u, 'explicit-ctrl-down');
+	}
+	assert(oracle.held.has('ControlLeft'), 'ControlLeft explicitly held');
+	// OS swallows ControlLeft keyup; next KeyA reports ctrlKey: false.
+	const aDown = kb.keyDown(mkEvent('KeyA', { ctrlKey: false, key: 'a' }));
+	for (const u of aDown.ups) oracle.apply(u, 'explicit-ctrl-reconcile');
+	assert(
+		!oracle.held.has('ControlLeft'),
+		'stuck explicit ControlLeft released'
+	);
+	assert(oracle.held.has('KeyA'), 'KeyA pressed');
+}
+
+// 2j. Regression: first-key CapsLock does not invert lock state in KeyboardEnter.
+{
+	// CapsLock was OFF, user presses CapsLock -> browser reports capsLock: true (post-toggle).
+	const kb1 = new KeyboardState(false);
+	const oracle1 = new DaemonInputOracle();
+	const r1 = kb1.keyDown(mkEvent('CapsLock', { capsLock: true }));
+	for (const u of r1.ups) oracle1.apply(u, 'first-caps-on');
+	assert(
+		r1.ups[0].kind === 'keyboardEnter' &&
+			r1.ups[0].keyboardEnter.locked.length === 0,
+		'first-key CapsLock turning ON must send locked:[] before Key(CapsLock, pressed)'
+	);
+
+	// CapsLock was ON, user presses CapsLock -> browser reports capsLock: false (post-toggle).
+	const kb2 = new KeyboardState(false);
+	const oracle2 = new DaemonInputOracle();
+	const r2 = kb2.keyDown(mkEvent('CapsLock', { capsLock: false }));
+	for (const u of r2.ups) oracle2.apply(u, 'first-caps-off');
+	assert(
+		r2.ups[0].kind === 'keyboardEnter' &&
+			r2.ups[0].keyboardEnter.locked.join(',') === 'caps',
+		'first-key CapsLock turning OFF must send locked:[caps] before Key(CapsLock, pressed)'
+	);
+
+	// keyUp while composing is ignored cleanly.
+	assert(
+		kb1.keyUp(mkEvent('KeyA', { isComposing: true })).length === 0,
+		'composing keyUp must emit nothing'
+	);
 }
 
 // 2f. TextCommit chunking (UTF-8 <= 4096 bytes, surrogate-safe, NUL stripped) & TextDelete.

@@ -22,6 +22,9 @@ pub const MAX_DISCRETE: usize = 64;
 /// Maximum 10 ms desktop audio packets queued on the control stream before dropping oldest.
 pub const MAX_AUDIO_PACKETS: usize = 8;
 
+/// Maximum consecutive audio packets emitted before yielding to pending cursor/selection slots.
+pub const MAX_AUDIO_STREAK: u8 = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SinkState {
     Open,
@@ -51,6 +54,8 @@ pub struct ControlSink {
 /// Async consumer handle owned by the session's control writer task.
 pub struct ControlReceiver {
     shared: Arc<Shared>,
+    audio_streak: u8,
+    yield_selection_next: bool,
 }
 
 /// Creates a paired bounded [`ControlSink`] and [`ControlReceiver`].
@@ -69,7 +74,11 @@ pub fn channel() -> (ControlSink, ControlReceiver) {
         ControlSink {
             shared: shared.clone(),
         },
-        ControlReceiver { shared },
+        ControlReceiver {
+            shared,
+            audio_streak: 0,
+            yield_selection_next: false,
+        },
     )
 }
 
@@ -148,8 +157,9 @@ impl ControlSink {
 }
 
 impl ControlReceiver {
-    /// Pops the next outbound message in priority order (discrete control -> audio -> cursor
-    /// -> selection), or waits until one arrives or the sink closes.
+    /// Pops the next outbound message in priority order (discrete control -> audio with fair
+    /// yielding to cursor/selection after at most [`MAX_AUDIO_STREAK`] consecutive packets ->
+    /// cursor -> selection), or waits until one arrives or the sink closes.
     pub async fn recv(&mut self) -> Option<Down> {
         loop {
             let notified = self.shared.notify.notified();
@@ -164,9 +174,33 @@ impl ControlReceiver {
                 if g.state == SinkState::Closing {
                     return None;
                 }
+                if self.audio_streak >= MAX_AUDIO_STREAK
+                    && (g.cursor.is_some() || g.selection.is_some())
+                {
+                    self.audio_streak = 0;
+                    let prefer_selection = self.yield_selection_next;
+                    self.yield_selection_next = !self.yield_selection_next;
+                    if prefer_selection {
+                        if let Some(s) = g.selection.take() {
+                            return Some(Down::Selection(s));
+                        }
+                        if let Some(c) = g.cursor.take() {
+                            return Some(Down::Cursor(c));
+                        }
+                    } else {
+                        if let Some(c) = g.cursor.take() {
+                            return Some(Down::Cursor(c));
+                        }
+                        if let Some(s) = g.selection.take() {
+                            return Some(Down::Selection(s));
+                        }
+                    }
+                }
                 if let Some(pkt) = g.audio.pop_front() {
+                    self.audio_streak = self.audio_streak.saturating_add(1);
                     return Some(Down::Audio(pkt));
                 }
+                self.audio_streak = 0;
                 if let Some(c) = g.cursor.take() {
                     return Some(Down::Cursor(c));
                 }

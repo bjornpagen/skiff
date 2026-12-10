@@ -1,10 +1,14 @@
 //! X11 non-physical text injection (`TextCommit`, `TextDelete`) via native keymap lookup
 //! and batched wave-planned spare keycodes for out-of-layout Unicode keysyms.
 //!
-//! Normalizes `\r\n` -> `\n` (stripping lone `\r`), maps `\n` -> Return and `\t` -> Tab
-//! while preserving physically held Return/Tab/Backspace/Delete and character/Shift state,
-//! and isolates spare-keycode remapping, `MAPPING_SETTLE`, and crash-recovery `keymap`
-//! strictly inside `src/x11/`.
+//! - Handles `XConvertCase` single-keysym alphabetic rows (`[sym, 0]`).
+//! - Sets `needs_unmasked_shift` whenever any native shifted/unshifted key OR cased Unicode
+//!   scratch keysym is typed so active CapsLock cannot invert case.
+//! - Temporarily masks held non-Shift modifiers (`Ctrl`/`Alt`/`Meta`) during `TextCommit`.
+//! - Synchronizes before wave-0 scratch remaps whenever evicting a previously used scratch
+//!   keycode (closing the cross-commit eviction race).
+//! - Persists both `repeat_saved` and `SAFE_SCRATCH`-validated scratch keycodes for crash
+//!   recovery.
 
 #[cfg(target_os = "linux")]
 use super::connection::sent;
@@ -18,7 +22,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
-use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::ConnectionExt as _;
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
 #[cfg(target_os = "linux")]
@@ -36,17 +40,6 @@ pub const SAFE_SCRATCH: &[u8] = &[
 
 /// Time for X11 clients to process `MappingNotify` after remapping spare keycodes before
 /// XTEST presses them: X11 provides no completion event when clients finish re-fetching the map.
-///
-/// @limitKind provisional
-/// @owner voxl X11 text injector (src/x11/text.rs, ScratchKeymap::apply_remaps)
-/// @unit milliseconds
-/// @scope one batch of scratch keycode remaps in a TextWave
-/// @guards without a settle window, X11 clients can translate the following XTEST KeyPress using
-///   their stale pre-MappingNotify keymap and drop or mis-type the out-of-layout Unicode character
-/// @measure inject out-of-layout Unicode symbols into terminal, browser, and GTK/Qt apps on
-///   metis-box at 0, 1, 2, 4, and 8 ms settle windows until zero mis-translations occur
-/// @origin carried from 5991891:src/input.rs (upstream unmeasured settle delay)
-/// @recorded 2026-12-09
 #[cfg(target_os = "linux")]
 const MAPPING_SETTLE: Duration = Duration::from_millis(8);
 
@@ -90,6 +83,39 @@ pub const fn unicode_to_keysym(c: char) -> u32 {
     }
 }
 
+/// Approximates X11 `XConvertCase(keysym)` returning `(lower_keysym, upper_keysym)` for
+/// ASCII, Latin-1, and direct Unicode (`0x0100_0000 | cp`) keysyms.
+pub fn x_convert_case(keysym: u32) -> (u32, u32) {
+    match keysym {
+        0x41..=0x5A => (keysym + 0x20, keysym),
+        0x61..=0x7A => (keysym, keysym - 0x20),
+        0xC0..=0xD6 | 0xD8..=0xDE => (keysym + 0x20, keysym),
+        0xE0..=0xF6 | 0xF8..=0xFE => (keysym, keysym - 0x20),
+        0x0100_0000..=0x0110_FFFF => {
+            let Some(c) = char::from_u32(keysym & 0x00ff_ffff) else {
+                return (keysym, keysym);
+            };
+            let mut lo_it = c.to_lowercase();
+            let mut hi_it = c.to_uppercase();
+            if let (Some(lo), None, Some(hi), None) =
+                (lo_it.next(), lo_it.next(), hi_it.next(), hi_it.next())
+            {
+                if lo != hi {
+                    return (unicode_to_keysym(lo), unicode_to_keysym(hi));
+                }
+            }
+            (keysym, keysym)
+        }
+        _ => (keysym, keysym),
+    }
+}
+
+/// Returns `true` iff X11/XKB CapsLock (`XConvertCase`) would alter this keysym's case.
+pub fn is_cased_keysym(keysym: u32) -> bool {
+    let (lo, hi) = x_convert_case(keysym);
+    lo != hi
+}
+
 /// Produces a tap on `keycode` that preserves its physical held state:
 /// if already physically held, emits `[Release, Press]`; otherwise `[Press, Release]`.
 pub const fn tap_strokes(keycode: u8, physically_held: bool) -> [KeyStroke; 2] {
@@ -100,10 +126,85 @@ pub const fn tap_strokes(keycode: u8, physically_held: bool) -> [KeyStroke; 2] {
     }
 }
 
+/// Parsed crash-recovery state stored in `$RUNTIME/keymap`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryState {
+    pub repeat_saved: Option<[u8; 32]>,
+    pub scratch_keycodes: Vec<u8>,
+}
+
+/// Formats `repeat_saved` and `SAFE_SCRATCH` keycodes for crash-recovery persistence.
+pub fn format_recovery_state(repeat_saved: &[u8; 32], scratch_keycodes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for &b in repeat_saved {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    let mut sorted: Vec<u8> = scratch_keycodes
+        .iter()
+        .copied()
+        .filter(|kc| SAFE_SCRATCH.contains(kc))
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        format!("repeat {hex}\n")
+    } else {
+        let codes: Vec<String> = sorted.into_iter().map(|k| k.to_string()).collect();
+        format!("repeat {hex}\nscratch {}\n", codes.join(" "))
+    }
+}
+
+/// Parses a crash-recovery file (both new `repeat`/`scratch` format and legacy whitespace
+/// keycode lists), strictly validating every scratch keycode against [`SAFE_SCRATCH`].
+pub fn parse_recovery_state(contents: &str) -> RecoveryState {
+    let mut out = RecoveryState::default();
+    let mut seen = HashSet::new();
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == "repeat" {
+            if let Some(hex) = parts.next() {
+                out.repeat_saved = parse_hex_32(hex);
+            }
+            continue;
+        }
+        let tokens = if first == "scratch" {
+            parts.collect::<Vec<_>>()
+        } else {
+            // Backwards-compatible legacy format: bare space-separated keycodes.
+            std::iter::once(first).chain(parts).collect::<Vec<_>>()
+        };
+        for word in tokens {
+            if let Ok(kc) = word.parse::<u8>() {
+                if SAFE_SCRATCH.contains(&kc) && seen.insert(kc) {
+                    out.scratch_keycodes.push(kc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2]).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// Shift state required to produce a keysym from its native X11 keycode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShiftNeed {
-    /// Keycode produces the same keysym with or without Shift (`l1 == 0 || l0 == l1`).
+    /// Keycode produces the same keysym with or without Shift (and is uncased).
     Either,
     /// Keycode produces the keysym at level 0 (Shift must be up).
     Unshifted,
@@ -127,14 +228,17 @@ pub enum KeysymSlot {
 pub struct TextWave {
     pub remaps: Vec<(u8, u32)>,
     pub strokes: Vec<KeyStroke>,
+    /// True if applying `remaps` overwrites a scratch keycode that was previously mapped
+    /// and may still have in-flight keystrokes queued in the X server / clients.
+    pub needs_pre_sync: bool,
 }
 
 /// Complete wave-planned execution IR for one `TextCommit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextPlan {
     pub waves: Vec<TextWave>,
-    /// True if any native character used `ShiftNeed::Unshifted` or `ShiftNeed::Shifted`,
-    /// so active CapsLock (`ModMask::LOCK`) must be temporarily cleared during execution.
+    /// True if any native shifted/unshifted character OR cased Unicode scratch keysym is
+    /// typed, so active CapsLock (`ModMask::LOCK`) must be temporarily cleared during execution.
     pub needs_unmasked_shift: bool,
     /// True if at least one scratch keycode was remapped for the first time since startup.
     pub newly_used_scratch: bool,
@@ -144,12 +248,8 @@ pub struct TextPlan {
 /// transitions cannot be expressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VirtualShift {
-    /// Server Shift state matches the physically `held_shifts` slice.
     Physical,
-    /// All physically held Shift keys have been temporarily released (only valid when
-    /// `!held_shifts.is_empty()`).
     ReleasedPhysical,
-    /// No physical Shift keys were held, and synthetic `shift_kc` is currently pressed.
     SyntheticPressed,
 }
 
@@ -214,10 +314,6 @@ impl VirtualShift {
 }
 
 /// Pure, platform-independent X11 keymap & wave planner for `TextCommit`.
-///
-/// Uses a monotonic logical `tick` counter (never wall-clock time) for LRU scratch eviction,
-/// resolves printable keysyms against the native layout first, and batches out-of-layout
-/// Unicode remaps into minimal waves without ever evicting a keycode pinned in the same wave.
 #[derive(Clone, Debug)]
 pub struct TextKeymap {
     native: HashMap<u32, (u8, ShiftNeed)>,
@@ -225,8 +321,7 @@ pub struct TextKeymap {
     scratch_pool: Vec<u8>,
     /// Active scratch mappings: `keysym -> (keycode, last_used_tick)`.
     mapped: HashMap<u32, (u8, u64)>,
-    /// Every scratch keycode remapped at least once since startup (for crash-recovery persistence
-    /// and clean shutdown restoration).
+    /// Every scratch keycode remapped at least once since startup.
     ever_remapped: HashSet<u8>,
     tick: u64,
 }
@@ -245,10 +340,6 @@ impl TextKeymap {
 
     /// Rebuilds the native keysym lookup table and scratch keycode pool from a raw X11
     /// `GetKeyboardMapping` table (`count = keysyms.len() / per` rows starting at `min_kc`).
-    ///
-    /// Preserves any previously mapped scratch slot whose row is still uniformly mapped to its
-    /// keysym (e.g. after a targeted `xmodmap` edit), while cleanly dropping slots cleared or
-    /// reassigned by a full layout reload (`setxkbmap`).
     pub fn load_from_mapping(&mut self, min_kc: u8, per: usize, keysyms: &[u32]) {
         self.native.clear();
         let prev_mapped = std::mem::take(&mut self.mapped);
@@ -260,7 +351,11 @@ impl TextKeymap {
 
         if let Some(count) = keysyms.len().checked_div(per) {
             for i in 0..count {
-                let kc = min_kc.wrapping_add(i as u8);
+                let kc_usize = usize::from(min_kc) + i;
+                if kc_usize > usize::from(u8::MAX) {
+                    break;
+                }
+                let kc = kc_usize as u8;
                 let row = &keysyms[i * per..(i + 1) * per];
 
                 if let Some(&(ks, tick)) = prev_by_kc.get(&kc) {
@@ -283,7 +378,21 @@ impl TextKeymap {
                     [l0] => (*l0, 0),
                     [] => (0, 0),
                 };
-                let shift_neutral = l1 == 0 || l0 == l1;
+
+                // X11 `XConvertCase` rule: a single-keysym row `[sym, 0]` for an alphabetic
+                // keysym expands implicitly to `[lower(sym), upper(sym)]`!
+                if l0 != 0 && l1 == 0 {
+                    let (lo, hi) = x_convert_case(l0);
+                    if lo != hi {
+                        self.native.entry(lo).or_insert((kc, ShiftNeed::Unshifted));
+                        self.native.entry(hi).or_insert((kc, ShiftNeed::Shifted));
+                    } else {
+                        self.native.entry(l0).or_insert((kc, ShiftNeed::Either));
+                    }
+                    continue;
+                }
+
+                let shift_neutral = l0 == l1 && !is_cased_keysym(l0);
                 for (lvl, &sym) in row.iter().take(2).enumerate() {
                     if sym == 0 {
                         continue;
@@ -349,12 +458,15 @@ impl TextKeymap {
         self.ever_remapped.drain().collect()
     }
 
-    /// Plans a `TextCommit` into minimal synchronous `TextWave`s before touching X11.
+    /// Plans a `TextCommit` into minimal synchronous `TextWave`s before touching X11,
+    /// temporarily masking any physically held `Ctrl`/`Alt`/`Meta` modifiers in
+    /// `held_non_shift_mods` across the commit.
     pub fn plan(
         &mut self,
         text: &str,
         held_keycodes: &HashSet<u8>,
         held_shifts: &[u8],
+        held_non_shift_mods: &[u8],
     ) -> TextPlan {
         let steps = plan_text_commit(text);
         let mut waves = Vec::new();
@@ -409,6 +521,9 @@ impl TextKeymap {
                                 .extend(tap_strokes(keycode, held_keycodes.contains(&keycode)));
                         }
                         KeysymSlot::Scratch(kc) => {
+                            if is_cased_keysym(ks) {
+                                needs_unmasked_shift = true;
+                            }
                             self.tick += 1;
                             if let Some((_, t)) = self.mapped.get_mut(&ks) {
                                 *t = self.tick;
@@ -419,7 +534,7 @@ impl TextKeymap {
                                 .extend(tap_strokes(kc, held_keycodes.contains(&kc)));
                         }
                         KeysymSlot::Unmapped(unmapped_ks) => {
-                            let Some(kc) = self.allocate_scratch(
+                            let Some((kc, evicted)) = self.allocate_scratch(
                                 unmapped_ks,
                                 &mut pinned,
                                 &mut waves,
@@ -429,8 +544,14 @@ impl TextKeymap {
                             ) else {
                                 continue;
                             };
+                            if is_cased_keysym(unmapped_ks) {
+                                needs_unmasked_shift = true;
+                            }
                             if self.ever_remapped.insert(kc) {
                                 newly_used_scratch = true;
+                            }
+                            if evicted {
+                                current.needs_pre_sync = true;
                             }
                             pinned.insert(kc);
                             current.remaps.push((kc, unmapped_ks));
@@ -448,6 +569,23 @@ impl TextKeymap {
             waves.push(current);
         }
 
+        // Temporarily mask held Ctrl/Alt/Meta around the entire commit so TextCommit
+        // never triggers unintended shortcuts (e.g. Ctrl+C / Ctrl+H).
+        if !waves.is_empty() && !held_non_shift_mods.is_empty() {
+            let mut prefix: Vec<KeyStroke> = held_non_shift_mods
+                .iter()
+                .map(|&kc| KeyStroke::Release(kc))
+                .collect();
+            prefix.append(&mut waves[0].strokes);
+            waves[0].strokes = prefix;
+
+            if let Some(last) = waves.last_mut() {
+                for &kc in held_non_shift_mods {
+                    last.strokes.push(KeyStroke::Press(kc));
+                }
+            }
+        }
+
         TextPlan {
             waves,
             needs_unmasked_shift,
@@ -455,6 +593,7 @@ impl TextKeymap {
         }
     }
 
+    /// Allocates a scratch keycode for `keysym`, returning `(keycode, evicted_existing)`.
     fn allocate_scratch(
         &mut self,
         keysym: u32,
@@ -463,7 +602,7 @@ impl TextKeymap {
         current: &mut TextWave,
         vshift: &mut VirtualShift,
         held_shifts: &[u8],
-    ) -> Option<u8> {
+    ) -> Option<(u8, bool)> {
         if self.scratch_pool.is_empty() {
             return None;
         }
@@ -476,7 +615,7 @@ impl TextKeymap {
         {
             self.tick += 1;
             self.mapped.insert(keysym, (free_kc, self.tick));
-            return Some(free_kc);
+            return Some((free_kc, false));
         }
 
         // Otherwise evict the least-recently-used slot not already pinned by `current`.
@@ -505,13 +644,13 @@ impl TextKeymap {
         self.mapped.remove(&old_ks);
         self.tick += 1;
         self.mapped.insert(keysym, (kc, self.tick));
-        Some(kc)
+        Some((kc, true))
     }
 }
 
 /// Live X11 keyboard mapping owner: pairs [`TextKeymap`] with `GetKeyboardMapping`,
-/// non-blocking external `MappingNotify` refresh, batched `ChangeKeyboardMapping`, and
-/// crash-recovery persistence in `/run/voxl/keymap`.
+/// external `MappingNotify` refresh, batched `ChangeKeyboardMapping`, and crash-recovery
+/// persistence (`repeat_saved` + `SAFE_SCRATCH` keycodes) in `$RUNTIME/keymap`.
 #[cfg(target_os = "linux")]
 pub(crate) struct ScratchKeymap {
     min_kc: u8,
@@ -519,54 +658,97 @@ pub(crate) struct ScratchKeymap {
     per: usize,
     keymap: TextKeymap,
     path: PathBuf,
+    repeat_saved: [u8; 32],
 }
 
 #[cfg(target_os = "linux")]
 impl ScratchKeymap {
-    pub(crate) fn open(conn: &RustConnection, path: PathBuf) -> Result<Self, String> {
+    /// Opens the keymap manager, recovers any scratch keycodes (strictly within `SAFE_SCRATCH`)
+    /// and persisted `repeat_saved` mask from a previous unclean shutdown, disables core
+    /// autorepeat, and immediately persists `repeat_saved` for future crash recovery.
+    pub(crate) fn open(
+        conn: &RustConnection,
+        path: PathBuf,
+        current_repeat: [u8; 32],
+    ) -> Result<Self, String> {
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
+        let mut recovered = RecoveryState::default();
+        match std::fs::read_to_string(&path) {
+            Ok(old) => {
+                recovered = parse_recovery_state(&old);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+
+        let repeat_saved = recovered.repeat_saved.unwrap_or(current_repeat);
         let mut me = Self {
             min_kc,
             max_kc,
             per: 0,
             keymap: TextKeymap::new(),
             path,
+            repeat_saved,
         };
-        // Undo scratch remaps left behind by an unclean previous shutdown.
-        match std::fs::read_to_string(&me.path) {
-            Ok(old) => {
-                me.load(conn)?;
-                if me.per > 0 {
-                    let empty = vec![0u32; me.per];
-                    for word in old.split_whitespace() {
-                        if let Ok(kc) = word.parse::<u8>() {
-                            if (min_kc..=max_kc).contains(&kc) {
-                                sent(conn.change_keyboard_mapping(1, kc, me.per as u8, &empty));
-                            }
-                        }
+
+        if !recovered.scratch_keycodes.is_empty() {
+            me.load(conn)?;
+            if me.per > 0 {
+                let empty = vec![0u32; me.per];
+                for kc in recovered.scratch_keycodes {
+                    if SAFE_SCRATCH.contains(&kc) && (min_kc..=max_kc).contains(&kc) {
+                        sent(conn.change_keyboard_mapping(1, kc, me.per as u8, &empty));
                     }
-                    conn.sync().map_err(|e| format!("recovering keymap: {e}"))?;
                 }
-                let _ = std::fs::remove_file(&me.path);
+                conn.sync().map_err(|e| format!("recovering keymap: {e}"))?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", me.path.display())),
         }
         me.load(conn)?;
+        // Persist `repeat_saved` immediately so even a crash before the first Unicode commit
+        // preserves the user's original autorepeat mask.
+        me.persist_used();
         Ok(me)
     }
 
-    fn load(&mut self, conn: &RustConnection) -> Result<(), String> {
-        let count = self.max_kc - self.min_kc + 1;
-        let reply = conn
-            .get_keyboard_mapping(self.min_kc, count)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        self.per = usize::from(reply.keysyms_per_keycode);
+    pub(crate) fn repeat_saved(&self) -> &[u8; 32] {
+        &self.repeat_saved
+    }
+
+    pub(crate) fn load(&mut self, conn: &RustConnection) -> Result<(), String> {
+        if self.max_kc < self.min_kc {
+            return Err(format!(
+                "invalid X11 keycode range {}..={}",
+                self.min_kc, self.max_kc
+            ));
+        }
+        // Compute total count in `usize` to avoid `u8` overflow when `min_kc == 0 && max_kc == 255`.
+        let total = usize::from(self.max_kc) - usize::from(self.min_kc) + 1;
+        let mut keysyms = Vec::new();
+        let mut per = 0usize;
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk = (total - offset).min(usize::from(u8::MAX)) as u8;
+            let first = (usize::from(self.min_kc) + offset) as u8;
+            let reply = conn
+                .get_keyboard_mapping(first, chunk)
+                .map_err(|e| e.to_string())?
+                .reply()
+                .map_err(|e| e.to_string())?;
+            let chunk_per = usize::from(reply.keysyms_per_keycode);
+            if offset == 0 {
+                per = chunk_per;
+                keysyms = reply.keysyms;
+            } else if chunk_per == per {
+                keysyms.extend_from_slice(&reply.keysyms);
+            } else {
+                break;
+            }
+            offset += usize::from(chunk);
+        }
+        self.per = per;
         self.keymap
-            .load_from_mapping(self.min_kc, self.per, &reply.keysyms);
+            .load_from_mapping(self.min_kc, self.per, &keysyms);
         log::info!(
             "text keymap: {} native keysyms, {} spare keycodes, shift_kc={}",
             self.keymap.native_len(),
@@ -576,34 +758,8 @@ impl ScratchKeymap {
         Ok(())
     }
 
-    /// Drains queued X11 events without blocking and reloads the native keymap if an external
-    /// `MappingNotify(Keyboard)` occurred (ignoring single-keycode remaps on our scratch pool).
-    pub(crate) fn refresh_if_changed(&mut self, conn: &RustConnection) {
-        let mut external_keyboard_change = false;
-        loop {
-            match conn.poll_for_event() {
-                Ok(Some(event)) => {
-                    if let x11rb::protocol::Event::MappingNotify(ev) = event {
-                        let is_self_scratch = ev.request == xproto::Mapping::KEYBOARD
-                            && ev.count == 1
-                            && self.keymap.is_scratch_keycode(ev.first_keycode);
-                        if ev.request == xproto::Mapping::KEYBOARD && !is_self_scratch {
-                            external_keyboard_change = true;
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    log::warn!("polling X11 events for MappingNotify failed: {e}");
-                    break;
-                }
-            }
-        }
-        if external_keyboard_change {
-            if let Err(e) = self.load(conn) {
-                log::warn!("reloading X11 keyboard mapping failed: {e}");
-            }
-        }
+    pub(crate) fn is_scratch_keycode(&self, kc: u8) -> bool {
+        self.keymap.is_scratch_keycode(kc)
     }
 
     pub(crate) fn shift_keycode(&self) -> u8 {
@@ -615,8 +771,10 @@ impl ScratchKeymap {
         text: &str,
         held_keycodes: &HashSet<u8>,
         held_shifts: &[u8],
+        held_non_shift_mods: &[u8],
     ) -> TextPlan {
-        self.keymap.plan(text, held_keycodes, held_shifts)
+        self.keymap
+            .plan(text, held_keycodes, held_shifts, held_non_shift_mods)
     }
 
     /// Sends all scratch remaps for one wave back-to-back, followed by ONE `conn.sync()` and
@@ -637,22 +795,23 @@ impl ScratchKeymap {
         std::thread::sleep(MAPPING_SETTLE);
     }
 
-    /// Persists the set of scratch keycodes remapped since startup for crash recovery.
+    /// Persists `repeat_saved` and all scratch keycodes remapped since startup for crash recovery.
     pub(crate) fn persist_used(&self) {
-        let mut used: Vec<u8> = self.keymap.ever_remapped_keycodes().collect();
-        used.sort_unstable();
-        let text: Vec<String> = used.into_iter().map(|k| k.to_string()).collect();
-        if let Err(e) = crate::session::private_file(&self.path, text.join(" ").as_bytes()) {
+        let used: Vec<u8> = self.keymap.ever_remapped_keycodes().collect();
+        let text = format_recovery_state(&self.repeat_saved, &used);
+        if let Err(e) = crate::session::private_file(&self.path, text.as_bytes()) {
             log::warn!("{}: {e}", self.path.display());
         }
     }
 
-    /// Restores every remapped spare keycode to empty and removes the scratch file.
+    /// Restores every remapped spare keycode to empty and removes the recovery file.
     pub(crate) fn restore(&mut self, conn: &RustConnection) {
         if self.per > 0 {
             let empty = vec![0u32; self.per];
             for kc in self.keymap.take_remapped_keycodes() {
-                sent(conn.change_keyboard_mapping(1, kc, self.per as u8, &empty));
+                if SAFE_SCRATCH.contains(&kc) {
+                    sent(conn.change_keyboard_mapping(1, kc, self.per as u8, &empty));
+                }
             }
         }
         if let Err(e) = conn.sync() {

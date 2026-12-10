@@ -17,22 +17,30 @@ pub mod macos;
 pub mod opus;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
+pub(crate) mod spsc;
 #[cfg(test)]
 mod tests;
 
 use crate::protocol::{AudioPacket, AudioStatus, AudioWish, Failure, MicWish};
+use crate::seat::SeatToken;
 use constants::{DECODED_MAX_SAMPLES, MIC_CHANNELS};
 use jitter::JitterBuffer;
 use opus::OpusDecoder;
 use parking_lot::Mutex;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// Bounded history of ended session tokens so late commands from displaced/ended readers
+/// can never revive or disturb audio state.
+const ENDED_TOKEN_HISTORY: usize = 64;
 
 /// Control-stream delivery sink implemented by `seat::Desk` (or a mock in tests).
 pub trait AudioSink: Send + Sync + 'static {
-    fn on_audio_packet(&self, packet: AudioPacket);
-    fn on_audio_status(&self, status: AudioStatus);
-    fn on_mic_status(&self, status: AudioStatus);
+    fn on_audio_packet(&self, token: SeatToken, packet: AudioPacket);
+    fn on_audio_status(&self, token: SeatToken, status: AudioStatus);
+    fn on_mic_status(&self, token: SeatToken, status: AudioStatus);
 }
 
 /// Active desktop audio capture stream; stops capture cleanly when dropped.
@@ -41,28 +49,49 @@ pub trait AudioSource: Send {}
 /// Active virtual microphone sink; stops and removes the virtual device when dropped.
 pub trait MicSink: Send {}
 
+/// Asynchronous runtime error reported by an active platform audio backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioEvent {
+    DesktopFailed(String),
+    MicFailed(String),
+}
+
 /// Platform audio backend creating desktop capture sources and virtual microphone sinks.
 pub trait AudioBackend: Send + 'static {
     fn start_desktop(
         &mut self,
         on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Box<dyn AudioSource>, String>;
 
-    fn start_mic(&mut self, jitter: Arc<Mutex<JitterBuffer>>) -> Result<Box<dyn MicSink>, String>;
+    fn start_mic(
+        &mut self,
+        jitter: Arc<Mutex<JitterBuffer>>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Box<dyn MicSink>, String>;
 }
 
 /// Commands dispatched by the seated session's control reader to the audio coordinator.
 #[derive(Debug)]
 pub enum AudioCommand {
-    SetAudio(AudioWish),
-    SetMic(MicWish),
-    MicPacket(AudioPacket),
-    SessionEnded,
+    SetAudio(SeatToken, AudioWish),
+    SetMic(SeatToken, MicWish),
+    MicPacket(SeatToken, AudioPacket),
+    SessionEnded(SeatToken),
+}
+
+/// Handle to the running audio coordinator thread returned by [`spawn`].
+pub struct AudioHandle {
+    pub commands: mpsc::Sender<AudioCommand>,
+    pub finished: oneshot::Receiver<()>,
 }
 
 enum DesktopState {
     Off,
-    Active { _stream: Box<dyn AudioSource> },
+    Active {
+        token: SeatToken,
+        _stream: Box<dyn AudioSource>,
+    },
     Unavailable(Failure),
 }
 
@@ -79,6 +108,7 @@ impl DesktopState {
 enum MicState {
     Off,
     Active {
+        token: SeatToken,
         _stream: Box<dyn MicSink>,
         decoder: OpusDecoder,
     },
@@ -99,21 +129,30 @@ impl MicState {
 pub struct AudioController<B: AudioBackend, S: AudioSink> {
     backend: B,
     sink: Arc<S>,
+    active_token: Option<SeatToken>,
+    ended_tokens: VecDeque<SeatToken>,
     desktop: DesktopState,
     mic: MicState,
     jitter: Arc<Mutex<JitterBuffer>>,
     decode_buf: Vec<i16>,
+    event_tx: mpsc::Sender<(SeatToken, AudioEvent)>,
+    event_rx: mpsc::Receiver<(SeatToken, AudioEvent)>,
 }
 
 impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     pub fn new(backend: B, sink: Arc<S>) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
         Self {
             backend,
             sink,
+            active_token: None,
+            ended_tokens: VecDeque::with_capacity(ENDED_TOKEN_HISTORY),
             desktop: DesktopState::Off,
             mic: MicState::Off,
             jitter: Arc::new(Mutex::new(JitterBuffer::new())),
             decode_buf: vec![0i16; DECODED_MAX_SAMPLES],
+            event_tx,
+            event_rx,
         }
     }
 
@@ -129,47 +168,137 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
         &self.jitter
     }
 
-    /// Processes one command, updating active streams and notifying [`AudioSink`].
-    pub fn handle(&mut self, cmd: AudioCommand) {
-        match cmd {
-            AudioCommand::SetAudio(wish) => self.set_audio(wish),
-            AudioCommand::SetMic(wish) => self.set_mic(wish),
-            AudioCommand::MicPacket(pkt) => self.push_mic_packet(pkt),
-            AudioCommand::SessionEnded => self.stop_all(),
+    pub fn has_active_stream(&self) -> bool {
+        matches!(self.desktop, DesktopState::Active { .. })
+            || matches!(self.mic, MicState::Active { .. })
+    }
+
+    /// Drains any pending asynchronous backend error events and updates session state.
+    pub fn drain_events(&mut self) {
+        while let Ok((token, event)) = self.event_rx.try_recv() {
+            self.handle_event(token, event);
         }
     }
 
-    fn set_audio(&mut self, wish: AudioWish) {
+    /// Handles one asynchronous backend runtime error for `token`, transitioning the
+    /// affected stream to [`AudioStatus::Unavailable`] if `token` still owns it.
+    pub fn handle_event(&mut self, token: SeatToken, event: AudioEvent) {
+        match event {
+            AudioEvent::DesktopFailed(err) => {
+                if matches!(self.desktop, DesktopState::Active { token: t, .. } if t == token) {
+                    log::warn!("desktop audio runtime error: {err}");
+                    let failure = failure_detail(&err);
+                    self.desktop = DesktopState::Unavailable(failure.clone());
+                    self.sink
+                        .on_audio_status(token, AudioStatus::Unavailable(failure));
+                }
+            }
+            AudioEvent::MicFailed(err) => {
+                if matches!(self.mic, MicState::Active { token: t, .. } if t == token) {
+                    log::warn!("microphone runtime error: {err}");
+                    let failure = failure_detail(&err);
+                    self.mic = MicState::Unavailable(failure.clone());
+                    self.jitter.lock().reset();
+                    self.sink
+                        .on_mic_status(token, AudioStatus::Unavailable(failure));
+                }
+            }
+        }
+    }
+
+    /// Processes one command, ignoring stale [`SeatToken`]s and notifying [`AudioSink`].
+    pub fn handle(&mut self, cmd: AudioCommand) {
+        self.drain_events();
+        match cmd {
+            AudioCommand::SetAudio(token, wish) => {
+                if self.claim_or_match(token) {
+                    self.set_audio(token, wish);
+                }
+            }
+            AudioCommand::SetMic(token, wish) => {
+                if self.claim_or_match(token) {
+                    self.set_mic(token, wish);
+                }
+            }
+            AudioCommand::MicPacket(token, pkt) => {
+                if self.active_token == Some(token) {
+                    self.push_mic_packet(token, pkt);
+                }
+            }
+            AudioCommand::SessionEnded(token) => self.end_session(token),
+        }
+    }
+
+    fn record_ended(&mut self, token: SeatToken) {
+        if self.ended_tokens.contains(&token) {
+            return;
+        }
+        if self.ended_tokens.len() == ENDED_TOKEN_HISTORY {
+            self.ended_tokens.pop_front();
+        }
+        self.ended_tokens.push_back(token);
+    }
+
+    fn claim_or_match(&mut self, token: SeatToken) -> bool {
+        if self.ended_tokens.contains(&token) {
+            return false;
+        }
+        match self.active_token {
+            None => {
+                self.active_token = Some(token);
+                true
+            }
+            Some(cur) => cur == token,
+        }
+    }
+
+    fn end_session(&mut self, token: SeatToken) {
+        self.record_ended(token);
+        if self.active_token == Some(token) {
+            self.stop_all();
+            self.active_token = None;
+        }
+    }
+
+    fn set_audio(&mut self, token: SeatToken, wish: AudioWish) {
         match wish {
             AudioWish::Off => {
                 self.desktop = DesktopState::Off;
-                self.sink.on_audio_status(AudioStatus::Off);
+                self.sink.on_audio_status(token, AudioStatus::Off);
             }
             AudioWish::On => {
-                if matches!(self.desktop, DesktopState::Active { .. }) {
-                    self.sink.on_audio_status(AudioStatus::Active);
+                if matches!(self.desktop, DesktopState::Active { token: t, .. } if t == token) {
+                    self.sink.on_audio_status(token, AudioStatus::Active);
                     return;
                 }
                 let sink = self.sink.clone();
                 let cb: Arc<dyn Fn(AudioPacket) + Send + Sync> =
-                    Arc::new(move |pkt| sink.on_audio_packet(pkt));
-                match self.backend.start_desktop(cb) {
+                    Arc::new(move |pkt| sink.on_audio_packet(token, pkt));
+                let err_tx = self.event_tx.clone();
+                let on_err: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg| {
+                    let _ = err_tx.send((token, AudioEvent::DesktopFailed(msg)));
+                });
+                match self.backend.start_desktop(cb, on_err) {
                     Ok(stream) => {
-                        self.desktop = DesktopState::Active { _stream: stream };
-                        self.sink.on_audio_status(AudioStatus::Active);
+                        self.desktop = DesktopState::Active {
+                            token,
+                            _stream: stream,
+                        };
+                        self.sink.on_audio_status(token, AudioStatus::Active);
                     }
                     Err(e) => {
                         log::warn!("desktop audio unavailable: {e}");
                         let failure = failure_detail(&e);
                         self.desktop = DesktopState::Unavailable(failure.clone());
-                        self.sink.on_audio_status(AudioStatus::Unavailable(failure));
+                        self.sink
+                            .on_audio_status(token, AudioStatus::Unavailable(failure));
                     }
                 }
             }
         }
     }
 
-    fn set_mic(&mut self, wish: MicWish) {
+    fn set_mic(&mut self, token: SeatToken, wish: MicWish) {
         match wish {
             MicWish::Off => {
                 self.mic = MicState::Off;
@@ -181,11 +310,11 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                         stats.underruns
                     );
                 }
-                self.sink.on_mic_status(AudioStatus::Off);
+                self.sink.on_mic_status(token, AudioStatus::Off);
             }
             MicWish::On => {
-                if matches!(self.mic, MicState::Active { .. }) {
-                    self.sink.on_mic_status(AudioStatus::Active);
+                if matches!(self.mic, MicState::Active { token: t, .. } if t == token) {
+                    self.sink.on_mic_status(token, AudioStatus::Active);
                     return;
                 }
                 let decoder = match OpusDecoder::new(MIC_CHANNELS) {
@@ -194,34 +323,57 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                         log::warn!("microphone opus decoder unavailable: {e}");
                         let failure = failure_detail(&e);
                         self.mic = MicState::Unavailable(failure.clone());
-                        self.sink.on_mic_status(AudioStatus::Unavailable(failure));
+                        self.sink
+                            .on_mic_status(token, AudioStatus::Unavailable(failure));
                         return;
                     }
                 };
                 self.jitter.lock().reset();
-                match self.backend.start_mic(self.jitter.clone()) {
+                let err_tx = self.event_tx.clone();
+                let on_err: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg| {
+                    let _ = err_tx.send((token, AudioEvent::MicFailed(msg)));
+                });
+                match self.backend.start_mic(self.jitter.clone(), on_err) {
                     Ok(stream) => {
                         self.mic = MicState::Active {
+                            token,
                             _stream: stream,
                             decoder,
                         };
-                        self.sink.on_mic_status(AudioStatus::Active);
+                        self.sink.on_mic_status(token, AudioStatus::Active);
                     }
                     Err(e) => {
                         log::warn!("microphone unavailable: {e}");
                         let failure = failure_detail(&e);
                         self.mic = MicState::Unavailable(failure.clone());
-                        self.sink.on_mic_status(AudioStatus::Unavailable(failure));
+                        self.sink
+                            .on_mic_status(token, AudioStatus::Unavailable(failure));
                     }
                 }
             }
         }
     }
 
-    fn push_mic_packet(&mut self, pkt: AudioPacket) {
-        let MicState::Active { decoder, .. } = &mut self.mic else {
+    fn push_mic_packet(&mut self, token: SeatToken, pkt: AudioPacket) {
+        let MicState::Active {
+            token: active_token,
+            decoder,
+            ..
+        } = &mut self.mic
+        else {
             return;
         };
+        if *active_token != token {
+            return;
+        }
+        if pkt.channels() != MIC_CHANNELS {
+            log::warn!(
+                "microphone packet refused: expected {:?}, got {:?}",
+                MIC_CHANNELS,
+                pkt.channels()
+            );
+            return;
+        }
         match decoder.decode_i16(pkt.opus(), &mut self.decode_buf) {
             Ok(samples) => self.jitter.lock().push(&self.decode_buf[..samples]),
             Err(e) => log::warn!("microphone packet refused by opus decoder: {e}"),
@@ -246,8 +398,9 @@ fn failure_detail(msg: &str) -> Failure {
 }
 
 /// Spawns the dedicated audio coordinator thread for the current platform backend.
-pub fn spawn<S: AudioSink>(sink: Arc<S>) -> Result<mpsc::Sender<AudioCommand>, String> {
+pub fn spawn<S: AudioSink>(sink: Arc<S>) -> Result<AudioHandle, String> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
+    let (done_tx, finished) = oneshot::channel();
     std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || {
@@ -256,11 +409,28 @@ pub fn spawn<S: AudioSink>(sink: Arc<S>) -> Result<mpsc::Sender<AudioCommand>, S
             #[cfg(target_os = "macos")]
             let backend = macos::MacOsBackend::new();
             let mut ctrl = AudioController::new(backend, sink);
-            while let Ok(cmd) = rx.recv() {
+            loop {
+                ctrl.drain_events();
+                let next = if ctrl.has_active_stream() {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    }
+                } else {
+                    rx.recv().ok()
+                };
+                let Some(cmd) = next else {
+                    break;
+                };
                 ctrl.handle(cmd);
             }
-            ctrl.handle(AudioCommand::SessionEnded);
+            ctrl.stop_all();
+            let _ = done_tx.send(());
         })
         .map_err(|e| format!("no audio thread: {e}"))?;
-    Ok(tx)
+    Ok(AudioHandle {
+        commands: tx,
+        finished,
+    })
 }

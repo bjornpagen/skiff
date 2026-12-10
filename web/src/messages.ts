@@ -1,13 +1,14 @@
 // Typed message boundary between the page (main thread) and the worker.
 
-import type { End } from './session/index.ts';
+import type { End } from './session/state.ts';
 import type {
 	AudioStatus,
 	AudioWish,
 	Cursor,
+	DisplayWish,
 	Selection,
 	Up,
-} from './wire/index.ts';
+} from './wire/types.ts';
 
 export type WorkerStatus =
 	| { readonly s: 'connecting' }
@@ -20,7 +21,7 @@ export type FromWorker =
 	| { readonly t: 'decodes'; readonly codec: string }
 	| { readonly t: 'decodesNothing' }
 	| { readonly t: 'status'; readonly status: WorkerStatus }
-	| { readonly t: 'open'; readonly codec: string }
+	| { readonly t: 'open'; readonly sessionId: number; readonly codec: string }
 	| { readonly t: 'cursor'; readonly cursor: Cursor }
 	| { readonly t: 'selection'; readonly selection: Selection }
 	| { readonly t: 'link'; readonly url: string }
@@ -37,9 +38,11 @@ export type ToWorker =
 			readonly track: WritableStream<VideoFrame>;
 			readonly watch: boolean;
 			readonly audio: AudioWish;
+			readonly display?: DisplayWish;
 	  }
 	| { readonly t: 'connect' }
-	| { readonly t: 'up'; readonly up: Up }
+	| { readonly t: 'up'; readonly sessionId: number; readonly up: Up }
+	| { readonly t: 'display'; readonly wish: DisplayWish }
 	| { readonly t: 'watch'; readonly on: boolean }
 	| { readonly t: 'audio'; readonly wish: AudioWish }
 	| { readonly t: 'audioPort'; readonly port: MessagePort };

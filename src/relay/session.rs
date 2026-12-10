@@ -1,9 +1,11 @@
 //! Per-WebSocket relay session: zero-copy transport between the browser page, the
-//! `ssh ... voxl attach` control stream, and the optional video lane socket.
+//! `ssh ... skiff attach` control stream, and the optional video lane socket.
 //!
 //! - Control stream (`Down` / `Up`, including `Down::Audio`, `Down::AudioStatus`,
 //!   `Down::MicStatus`, `Up::Audio`, `Up::Mic`, `Up::MicPacket`) NEVER blocks on video's
 //!   1-frame gate.
+//! - Outbound `to_daemon` writes run on a bounded writer task so a 16 MiB `Up::Selection`
+//!   can never deadlock bidirectional SSH pipes while `control` stdout keeps draining.
 //! - `tokio::select! { biased; ... }` strictly prioritizes control delivery ahead of lane EOF
 //!   so `Down::Open`, `Down::LaneAttached`, and `Down::Ended` are never dropped on lane close.
 //! - Stale `Up::Took` arriving after lane close or with a mismatched version is forwarded to
@@ -20,12 +22,28 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+/// Bounded queue depth between the WebSocket reader loop and the `to_daemon` writer task.
+const MAX_UP_QUEUE: usize = 8;
 
 /// Shared relay configuration for every incoming WebSocket session.
 pub struct Config {
     pub lane: Socket,
     pub ssh: ssh::Destination,
     pub daemon: ssh::Daemon,
+    pub ws_permits: Arc<Semaphore>,
+}
+
+impl Config {
+    pub fn new(lane: Socket, ssh: ssh::Destination, daemon: ssh::Daemon) -> Self {
+        Self {
+            lane,
+            ssh,
+            daemon,
+            ws_permits: Arc::new(Semaphore::new(ws::MAX_CONCURRENT_SESSIONS)),
+        }
+    }
 }
 
 /// Whether the control stream has delivered its first `Down` message yet.
@@ -89,7 +107,7 @@ impl fmt::Display for SessionEnd {
     }
 }
 
-/// Runs one production WebSocket session by spawning `ssh <dest> voxl attach [--runtime=DIR]`.
+/// Runs one production WebSocket session by spawning `ssh ... skiff attach [--runtime=DIR]`.
 pub async fn run(socket: WebSocket, cfg: Arc<Config>) {
     let (mut page, from_page) = socket.split();
     let end = match ssh::attach(&cfg.ssh, &cfg.daemon) {
@@ -116,7 +134,7 @@ pub async fn run_with<D, C, W>(socket: WebSocket, door: D, control: C, to_daemon
 where
     D: Door,
     C: Control,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let (mut page, from_page) = socket.split();
     let end = converse(door, control, to_daemon, from_page, &mut page).await;
@@ -151,19 +169,46 @@ async fn finish(page: &mut impl Page, end: SessionEnd) -> SessionEnd {
     end
 }
 
-/// Drains all complete `Down` frames buffered in `framer` to `page` with highest priority.
+struct ScrubbingFramer(Framer);
+
+impl Drop for ScrubbingFramer {
+    fn drop(&mut self) {
+        self.0.scrub();
+    }
+}
+
+struct WriterGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Drains all complete `Down` frames buffered in `framer` to `page` with highest priority,
+/// scrubbing `Down::Open` capability bytes from `framer` immediately after framing.
 async fn drain_control(
     framer: &mut Framer,
     stage: &mut ControlStage,
     page: &mut impl Page,
 ) -> Result<(), SessionEnd> {
-    while let Some(raw_down) = framer
-        .next_frame()
-        .map_err(|e| malformed("control framing", e))?
-    {
-        let kind = envelope::inspect_down(raw_down).map_err(|e| malformed("control message", e))?;
-        let wrapped =
-            envelope::wrap_to_page_down(raw_down).map_err(|e| malformed("control message", e))?;
+    loop {
+        let (kind, wrapped) = {
+            let Some(raw_down) = framer
+                .next_frame()
+                .map_err(|e| malformed("control framing", e))?
+            else {
+                return Ok(());
+            };
+            let kind =
+                envelope::inspect_down(raw_down).map_err(|e| malformed("control message", e))?;
+            let wrapped = envelope::wrap_to_page_down(raw_down)
+                .map_err(|e| malformed("control message", e))?;
+            (kind, wrapped)
+        };
+        if kind == DownKind::Open {
+            framer.scrub_consumed();
+        }
         *stage = ControlStage::Opened;
         page.send(Message::Binary(wrapped)).await?;
         match kind {
@@ -171,7 +216,6 @@ async fn drain_control(
             DownKind::Open | DownKind::Other => {}
         }
     }
-    Ok(())
 }
 
 /// Runs the core multiplexed relay event loop until the session terminates.
@@ -185,18 +229,38 @@ pub async fn converse<D, C, W, F, P>(
 where
     D: Door,
     C: Control,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
     F: Stream<Item = Result<Message, axum::Error>> + Unpin,
     P: Page,
 {
-    let mut control_framer = Framer::new();
+    let mut control_framer = ScrubbingFramer(Framer::new());
     let mut control_buf = vec![0u8; READ_BUF];
     let mut stage = ControlStage::Unopened;
     let mut lane: Lane<D::Stream> = Lane::Closed;
-    let mut up_buf = Vec::new();
+
+    // Decouple `to_daemon` writes from the main select loop so a 16 MiB `Up::Selection`
+    // can never deadlock bidirectional SSH pipes while `control` stdout is draining.
+    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(MAX_UP_QUEUE);
+    let (write_err_tx, mut write_err_rx) = oneshot::channel::<std::io::Error>();
+    let _writer = WriterGuard(tokio::spawn(async move {
+        while let Some(buf) = up_rx.recv().await {
+            if let Err(e) = to_daemon.write_all(&buf).await {
+                let _ = write_err_tx.send(e);
+                return;
+            }
+            if up_rx.is_empty() {
+                if let Err(e) = to_daemon.flush().await {
+                    let _ = write_err_tx.send(e);
+                    return;
+                }
+            }
+        }
+        let _ = to_daemon.shutdown().await;
+    }));
+    let mut pending_up: Option<(Vec<u8>, Option<u32>)> = None;
 
     loop {
-        if let Err(end) = drain_control(&mut control_framer, &mut stage, page).await {
+        if let Err(end) = drain_control(&mut control_framer.0, &mut stage, page).await {
             return end;
         }
         match lane.next_frame() {
@@ -214,41 +278,103 @@ where
 
             read = control.read(&mut control_buf) => match read {
                 Ok(0) => {
-                    if let Err(e) = control_framer.finish() {
+                    if let Err(e) = control_framer.0.finish() {
                         return malformed("control stream truncated", e);
                     }
                     return SessionEnd::Relay(control.on_eof(stage).await);
                 }
-                Ok(n) => control_framer.push(&control_buf[..n]),
+                Ok(n) => {
+                    control_framer.0.push(&control_buf[..n]);
+                    if stage == ControlStage::Unopened {
+                        ws::zeroize(&mut control_buf[..n]);
+                    }
+                }
                 Err(e) => return SessionEnd::Relay(control.on_read_error(stage, e).await),
             },
 
-            msg = from_page.next() => match msg {
-                Some(Ok(Message::Binary(bytes))) => match envelope::parse_from_page(&bytes) {
-                    Ok(PageFrame::Up { raw, took }) => {
-                        up_buf.clear();
-                        if let Err(e) = write_framed_bytes(raw, &mut up_buf) {
-                            return malformed("up message", e);
+            err = &mut write_err_rx => {
+                let io_err = err.unwrap_or_else(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "control writer exited")
+                });
+                return SessionEnd::Relay(control.on_write_error(stage, io_err).await);
+            }
+
+            permit = up_tx.reserve(), if pending_up.is_some() => match permit {
+                Ok(permit) => {
+                    let (buf, took) = pending_up.take().expect("pending_up checked is_some");
+                    permit.send(buf);
+                    if let Some(version) = took {
+                        lane.on_took(version);
+                    }
+                }
+                Err(_) => {
+                    let io_err = write_err_rx.await.unwrap_or_else(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "control writer closed",
+                        )
+                    });
+                    return SessionEnd::Relay(control.on_write_error(stage, io_err).await);
+                }
+            },
+
+            msg = from_page.next(), if pending_up.is_none() => match msg {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let mut was_open_lane = false;
+                    let outcome = match envelope::parse_from_page(&bytes) {
+                        Ok(PageFrame::Up { raw, took }) => {
+                            let mut buf = Vec::with_capacity(raw.len().saturating_add(5));
+                            match write_framed_bytes(raw, &mut buf) {
+                                Ok(()) => Ok(Some((buf, took))),
+                                Err(e) => Err(malformed("up message", e)),
+                            }
                         }
-                        if let Err(e) = to_daemon.write_all(&up_buf).await {
-                            return SessionEnd::Relay(control.on_write_error(stage, e).await);
+                        Ok(PageFrame::OpenLane { raw }) => {
+                            was_open_lane = true;
+                            match std::mem::replace(&mut lane, Lane::Closed)
+                                .open(door.clone(), raw)
+                                .await
+                            {
+                                Ok(open) => {
+                                    lane = open;
+                                    Ok(None)
+                                }
+                                Err(ended) => Err(SessionEnd::Relay(ended)),
+                            }
                         }
-                        if up_buf.capacity() > READ_BUF {
-                            up_buf.clear();
-                            up_buf.shrink_to(READ_BUF);
-                        }
-                        if let Some(version) = took {
-                            lane.on_took(version);
+                        Err(e) => Err(malformed("from_page", e)),
+                    };
+                    if was_open_lane {
+                        if let Ok(mut owned) = bytes.try_into_mut() {
+                            ws::zeroize(&mut owned);
                         }
                     }
-                    Ok(PageFrame::OpenLane { raw }) => {
-                        lane = match lane.open(door.clone(), raw).await {
-                            Ok(open) => open,
-                            Err(ended) => return SessionEnd::Relay(ended),
-                        };
+                    match outcome {
+                        Ok(Some((buf, took))) => match up_tx.try_send(buf) {
+                            Ok(()) => {
+                                if let Some(version) = took {
+                                    lane.on_took(version);
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Full(buf)) => {
+                                pending_up = Some((buf, took));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                let io_err = write_err_rx.await.unwrap_or_else(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::BrokenPipe,
+                                        "control writer closed",
+                                    )
+                                });
+                                return SessionEnd::Relay(
+                                    control.on_write_error(stage, io_err).await,
+                                );
+                            }
+                        },
+                        Ok(None) => {}
+                        Err(end) => return end,
                     }
-                    Err(e) => return malformed("from_page", e),
-                },
+                }
                 Some(Ok(Message::Text(_))) => {
                     return SessionEnd::Relay(RelayEnded::Malformed(ws::failure(
                         "text WebSocket messages are not allowed",

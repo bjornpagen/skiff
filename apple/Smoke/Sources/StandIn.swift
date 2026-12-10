@@ -2,9 +2,9 @@ import CoreGraphics
 import CoreText
 import CoreVideo
 import Foundation
-import Voxl
-import VoxlVideoToolbox
-import VoxlWire
+import Skiff
+import SkiffVideoToolbox
+import SkiffWire
 
 /// Stand-in desktop state rendered directly into a `CVPixelBuffer` for simulator smoke testing.
 struct StandInDesktop: Codable, Equatable, Sendable {
@@ -44,7 +44,7 @@ struct StandInDesktop: Codable, Equatable, Sendable {
     }
 }
 
-/// Stand-in daemon speaking full `VoxlWire` protocol for simulator testing without a remote server.
+/// Stand-in daemon speaking full `SkiffWire` protocol for simulator testing without a remote server.
 actor StandInDaemon {
     static let codec: Codec = {
         do throws(ProtocolError) {
@@ -196,7 +196,7 @@ actor StandInDaemon {
         case .took(let took):
             if case .untaken(took.version) = sent { sent = .taken }
 
-        case .selection, .audio, .mic, .micPacket:
+        case .selection, .audio, .mic, .micPacket, .tablet:
             break
         }
         if desktop != before { changed = true }

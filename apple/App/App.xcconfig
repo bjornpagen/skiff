@@ -4,8 +4,8 @@
 //
 //   DEVELOPMENT_TEAM = <your team's ten characters>
 //   PRODUCT_BUNDLE_IDENTIFIER = <an identifier of your own>
-//   VOXL_APP_GROUP = <the app group whose folder the desktops are mounted in>
-//   VOXL_MOUNTER_URL = <a URL that opens whatever mounts them; leave it out for no button>
+//   SKIFF_APP_GROUP = <the app group whose folder the desktops are mounted in>
+//   SKIFF_MOUNTER_URL = <a URL that opens whatever mounts them; leave it out for no button>
 //
 // The app group is one the team shares with whatever mounts the desktops: the app is
 // signed to open its folder, and that is all it is given. Without one the app builds, for
@@ -13,9 +13,9 @@
 //
 // Two slashes begin a comment here, so a URL that has them is written with an empty
 // variable between them: scheme:/$()/rest.
-PRODUCT_BUNDLE_IDENTIFIER = com.example.voxl
+PRODUCT_BUNDLE_IDENTIFIER = com.example.skiff
 CODE_SIGN_STYLE = Automatic
 DEVELOPMENT_TEAM =
-VOXL_APP_GROUP =
-VOXL_MOUNTER_URL =
+SKIFF_APP_GROUP =
+SKIFF_MOUNTER_URL =
 #include? "Local.xcconfig"

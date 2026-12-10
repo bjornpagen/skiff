@@ -4,7 +4,7 @@
 //! are Quartz/Wayland-native domain types from [`crate::protocol`]; X11 quirks stay
 //! strictly behind `src/x11/`.
 
-use crate::protocol::{Key, KeyboardEnter, PointerFrame, Selection, TextCommit, TextDelete};
+use crate::protocol::{Key, KeyboardEnter, PointerFrame, TabletFrame, TextCommit, TextDelete};
 use std::sync::mpsc;
 
 /// On or off switch used by the single-seat link when no lane is attached yet.
@@ -15,31 +15,35 @@ pub enum Switch {
 }
 
 /// Platform-neutral input events forwarded from the validated control reader to the
-/// desktop backend's input thread.
+/// desktop backend's input thread. Clipboard transfers are handled separately via
+/// [`crate::backend::ClipboardSink`] so 16 MiB payloads never stall interactive input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopInput {
     Pointer(PointerFrame),
+    Tablet(TabletFrame),
     KeyboardEnter(KeyboardEnter),
     Key(Key),
     TextCommit(TextCommit),
     TextDelete(TextDelete),
-    Selection(Selection),
     ReleaseAll,
 }
 
 impl DesktopInput {
     /// Whether this event is a pure pointer motion frame (no button changes, no scroll)
     /// that can be safely superseded by a following pure pointer motion frame.
+    ///
+    /// `DesktopInput::Tablet(_)` is NEVER coalesced so 100% of 240 Hz Apple Pencil Pro
+    /// stylus samples reach the desktop backend intact.
     fn is_pure_motion(&self) -> bool {
         match self {
             DesktopInput::Pointer(frame) => {
                 frame.at().is_some() && frame.buttons().is_empty() && frame.scroll().is_none()
             }
-            DesktopInput::KeyboardEnter(_)
+            DesktopInput::Tablet(_)
+            | DesktopInput::KeyboardEnter(_)
             | DesktopInput::Key(_)
             | DesktopInput::TextCommit(_)
             | DesktopInput::TextDelete(_)
-            | DesktopInput::Selection(_)
             | DesktopInput::ReleaseAll => false,
         }
     }
@@ -51,7 +55,7 @@ pub trait Inject {
     fn inject(&mut self, ev: DesktopInput);
     /// Flushes a batch of injected events to the desktop.
     fn flush(&mut self);
-    /// Releases every held key/button and restores any desktop state changed by voxl.
+    /// Releases every held key/button and restores any desktop state changed by skiff.
     fn finish(&mut self);
 }
 
@@ -59,7 +63,6 @@ pub trait Inject {
 /// [`Inject::finish`] and then signals `finished`.
 pub struct Input {
     pub events: mpsc::Sender<DesktopInput>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub finished: tokio::sync::oneshot::Receiver<()>,
 }
 
@@ -108,13 +111,20 @@ mod tests {
     use super::*;
     use crate::keys::KeyUsage;
     use crate::protocol::{
-        Button, ButtonChange, ButtonState, KeyState, MimeType, Point, Representation,
+        Button, ButtonChange, ButtonState, KeyState, Point, TabletMotion, TabletSample,
     };
 
     fn motion(x: u32, y: u32) -> DesktopInput {
         DesktopInput::Pointer(
             PointerFrame::new(Some(Point::new(x, y).unwrap()), Vec::new(), None).unwrap(),
         )
+    }
+
+    fn tablet_motion(x: u32, y: u32) -> DesktopInput {
+        let sample = TabletSample::new(Point::new(x, y).unwrap(), 1024, 0, 0, 0, 0, 4_167).unwrap();
+        DesktopInput::Tablet(TabletFrame::Motion(
+            TabletMotion::new(vec![sample], None, vec![]).unwrap(),
+        ))
     }
 
     fn event(r: u64) -> DesktopInput {
@@ -140,17 +150,17 @@ mod tests {
                 usage: KeyUsage::KeyA,
                 state: KeyState::Pressed,
             }),
-            8 => DesktopInput::Selection(
-                Selection::new(vec![Representation::text(
-                    MimeType::parse("text/plain").unwrap(),
-                    format!("{x}"),
-                )
-                .unwrap()])
-                .unwrap(),
-            ),
+            8 => tablet_motion(x, y),
             9 => DesktopInput::TextCommit(TextCommit::new("ok").unwrap()),
             10.. => DesktopInput::ReleaseAll,
         }
+    }
+
+    #[test]
+    fn tablet_frames_are_never_coalesced() {
+        let batch: Vec<DesktopInput> = (0..10).map(|i| tablet_motion(i * 256, i * 128)).collect();
+        let out: Vec<DesktopInput> = coalesce(batch.iter().cloned()).collect();
+        assert_eq!(out, batch);
     }
 
     #[test]

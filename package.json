@@ -1,5 +1,5 @@
 {
-	"name": "voxl-dev",
+	"name": "skiff-dev",
 	"private": true,
 	"description": "Formatting, linting and type-checking for the web client (the build itself needs no packages).",
 	"type": "module",
@@ -8,7 +8,7 @@
 		"fmt:check": "oxfmt --check .",
 		"lint": "oxlint",
 		"typecheck": "tsc --noEmit -p web/tsconfig.client.json && tsc --noEmit -p web/tsconfig.worker.json && tsc --noEmit -p web/tsconfig.worklet.json",
-		"test": "node web/src/wire.test.ts && node web/src/session.test.ts && node web/src/frames.test.ts && node web/src/stats.test.ts && node web/src/track.test.ts && node web/src/ring.test.ts && node web/src/keyboard.test.ts && node web/src/pointer.test.ts && node web/src/fit.test.ts && node web/src/clipboard.test.ts",
+		"test": "node web/src/wire.test.ts && node web/src/session.test.ts && node web/src/frames.test.ts && node web/src/stats.test.ts && node web/src/track.test.ts && node web/src/ring.test.ts && node web/src/keyboard.test.ts && node web/src/pointer.test.ts && node web/src/tablet.test.ts && node web/src/fit.test.ts && node web/src/clipboard.test.ts",
 		"check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test"
 	},
 	"devDependencies": {

@@ -5,6 +5,7 @@ import { computeFit, type Fit, type Size } from './fit.ts';
 export interface VideoPresenter {
 	readonly track: WritableStream<VideoFrame>;
 	layout(desk: Size | undefined): Fit | undefined;
+	setActive(active: boolean): void;
 }
 
 export function createVideo(
@@ -13,14 +14,23 @@ export function createVideo(
 ): VideoPresenter {
 	const gen = new MediaStreamTrackGenerator({ kind: 'video' });
 	const video = document.createElement('video');
-	video.className = 'stream';
+	video.className = 'stream inactive';
 	video.muted = true;
 	video.autoplay = true;
 	video.playsInline = true;
 	video.disablePictureInPicture = true;
 	video.srcObject = new MediaStream([gen]);
 	surface.appendChild(video);
-	video.play().catch((err: unknown) => console.warn('[voxl] video:', err));
+
+	function ensurePlaying(): void {
+		if (!document.hidden && video.paused) {
+			video.play().catch((err: unknown) => console.warn('[skiff] video:', err));
+		}
+	}
+
+	video.addEventListener('pause', ensurePlaying);
+	document.addEventListener('visibilitychange', ensurePlaying);
+	ensurePlaying();
 
 	function layout(desk: Size | undefined): Fit | undefined {
 		if (desk === undefined) {
@@ -40,5 +50,10 @@ export function createVideo(
 		return fit;
 	}
 
-	return { track: gen.writable, layout };
+	function setActive(active: boolean): void {
+		video.classList.toggle('inactive', !active);
+		if (active) ensurePlaying();
+	}
+
+	return { track: gen.writable, layout, setActive };
 }

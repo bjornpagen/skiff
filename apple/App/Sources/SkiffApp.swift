@@ -1,0 +1,417 @@
+// Skiff: tap the icon, see the desktop.
+//
+// The host app that mounts the desktop exposes its control and lane Unix sockets inside
+// the shared app group's folder (`Mounts`). One lifetime `SkiffScreen` stays mounted for the
+// app's entire run; when reconnecting or stuck, it dims its live `AVSampleBufferDisplayLayer`
+// natively under the spinner or notice.
+import Network
+import Skiff
+import SkiffSockets
+import SkiffView
+import SkiffWire
+import SwiftUI
+import Synchronization
+
+@main
+struct SkiffApp: App {
+    private let build = Build(of: .main)
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                switch build {
+                case .has(let folder, let mounter): DeskView(folder: folder, mounter: mounter)
+                case .lacks(let what): Notice(title: "This build cannot find a desktop.", cause: what)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.black)
+            .ignoresSafeArea()
+            .statusBarHidden()
+            .persistentSystemOverlays(.hidden)
+            .preferredColorScheme(.dark)
+        }
+    }
+}
+
+private enum Build {
+    case has(folder: String, mounter: URL?)
+    case lacks(String)
+
+    init(of bundle: Bundle) {
+        guard let group = bundle.object(forInfoDictionaryKey: "SkiffAppGroup") as? String,
+            let mounter = bundle.object(forInfoDictionaryKey: "SkiffMounterURL") as? String
+        else {
+            self = .lacks("Its Info.plist is not the app's.")
+            return
+        }
+        guard !group.isEmpty else {
+            self = .lacks("It names no app group (SKIFF_APP_GROUP).")
+            return
+        }
+        guard
+            let folder = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: group)
+        else {
+            self = .lacks("It is not signed for its app group's folder.")
+            return
+        }
+        if mounter.isEmpty {
+            self = .has(folder: folder.path, mounter: nil)
+        } else if let url = URL(string: mounter) {
+            self = .has(folder: folder.path, mounter: url)
+        } else {
+            self = .lacks("What it names to open is no URL (SKIFF_MOUNTER_URL).")
+        }
+    }
+}
+
+private struct DeskView: View {
+    /// Background grace window keeping the already-unwatched (`Up.unwatch`) session warm across
+    /// brief app switches (e.g. jumping to Safari to copy from an HTML artifact), bounded above by
+    /// UIKit's background-task expiration and cut short immediately when the device locks.
+    ///
+    /// @limitKind provisional
+    /// @owner SkiffApp (DeskView background grace window in SkiffApp.swift)
+    /// @unit seconds
+    /// @scope one unlocked background stay before tearing down both Unix sockets to `.asleep`
+    /// @guards avoids both reconnect/keyframe/.stale flash on <30 s Safari switches and overnight
+    ///   idle socket/radio retention when the user leaves the app
+    /// @measure record distribution of Safari-artifact round-trip background durations on ipdp
+    /// @origin chosen within UIKit's ~30 s beginBackgroundTask budget (2026-12-09)
+    /// @recorded 2026-12-09
+    private static let backgroundGraceSeconds: UInt64 = 30
+
+    let folder: String
+    let mounter: URL?
+    @State private var connection = Connection<SocketTransport>.asleep
+    @State private var screenController = SkiffScreenController()
+    @State private var graceTask: Task<Void, Never>?
+    @State private var reconnectTask: Task<Void, Never>?
+    @State private var connectTask: Task<Void, Never>?
+    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var open
+
+    private var activeSession: SessionAttachment? {
+        guard let transport = connection.heldSession else { return nil }
+        let id = transport.id
+        return SessionAttachment(
+            id: id,
+            transport: transport,
+            diagnostics: Self.diagnostics,
+            pace: Self.pace,
+            onLive: { happen(.live(id)) },
+            onEvent: { event in self.handleEvent(event) },
+            onEnd: { end in happen(.ended(id, end)) })
+    }
+
+    var body: some View {
+        ZStack {
+            // Single lifetime ScreenView: keeps the last frame natively dimmed while reconnecting.
+            SkiffScreen(session: activeSession, controller: screenController)
+                .ignoresSafeArea()
+
+            switch connection {
+            case .asleep, .on, .resting:
+                EmptyView()
+            case .reaching, .waiting:
+                Reaching()
+            case .stuck(let stuck, _):
+                notice(stuck)
+            }
+        }
+        .onChange(of: phase, initial: true) { _, now in
+            switch now {
+            case .active:
+                cancelBackgroundGrace()
+                happen(.front)
+            case .background:
+                beginBackgroundGrace()
+            case .inactive:
+                break
+            @unknown default:
+                break
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: UIApplication.protectedDataWillBecomeUnavailableNotification)
+        ) { _ in
+            // Screen locked: tear down sockets & IOSurface immediately for zero overnight power.
+            sleepNow()
+        }
+        .task(id: phase == .active && connection.needsSignals) {
+            guard phase == .active, connection.needsSignals else { return }
+            for await _ in Signals.of(folder: folder) { happen(.changed) }
+        }
+    }
+
+    private func beginBackgroundGrace() {
+        cancelBackgroundGrace()
+        happen(.enteredBackground)
+        guard case .resting = connection else {
+            // Not holding a resting session: release any retained IOSurface before suspending.
+            if case .asleep = connection {
+                screenController.detachNow(clearPicture: true)
+            }
+            return
+        }
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "skiff.background-grace") {
+            let teardown = {
+                MainActor.assumeIsolated {
+                    sleepNow()
+                }
+            }
+            if Thread.isMainThread {
+                teardown()
+            } else {
+                DispatchQueue.main.sync(execute: teardown)
+            }
+        }
+        backgroundTaskID = taskID
+        graceTask = Task {
+            try? await Task.sleep(for: .seconds(Self.backgroundGraceSeconds))
+            guard !Task.isCancelled else { return }
+            sleepNow()
+        }
+    }
+
+    private func sleepNow() {
+        cancelPendingReconnectWork()
+        happen(.background)
+        // Synchronously tear down sockets, audio, and IOSurface BEFORE ending the background task
+        // rather than waiting on a suspended SwiftUI updateUIViewController pass.
+        screenController.detachNow(clearPicture: true)
+        cancelBackgroundGrace()
+    }
+
+    private func cancelPendingReconnectWork() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        connectTask?.cancel()
+        connectTask = nil
+    }
+
+    private func cancelBackgroundGrace() {
+        graceTask?.cancel()
+        graceTask = nil
+        if backgroundTaskID != .invalid {
+            let id = backgroundTaskID
+            backgroundTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func happen(_ event: Connection<SocketTransport>.Event) {
+        var effect = connection.step(event)
+        while true {
+            switch connection {
+            case .asleep:
+                cancelPendingReconnectWork()
+                cancelBackgroundGrace()
+            case .on, .resting, .stuck:
+                reconnectTask?.cancel()
+                reconnectTask = nil
+            case .reaching, .waiting:
+                break
+            }
+
+            switch effect {
+            case .nothing:
+                return
+            case .look:
+                do {
+                    let listing = try FileManager.default.contentsOfDirectory(atPath: folder)
+                    effect = connection.step(.looked(Mounts(in: listing)))
+                } catch {
+                    effect = connection.step(.unread(error.localizedDescription))
+                }
+            case .connect(let mount):
+                // Run blocking Unix socket connect() off @MainActor.
+                connectTask?.cancel()
+                let targetFolder = folder
+                connectTask = Task {
+                    do throws(StreamFault) {
+                        let transport = try await mount.openAsync(in: targetFolder)
+                        guard !Task.isCancelled else {
+                            await transport.control.close()
+                            return
+                        }
+                        happen(.opened(mount, transport))
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        happen(.refused(mount, error.why))
+                    }
+                }
+                return
+            case .wait(let milliseconds):
+                reconnectTask?.cancel()
+                reconnectTask = Task {
+                    try? await Task.sleep(for: .milliseconds(milliseconds))
+                    guard !Task.isCancelled else { return }
+                    happen(.retry)
+                }
+                return
+            }
+        }
+    }
+
+    @ViewBuilder private func notice(_ stuck: Stuck) -> some View {
+        switch stuck {
+        case .nothing:
+            Notice(title: "No desktop is mounted.") { mend("Look again") }
+        case .multiple:
+            Notice(
+                title: "Multiple desktops are mounted.",
+                cause: "Configure the host app that mounts the sockets to mount one desktop."
+            ) { mend("Look again") }
+        case .silent(let mount, let why):
+            Notice(title: "Desktop \(mount.name) does not answer.", cause: why) { mend("Try again") }
+        case .dropped(let mount, let end):
+            Notice(title: end.headline(of: mount), cause: "\(end)") { mend("Try again") }
+        case .unreadable(let why):
+            Notice(title: "The desktops' folder cannot be read.", cause: why) {
+                Button("Look again") { happen(.asked) }.buttonStyle(.glassProminent)
+            }
+        case .broken(let mount, let end):
+            Notice(title: end.headline(of: mount), cause: "\(end)") {
+                Button("Connect again") { happen(.asked) }.buttonStyle(.glassProminent)
+            }
+        }
+    }
+
+    @ViewBuilder private func mend(_ again: String) -> some View {
+        if let mounter {
+            Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+        } else {
+            Button(again) { happen(.asked) }.buttonStyle(.glassProminent)
+        }
+    }
+
+    private static var diagnostics: Diagnostics {
+        UserDefaults.standard.bool(forKey: "SkiffTimings") ? .timings : .off
+    }
+
+    private static var pace: Pace {
+        UserDefaults.standard.bool(forKey: "SkiffSystemPace") ? .systems : .full
+    }
+
+    private func handleEvent(_ event: ViewerEvent) {
+        switch event {
+        case .open(let link):
+            if let url = URL(string: link.url) {
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+}
+
+private struct Reaching: View {
+    var body: some View {
+        ProgressView()
+            .padding(14)
+            .glassEffect(.regular, in: .circle)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private enum Signals {
+    private struct PathState: Sendable {
+        var sawInitialSnapshot = false
+        var lastStatus: NWPath.Status?
+    }
+
+    static func of(folder: String) -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { words in
+            let path = NWPathMonitor()
+            let state = Mutex(PathState())
+            path.pathUpdateHandler = { current in
+                // Drop NWPathMonitor's initial synchronous snapshot so re-arming Signals
+                // never creates a zero-backoff reconnect spin loop.
+                let shouldYield = state.withLock { s -> Bool in
+                    if !s.sawInitialSnapshot {
+                        s.sawInitialSnapshot = true
+                        s.lastStatus = current.status
+                        return false
+                    }
+                    if current.status == .satisfied || current.status != s.lastStatus {
+                        s.lastStatus = current.status
+                        return true
+                    }
+                    return false
+                }
+                if shouldYield {
+                    words.yield()
+                }
+            }
+            path.start(queue: .main)
+            let descriptor = Darwin.open(folder, O_EVTONLY)
+            let files: (any DispatchSourceFileSystemObject)? =
+                descriptor < 0
+                ? nil
+                : DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: descriptor, eventMask: [.write, .delete, .rename], queue: .main)
+            files?.setEventHandler { words.yield() }
+            files?.setCancelHandler { close(descriptor) }
+            files?.resume()
+            words.onTermination = { _ in
+                path.cancel()
+                files?.cancel()
+            }
+        }
+    }
+}
+
+extension End {
+    fileprivate func headline(of mount: Mount) -> String {
+        switch self {
+        case .closed: "The session with desktop \(mount.name) was closed."
+        case .displaced: "Another viewer took over desktop \(mount.name)."
+        case .mismatch: "This app and desktop \(mount.name) use different protocol versions."
+        case .refused: "Desktop \(mount.name) refused input from this app."
+        case .controlEnded, .laneRefused, .laneUnattached, .laneEnded:
+            "The connection to desktop \(mount.name) was lost."
+        case .decoder: "The picture of desktop \(mount.name) could not be shown."
+        case .controlMalformed, .laneMalformed, .beforeOpen, .unexpectedOpen,
+            .unexpectedLaneAttached, .deltaBeforeKeyframe:
+            "Desktop \(mount.name) sent something this app does not understand."
+        }
+    }
+}
+
+private struct Notice<Controls: View>: View {
+    let title: String
+    var cause: String?
+    @ViewBuilder var controls: Controls
+    @State private var come = false
+
+    var body: some View {
+        GlassEffectContainer(spacing: 24) {
+            VStack(spacing: 24) {
+                VStack(spacing: 10) {
+                    Text(title).font(.title3.weight(.semibold))
+                    if let cause {
+                        Text(cause).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                    }
+                }
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
+                .glassEffect(.regular, in: .rect(cornerRadius: 26))
+                .frame(maxWidth: 440)
+                controls.controlSize(.large)
+            }
+            .padding(32)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .opacity(come ? 1 : 0)
+        .onAppear { withAnimation(.easeOut) { come = true } }
+    }
+}
+
+extension Notice where Controls == EmptyView {
+    init(title: String, cause: String? = nil) {
+        self.init(title: title, cause: cause) {}
+    }
+}

@@ -128,10 +128,10 @@ impl<'a> ::buffa::ViewEncode<'a> for KeyTableView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for KeyTableView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "KeyTable";
-    const FULL_NAME: &'static str = "voxl.fixtures.KeyTable";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyTable";
+    const FULL_NAME: &'static str = "skiff.fixtures.KeyTable";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyTable";
 }
 ::buffa::impl_default_view_instance!(KeyTableView);
 ::buffa::impl_view_reborrow!(KeyTableView);
@@ -401,10 +401,10 @@ impl<'a> ::buffa::ViewEncode<'a> for KeyRowView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for KeyRowView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "KeyRow";
-    const FULL_NAME: &'static str = "voxl.fixtures.KeyRow";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.KeyRow";
+    const FULL_NAME: &'static str = "skiff.fixtures.KeyRow";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyRow";
 }
 ::buffa::impl_default_view_instance!(KeyRowView);
 ::buffa::impl_view_reborrow!(KeyRowView);
@@ -653,10 +653,10 @@ impl<'a> ::buffa::ViewEncode<'a> for WireCasesView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for WireCasesView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireCases";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireCases";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCases";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireCases";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCases";
 }
 ::buffa::impl_default_view_instance!(WireCasesView);
 ::buffa::impl_view_reborrow!(WireCasesView);
@@ -893,10 +893,10 @@ impl<'a> ::buffa::ViewEncode<'a> for WireMessageView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for WireMessageView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireMessage";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireMessage";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireMessage";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireMessage";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireMessage";
 }
 ::buffa::impl_default_view_instance!(WireMessageView);
 ::buffa::impl_view_reborrow!(WireMessageView);
@@ -1280,10 +1280,10 @@ impl<'a> ::buffa::ViewEncode<'a> for WireCaseView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for WireCaseView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "WireCase";
-    const FULL_NAME: &'static str = "voxl.fixtures.WireCase";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.WireCase";
+    const FULL_NAME: &'static str = "skiff.fixtures.WireCase";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCase";
 }
 ::buffa::impl_default_view_instance!(WireCaseView);
 ::buffa::impl_view_reborrow!(WireCaseView);
@@ -1539,10 +1539,10 @@ impl<'a> ::buffa::ViewEncode<'a> for Av1ClipView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for Av1ClipView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "Av1Clip";
-    const FULL_NAME: &'static str = "voxl.fixtures.Av1Clip";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Clip";
+    const FULL_NAME: &'static str = "skiff.fixtures.Av1Clip";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Clip";
 }
 ::buffa::impl_default_view_instance!(Av1ClipView);
 ::buffa::impl_view_reborrow!(Av1ClipView);
@@ -1864,10 +1864,10 @@ impl<'a> ::buffa::ViewEncode<'a> for Av1StreamView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for Av1StreamView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "Av1Stream";
-    const FULL_NAME: &'static str = "voxl.fixtures.Av1Stream";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.Av1Stream";
+    const FULL_NAME: &'static str = "skiff.fixtures.Av1Stream";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Stream";
 }
 ::buffa::impl_default_view_instance!(Av1StreamView);
 ::buffa::impl_view_reborrow!(Av1StreamView);
@@ -2144,10 +2144,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionTracesView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionTracesView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionTraces";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionTraces";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTraces";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionTraces";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTraces";
 }
 ::buffa::impl_default_view_instance!(SessionTracesView);
 ::buffa::impl_view_reborrow!(SessionTracesView);
@@ -2437,10 +2437,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionTraceView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionTraceView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionTrace";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionTrace";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionTrace";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionTrace";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTrace";
 }
 ::buffa::impl_default_view_instance!(SessionTraceView);
 ::buffa::impl_view_reborrow!(SessionTraceView);
@@ -2747,10 +2747,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionStepView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionStepView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionStep";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionStep";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionStep";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionStep";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionStep";
 }
 ::buffa::impl_default_view_instance!(SessionStepView);
 ::buffa::impl_view_reborrow!(SessionStepView);
@@ -3495,10 +3495,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionEventView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionEventView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionEvent";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionEvent";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionEvent";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionEvent";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionEvent";
 }
 ::buffa::impl_default_view_instance!(SessionEventView);
 ::buffa::impl_view_reborrow!(SessionEventView);
@@ -3696,10 +3696,10 @@ impl<'a> ::buffa::ViewEncode<'a> for LaneConnectedView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for LaneConnectedView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "LaneConnected";
-    const FULL_NAME: &'static str = "voxl.fixtures.LaneConnected";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.LaneConnected";
+    const FULL_NAME: &'static str = "skiff.fixtures.LaneConnected";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.LaneConnected";
 }
 ::buffa::impl_default_view_instance!(LaneConnectedView);
 ::buffa::impl_view_reborrow!(LaneConnectedView);
@@ -3888,10 +3888,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionCloseView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionCloseView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionClose";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionClose";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionClose";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionClose";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionClose";
 }
 ::buffa::impl_default_view_instance!(SessionCloseView);
 ::buffa::impl_view_reborrow!(SessionCloseView);
@@ -4696,10 +4696,10 @@ impl<'a> ::buffa::ViewEncode<'a> for SessionActionView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for SessionActionView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "SessionAction";
-    const FULL_NAME: &'static str = "voxl.fixtures.SessionAction";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.SessionAction";
+    const FULL_NAME: &'static str = "skiff.fixtures.SessionAction";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionAction";
 }
 ::buffa::impl_default_view_instance!(SessionActionView);
 ::buffa::impl_view_reborrow!(SessionActionView);
@@ -4897,10 +4897,10 @@ impl<'a> ::buffa::ViewEncode<'a> for ConnectLaneView<'a> {
     }
 }
 impl<'a> ::buffa::MessageName for ConnectLaneView<'a> {
-    const PACKAGE: &'static str = "voxl.fixtures";
+    const PACKAGE: &'static str = "skiff.fixtures";
     const NAME: &'static str = "ConnectLane";
-    const FULL_NAME: &'static str = "voxl.fixtures.ConnectLane";
-    const TYPE_URL: &'static str = "type.googleapis.com/voxl.fixtures.ConnectLane";
+    const FULL_NAME: &'static str = "skiff.fixtures.ConnectLane";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.ConnectLane";
 }
 ::buffa::impl_default_view_instance!(ConnectLaneView);
 ::buffa::impl_view_reborrow!(ConnectLaneView);

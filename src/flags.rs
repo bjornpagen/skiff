@@ -1,5 +1,7 @@
-//! CLI flag parsing for the `voxl` daemon (`--runtime` only).
+//! CLI flag parsing for the `skiff` daemon (`--runtime`, plus `--backend` on Linux).
 
+#[cfg(target_os = "linux")]
+use crate::env::BackendChoice;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -12,6 +14,8 @@ pub(crate) struct Flag {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Which {
     Runtime,
+    #[cfg(target_os = "linux")]
+    Backend,
 }
 
 impl Which {
@@ -19,13 +23,22 @@ impl Which {
         match self {
             Which::Runtime => Flag {
                 name: "runtime",
-                default: "/run/voxl",
+                default: "/run/skiff",
                 says: "the folder of the daemon's Unix sockets",
+            },
+            #[cfg(target_os = "linux")]
+            Which::Backend => Flag {
+                name: "backend",
+                default: "auto",
+                says: "display backend on Linux: auto, wayland, or x11",
             },
         }
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const FLAGS: [Which; 2] = [Which::Runtime, Which::Backend];
+#[cfg(not(target_os = "linux"))]
 pub(crate) const FLAGS: [Which; 1] = [Which::Runtime];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +60,7 @@ impl std::fmt::Display for Given {
 pub(crate) enum FlagError {
     NotAFlag(String),
     Unknown(String),
+    Duplicate(&'static str),
     Malformed {
         flag: &'static str,
         value: Given,
@@ -58,7 +72,8 @@ impl std::fmt::Display for FlagError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FlagError::NotAFlag(w) => write!(f, "{w:?}: not a flag"),
-            FlagError::Unknown(k) => write!(f, "--{k}: no such flag (voxl --help lists them)"),
+            FlagError::Unknown(k) => write!(f, "--{k}: no such flag (skiff --help lists them)"),
+            FlagError::Duplicate(k) => write!(f, "--{k}: given more than once"),
             FlagError::Malformed { flag, value, takes } => {
                 write!(f, "--{flag} {value}: takes {takes}")
             }
@@ -88,7 +103,9 @@ pub(crate) fn parse_args(
         let Some(&known) = known.iter().find(|&&n| n == k) else {
             return Err(FlagError::Unknown(k.to_string()));
         };
-        m.insert(known, v);
+        if m.insert(known, v).is_some() {
+            return Err(FlagError::Duplicate(known));
+        }
         i += 1;
     }
     Ok(m)
@@ -97,6 +114,8 @@ pub(crate) fn parse_args(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Flags {
     pub runtime: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub backend: BackendChoice,
 }
 
 impl Flags {
@@ -105,6 +124,8 @@ impl Flags {
         let mut a = parse_args(args, &names)?;
         Ok(Flags {
             runtime: folder(given(&mut a, Which::Runtime))?,
+            #[cfg(target_os = "linux")]
+            backend: backend_choice(given(&mut a, Which::Backend))?,
         })
     }
 }
@@ -132,6 +153,24 @@ pub(crate) fn folder((flag, given): (Which, Given)) -> Result<PathBuf, FlagError
     }
 }
 
+#[cfg(target_os = "linux")]
+fn backend_choice((flag, given): (Which, Given)) -> Result<BackendChoice, FlagError> {
+    let refused = |value| FlagError::Malformed {
+        flag: flag.flag().name,
+        value,
+        takes: "auto, wayland, or x11",
+    };
+    match given {
+        Given::Alone => Err(refused(Given::Alone)),
+        Given::Value(v) => match v.as_str() {
+            "auto" => Ok(BackendChoice::Auto),
+            "wayland" => Ok(BackendChoice::Wayland),
+            "x11" => Ok(BackendChoice::X11),
+            _ => Err(refused(Given::Value(v))),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,14 +184,19 @@ mod tests {
                 (vec![format!("--{f}=v")], Given::Value("v".into())),
                 (vec![format!("--{f}"), "v".into()], Given::Value("v".into())),
                 (vec![format!("--{f}")], Given::Alone),
-                (
-                    vec![format!("--{f}"), format!("--{}", names[0])],
-                    Given::Alone,
-                ),
             ] {
                 let got = parse_args(args.clone(), &names).map(|mut m| m.remove(f));
                 assert_eq!(got, Ok(Some(want)), "{args:?}");
             }
+            // Duplicate flags must be refused.
+            assert_eq!(
+                parse_args(vec![format!("--{f}=a"), format!("--{f}=b")], &names),
+                Err(FlagError::Duplicate(f))
+            );
+            assert_eq!(
+                parse_args(vec![format!("--{f}"), format!("--{f}")], &names),
+                Err(FlagError::Duplicate(f))
+            );
         }
         let mut rng = Xorshift::new(0x428a_2f98_d728_ae22);
         let letters = b"abcdefghijklmnopqrstuvwxyz-=";
@@ -185,7 +229,9 @@ mod tests {
         assert_eq!(
             none,
             Flags {
-                runtime: "/run/voxl".into(),
+                runtime: "/run/skiff".into(),
+                #[cfg(target_os = "linux")]
+                backend: BackendChoice::Auto,
             }
         );
         let given = FLAGS.map(|f| format!("--{}={}", f.flag().name, f.flag().default));
@@ -209,6 +255,10 @@ mod tests {
                 value: Given::Value(String::new()),
                 takes: "a folder's path",
             })
+        );
+        assert_eq!(
+            Flags::parse(["--runtime=/a".into(), "--runtime=/b".into()]),
+            Err(FlagError::Duplicate("runtime"))
         );
         assert!(matches!(
             Flags::parse(["--resize-scale=2".into()]),

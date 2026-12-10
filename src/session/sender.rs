@@ -1,13 +1,20 @@
 //! Video lane buffer queue (`Lane`) and writer handle (`Writer`).
 //!
 //! Video frames are encoded directly into `Lane`'s reused spare buffers as varint-framed
-//! protobuf `voxl.Frame` messages (zero `Arenas`, zero steady-state heap allocations).
+//! protobuf `skiff.Frame` messages (zero `Arenas`, bounded spare pool, zero steady-state
+//! heap allocations).
 
 use super::link::{Gate, Outstanding, Stats, Taken};
 use crate::protocol::{encode_varint, Coding};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Maximum recycled wire buffers kept in `Lane::spare`.
+pub const MAX_SPARE_BUFFERS: usize = 2;
+
+/// Capacity threshold above which recycled `Lane::spare` buffers shrink back down.
+pub const SPARE_SHRINK_CAP: usize = 256 * 1024;
 
 /// A lane writer's handle: notified when new frames are queued or the lane drops.
 #[derive(Clone)]
@@ -62,29 +69,45 @@ impl Lane {
         self.writer.is(writer)
     }
 
+    pub fn notify_writer(&self) {
+        self.writer.0.notify_one();
+    }
+
     pub fn gate(&self, now: Instant) -> Gate {
         self.sent.gate(now)
     }
 
-    /// Encodes a varint-framed `voxl.Frame` directly into a reused spare buffer, pushes it
-    /// to the socket queue, records it in `Outstanding`, and wakes the writer.
-    ///
-    /// Returns the total wire frame length (excluding the outer varint length prefix).
-    pub fn push_video(
+    /// Takes a recycled wire buffer (or allocates an empty `Vec`) for encoding outside locks.
+    pub fn take_spare(&mut self) -> Vec<u8> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    /// Returns a buffer to `spare`, capping pool length at [`MAX_SPARE_BUFFERS`] and
+    /// shrinking oversized buffers back to [`SPARE_SHRINK_CAP`].
+    pub fn recycle_spare(&mut self, mut buf: Vec<u8>) {
+        if self.spare.len() >= MAX_SPARE_BUFFERS {
+            return;
+        }
+        buf.clear();
+        if buf.capacity() > SPARE_SHRINK_CAP {
+            buf.shrink_to(SPARE_SHRINK_CAP);
+        }
+        self.spare.push(buf);
+    }
+
+    /// Pushes an already varint-framed `skiff.Frame` buffer to the socket queue, records it
+    /// in `Outstanding`, and wakes the writer.
+    pub fn push_encoded(
         &mut self,
         version: u32,
         coding: Coding,
-        pipe_us: u32,
-        av1: &[u8],
+        body_len: usize,
+        buf: Vec<u8>,
         now: Instant,
-    ) -> usize {
-        let mut buf = self.spare.pop().unwrap_or_default();
-        buf.clear();
-        let body_len = encode_framed_video(version, coding, pipe_us, av1, &mut buf);
+    ) {
         self.messages.push_back(buf);
         self.sent.sent(version, coding, body_len as u64, now);
         self.writer.0.notify_one();
-        body_len
     }
 
     pub fn took(&mut self, version: u32, now: Instant, taken: impl FnMut(Taken)) {
@@ -107,7 +130,7 @@ impl Lane {
         match socket(rest) {
             Ok(n) if n == rest.len() => {
                 self.written = 0;
-                self.spare.push(front);
+                self.recycle_spare(front);
                 Ok(Next::Write)
             }
             Ok(n) => {
@@ -124,7 +147,7 @@ impl Lane {
     }
 }
 
-/// Writes a canonical varint-prefixed protobuf `voxl.Frame` into `out` with zero extra
+/// Writes a canonical varint-prefixed protobuf `skiff.Frame` into `out` with zero extra
 /// allocations. Byte-for-byte identical to `protocol::Frame::encode_framed`.
 pub(crate) fn encode_framed_video(
     version: u32,
@@ -235,6 +258,23 @@ mod tests {
             assert_eq!(fast, canonical);
             assert_eq!(Frame::decode_framed(&fast).unwrap().0.version(), version);
             assert!(body_len < fast.len());
+        }
+    }
+
+    #[test]
+    fn lane_spare_pool_is_bounded_and_shrinks_oversized_buffers() {
+        let (mut lane, _writer) = Lane::new();
+        for _ in 0..5 {
+            lane.recycle_spare(vec![0xAA; SPARE_SHRINK_CAP * 4]);
+        }
+        assert_eq!(lane.spare.len(), MAX_SPARE_BUFFERS);
+        for buf in &lane.spare {
+            assert!(buf.is_empty());
+            assert!(
+                buf.capacity() <= SPARE_SHRINK_CAP,
+                "expected shrunk spare capacity <= {SPARE_SHRINK_CAP}, got {}",
+                buf.capacity()
+            );
         }
     }
 }

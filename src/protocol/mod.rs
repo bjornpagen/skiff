@@ -1,10 +1,11 @@
-//! Strict representation-first protobuf boundary for `proto/voxl.proto`.
+//! Strict representation-first protobuf boundary for `proto/skiff.proto`.
 //!
 //! Every message crossing a socket or WebSocket is decoded once here into domain types
 //! whose invariants hold by construction: unknown fields (including unknown closed-enum
 //! tags) are rejected recursively at every nesting level, and every `protovalidate` rule
 //! plus boundary cap (16 MiB total `Selection` payload, non-empty `Link` host, canonical
-//! varint length prefix bounded by [`MAX_MESSAGE`]) is enforced at decode time.
+//! <= 5-byte varint length prefix bounded by per-message limits and [`MAX_MESSAGE`]) is
+//! enforced at decode time.
 
 mod codec_decode;
 mod codec_encode;
@@ -18,8 +19,23 @@ pub use types::*;
 
 include!("../proto/digest.rs");
 
+/// Maximum length of a local control-socket `Opening` message (16 KiB).
+pub const MAX_OPENING: usize = 16 * 1024;
+
+/// Maximum length of a video lane `LaneOpening` handshake message (256 B).
+pub const MAX_LANE_OPENING: usize = 256;
+
+/// Maximum length of a viewer-to-daemon `Up` control message (17 MiB: 16 MiB Selection + framing).
+pub const MAX_UP: usize = 17 * 1024 * 1024;
+
 /// Maximum wire message or framed payload size in bytes (64 MiB).
-pub const MAX_MESSAGE: usize = 64 << 20;
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Maximum length of a canonical framed length-prefix varint in bytes (5 bytes).
+pub const MAX_VARINT_BYTES: usize = 5;
+
+/// Capacity threshold above which a drained [`Framer`] shrinks its buffer back down.
+const FRAMER_SHRINK_CAP: usize = 64 * 1024;
 
 /// Maximum combined payload bytes across all representations in a [`Selection`] (16 MiB).
 pub const MAX_SELECTION_BYTES: usize = 16 << 20;
@@ -32,12 +48,12 @@ pub const SCHEMA_DIGEST_LEN: usize = 32;
 
 /// Why wire bytes or a domain constructor were refused at the protocol boundary.
 ///
-/// Each variant corresponds 1-to-1 with `voxl.fixtures.RefusalRule`.
+/// Each variant corresponds 1-to-1 with `skiff.fixtures.RefusalRule`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
     /// Framed input ended before a complete length prefix or payload.
     Truncated,
-    /// Framed length-prefix varint is non-canonical or exceeds 10 bytes / `u64`.
+    /// Framed length-prefix varint is non-canonical or exceeds 5 bytes.
     OverlongVarint,
     /// Message or framed length exceeds [`MAX_MESSAGE`] (64 MiB).
     OverMaxMessage { len: u64 },
@@ -87,6 +103,10 @@ pub enum ProtocolError {
     TextDeleteEmpty,
     /// `AudioPacket.samples` was not one of `[120, 240, 480, 960, 1920, 2880]`.
     AudioSamples(u32),
+    /// `TabletMotion` carried no samples, no tip change, and no buttons.
+    TabletMotionEmpty,
+    /// `TabletMotion.buttons` listed the same tablet button more than once.
+    TabletButtonsUnique,
 }
 
 impl std::fmt::Display for ProtocolError {
@@ -132,6 +152,10 @@ impl std::fmt::Display for ProtocolError {
             ProtocolError::TextCommitNul => write!(f, "committed text contains NUL"),
             ProtocolError::TextDeleteEmpty => write!(f, "text delete must delete at least 1 unit"),
             ProtocolError::AudioSamples(s) => write!(f, "unsupported 48 kHz Opus samples: {s}"),
+            ProtocolError::TabletMotionEmpty => write!(f, "tablet motion changes nothing"),
+            ProtocolError::TabletButtonsUnique => {
+                write!(f, "duplicate button in tablet motion")
+            }
         }
     }
 }
@@ -178,18 +202,6 @@ enum VarintStep {
 fn parse_canonical_varint(buf: &[u8]) -> Result<VarintStep, ProtocolError> {
     let mut value: u64 = 0;
     for (i, &byte) in buf.iter().enumerate() {
-        if i == 9 {
-            // 10th byte of a u64 varint can only carry bit 63 (0x01); 0x00 is non-canonical,
-            // >= 0x02 overflows u64 or has the continuation bit set (>10 bytes).
-            if byte != 0x01 {
-                return Err(ProtocolError::OverlongVarint);
-            }
-            value |= 1u64 << 63;
-            return Ok(VarintStep::Ready {
-                value,
-                consumed: 10,
-            });
-        }
         if byte < 0x80 {
             // Multi-byte varint ending in 0x00 is non-canonical (overlong).
             if i > 0 && byte == 0 {
@@ -201,14 +213,21 @@ fn parse_canonical_varint(buf: &[u8]) -> Result<VarintStep, ProtocolError> {
                 consumed: i + 1,
             });
         }
+        if i + 1 >= MAX_VARINT_BYTES {
+            // 5th byte still has the continuation bit set (>5-byte varint).
+            return Err(ProtocolError::OverlongVarint);
+        }
         value |= u64::from(byte & 0x7F) << (i * 7);
     }
     Ok(VarintStep::NeedMore)
 }
 
-/// Decodes one canonical varint-framed payload from the front of `input`, returning
-/// `(payload, remaining)`.
-pub fn decode_framed_slice(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
+/// Decodes one canonical varint-framed payload bounded by `max_message` from the front of
+/// `input`, returning `(payload, remaining)`.
+pub fn decode_framed_slice_bounded(
+    input: &[u8],
+    max_message: usize,
+) -> Result<(&[u8], &[u8]), ProtocolError> {
     if input.is_empty() {
         return Err(ProtocolError::Truncated);
     }
@@ -216,7 +235,7 @@ pub fn decode_framed_slice(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError
         VarintStep::NeedMore => return Err(ProtocolError::Truncated),
         VarintStep::Ready { value, consumed } => (value, consumed),
     };
-    if len > MAX_MESSAGE as u64 {
+    if len > max_message as u64 {
         return Err(ProtocolError::OverMaxMessage { len });
     }
     let len_usize = len as usize;
@@ -227,9 +246,20 @@ pub fn decode_framed_slice(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError
     Ok((&body[..len_usize], &body[len_usize..]))
 }
 
+/// Decodes one canonical varint-framed payload from the front of `input`, returning
+/// `(payload, remaining)`.
+pub fn decode_framed_slice(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
+    decode_framed_slice_bounded(input, MAX_MESSAGE)
+}
+
 /// Decodes a single complete varint-framed payload covering all of `input`.
 pub fn unframe_exact(input: &[u8]) -> Result<&[u8], ProtocolError> {
-    let (payload, rest) = decode_framed_slice(input)?;
+    unframe_exact_bounded(input, MAX_MESSAGE)
+}
+
+/// Decodes a single complete varint-framed payload bounded by `max_message` covering all of `input`.
+pub fn unframe_exact_bounded(input: &[u8], max_message: usize) -> Result<&[u8], ProtocolError> {
+    let (payload, rest) = decode_framed_slice_bounded(input, max_message)?;
     if !rest.is_empty() {
         return Err(ProtocolError::WireDecode(
             "trailing bytes after frame".into(),
@@ -240,51 +270,87 @@ pub fn unframe_exact(input: &[u8]) -> Result<&[u8], ProtocolError> {
 
 /// Streaming incremental varint-length-prefixed framer for byte streams.
 ///
-/// Rejects overlong varints and lengths exceeding [`MAX_MESSAGE`] as soon as the header
-/// bytes arrive, without buffering or allocating based on untrusted length prefixes.
-#[derive(Default, Debug)]
+/// Rejects overlong (>5-byte or non-canonical) varints and lengths exceeding `max_message`
+/// as soon as the header bytes arrive, without buffering or allocating based on untrusted
+/// length prefixes. Uses a read cursor `head` to avoid per-frame `drain()` memmoves and
+/// shrinks oversized backing buffers back to 64 KiB once drained.
+#[derive(Debug)]
 pub struct Framer {
     buf: Vec<u8>,
-    used: usize,
+    head: usize,
+    max_message: usize,
+}
+
+impl Default for Framer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Framer {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_message(MAX_MESSAGE)
+    }
+
+    pub fn with_max_message(max_message: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            head: 0,
+            max_message: max_message.min(MAX_MESSAGE),
+        }
+    }
+
+    pub fn set_max_message(&mut self, max_message: usize) {
+        self.max_message = max_message.min(MAX_MESSAGE);
     }
 
     /// Appends newly arrived bytes from the stream.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.compact();
+        if self.head >= self.buf.len() {
+            self.reset_drained();
+        } else if self.head > 0
+            && (self.head >= FRAMER_SHRINK_CAP
+                || self.buf.len().saturating_add(bytes.len()) > self.buf.capacity())
+        {
+            self.compact_unread();
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// Returns the next whole frame payload if buffered, `Ok(None)` if more bytes are
     /// needed, or a final [`ProtocolError`] if the stream violates framing rules.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>, ProtocolError> {
-        self.compact();
-        if self.buf.is_empty() {
+        self.next_frame_max(self.max_message)
+    }
+
+    /// Returns the next whole frame payload bounded by `max_message`.
+    pub fn next_frame_max(&mut self, max_message: usize) -> Result<Option<&[u8]>, ProtocolError> {
+        let cap = max_message.min(MAX_MESSAGE);
+        if self.head >= self.buf.len() {
+            self.reset_drained();
             return Ok(None);
         }
-        let (len, consumed) = match parse_canonical_varint(&self.buf)? {
+        let unread = &self.buf[self.head..];
+        let (len, consumed) = match parse_canonical_varint(unread)? {
             VarintStep::NeedMore => return Ok(None),
             VarintStep::Ready { value, consumed } => (value, consumed),
         };
-        if len > MAX_MESSAGE as u64 {
+        if len > cap as u64 {
             return Err(ProtocolError::OverMaxMessage { len });
         }
-        let end = consumed + len as usize;
+        let start = self.head + consumed;
+        let end = start + len as usize;
         if self.buf.len() < end {
             return Ok(None);
         }
-        self.used = end;
-        Ok(Some(&self.buf[consumed..end]))
+        self.head = end;
+        Ok(Some(&self.buf[start..end]))
     }
 
     /// Call on stream EOF: succeeds iff no partial frame bytes remain buffered.
     pub fn finish(&mut self) -> Result<(), ProtocolError> {
-        self.compact();
-        if self.buf.is_empty() {
+        if self.head >= self.buf.len() {
+            self.reset_drained();
             Ok(())
         } else {
             Err(ProtocolError::Truncated)
@@ -293,21 +359,59 @@ impl Framer {
 
     /// Whether no unread bytes remain buffered.
     pub fn is_empty(&self) -> bool {
-        self.used >= self.buf.len()
+        self.head >= self.buf.len()
     }
 
-    fn compact(&mut self) {
-        if self.used > 0 {
-            self.buf.drain(..self.used);
-            self.used = 0;
+    /// Volatile-zeroes all consumed bytes (e.g. after reading a `LaneOpening` or `Down::Open`)
+    /// while preserving any unread tail.
+    pub fn scrub_consumed(&mut self) {
+        if self.head == 0 {
+            return;
         }
+        let end = self.head.min(self.buf.len());
+        Capability::scrub(&mut self.buf[..end]);
+        if end >= self.buf.len() {
+            self.reset_drained();
+        } else {
+            let rem = self.buf.len() - end;
+            self.buf.copy_within(end.., 0);
+            Capability::scrub(&mut self.buf[rem..]);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
+    }
+
+    /// Volatile-zeroes the entire buffered contents and resets the framer.
+    pub fn scrub(&mut self) {
+        Capability::scrub(&mut self.buf);
+        self.reset_drained();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    fn reset_drained(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+        if self.buf.capacity() > FRAMER_SHRINK_CAP {
+            self.buf.shrink_to(FRAMER_SHRINK_CAP);
+        }
+    }
+
+    fn compact_unread(&mut self) {
+        let rem = self.buf.len() - self.head;
+        self.buf.copy_within(self.head.., 0);
+        self.buf.truncate(rem);
+        self.head = 0;
     }
 }
 
 // ---------------------------------------------------------------------------
 // Top-level message encode / decode trait and free functions.
 
-/// Common wire encoding/decoding interface for all 8 top-level `proto/voxl.proto` messages.
+/// Common wire encoding/decoding interface for all 8 top-level `proto/skiff.proto` messages.
 pub trait WireMessage: Sized {
     /// Encodes this message to raw protobuf bytes.
     fn encode(&self) -> Vec<u8>;

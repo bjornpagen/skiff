@@ -1,4 +1,4 @@
-// Representation-first TypeScript domain types for proto/voxl.proto.
+// Representation-first TypeScript domain types for proto/skiff.proto.
 // Every type here is independent of generated protobuf types and enforces
 // discriminated-union variants with closed vocabularies.
 
@@ -44,6 +44,15 @@ export type KeyState = (typeof KEY_STATES)[number];
 
 export const CODINGS = ['key', 'delta'] as const;
 export type Coding = (typeof CODINGS)[number];
+
+export const TABLET_TOOLS = ['pen', 'eraser'] as const;
+export type TabletTool = (typeof TABLET_TOOLS)[number];
+
+export const TABLET_BUTTONS = ['stylus', 'stylus2', 'stylus3'] as const;
+export type TabletButton = (typeof TABLET_BUTTONS)[number];
+
+export const TABLET_TIPS = ['up', 'down'] as const;
+export type TabletTip = (typeof TABLET_TIPS)[number];
 
 // ---------------------------------------------------------------------------
 // Local control socket: Opening & Answer.
@@ -195,6 +204,40 @@ export interface Took {
 	readonly version: number;
 }
 
+export interface TabletButtonChange {
+	readonly button: TabletButton;
+	readonly state: ButtonState;
+}
+
+export interface TabletSample {
+	readonly at: Point;
+	readonly pressure: number;
+	readonly distance: number;
+	readonly tiltX256: number;
+	readonly tiltY256: number;
+	readonly rotation256: number;
+	readonly dtUs: number;
+}
+
+export interface TabletProximityIn {
+	readonly tool: TabletTool;
+	readonly pose: TabletSample;
+}
+
+export interface TabletMotion {
+	readonly samples: readonly TabletSample[];
+	readonly tip?: TabletTip;
+	readonly buttons: readonly TabletButtonChange[];
+}
+
+export type TabletFrame =
+	| {
+			readonly kind: 'proximityIn';
+			readonly proximityIn: TabletProximityIn;
+	  }
+	| { readonly kind: 'motion'; readonly motion: TabletMotion }
+	| { readonly kind: 'proximityOut' };
+
 export type Up =
 	| { readonly kind: 'pointer'; readonly pointer: PointerFrame }
 	| { readonly kind: 'keyboardEnter'; readonly keyboardEnter: KeyboardEnter }
@@ -209,7 +252,8 @@ export type Up =
 	| { readonly kind: 'took'; readonly took: Took }
 	| { readonly kind: 'audio'; readonly audio: AudioWish }
 	| { readonly kind: 'mic'; readonly mic: MicWish }
-	| { readonly kind: 'micPacket'; readonly micPacket: AudioPacket };
+	| { readonly kind: 'micPacket'; readonly micPacket: AudioPacket }
+	| { readonly kind: 'tablet'; readonly tablet: TabletFrame };
 
 // ---------------------------------------------------------------------------
 // Lane & Page WebSocket messages.

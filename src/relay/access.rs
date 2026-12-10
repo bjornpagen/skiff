@@ -27,11 +27,11 @@ impl fmt::Display for Refused {
         match self {
             Refused::Host(host) => write!(
                 f,
-                "voxl doesn't answer for the host {host:?}: open it at 127.0.0.1 or localhost, at the relay's port"
+                "skiff doesn't answer for the host {host:?}: open it at 127.0.0.1 or localhost, at the relay's port"
             ),
             Refused::Origin(origin) => write!(
                 f,
-                "voxl only takes requests from its own page, not from {origin}"
+                "skiff only takes requests from its own page, not from {origin}"
             ),
         }
     }
@@ -40,17 +40,12 @@ impl fmt::Display for Refused {
 /// Host names the relay answers for (`<label>.localhost` is never included).
 const PAGE_NAMES: [&str; 2] = ["127.0.0.1", "localhost"];
 
-/// Default ports for HTTP/WebSocket origins (RFC 9110 §4.2, RFC 6455 §3).
+/// Default port for plaintext HTTP/WebSocket origins (RFC 9110 §4.2, RFC 6455 §3).
 pub(super) const HTTP_PORT: u16 = 80;
-const HTTPS_PORT: u16 = 443;
 
-/// Schemes valid for an origin of the relay's page, each with its default port.
-const SCHEMES: [(&str, u16); 4] = [
-    ("http", HTTP_PORT),
-    ("ws", HTTP_PORT),
-    ("https", HTTPS_PORT),
-    ("wss", HTTPS_PORT),
-];
+/// Schemes valid for an origin of this plaintext loopback HTTP relay.
+/// `https` and `wss` are intentionally refused so TLS origins cannot target the plaintext relay.
+const SCHEMES: [(&str, u16); 2] = [("http", HTTP_PORT), ("ws", HTTP_PORT)];
 
 /// The relay's own page, identified by its listening port on `127.0.0.1` / `localhost`.
 #[derive(Clone, Copy, Debug)]
@@ -70,9 +65,10 @@ pub(super) enum Header<'a> {
     Absent,
     Text(&'a str),
     NotText,
+    Duplicate,
 }
 
-/// Lowercased authority name (IPv6 brackets stripped, trailing DNS dot stripped) and port.
+/// Lowercased authority name (at most one trailing DNS dot stripped) and port.
 struct Authority {
     name: String,
     port: Port,
@@ -102,9 +98,11 @@ pub(super) fn admit(page: Page, host: Header<'_>, origin: Header<'_>) -> Result<
                 Header::Absent => Ok(()),
                 Header::Text(o) => Err(Refused::Origin(o.to_string())),
                 Header::NotText => Err(Refused::Origin("a value that is not text".into())),
+                Header::Duplicate => Err(Refused::Origin("duplicate Origin header".into())),
             };
         }
         Header::NotText => return Err(Refused::Host("a value that is not text".into())),
+        Header::Duplicate => return Err(Refused::Host("duplicate Host header".into())),
         Header::Text(h) => match parse_authority(h) {
             Some(a) if page.matches(&a) => a,
             Some(_) | None => return Err(Refused::Host(h.to_string())),
@@ -113,40 +111,48 @@ pub(super) fn admit(page: Page, host: Header<'_>, origin: Header<'_>) -> Result<
     let origin = match origin {
         Header::Absent => return Ok(()),
         Header::NotText => return Err(Refused::Origin("a value that is not text".into())),
+        Header::Duplicate => return Err(Refused::Origin("duplicate Origin header".into())),
         Header::Text(o) => o.trim(),
     };
     match split_origin(&origin.to_ascii_lowercase()) {
-        Some((o, default))
-            if o.name == host.name && o.port.number(default) == host.port.number(default) =>
-        {
-            Ok(())
-        }
+        Some((o, default)) if o.name == host.name && o.port.number(default) == page.port => Ok(()),
         Some(_) | None => Err(Refused::Origin(origin.to_string())),
     }
 }
 
 /// Splits a `Host` authority into its lowercase name and optional port.
+///
+/// Enforces strict IPv6 `[...]` framing (rejecting unclosed brackets, trailing junk, or
+/// non-IPv6 bracketed names) and strips at most one trailing DNS root dot.
 fn parse_authority(v: &str) -> Option<Authority> {
     let v = v.trim();
     let (name, port) = match v.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((ip, after)) => (ip, after.strip_prefix(':')),
-            None => (rest, None),
-        },
-        None => match v.rsplit_once(':') {
-            Some((n, p)) if !n.contains(':') => (n, Some(p)),
-            Some(_) | None => (v, None),
-        },
+        Some(rest) => {
+            let (ip, after) = rest.split_once(']')?;
+            ip.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = match after {
+                "" => None,
+                s => Some(s.strip_prefix(':')?),
+            };
+            (ip, port)
+        }
+        None => {
+            if v.contains(']') {
+                return None;
+            }
+            match v.rsplit_once(':') {
+                Some((n, p)) if !n.contains(':') => (n, Some(p)),
+                Some(_) | None => (v, None),
+            }
+        }
     };
     let port = match port.map(str::parse) {
         None => Port::TheSchemes,
         Some(Ok(port)) => Port::Written(port),
         Some(Err(_)) => return None,
     };
-    Some(Authority {
-        name: name.trim_end_matches('.').to_ascii_lowercase(),
-        port,
-    })
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    Some(Authority { name, port })
 }
 
 /// Splits an `Origin` into its authority and scheme default port.
@@ -157,10 +163,14 @@ fn split_origin(v: &str) -> Option<(Authority, u16)> {
 }
 
 fn header_value(req: &Request, name: HeaderName) -> Header<'_> {
-    match req.headers().get(name) {
-        None => Header::Absent,
-        Some(v) => v.to_str().map_or(Header::NotText, Header::Text),
+    let mut values = req.headers().get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Header::Absent;
+    };
+    if values.next().is_some() {
+        return Header::Duplicate;
     }
+    first.to_str().map_or(Header::NotText, Header::Text)
 }
 
 /// Axum middleware enforcing `Host` and `Origin` access control before any route runs.
@@ -168,7 +178,7 @@ pub async fn check(State(page): State<Page>, req: Request, next: Next) -> Respon
     let host = match (header_value(&req, header::HOST), req.uri().authority()) {
         (Header::Absent, Some(a)) => Header::Text(a.as_str()),
         (host @ Header::Absent, None) => host,
-        (host @ (Header::Text(_) | Header::NotText), Some(_) | None) => host,
+        (host @ (Header::Text(_) | Header::NotText | Header::Duplicate), Some(_) | None) => host,
     };
     if let Err(why) = admit(page, host, header_value(&req, header::ORIGIN)) {
         log::warn!("refused {} {}: {why}", req.method(), req.uri().path());

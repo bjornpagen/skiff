@@ -19,6 +19,7 @@
 		"src/client/sight.ts",
 		"src/client/scroll.ts",
 		"src/client/pointer-state.ts",
+		"src/client/tablet-state.ts",
 		"src/client/keyboard-state.ts",
 		"src/client/clipboard-codec.ts",
 		"src/client/cursor-bgra.ts",
@@ -30,6 +31,7 @@
 		"src/ring.test.ts",
 		"src/keyboard.test.ts",
 		"src/pointer.test.ts",
+		"src/tablet.test.ts",
 		"src/fit.test.ts",
 		"src/clipboard.test.ts",
 		"src/types/node-test.d.ts"

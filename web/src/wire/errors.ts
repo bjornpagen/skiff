@@ -1,5 +1,5 @@
-// Protocol error codes and wire boundary constants matching proto/voxl.proto
-// and voxl.fixtures.RefusalRule.
+// Protocol error codes and wire boundary constants matching proto/skiff.proto
+// and skiff.fixtures.RefusalRule.
 
 export { SCHEMA_DIGEST } from '../gen/digest.ts';
 
@@ -15,7 +15,7 @@ export const CAPABILITY_LEN = 32;
 /** SHA-256 schema digest byte length. */
 export const SCHEMA_DIGEST_LEN = 32;
 
-/** All 26 wire refusal rules, 1-to-1 with voxl.fixtures.RefusalRule. */
+/** All 28 wire refusal rules, 1-to-1 with skiff.fixtures.RefusalRule. */
 export const REFUSAL_RULES = [
 	'TRUNCATED',
 	'OVERLONG_VARINT',
@@ -43,6 +43,8 @@ export const REFUSAL_RULES = [
 	'TEXT_COMMIT_NUL',
 	'TEXT_DELETE_EMPTY',
 	'AUDIO_SAMPLES',
+	'TABLET_MOTION_EMPTY',
+	'TABLET_BUTTONS_UNIQUE',
 ] as const;
 
 export type RefusalRule = (typeof REFUSAL_RULES)[number];

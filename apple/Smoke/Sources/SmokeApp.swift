@@ -1,8 +1,8 @@
+import Skiff
+import SkiffVideoToolbox
+import SkiffView
+import SkiffWire
 import SwiftUI
-import Voxl
-import VoxlVideoToolbox
-import VoxlView
-import VoxlWire
 
 @main
 struct SmokeApp: App {
@@ -36,14 +36,14 @@ private struct Root: View {
         switch doing {
         case .choosing:
             VStack(alignment: .leading, spacing: 24) {
-                Text("voxl smoke").font(.largeTitle.bold())
+                Text("skiff smoke").font(.largeTitle.bold())
                 choice(
                     "Decode the recording",
                     "Plays six recorded AV1 streams from av1.binpb through this device's VideoToolbox decoder.",
                     .decoding)
                 choice(
                     "Stand-in desktop",
-                    "Runs an in-process VoxlWire stand-in session with live drawing for simulator testing.",
+                    "Runs an in-process SkiffWire stand-in session with live drawing for simulator testing.",
                     .standingIn)
             }
             .padding(40)
@@ -196,7 +196,7 @@ private struct DecodingScreen: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            VoxlScreen(session: activeSession).ignoresSafeArea()
+            SkiffScreen(session: activeSession).ignoresSafeArea()
             Words(lines: decoding.words, back: back)
         }
         .task { await decoding.begin() }
@@ -230,7 +230,7 @@ private struct StandInScreen: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            VoxlScreen(session: activeSession).ignoresSafeArea()
+            SkiffScreen(session: activeSession).ignoresSafeArea()
             switch mode {
             case .making, .running:
                 Words(lines: words, back: back)
@@ -250,7 +250,7 @@ private struct StandInScreen: View {
         case .making: ["Making the stand-in desktop."]
         case .running:
             [
-                "Stand-in desktop: VoxlWire protocol, pictures drawn in-process.",
+                "Stand-in desktop: SkiffWire protocol, pictures drawn in-process.",
                 "Enter 'lose' to simulate decoderLost; 'end' to end the session.",
             ]
         case .ended(_, let end): ["The stand-in session ended: \(end)."]

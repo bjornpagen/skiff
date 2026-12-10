@@ -1,4 +1,4 @@
-// Public protobuf wire boundary for proto/voxl.proto.
+// Public protobuf wire boundary for proto/skiff.proto.
 // No generated *_pb types are exported outside web/src/wire/.
 
 export {
@@ -32,6 +32,9 @@ export {
 	LOCKS,
 	MIC_WISHES,
 	SCROLL_PHASES,
+	TABLET_BUTTONS,
+	TABLET_TIPS,
+	TABLET_TOOLS,
 	TOLD_VALUES,
 	type Answer,
 	type AudioChannels,
@@ -66,6 +69,14 @@ export {
 	type Scroll,
 	type ScrollPhase,
 	type Selection,
+	type TabletButton,
+	type TabletButtonChange,
+	type TabletFrame,
+	type TabletMotion,
+	type TabletProximityIn,
+	type TabletSample,
+	type TabletTip,
+	type TabletTool,
 	type TextCommit,
 	type TextDelete,
 	type ToPage,

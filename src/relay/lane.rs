@@ -9,11 +9,23 @@ use crate::protocol::{write_framed_bytes, Framer, ProtocolError, RelayEnded};
 use bytes::Bytes;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 /// Buffer size per read of the control pipe and lane socket (64 KiB, kernel pipe capacity).
 pub const READ_BUF: usize = 64 << 10;
+
+/// Maximum time allowed to connect to `--lane-socket` and write `LaneOpening`.
+pub const LANE_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ScrubVec(Vec<u8>);
+
+impl Drop for ScrubVec {
+    fn drop(&mut self) {
+        ws::zeroize(&mut self.0);
+    }
+}
 
 /// Absolute path to the local Unix socket carrying the lane (`--lane-socket`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,25 +111,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Lane<S> {
                 "open_lane while a lane is already open",
             ))),
             Lane::Closed => {
-                let mut stream = door.connect().await.map_err(|e| {
-                    RelayEnded::LaneRefused(ws::failure(format!("connecting lane socket: {e}")))
-                })?;
-                let mut framed = Vec::with_capacity(raw_open_lane.len().saturating_add(5));
-                if let Err(e) = write_framed_bytes(raw_open_lane, &mut framed) {
-                    ws::zeroize(&mut framed);
+                let mut framed =
+                    ScrubVec(Vec::with_capacity(raw_open_lane.len().saturating_add(5)));
+                if let Err(e) = write_framed_bytes(raw_open_lane, &mut framed.0) {
                     return Err(RelayEnded::Malformed(ws::failure(format!(
                         "lane_opening framing: {e}"
                     ))));
                 }
-                let written = async {
-                    stream.write_all(&framed).await?;
-                    stream.flush().await
-                }
-                .await;
-                ws::zeroize(&mut framed);
-                written.map_err(|e| {
-                    RelayEnded::LaneRefused(ws::failure(format!("writing lane_opening: {e}")))
-                })?;
+                let open_fut = async {
+                    let mut stream = door.connect().await.map_err(|e| {
+                        RelayEnded::LaneRefused(ws::failure(format!("connecting lane socket: {e}")))
+                    })?;
+                    stream.write_all(&framed.0).await.map_err(|e| {
+                        RelayEnded::LaneRefused(ws::failure(format!("writing lane_opening: {e}")))
+                    })?;
+                    stream.flush().await.map_err(|e| {
+                        RelayEnded::LaneRefused(ws::failure(format!("writing lane_opening: {e}")))
+                    })?;
+                    Ok(stream)
+                };
+                let stream = tokio::time::timeout(LANE_OPEN_TIMEOUT, open_fut)
+                    .await
+                    .map_err(|_| {
+                        RelayEnded::LaneRefused(ws::failure("timed out opening lane socket"))
+                    })??;
+                drop(framed);
                 Ok(Lane::Open(OpenLane::new(stream)))
             }
         }

@@ -1,5 +1,6 @@
 // Worker runtime: bridges RelaySocket, Session, Frames, Track, AudioPlayer, and stats.
 
+import { sameDisplayWish } from '../client/fit.ts';
 import { Frames } from '../frames.ts';
 import type { FromWorker, ToWorker } from '../messages.ts';
 import {
@@ -9,7 +10,7 @@ import {
 } from '../session/index.ts';
 import { Count, Timed, holds, took } from '../stats.ts';
 import { Track } from '../track.ts';
-import type { AudioWish, ToPage } from '../wire/index.ts';
+import type { AudioWish, DisplayWish, ToPage } from '../wire/types.ts';
 import { AudioPlayer } from './audio-player.ts';
 import { RelaySocket } from './socket.ts';
 
@@ -19,8 +20,11 @@ const micros = (ms: number): number => Math.round(ms * 1000);
 const now = (): number => performance.timeOrigin + performance.now();
 
 interface ActiveConnection {
+	readonly id: number;
 	readonly socket: RelaySocket;
 	readonly session: Session;
+	open: boolean;
+	sentDisplay: DisplayWish | undefined;
 }
 
 export class WorkerRuntime {
@@ -33,6 +37,8 @@ export class WorkerRuntime {
 
 	#wantsVideo: boolean;
 	#wantsAudio: AudioWish;
+	#displayWish: DisplayWish | undefined;
+	#nextSessionId = 0;
 	#active: ActiveConnection | undefined = undefined;
 	#frameArrivalMs = 0;
 
@@ -45,6 +51,7 @@ export class WorkerRuntime {
 		this.#post = post;
 		this.#wantsVideo = init.watch;
 		this.#wantsAudio = init.audio;
+		this.#displayWish = init.display;
 		this.#audio = new AudioPlayer((message) => post({ t: 'log', message }, []));
 
 		const writer = init.track.getWriter();
@@ -53,6 +60,7 @@ export class WorkerRuntime {
 				writer.write(frame).then(
 					() => this.#track.written(),
 					(err: unknown) => {
+						frame.close();
 						post({ t: 'log', message: `video track: ${String(err)}` }, []);
 						this.#track.written();
 					}
@@ -65,14 +73,17 @@ export class WorkerRuntime {
 		this.#frames = new Frames<VideoDecoder, VideoFrame, Uint8Array>({
 			check: (check) => {
 				const { codec } = check;
+				const conn = this.#active;
 				void (async () => {
 					try {
 						const support = await VideoDecoder.isConfigSupported({
 							codec,
 							optimizeForLatency: true,
 						});
+						if (this.#active !== conn) return;
 						if (!support.supported) this.#frames.unsupported(check);
 					} catch (err) {
+						if (this.#active !== conn) return;
 						this.#dispatch({
 							kind: 'decoderFailed',
 							detail: `codec check failed for ${codec}: ${String(err)}`,
@@ -87,11 +98,16 @@ export class WorkerRuntime {
 					output: (frame) => this.#frames.output(dec, frame),
 					error: (err) => this.#frames.error(dec, err.name, err.message),
 				});
-				dec.configure({
-					codec,
-					optimizeForLatency: true,
-					hardwareAcceleration: 'no-preference',
-				});
+				try {
+					dec.configure({
+						codec,
+						optimizeForLatency: true,
+						hardwareAcceleration: 'no-preference',
+					});
+				} catch (err) {
+					if (dec.state !== 'closed') dec.close();
+					throw err;
+				}
 				return dec;
 			},
 			decode: (dec, coding, at, data) => {
@@ -104,7 +120,9 @@ export class WorkerRuntime {
 				);
 			},
 			decoder: (state) => holds(this.#counts, state),
-			close: (dec) => dec.close(),
+			close: (dec) => {
+				if (dec.state !== 'closed') dec.close();
+			},
 			letGo: (frame) => frame.close(),
 			present: (frame, version, coding, since) => {
 				Atomics.add(this.#counts, Count.Frames, 1);
@@ -158,26 +176,54 @@ export class WorkerRuntime {
 			},
 		});
 
-		this.#active = { socket, session };
+		const id = ++this.#nextSessionId;
+		this.#active = { id, socket, session, open: false, sentDisplay: undefined };
 		this.#runActions(this.#active, actions);
 	}
 
 	handlePage(msg: ToWorker): void {
 		switch (msg.t) {
 			case 'init':
-				throw new Error('voxl worker: unexpected second init');
+				throw new Error('skiff worker: unexpected second init');
 			case 'connect':
 				this.connect();
 				return;
-			case 'up':
+			case 'up': {
+				const active = this.#active;
+				if (
+					active === undefined ||
+					!active.open ||
+					active.id !== msg.sessionId
+				) {
+					return;
+				}
 				this.#dispatch({ kind: 'say', up: msg.up });
 				return;
+			}
+			case 'display': {
+				this.#displayWish = msg.wish;
+				const active = this.#active;
+				if (
+					active !== undefined &&
+					active.open &&
+					(active.sentDisplay === undefined ||
+						!sameDisplayWish(active.sentDisplay, msg.wish))
+				) {
+					active.sentDisplay = msg.wish;
+					this.#dispatch({
+						kind: 'say',
+						up: { kind: 'display', display: msg.wish },
+					});
+				}
+				return;
+			}
 			case 'watch':
 				this.#wantsVideo = msg.on;
 				this.#dispatch({ kind: 'wantsVideo', on: msg.on });
 				return;
 			case 'audio':
 				this.#wantsAudio = msg.wish;
+				if (msg.wish === 'off') this.#audio.reset();
 				this.#dispatch({ kind: 'wantsAudio', wish: msg.wish });
 				return;
 			case 'audioPort':
@@ -215,11 +261,32 @@ export class WorkerRuntime {
 			event.down.kind === 'open'
 				? event.down.open.codec
 				: undefined;
-		const actions = active.session.handle(event);
+		let actions = active.session.handle(event);
 		if (openedCodec !== undefined && !actions.some((a) => a.kind === 'end')) {
+			active.open = true;
 			this.#frames.openSession(openedCodec);
+			// Send initial DisplayWish before Up.watch so the daemon resizes before
+			// encoding the first keyframe (eliminating the double-keyframe race).
+			if (this.#displayWish !== undefined) {
+				const displayAction: SessionAction = {
+					kind: 'send',
+					up: { kind: 'display', display: this.#displayWish },
+				};
+				active.sentDisplay = this.#displayWish;
+				const watchIdx = actions.findIndex(
+					(a) => a.kind === 'send' && a.up.kind === 'watch'
+				);
+				actions =
+					watchIdx === -1
+						? [...actions, displayAction]
+						: [
+								...actions.slice(0, watchIdx),
+								displayAction,
+								...actions.slice(watchIdx),
+							];
+			}
 			this.#post({ t: 'status', status: { s: 'waiting' } }, []);
-			this.#post({ t: 'open', codec: openedCodec }, []);
+			this.#post({ t: 'open', sessionId: active.id, codec: openedCodec }, []);
 		}
 		this.#runActions(active, actions);
 	}

@@ -9,7 +9,7 @@ plugins:
     opt:
       - exclude_package=.buf.validate
   - local: protoc-gen-swift
-    out: ../apple/Sources/VoxlWire/Generated
+    out: ../apple/Sources/SkiffWire/Generated
     opt:
       - Visibility=Internal
   - local: ../node_modules/.bin/protoc-gen-es

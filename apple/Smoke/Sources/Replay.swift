@@ -1,6 +1,6 @@
 import Foundation
-import Voxl
-import VoxlWire
+import Skiff
+import SkiffWire
 
 /// In-memory byte stream backing Smoke's replay and stand-in transports.
 actor Played {

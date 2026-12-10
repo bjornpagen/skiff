@@ -1,7 +1,9 @@
+use std::path::{Path, PathBuf};
+
 fn main() {
     let target = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS");
     let libs = unix_libs(&target);
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // libaom's AV1 encoder: the items src/av1/ uses and no others, in Rust's case, so the
     // module that includes them needs no lint of its own allowed.
     let mut b = bindgen::Builder::default()
@@ -29,7 +31,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
-/// The libaom items src/av1.rs uses, each by its whole name: functions, the macros it reads,
+/// The libaom items src/av1/ uses, each by its whole name: functions, the macros it reads,
 /// and the enums whose values it names (their other values are hidden, `AOM_VALUES`).
 const AOM_ITEMS: &[&str] = &[
     "aom_codec_av1_cx",
@@ -55,7 +57,7 @@ const AOM_ITEMS: &[&str] = &[
     "aom_superblock_size",
 ];
 
-/// The enum values src/av1.rs names: every other value of libaom's enums is left out of the
+/// The enum values src/av1/ names: every other value of libaom's enums is left out of the
 /// bindings, so none is bound unused.
 const AOM_VALUES: &[&str] = &[
     "AOM_CODEC_OK",
@@ -83,6 +85,7 @@ const AOM_VALUES: &[&str] = &[
     "AV1E_SET_MATRIX_COEFFICIENTS",
     "AV1E_SET_COLOR_RANGE",
     "AV1E_SET_ROW_MT",
+    "AV1E_SET_TARGET_SEQ_LEVEL_IDX",
     "AV1E_SET_TILE_COLUMNS",
     "AV1E_SET_TILE_ROWS",
     "AV1E_SET_SUPERBLOCK_SIZE",
@@ -94,7 +97,7 @@ const AOM_VALUES: &[&str] = &[
 
 /// Test-only decoder ABI version constant (the codec context, image, and color types are
 /// already bound in `aom.rs`, avoiding duplicate `extern "C"` struct definitions).
-fn generate_aom_decoder(out: &std::path::Path, include_paths: &[std::path::PathBuf]) {
+fn generate_aom_decoder(out: &Path, include_paths: &[PathBuf]) {
     let mut b = bindgen::Builder::default()
         .header_contents(
             "aom_dec.h",
@@ -115,7 +118,7 @@ fn generate_aom_decoder(out: &std::path::Path, include_paths: &[std::path::PathB
     std::fs::write(out.join("aom_dec.rs"), dec).unwrap();
 }
 
-/// Names libaom's C items as Rust names its own, and binds only the enum values src/av1.rs
+/// Names libaom's C items as Rust names its own, and binds only the enum values src/av1/
 /// names: a type in upper camel case, without C's `_t` (`aom_codec_ctx_t` is
 /// `AomCodecCtx`); functions, fields and constants are already in Rust's case.
 #[derive(Debug)]
@@ -143,8 +146,8 @@ impl bindgen::callbacks::ParseCallbacks for RustCase {
 }
 
 struct LibIncludes {
-    aom_includes: Vec<std::path::PathBuf>,
-    pipewire_includes: Vec<std::path::PathBuf>,
+    aom_includes: Vec<PathBuf>,
+    pipewire_includes: Vec<PathBuf>,
 }
 
 /// PipeWire items `src/audio/pipewire/` uses on Linux.
@@ -194,10 +197,10 @@ const PIPEWIRE_ITEMS: &[&str] = &[
     "PW_VERSION_STREAM_EVENTS",
 ];
 
-fn generate_pipewire(out: &std::path::Path, include_paths: &[std::path::PathBuf]) {
+fn generate_pipewire(out: &Path, include_paths: &[PathBuf]) {
     let mut b = bindgen::Builder::default()
         .header_contents(
-            "pipewire_voxl.h",
+            "pipewire_skiff.h",
             "#include <pipewire/pipewire.h>\n\
              #include <spa/utils/type.h>\n\
              #include <spa/param/param.h>\n\
@@ -218,7 +221,8 @@ fn generate_pipewire(out: &std::path::Path, include_paths: &[std::path::PathBuf]
 }
 
 /// Native library probing: libaom everywhere; libyuv, Opus, and PipeWire on Linux;
-/// native AudioToolbox/CoreAudio/CoreFoundation/Foundation frameworks on macOS.
+/// native Accelerate, ScreenCaptureKit, CoreGraphics, CoreVideo, CoreMedia, AppKit, IOKit,
+/// AudioToolbox, CoreAudio, CoreFoundation, Foundation, and objc on macOS.
 fn unix_libs(target: &str) -> LibIncludes {
     let aom = pkg_config::probe_library("aom").expect("aom");
     let mut others = Vec::new();
@@ -237,10 +241,21 @@ fn unix_libs(target: &str) -> LibIncludes {
             others.push(pw);
         }
         "macos" => {
-            println!("cargo:rustc-link-lib=framework=AudioToolbox");
-            println!("cargo:rustc-link-lib=framework=CoreAudio");
-            println!("cargo:rustc-link-lib=framework=CoreFoundation");
-            println!("cargo:rustc-link-lib=framework=Foundation");
+            for framework in [
+                "Accelerate",
+                "AppKit",
+                "AudioToolbox",
+                "CoreAudio",
+                "CoreFoundation",
+                "CoreGraphics",
+                "CoreMedia",
+                "CoreVideo",
+                "Foundation",
+                "IOKit",
+                "ScreenCaptureKit",
+            ] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
             println!("cargo:rustc-link-lib=objc");
         }
         _ => {}
@@ -259,9 +274,32 @@ fn unix_libs(target: &str) -> LibIncludes {
     }
 }
 
-/// Bundles the TypeScript web client (web/src) into OUT_DIR/web, which the server
-/// embeds. Needs esbuild on PATH (or ESBUILD); shell.nix provides it.
-fn bundle_web(out: &std::path::Path) {
+/// Recursively walks `dir` and emits `cargo:rerun-if-changed` for every directory and file
+/// so Cargo always rebuilds embedded web bundles when any TypeScript/JS asset changes.
+fn emit_rerun_recursive(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+        .map(|res| res.expect("read_dir entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type().expect("file_type");
+        if file_type.is_dir() {
+            emit_rerun_recursive(&path);
+        } else if file_type.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+/// Bundles the TypeScript web client (`web/src`) into `OUT_DIR/web`, which the server
+/// embeds. `web/package.json`'s `"browser"` map redirects `validate_pb.js` to the tiny
+/// `validate-stub.ts` so production `worker.js` omits the dead protovalidate descriptor
+/// while `pnpm test` keeps full `protovalidate`. Needs `esbuild` on PATH (or `ESBUILD`).
+fn bundle_web(out: &Path) {
     let esbuild = std::env::var("ESBUILD").unwrap_or_else(|_| "esbuild".into());
     let status = std::process::Command::new(&esbuild)
         .args([
@@ -287,6 +325,7 @@ fn bundle_web(out: &std::path::Path) {
             )
         });
     assert!(status.success(), "esbuild failed to bundle web/src");
-    println!("cargo:rerun-if-changed=web/src");
+    emit_rerun_recursive(Path::new("web/src"));
+    println!("cargo:rerun-if-changed=web/package.json");
     println!("cargo:rerun-if-env-changed=ESBUILD");
 }

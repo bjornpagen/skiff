@@ -1,5 +1,5 @@
 //! CICP color description written into the AV1 sequence header, derived exhaustively from
-//! `crate::convert::COLOR` so picture fill, libyuv conversion, and bitstream signaling share
+//! `crate::convert::COLOR` so picture fill, pixel conversion, and bitstream signaling share
 //! one source of truth and cannot drift.
 
 use super::ffi;

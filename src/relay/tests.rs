@@ -1,4 +1,4 @@
-//! Comprehensive unit, property, security, and end-to-end tests for `voxl relay`.
+//! Comprehensive unit, property, security, and end-to-end tests for `skiff relay`.
 
 use super::{access, envelope, headers, http, lane, session, ssh, ws, Flags, FLAGS};
 use crate::protocol::{
@@ -6,8 +6,8 @@ use crate::protocol::{
     encode_lane_opening, encode_to_page, encode_up, encode_varint, read_frame, write_frame,
     AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Capability, Codec, Coding,
     Cursor, Down, Ended, Failure, Frame, FromPage, Holds, LaneOpening, Link, MicWish, MimeType,
-    Open, ProtocolError, RelayEnded, Representation, SchemaDigest, Selection, ToPage, Took, Up,
-    WireMessage, MAX_MESSAGE,
+    Open, ProtocolError, RelayEnded, Representation, SchemaDigest, Selection, TabletFrame, ToPage,
+    Took, Up, WireMessage, MAX_MESSAGE,
 };
 use crate::xorshift::Xorshift;
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -35,7 +35,7 @@ impl TempDir {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "voxl-relay-test-{prefix}-{}-{id}",
+            "skiff-relay-test-{prefix}-{}-{id}",
             std::process::id()
         ));
         std::fs::create_dir_all(&path).expect("create temp dir");
@@ -399,6 +399,7 @@ struct TestServerState {
 
 async fn test_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
     ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let (control, to_daemon) = state
                 .control
@@ -962,6 +963,38 @@ async fn e2e_http_coop_coep_headers_and_host_origin_checks() {
             "COEP missing on {path}"
         );
         assert_eq!(
+            hdrs.get(headers::CORP_NAME).map(String::as_str),
+            Some(headers::CORP_VALUE),
+            "CORP missing on {path}"
+        );
+        assert_eq!(
+            hdrs.get(headers::XFO_NAME).map(String::as_str),
+            Some(headers::XFO_VALUE),
+            "X-Frame-Options missing on {path}"
+        );
+        assert_eq!(
+            hdrs.get(headers::XCTO_NAME).map(String::as_str),
+            Some(headers::XCTO_VALUE),
+            "X-Content-Type-Options missing on {path}"
+        );
+        assert_eq!(
+            hdrs.get(headers::REFERRER_NAME).map(String::as_str),
+            Some(headers::REFERRER_VALUE),
+            "Referrer-Policy missing on {path}"
+        );
+        assert_eq!(
+            hdrs.get(headers::CSP_NAME).map(String::as_str),
+            Some(headers::CSP_VALUE),
+            "CSP missing on {path}"
+        );
+        if path.ends_with(".js") {
+            assert_eq!(
+                hdrs.get("content-type").map(String::as_str),
+                Some("text/javascript; charset=utf-8"),
+                "JS charset missing on {path}"
+            );
+        }
+        assert_eq!(
             hdrs.get("cache-control").map(String::as_str),
             Some(headers::NO_CACHE),
             "Cache-Control missing on {path}"
@@ -1018,6 +1051,17 @@ async fn e2e_http_coop_coep_headers_and_host_origin_checks() {
     let ws = h.connect_ws().await;
     assert_eq!(ws.header(headers::COOP_NAME), Some(headers::COOP_VALUE));
     assert_eq!(ws.header(headers::COEP_NAME), Some(headers::COEP_VALUE));
+
+    // Duplicate Origin headers must be rejected with 403.
+    let mut tcp = within("connect dup origin", TcpStream::connect(h.addr))
+        .await
+        .expect("tcp connect");
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {host_ip}\r\nOrigin: http://{host_ip}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let (status, _, _) = read_http_head(&mut tcp).await;
+    assert_eq!(status, 403, "duplicate Origin header must be refused");
 }
 
 // ---------------------------------------------------------------------------
@@ -1460,7 +1504,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
         );
     }
 
-    // Verify FromPage parsing agrees with `decode_from_page` for Up::Took, audio Up, and OpenLane.
+    // Verify FromPage parsing agrees with `decode_from_page` for Up::Took, audio Up, Tablet, and OpenLane.
     let (cap, _) = sample_open();
     let from_pages = [
         FromPage::Up(Up::Took(Took { version: 77 })),
@@ -1471,6 +1515,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
             AudioSamples::Ms10,
             AudioChannels::Mono,
         ))),
+        FromPage::Up(Up::Tablet(TabletFrame::ProximityOut)),
         FromPage::OpenLane(LaneOpening {
             capability: cap,
             holds: Holds::Through(77),
@@ -1496,7 +1541,8 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
                     | Up::Unwatch
                     | Up::Audio(_)
                     | Up::Mic(_)
-                    | Up::MicPacket(_) => assert_eq!(took, None),
+                    | Up::MicPacket(_)
+                    | Up::Tablet(_) => assert_eq!(took, None),
                 }
             }
             (envelope::PageFrame::OpenLane { raw }, FromPage::OpenLane(lo)) => {
@@ -1556,15 +1602,15 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
 fn the_relay_takes_exactly_its_flags() {
     let mut rng = Xorshift::new(0xC6A4A7935BD1E995);
     let sockets = [
-        "/tmp/tunnel/voxl.sock",
+        "/tmp/tunnel/skiff.sock",
         "/tmp/a b",
-        "voxl.sock",
-        "./voxl.sock",
+        "skiff.sock",
+        "./skiff.sock",
         "",
     ];
     let dests = ["desk", "a.example", "-oProxyCommand=x", "a b", ""];
     let ports = ["6901", "1", "65535", "0", "65536", "-1", "x", ""];
-    let runtimes = ["/run/voxl", "/run/voxl-test/3", "a b", "--x", "x=y", ""];
+    let runtimes = ["/run/skiff", "/run/skiff-test/3", "a b", "--x", "x=y", ""];
     let mut read = 0;
     for _ in 0..40_000 {
         let mut given: [Vec<String>; 4] = Default::default();
@@ -1688,15 +1734,26 @@ fn only_the_relays_own_page_is_answered() {
             (1.., Some(p)) => (format!("{name}:{p}"), pages && p == relay),
             (1.., None) => (name.clone(), pages && relay == HTTP_PORT),
         };
-        let schemes = [("http", 80), ("ws", 80), ("https", 443), ("wss", 443)];
-        let (scheme, default) = schemes[rng.below(4) as usize];
+        let schemes = [
+            ("http", 80, true),
+            ("ws", 80, true),
+            ("https", 443, false),
+            ("wss", 443, false),
+        ];
+        let (scheme, default, scheme_ok) = schemes[rng.below(4) as usize];
         let (origin, own) = match rng.below(7) {
             0 => (None, true),
             1 => {
-                let p = port.unwrap_or(default);
+                let p = port.unwrap_or(HTTP_PORT);
                 match (port.is_none() || p == default) && rng.below(2) == 0 {
-                    true => (Some(format!("{scheme}://{name}")), true),
-                    false => (Some(format!("{scheme}://{name}:{p}")), true),
+                    true => (
+                        Some(format!("{scheme}://{name}")),
+                        scheme_ok && default == relay,
+                    ),
+                    false => (
+                        Some(format!("{scheme}://{name}:{p}")),
+                        scheme_ok && p == relay,
+                    ),
                 }
             }
             2 => (
@@ -1727,6 +1784,28 @@ fn only_the_relays_own_page_is_answered() {
             "relay :{relay} Host {host_header:?} Origin {origin_header:?}"
         );
     }
+
+    // Targeted hardening checks for Host / Origin parsing edge cases.
+    let p6901 = Page { port: 6901 };
+    assert!(admit(p6901, Header::Text("localhost.:6901"), Header::Absent).is_ok());
+    assert!(admit(p6901, Header::Text("localhost..:6901"), Header::Absent).is_err());
+    assert!(admit(p6901, Header::Text("[localhost]:6901"), Header::Absent).is_err());
+    assert!(admit(p6901, Header::Text("[localhost"), Header::Absent).is_err());
+    assert!(admit(p6901, Header::Text("[127.0.0.1]junk"), Header::Absent).is_err());
+    assert!(admit(
+        p6901,
+        Header::Text("localhost:6901"),
+        Header::Text("https://localhost:6901")
+    )
+    .is_err());
+    assert!(admit(
+        p6901,
+        Header::Text("localhost:6901"),
+        Header::Text("wss://localhost:6901")
+    )
+    .is_err());
+    assert!(admit(p6901, Header::Duplicate, Header::Absent).is_err());
+    assert!(admit(p6901, Header::Text("localhost:6901"), Header::Duplicate).is_err());
 
     // Every `<label>.localhost` Host is refused.
     let mut rng = Xorshift::new(0x2545_F491_4F6C_DD1D);
@@ -1800,7 +1879,7 @@ fn ssh_shell_quoting_status_and_destination_rules() {
         let args: Vec<String> = (0..rng.below(4)).map(|_| draw(&mut rng, 24)).collect();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let parsed = shell_words(&ssh::line(&refs));
-        assert_eq!(parsed[0], "voxl");
+        assert_eq!(parsed[0], "skiff");
         assert_eq!(parsed[1..], args[..]);
     }
     for i in 0..2_000u32 {
@@ -1808,7 +1887,7 @@ fn ssh_shell_quoting_status_and_destination_rules() {
             0 => ssh::Daemon::Default,
             1.. => {
                 let mut s = String::from("x");
-                s.push_str(&draw(&mut rng, 16));
+                s.extend(draw(&mut rng, 16).chars().filter(|c| !c.is_control()));
                 if rng.below(6) == 0 {
                     s.insert_str(0, "--");
                 }
@@ -1818,7 +1897,7 @@ fn ssh_shell_quoting_status_and_destination_rules() {
         let args = ssh::attach_args(&daemon);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let words = shell_words(&ssh::line(&refs));
-        assert_eq!(words[..2], ["voxl", "attach"]);
+        assert_eq!(words[..2], ["skiff", "attach"]);
         let runtime = crate::Which::Runtime;
         let mut parsed =
             crate::parse_args(words[2..].iter().cloned(), &[runtime.flag().name]).unwrap();
@@ -1830,6 +1909,18 @@ fn ssh_shell_quoting_status_and_destination_rules() {
         assert_eq!(folder, PathBuf::from(want));
     }
     assert!(ssh::Runtime::parse("").is_err());
+    for bad in [
+        "/run/a\nb",
+        "/run/a\rb",
+        "/run/a\tb",
+        "/run/a\0b",
+        "/run/a\x7fb",
+    ] {
+        assert!(
+            ssh::Runtime::parse(bad).is_err(),
+            "accepted control char in {bad:?}"
+        );
+    }
 
     for code in 0..=u8::MAX {
         let status = std::process::ExitStatus::from_raw(i32::from(code) << 8);
@@ -1865,4 +1956,92 @@ fn ssh_shell_quoting_status_and_destination_rules() {
         }
     }
     assert!(read > 5_000);
+}
+
+#[tokio::test]
+async fn decoupled_to_daemon_prevents_bidirectional_pipe_deadlock_on_large_selection() {
+    let (door_tx, _asks) = mpsc::unbounded_channel();
+    // Small 8 KiB pipes: synchronous bidirectional writes of 256 KiB would deadlock immediately.
+    let (mut control_tx, control_in) = tokio::io::duplex(8 << 10);
+    let (to_daemon, mut control_rx) = tokio::io::duplex(8 << 10);
+    let (page_tx, mut page_rx) = mpsc::channel(64);
+    let (says_tx, says_rx) = mpsc::unbounded_channel();
+    let from_page = Box::pin(stream::unfold(says_rx, |mut rx| async {
+        rx.recv().await.map(|m| (m, rx))
+    }));
+
+    let relay = tokio::spawn(async move {
+        let mut page = ChannelPage(page_tx);
+        session::converse(
+            MockDoor { tx: door_tx },
+            MockControl::new(control_in),
+            to_daemon,
+            from_page,
+            &mut page,
+        )
+        .await
+    });
+
+    // Browser sends a large 256 KiB Up::Selection (much larger than the 8 KiB to_daemon pipe).
+    let big_sel = Selection::new(vec![Representation::bytes(
+        MimeType::parse("application/octet-stream").unwrap(),
+        vec![0x5Au8; 256 << 10],
+    )
+    .unwrap()])
+    .unwrap();
+    let up_msg = Up::Selection(big_sel.clone());
+    says_tx
+        .send(Ok(Message::Binary(
+            encode_from_page(&FromPage::Up(up_msg.clone())).into(),
+        )))
+        .unwrap();
+
+    // Daemon writes a 256 KiB Down::Selection BEFORE reading anything from control_rx.
+    let down_sel = Down::Selection(big_sel);
+    let down_clone = down_sel.clone();
+    let daemon_writer = tokio::spawn(async move {
+        write_framed_msg(&mut control_tx, &down_clone).await;
+        control_tx
+    });
+
+    // Page receives the full 256 KiB Down::Selection (proving control stdout is never blocked!).
+    let Message::Binary(got_down) = within("receive large Down::Selection", page_rx.recv())
+        .await
+        .expect("page received message")
+    else {
+        panic!("expected binary ToPage");
+    };
+    assert_eq!(decode_to_page(&got_down).unwrap(), ToPage::Down(down_sel));
+    let _control_tx = daemon_writer.await.unwrap();
+
+    // Now daemon reads the 256 KiB Up::Selection from control_rx.
+    assert_eq!(read_framed_msg::<Up>(&mut control_rx).await, up_msg);
+
+    drop(says_tx);
+    assert!(matches!(
+        within("relay shutdown", relay).await.unwrap(),
+        session::SessionEnd::PageClosed
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_open_times_out_when_door_stalls() {
+    #[derive(Clone)]
+    struct HangingDoor;
+    impl lane::Door for HangingDoor {
+        type Stream = DuplexStream;
+        async fn connect(self) -> Result<DuplexStream, std::io::Error> {
+            std::future::pending().await
+        }
+    }
+
+    let (cap, _) = sample_open();
+    let raw = encode_lane_opening(&LaneOpening {
+        capability: cap,
+        holds: Holds::Nothing,
+    });
+    let res = lane::Lane::<DuplexStream>::Closed
+        .open(HangingDoor, &raw)
+        .await;
+    assert!(matches!(res, Err(RelayEnded::LaneRefused(_))));
 }

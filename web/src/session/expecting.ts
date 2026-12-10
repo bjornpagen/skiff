@@ -3,7 +3,7 @@
 // recovery after decoder loss (where in-flight deltas are discarded and acknowledged
 // with Up.took so neither relay nor daemon deadlocks until the recovery keyframe arrives).
 
-import type { Frame, Holds } from '../wire/index.ts';
+import type { Frame, Holds } from '../wire/types.ts';
 
 export type Expecting =
 	| { readonly kind: 'firstKey' }

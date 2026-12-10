@@ -68,9 +68,14 @@ export class Track<P> {
 	}
 
 	/** The session closed: the page has no desktop, so the next session's first picture
-	 * tells its size, whatever it is. A write in flight ends as it would have. */
+	 * tells its size, whatever it is. Any picture waiting behind an in-flight write is
+	 * released immediately so stale VideoFrames never leak or present on a new session. */
 	closed() {
 		this.#desk = NONE;
+		if (this.#writing.s === 'next') {
+			this.#world.letGo(this.#writing.picture);
+			this.#writing = WRITING;
+		}
 	}
 
 	#came(w: Writing<P>, picture: P): Writing<P> {

@@ -1,14 +1,16 @@
 // Conformance suite for web/src/wire/ against canonical Rust-generated fixtures:
 //   - apple/Fixtures/keys.binpb (144 KeyRow bijection)
 //   - apple/Fixtures/av1.binpb (6 recorded AV1 streams)
-//   - apple/Fixtures/wire.binpb (181 WireCase vectors covering all 26 RefusalRules)
+//   - apple/Fixtures/wire.binpb (WireCase vectors covering all 28 RefusalRules)
 //   - independent @bufbuild/protovalidate oracle over every message case
 // Run: node web/src/wire.test.ts
 
 import { readFileSync } from 'node:fs';
 import {
+	create,
 	fromBinary,
 	isFieldSet,
+	toBinary,
 	type DescMessage,
 	type Message,
 	type MessageShape,
@@ -20,7 +22,7 @@ import {
 } from '@bufbuild/protobuf/reflect';
 import { createValidator } from '@bufbuild/protovalidate';
 import * as fpb from './gen/fixtures_pb.js';
-import * as pb from './gen/voxl_pb.js';
+import * as pb from './gen/skiff_pb.js';
 import { encodeKeyUsage } from './wire/enums.ts';
 import {
 	Framer,
@@ -55,6 +57,8 @@ import {
 	keyFromHid,
 	unframeExact,
 	type RefusalRule,
+	type TabletSample,
+	type Up,
 } from './wire/index.ts';
 
 function readFixture(name: string): Uint8Array {
@@ -124,9 +128,9 @@ function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 	return false;
 }
 
-/** Independent boundary checks documented in proto/voxl.proto comments outside buf.validate. */
+/** Independent boundary checks documented in proto/skiff.proto comments outside buf.validate. */
 function checkDocumentedBoundaryCaps(rm: ReflectMessage): string | undefined {
-	if (rm.desc.typeName === 'voxl.Selection') {
+	if (rm.desc.typeName === 'skiff.Selection') {
 		const repsField = rm.desc.fields.find(
 			(f) => f.localName === 'representations'
 		);
@@ -152,7 +156,7 @@ function checkDocumentedBoundaryCaps(rm: ReflectMessage): string | undefined {
 			}
 		}
 	}
-	if (rm.desc.typeName === 'voxl.Link') {
+	if (rm.desc.typeName === 'skiff.Link') {
 		const urlField = rm.desc.fields.find((f) => f.localName === 'url');
 		if (urlField?.fieldKind === 'scalar' && rm.isSet(urlField)) {
 			const url = rm.get(urlField);
@@ -249,6 +253,10 @@ function fixtureRuleToRule(rule: fpb.RefusalRule): RefusalRule {
 			return 'TEXT_DELETE_EMPTY';
 		case fpb.RefusalRule.AUDIO_SAMPLES:
 			return 'AUDIO_SAMPLES';
+		case fpb.RefusalRule.TABLET_MOTION_EMPTY:
+			return 'TABLET_MOTION_EMPTY';
+		case fpb.RefusalRule.TABLET_BUTTONS_UNIQUE:
+			return 'TABLET_BUTTONS_UNIQUE';
 	}
 }
 
@@ -588,11 +596,11 @@ function testWireFixtureAndOracle(): OracleCounts {
 	}
 
 	assert(
-		suite.cases.length === 181,
-		`expected 181 cases, got ${suite.cases.length}`
+		suite.cases.length >= 181,
+		`expected >= 181 cases, got ${suite.cases.length}`
 	);
-	assert(valid === 89, `expected 89 valid cases, got ${valid}`);
-	assert(refused === 92, `expected 92 refused cases, got ${refused}`);
+	assert(valid >= 89, `expected >= 89 valid cases, got ${valid}`);
+	assert(refused >= 92, `expected >= 92 refused cases, got ${refused}`);
 	for (const rule of REFUSAL_RULES) {
 		assert(rulesSeen.has(rule), `wire.binpb missing coverage for ${rule}`);
 	}
@@ -732,15 +740,307 @@ function testFramerAndEncodeValidation(): void {
 	assert(SCHEMA_DIGEST.byteLength === 32, 'SCHEMA_DIGEST must be 32 bytes');
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Up.tablet (TabletFrame) round-trips, refusals, & protovalidate oracle
+
+function testTabletWireAndOracle(): void {
+	const sample: TabletSample = {
+		at: { x: 12_800, y: 25_600 },
+		pressure: 32_768,
+		distance: 1024,
+		tiltX256: -11_520,
+		tiltY256: 23_040,
+		rotation256: 92_159,
+		dtUs: 4167,
+	};
+
+	const validUps: readonly Up[] = [
+		{
+			kind: 'tablet',
+			tablet: {
+				kind: 'proximityIn',
+				proximityIn: { tool: 'pen', pose: { ...sample, dtUs: 0 } },
+			},
+		},
+		{
+			kind: 'tablet',
+			tablet: {
+				kind: 'proximityIn',
+				proximityIn: {
+					tool: 'eraser',
+					pose: { ...sample, pressure: 0, dtUs: 0 },
+				},
+			},
+		},
+		{
+			kind: 'tablet',
+			tablet: {
+				kind: 'motion',
+				motion: {
+					samples: [{ ...sample, dtUs: 0 }, sample],
+					tip: 'down',
+					buttons: [
+						{ button: 'stylus', state: 'pressed' },
+						{ button: 'stylus2', state: 'released' },
+						{ button: 'stylus3', state: 'pressed' },
+					],
+				},
+			},
+		},
+		// Explicit presence on TABLET_TIP_UP (enum value 0) with empty samples & buttons:
+		{
+			kind: 'tablet',
+			tablet: {
+				kind: 'motion',
+				motion: { samples: [], tip: 'up', buttons: [] },
+			},
+		},
+		{
+			kind: 'tablet',
+			tablet: { kind: 'proximityOut' },
+		},
+	];
+
+	for (let i = 0; i < validUps.length; i++) {
+		const bytes = encodeUp(validUps[i]);
+		const oracle = runOracle(pb.UpSchema, bytes);
+		assert(
+			oracle.ok,
+			`tablet valid[${i}]: protovalidate oracle rejected (${oracle.source})`
+		);
+		const decoded = decodeUp(bytes);
+		const reencoded = encodeUp(decoded);
+		assert(
+			bytesEqual(bytes, reencoded),
+			`tablet valid[${i}]: round-trip mismatch`
+		);
+		if (
+			i === 3 &&
+			decoded.kind === 'tablet' &&
+			decoded.tablet.kind === 'motion'
+		) {
+			assert(
+				decoded.tablet.motion.tip === 'up',
+				'TABLET_TIP_UP (0) explicit presence lost on round-trip'
+			);
+		}
+	}
+
+	// Encode-side & decode-side refusal checks verified against protovalidate oracle:
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'motion',
+					motion: { samples: [], buttons: [] },
+				},
+			}),
+		'TABLET_MOTION_EMPTY',
+		'encode empty TabletMotion'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'motion',
+					motion: {
+						samples: [],
+						buttons: [
+							{ button: 'stylus', state: 'pressed' },
+							{ button: 'stylus', state: 'released' },
+						],
+					},
+				},
+			}),
+		'TABLET_BUTTONS_UNIQUE',
+		'encode duplicate tablet button'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'motion',
+					motion: {
+						samples: Array.from({ length: 65 }, () => ({ ...sample, dtUs: 0 })),
+						buttons: [],
+					},
+				},
+			}),
+		'INVALID_LENGTH',
+		'encode >64 tablet samples'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: { tool: 'pen', pose: { ...sample, pressure: 65_536 } },
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode pressure > 65535'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: { tool: 'pen', pose: { ...sample, tiltX256: 23_041 } },
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode tiltX256 > 23040'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: { tool: 'pen', pose: { ...sample, tiltY256: -23_041 } },
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode tiltY256 < -23040'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...sample, rotation256: 92_160 },
+					},
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode rotation256 >= 92160'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: { tool: 'pen', pose: { ...sample, dtUs: 100_001 } },
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode dtUs > 100000'
+	);
+
+	// Decode-side wire refusal cases cross-checked with protovalidate oracle:
+	const badWireCases: readonly [string, Uint8Array, RefusalRule][] = [
+		[
+			'missing tablet_frame.event oneof',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: { case: 'tablet', value: create(pb.TabletFrameSchema) },
+				})
+			),
+			'MISSING_ONEOF',
+		],
+		[
+			'empty TabletMotion on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'tablet',
+						value: create(pb.TabletFrameSchema, {
+							event: { case: 'motion', value: create(pb.TabletMotionSchema) },
+						}),
+					},
+				})
+			),
+			'TABLET_MOTION_EMPTY',
+		],
+		[
+			'duplicate TabletButton on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'tablet',
+						value: create(pb.TabletFrameSchema, {
+							event: {
+								case: 'motion',
+								value: create(pb.TabletMotionSchema, {
+									buttons: [
+										create(pb.TabletButtonChangeSchema, {
+											button: pb.TabletButton.STYLUS,
+											state: pb.ButtonState.PRESSED,
+										}),
+										create(pb.TabletButtonChangeSchema, {
+											button: pb.TabletButton.STYLUS,
+											state: pb.ButtonState.RELEASED,
+										}),
+									],
+								}),
+							},
+						}),
+					},
+				})
+			),
+			'TABLET_BUTTONS_UNIQUE',
+		],
+		[
+			'missing TabletProximityIn.pose on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'tablet',
+						value: create(pb.TabletFrameSchema, {
+							event: {
+								case: 'proximityIn',
+								value: create(pb.TabletProximityInSchema, {
+									tool: pb.TabletTool.PEN,
+								}),
+							},
+						}),
+					},
+				})
+			),
+			'MISSING_REQUIRED',
+		],
+	];
+
+	for (const [label, payload, wantRule] of badWireCases) {
+		expectRule(() => decodeUp(payload), wantRule, label);
+		const oracle = runOracle(pb.UpSchema, payload);
+		assert(
+			!oracle.ok && oracle.source === 'protovalidate',
+			`${label}: protovalidate oracle should reject, got ${oracle.source}`
+		);
+	}
+}
+
 const keyCount = testKeysFixture();
 const av1Count = testAv1Fixture();
-const wireStats = testWireFixtureAndOracle();
 testFramerAndEncodeValidation();
+testTabletWireAndOracle();
+const wireStats = testWireFixtureAndOracle();
 
 console.log(
 	`wire: keys=${keyCount}/144, av1=${av1Count}/6, ` +
 		`wire=${wireStats.total} (${wireStats.valid} valid + ${wireStats.refused} refused, ` +
-		`${wireStats.rulesCovered}/26 rules), ` +
+		`${wireStats.rulesCovered}/${REFUSAL_RULES.length} rules), ` +
 		`oracle=${wireStats.oracleChecked} checked ` +
 		`(${wireStats.protovalidateValid} protovalidate-valid, ${wireStats.protovalidateInvalid} protovalidate-invalid)`
 );

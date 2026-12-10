@@ -3,7 +3,7 @@
 use super::{
     append_bytes_field, append_varint_field, valid_framed_case, valid_msg_case, valid_roundtrip,
 };
-use crate::proto::voxl::fixtures as fpb;
+use crate::proto::skiff::fixtures as fpb;
 use crate::protocol::*;
 
 fn cap_a() -> Capability {
@@ -251,7 +251,7 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         )),
     ));
 
-    // --- Up (all 14 oneof arms + all inner variants & edges) ---
+    // --- Up (all 15 oneof arms + all inner variants & edges) ---
     v.push(valid_roundtrip(
         "valid/up/pointer_point_min",
         K::MESSAGE_KIND_UP,
@@ -598,6 +598,91 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
             )
             .unwrap(),
         ),
+    ));
+    let tablet_hover_pose = TabletSample::new(
+        Point::new(64_000, 32_000).unwrap(),
+        0,
+        TabletSample::MAX_DISTANCE,
+        TabletSample::MIN_TILT_256,
+        TabletSample::MAX_TILT_256,
+        0,
+        0,
+    )
+    .unwrap();
+    let tablet_contact_pose = TabletSample::new(
+        Point::new(64_256, 32_512).unwrap(),
+        TabletSample::MAX_PRESSURE,
+        0,
+        1536,
+        -2048,
+        TabletSample::MAX_ROTATION_256,
+        4_167,
+    )
+    .unwrap();
+    v.push(valid_roundtrip(
+        "valid/up/tablet_proximity_in_pen",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::ProximityIn(TabletProximityIn {
+            tool: TabletTool::Pen,
+            pose: tablet_hover_pose,
+        })),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_proximity_in_eraser",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::ProximityIn(TabletProximityIn {
+            tool: TabletTool::Eraser,
+            pose: tablet_contact_pose,
+        })),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_motion_samples_and_tip_down",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::Motion(
+            TabletMotion::new(
+                vec![tablet_hover_pose, tablet_contact_pose],
+                Some(TabletTip::Down),
+                vec![],
+            )
+            .unwrap(),
+        )),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_motion_tip_up",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::Motion(
+            TabletMotion::new(vec![], Some(TabletTip::Up), vec![]).unwrap(),
+        )),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_motion_all_3_buttons",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::Motion(
+            TabletMotion::new(
+                vec![],
+                None,
+                vec![
+                    TabletButtonChange {
+                        button: TabletButton::Stylus,
+                        state: ButtonState::Pressed,
+                    },
+                    TabletButtonChange {
+                        button: TabletButton::Stylus2,
+                        state: ButtonState::Released,
+                    },
+                    TabletButtonChange {
+                        button: TabletButton::Stylus3,
+                        state: ButtonState::Pressed,
+                    },
+                ],
+            )
+            .unwrap(),
+        )),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_proximity_out",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::ProximityOut),
     ));
 
     // --- LaneOpening & Frame ---

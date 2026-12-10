@@ -1062,40 +1062,56 @@ impl KeyUsage {
         }
     }
 
-    /// Looks up a key by its Linux `evdev` keycode.
+    /// Looks up a key by its Linux `evdev` keycode in O(1).
     pub const fn from_evdev(evdev: u16) -> Option<KeyUsage> {
-        let mut i = 0;
-        while i < Self::ALL.len() {
-            let k = Self::ALL[i];
-            if k.evdev() == evdev {
-                return Some(k);
-            }
-            i += 1;
+        let idx = evdev as usize;
+        if idx < EVDEV_TO_KEY.len() {
+            EVDEV_TO_KEY[idx]
+        } else {
+            None
         }
-        None
     }
 
-    /// Looks up a key by its macOS Quartz virtual key code (`kVK_*`).
+    /// Looks up a key by its macOS Quartz virtual key code (`kVK_*`) in O(1).
     pub const fn from_mac_virtual_key(vk: u16) -> Option<KeyUsage> {
-        let mut i = 0;
-        while i < Self::ALL.len() {
-            let k = Self::ALL[i];
-            if let Some(code) = k.mac_virtual_key() {
-                if code == vk {
-                    return Some(k);
-                }
-            }
-            i += 1;
+        let idx = vk as usize;
+        if idx < MAC_VK_TO_KEY.len() {
+            MAC_VK_TO_KEY[idx]
+        } else {
+            None
         }
-        None
     }
 }
+
+const EVDEV_TO_KEY: [Option<KeyUsage>; 256] = {
+    let mut table = [None; 256];
+    let mut i = 0;
+    while i < KeyUsage::ALL.len() {
+        let k = KeyUsage::ALL[i];
+        table[k.evdev() as usize] = Some(k);
+        i += 1;
+    }
+    table
+};
+
+const MAC_VK_TO_KEY: [Option<KeyUsage>; 128] = {
+    let mut table = [None; 128];
+    let mut i = 0;
+    while i < KeyUsage::ALL.len() {
+        let k = KeyUsage::ALL[i];
+        if let Some(vk) = k.mac_virtual_key() {
+            table[vk as usize] = Some(k);
+        }
+        i += 1;
+    }
+    table
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::voxl as pb;
-    use crate::proto::voxl::fixtures as fpb;
+    use crate::proto::skiff as pb;
+    use crate::proto::skiff::fixtures as fpb;
     use buffa::{DecodeOptions, Enumeration as _, Message as _};
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -1180,7 +1196,7 @@ mod tests {
 
     #[test]
     fn write_keys_fixture() {
-        if std::env::var_os("VOXL_WRITE_FIXTURES").is_none() {
+        if std::env::var_os("SKIFF_WRITE_FIXTURES").is_none() {
             return;
         }
         let table = build_key_table();
@@ -1191,7 +1207,7 @@ mod tests {
     #[test]
     fn keys_fixture_matches_table() {
         let bytes = std::fs::read(keys_fixture_path())
-            .expect("apple/Fixtures/keys.binpb (regenerate with VOXL_WRITE_FIXTURES=1)");
+            .expect("apple/Fixtures/keys.binpb (regenerate with SKIFF_WRITE_FIXTURES=1)");
         let decoded: fpb::KeyTable = DecodeOptions::new()
             .with_unknown_field_limit(0)
             .decode_from_slice(&bytes)

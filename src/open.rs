@@ -1,12 +1,12 @@
-//! `voxl open <link>`: validates an `http://` or `https://` web link, normalizes its
-//! scheme to lowercase for [`crate::protocol::Link`], and sends `Opening::Open` to the
-//! daemon so the seated viewer opens it in its system browser.
+//! `skiff open <link>`: validates an `http://` or `https://` web link using
+//! [`crate::protocol::Link::parse`] (normalizing its scheme to lowercase) and sends
+//! `Opening::Open` to the daemon so the seated viewer opens it in its system browser.
 
-/// A validated web link (`http://` or `https://`, non-empty host, no whitespace/controls).
+/// A validated web link wrapping [`crate::protocol::Link`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Link(String);
+pub struct Link(crate::protocol::Link);
 
-/// Why `voxl open` refuses an argument.
+/// Why `skiff open` refuses an argument.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     Scheme(String),
@@ -19,7 +19,7 @@ impl std::fmt::Display for Refused {
             Refused::Scheme(s) => write!(f, "a {s}: link: only http and https links are opened"),
             Refused::NoLink => write!(
                 f,
-                "not a link: an http or https link has a host, and no blank or control character"
+                "not a link: an http or https link has a valid RFC 3986 URI with a host"
             ),
         }
     }
@@ -27,82 +27,56 @@ impl std::fmt::Display for Refused {
 
 const WEB: [&str; 2] = ["http", "https"];
 
-fn scheme(arg: &[u8]) -> Option<(&str, &[u8])> {
-    let colon = arg.iter().position(|&b| b == b':')?;
-    let (scheme, rest) = (&arg[..colon], &arg[colon + 1..]);
-    let (first, more) = scheme.split_first()?;
+fn split_scheme(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
     let ok = first.is_ascii_alphabetic()
-        && more
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b));
-    match ok {
-        true => Some((std::str::from_utf8(scheme).ok()?, rest)),
-        false => None,
-    }
-}
-
-fn authority(rest: &[u8]) -> Option<&[u8]> {
-    let rest = rest.strip_prefix(b"//")?;
-    let end = rest
-        .iter()
-        .position(|b| b"/?#".contains(b))
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+    ok.then_some((scheme, rest))
 }
 
 impl Link {
-    /// Parses `bytes` as an `http://` or `https://` link (case-insensitive scheme, non-empty
-    /// authority, valid UTF-8, no whitespace or control characters).
+    /// Parses `bytes` as an `http://` or `https://` RFC 3986 link (case-insensitive scheme,
+    /// normalized to lowercase and validated strictly by [`crate::protocol::Link::parse`]).
     pub fn parse(bytes: &[u8]) -> Result<Link, Refused> {
-        let (s, rest) = scheme(bytes).ok_or(Refused::NoLink)?;
-        if !WEB.iter().any(|w| w.eq_ignore_ascii_case(s)) {
-            return Err(Refused::Scheme(s.into()));
-        }
         let text = std::str::from_utf8(bytes).map_err(|_| Refused::NoLink)?;
-        let clean = !text.chars().any(|c| c.is_whitespace() || c.is_control());
-        match authority(rest) {
-            Some(host) if clean && !host.is_empty() => Ok(Link(text.into())),
-            Some(_) | None => Err(Refused::NoLink),
+        let (scheme, rest) = split_scheme(text).ok_or(Refused::NoLink)?;
+        if !WEB.iter().any(|w| w.eq_ignore_ascii_case(scheme)) {
+            return Err(Refused::Scheme(scheme.into()));
         }
+        let normalized = format!("{}:{rest}", scheme.to_ascii_lowercase());
+        let proto = crate::protocol::Link::parse(normalized).map_err(|_| Refused::NoLink)?;
+        Ok(Link(proto))
     }
 
-    /// Normalizes the scheme to lowercase and converts into a strict [`crate::protocol::Link`].
-    pub fn to_protocol(&self) -> Result<crate::protocol::Link, crate::protocol::ProtocolError> {
-        let (s, rest) = self
-            .0
-            .split_once(':')
-            .expect("parsed Link always contains ':'");
-        let normalized = format!("{}:{rest}", s.to_ascii_lowercase());
-        crate::protocol::Link::parse(normalized)
+    /// Consumes this validated CLI link into [`crate::protocol::Link`].
+    pub fn into_protocol(self) -> crate::protocol::Link {
+        self.0
     }
 }
 
 impl std::fmt::Display for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the link {}", self.0)
+        write!(f, "the link {}", self.0.as_str())
     }
 }
 
-#[cfg(target_os = "linux")]
-/// Runs `voxl open <link>` against `$RUNTIME/control`: exits 0 if delivered to the seated
+/// Runs `skiff open <link>` against `$RUNTIME/control`: exits 0 if delivered to the seated
 /// viewer, 1 if nobody is attached or daemon unreachable, 2 if link is refused.
 pub fn run(arg: &std::ffi::OsStr, control: &std::path::Path) -> ! {
     use std::os::unix::ffi::OsStrExt;
     let parsed = match Link::parse(arg.as_bytes()) {
         Ok(link) => link,
         Err(why) => {
-            eprintln!("voxl open: {}: {why}", arg.to_string_lossy());
+            eprintln!("skiff open: {}: {why}", arg.to_string_lossy());
             std::process::exit(2)
         }
     };
-    let proto_link = match parsed.to_protocol() {
-        Ok(link) => link,
-        Err(why) => {
-            eprintln!("voxl open: {}: {why}", arg.to_string_lossy());
-            std::process::exit(2)
-        }
-    };
-    crate::session::query::run(crate::protocol::Opening::Open(proto_link), control)
+    crate::session::query::run(
+        crate::protocol::Opening::Open(parsed.into_protocol()),
+        control,
+    )
 }
 
 #[cfg(test)]
@@ -137,20 +111,26 @@ mod tests {
             let link = format!("{s}:{slashes}{h}{p}");
             let web = WEB.iter().any(|w| w.eq_ignore_ascii_case(s));
             let clean = !link.chars().any(|c| c.is_whitespace() || c.is_control());
-            let want = match (web, slashes == "//" && !h.is_empty() && clean) {
-                (true, true) => Ok(Link(link.clone())),
-                (true, false) => Err(Refused::NoLink),
-                (false, _) => Err(Refused::Scheme(s.into())),
-            };
+            let want_ok = web && slashes == "//" && !h.is_empty() && clean;
             let got = Link::parse(link.as_bytes());
-            assert_eq!(got, want, "{link}");
-            if let Ok(ok) = got {
-                let proto = ok.to_protocol().unwrap();
-                assert!(
-                    proto.as_str().starts_with("http://") || proto.as_str().starts_with("https://")
-                );
+            match (web, want_ok) {
+                (true, true) => {
+                    let proto = got.expect(&link).into_protocol();
+                    assert!(
+                        proto.as_str().starts_with("http://")
+                            || proto.as_str().starts_with("https://")
+                    );
+                }
+                (true, false) => assert_eq!(got, Err(Refused::NoLink), "{link}"),
+                (false, _) => assert_eq!(got, Err(Refused::Scheme(s.into())), "{link}"),
             }
         }
         assert_eq!(Link::parse(b"https://h/\xff"), Err(Refused::NoLink));
+        // RFC 3986 validation reused from protocol::Link catches bad percent-encoding & port-only hosts.
+        assert_eq!(
+            Link::parse(b"https://example.com/%ZZ"),
+            Err(Refused::NoLink)
+        );
+        assert_eq!(Link::parse(b"http://:8080/path"), Err(Refused::NoLink));
     }
 }

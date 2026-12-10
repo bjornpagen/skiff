@@ -59,15 +59,20 @@ function assert(cond: boolean, msg: string): void {
 			`midpoint expected (376320,244736), got (${mid.x},${mid.y})`
 		);
 
-		// Clamps out-of-bounds client coordinates cleanly:
+		// Clamps out-of-bounds client coordinates cleanly (0..desk*256-1, matching Swift Fit):
 		const clampedLow = clientToPoint(fit, -50, -20);
 		assert(clampedLow.x === 0 && clampedLow.y === 0, 'clamps negative to 0');
 		const clampedHigh = clientToPoint(fit, 9999, 9999);
 		assert(
-			clampedHigh.x === 2940 * SUBPIXEL_SCALE &&
-				clampedHigh.y === 1912 * SUBPIXEL_SCALE &&
+			clampedHigh.x === 2940 * SUBPIXEL_SCALE - 1 &&
+				clampedHigh.y === 1912 * SUBPIXEL_SCALE - 1 &&
 				clampedHigh.x <= MAX_POINT_COORD,
-			'clamps beyond surface to desk edge'
+			'clamps beyond surface to desk*256 - 1'
+		);
+		const nanPoint = clientToPoint(fit, Number.NaN, Number.POSITIVE_INFINITY);
+		assert(
+			nanPoint.x === 0 && nanPoint.y === 0,
+			'non-finite client coords map to (0,0)'
 		);
 		encodeUp({ kind: 'pointer', pointer: { at: mid, buttons: [] } });
 	}

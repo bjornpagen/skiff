@@ -50,6 +50,7 @@ const reached = {
 	sizeSame: 0,
 	sizeAfterClose: 0,
 	endedIdle: 0,
+	closedDroppedWaiting: 0,
 };
 
 const same = (a: unknown, b: unknown) =>
@@ -117,6 +118,11 @@ function run(seed: number) {
 			track.written();
 		} else {
 			told = null;
+			if (waiting !== null) {
+				wantLetGo.push(waiting);
+				waiting = null;
+				reached.closedDroppedWaiting++;
+			}
 			track.closed();
 		}
 		if (!same(wrote, wantWrote))
@@ -151,4 +157,31 @@ function run(seed: number) {
 for (let seed = 1; seed <= RUNS; seed++) run(seed);
 for (const [clause, n] of Object.entries(reached))
 	if (!n) throw new Error(`no run reached ${clause}`);
+
+// Explicit regression check: closed() immediately releases any queued next VideoFrame
+// so it never leaks or presents onto a subsequent session when the in-flight write finishes.
+{
+	const wrote: number[] = [];
+	const letGone: number[] = [];
+	const track = new Track<number>({
+		write: (p) => wrote.push(p),
+		letGo: (p) => letGone.push(p),
+		size: () => {},
+	});
+	track.present(1, 1280, 720);
+	track.present(2, 1280, 720);
+	track.closed();
+	if (JSON.stringify(letGone) !== '[2]') {
+		throw new Error(
+			`closed() failed to release waiting frame: ${JSON.stringify(letGone)}`
+		);
+	}
+	track.written();
+	if (JSON.stringify(wrote) !== '[1]') {
+		throw new Error(
+			`stale frame written after closed(): ${JSON.stringify(wrote)}`
+		);
+	}
+}
+
 console.log(`${RUNS} runs, each clause reached: ${JSON.stringify(reached)}`);

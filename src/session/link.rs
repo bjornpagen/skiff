@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 /// Response-time threshold beyond the path's own fastest RTT (120 ms).
 ///
 /// @limitKind measured
-/// @owner voxl: src/session/link.rs (`RESPONSE`)
+/// @owner skiff: src/session/link.rs (`RESPONSE`)
 /// @unit milliseconds
 /// @scope extra ACK slack above the lane's measured fastest RTT before `Outstanding::gate` reports `Gate::Late`
-/// @evidence live metis-box `voxl stats` over iPad Pro 13" M5 Wi-Fi (`ipdp` -> `us-east-2`, 2026-12-09)
+/// @evidence live metis-box `skiff stats` over iPad Pro 13" M5 Wi-Fi (`ipdp` -> `us-east-2`, 2026-12-09)
 /// @observed 2026-12-09 America/Chicago
 /// @environment iPad Pro 13" M5 on 802.11 Wi-Fi with power-save mode (PSM), QUIC via device-gate to Ohio r9gd.16xlarge
 /// @workload interactive terminal and Claude Code sessions over Wi-Fi
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 ///   `Gate::Late` stalls at the previous 100 ms threshold on an uncongested link
 /// @decision raise `RESPONSE` from 100 ms to 120 ms (~17.6 ms headroom above one 102.4 ms DTIM
 ///   beacon) while still catching true congestion or radio holes promptly
-/// @revalidate if live `voxl stats` on Wi-Fi still logs spurious `gate_wait` stalls or if a
+/// @revalidate if live `skiff stats` on Wi-Fi still logs spurious `gate_wait` stalls or if a
 ///   multi-DTIM power-save mode is observed
 pub const RESPONSE: Duration = Duration::from_millis(120);
 
@@ -59,7 +59,12 @@ pub struct Taken {
     pub time: Duration,
 }
 
-/// `voxl stats` summary of the active lane's link state.
+/// Maximum initial RTT baseline accepted for `fastest` before tighter samples arrive,
+/// preventing a multi-second radio hole on the opening frame from disabling [`Gate::Late`]
+/// while still accommodating high-latency intercontinental paths (up to 400 ms RTT).
+pub const MAX_FASTEST_BASELINE: Duration = Duration::from_millis(500);
+
+/// `skiff stats` summary of the active lane's link state.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Stats {
     pub outstanding_bytes: u64,
@@ -90,13 +95,18 @@ impl Outstanding {
     }
 
     /// Acknowledges `version` and every earlier frame in flight on this lane.
+    ///
+    /// Once a baseline is established, `fastest` only tightens (`min`), and the initial
+    /// baseline is clamped to [`MAX_FASTEST_BASELINE`], so a multi-second radio hole on an
+    /// `alone` frame can never inflate `allowed()` and disable [`Gate::Late`].
     pub fn took(&mut self, version: u32, now: Instant, mut taken: impl FnMut(Taken)) {
         if let Some(at) = self.frames.iter().position(|s| s.version == version) {
             for frame in self.frames.drain(..=at) {
                 let time = now.saturating_duration_since(frame.at);
-                self.fastest = Some(match (frame.alone, self.fastest) {
-                    (true, _) | (false, None) => time,
-                    (false, Some(fastest)) => fastest.min(time),
+                let _ = frame.alone;
+                self.fastest = Some(match self.fastest {
+                    None => time.min(MAX_FASTEST_BASELINE),
+                    Some(fastest) => fastest.min(time),
                 });
                 taken(Taken {
                     coding: frame.coding,
@@ -336,5 +346,34 @@ pub(crate) mod tests {
             }
             assert!(sent > 10, "case {case}: lane starved");
         }
+    }
+
+    #[test]
+    fn radio_hole_on_alone_frame_does_not_disable_gate_late() {
+        let t0 = Instant::now();
+        let mut link = Link::default();
+
+        // First frame encounters a 5 s radio hole: baseline is clamped to MAX_FASTEST_BASELINE.
+        link.sent(0, 1024, t0);
+        link.took(0, t0 + Duration::from_secs(5));
+        assert!(link.allowed() <= super::MAX_FASTEST_BASELINE + super::RESPONSE);
+
+        // Normal 20 ms RTT frame tightens baseline.
+        let t1 = t0 + Duration::from_secs(6);
+        link.sent(1, 1024, t1);
+        link.took(1, t1 + Duration::from_millis(20));
+        assert_eq!(link.allowed(), Duration::from_millis(20) + super::RESPONSE);
+
+        // Subsequent alone frame hits a 5 s radio hole: fastest must NOT inflate!
+        let t2 = t1 + Duration::from_secs(1);
+        link.sent(2, 1024, t2);
+        link.took(2, t2 + Duration::from_secs(5));
+        assert_eq!(link.allowed(), Duration::from_millis(20) + super::RESPONSE);
+
+        // Gate still trips Late promptly once allowed() elapses.
+        let t3 = t2 + Duration::from_secs(6);
+        link.sent(3, 1024, t3);
+        assert_eq!(link.gate(t3 + Duration::from_millis(100)), Gate::Open);
+        assert_eq!(link.gate(t3 + Duration::from_millis(200)), Gate::Late);
     }
 }

@@ -1,44 +1,56 @@
-// Browser DisplayWish observer: watches window.resize and matchMedia DPR transitions,
-// re-subscribing whenever devicePixelRatio changes (dragging between 1x and 2x displays).
+// Browser DisplayWish observer: watches window.resize, ResizeObserver, and matchMedia DPR
+// transitions (including fractional browser zoom), keeping the worker's cached DisplayWish fresh.
 
-import type { DisplayWish } from '../wire/index.ts';
+import type { DisplayWish } from '../wire/types.ts';
 import { displayWishOf, sameDisplayWish } from './fit.ts';
 
 export { displayWishOf, sameDisplayWish };
 
 export interface DisplayController {
-	open(): void;
-	closed(): void;
+	/** Returns the current DisplayWish for the viewport (used in worker init). */
+	current(): DisplayWish | undefined;
+	/** Re-syncs DisplayWish when viewport metrics change. */
 	notifyMetrics(): void;
+}
+
+function currentDisplayWish(): DisplayWish | undefined {
+	return displayWishOf(
+		window.innerWidth,
+		window.innerHeight,
+		window.devicePixelRatio
+	);
 }
 
 export function createDisplay(
 	sendWish: (wish: DisplayWish) => void,
 	onMetricsChange: () => void
 ): DisplayController {
-	let sessionOpen = false;
 	let sent: DisplayWish | undefined = undefined;
 	let queued = false;
+	let watchedDpr = window.devicePixelRatio;
 	let dprCleanup: (() => void) | undefined = undefined;
 
 	function flushWish(): void {
-		if (!sessionOpen) return;
-		const wish = displayWishOf(
-			window.innerWidth,
-			window.innerHeight,
-			window.devicePixelRatio
-		);
+		const wish = currentDisplayWish();
 		if (wish === undefined) return;
 		if (sent !== undefined && sameDisplayWish(sent, wish)) return;
 		sent = wish;
 		sendWish(wish);
 	}
 
+	function checkDpr(): void {
+		if (window.devicePixelRatio !== watchedDpr) {
+			watchDpr();
+		}
+	}
+
 	function schedule(): void {
+		checkDpr();
 		if (queued) return;
 		queued = true;
 		requestAnimationFrame(() => {
 			queued = false;
+			checkDpr();
 			onMetricsChange();
 			flushWish();
 		});
@@ -49,10 +61,15 @@ export function createDisplay(
 			dprCleanup();
 			dprCleanup = undefined;
 		}
-		if (typeof window.matchMedia !== 'function') return;
-		const mql = window.matchMedia(
-			`(resolution: ${window.devicePixelRatio}dppx)`
-		);
+		watchedDpr = window.devicePixelRatio;
+		if (
+			typeof window.matchMedia !== 'function' ||
+			!Number.isFinite(watchedDpr) ||
+			watchedDpr <= 0
+		) {
+			return;
+		}
+		const mql = window.matchMedia(`(resolution: ${watchedDpr}dppx)`);
 		const onChange = () => {
 			watchDpr();
 			schedule();
@@ -63,18 +80,18 @@ export function createDisplay(
 
 	watchDpr();
 	window.addEventListener('resize', schedule);
+	if (typeof ResizeObserver !== 'undefined') {
+		const ro = new ResizeObserver(schedule);
+		ro.observe(document.documentElement);
+	}
+
+	// Capture initial wish as baseline; caller passes `current()` in worker init.
+	sent = currentDisplayWish();
 
 	return {
-		open() {
-			sessionOpen = true;
-			sent = undefined;
-			flushWish();
-		},
-		closed() {
-			sessionOpen = false;
-			sent = undefined;
-		},
+		current: currentDisplayWish,
 		notifyMetrics() {
+			checkDpr();
 			flushWish();
 		},
 	};

@@ -2,12 +2,12 @@
 #![allow(non_camel_case_types, dead_code, unused_imports, unused_qualifications, clippy::derivable_impls, clippy::match_single_binding, clippy::uninlined_format_args, clippy::doc_lazy_continuation, clippy::module_inception)]
 
 #[allow(non_camel_case_types, dead_code, unused_imports, unused_qualifications, clippy::derivable_impls, clippy::match_single_binding, clippy::uninlined_format_args, clippy::doc_lazy_continuation, clippy::module_inception)]
-pub mod voxl {
+pub mod skiff {
     use super::*;
-    include!("voxl.mod.rs");
+    include!("skiff.mod.rs");
     #[allow(non_camel_case_types, dead_code, unused_imports, unused_qualifications, clippy::derivable_impls, clippy::match_single_binding, clippy::uninlined_format_args, clippy::doc_lazy_continuation, clippy::module_inception)]
     pub mod fixtures {
         use super::*;
-        include!("voxl.fixtures.mod.rs");
+        include!("skiff.fixtures.mod.rs");
     }
 }

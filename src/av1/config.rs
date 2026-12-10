@@ -45,7 +45,7 @@ pub(crate) struct Row {
     pub(crate) max_tiles: u32,
 }
 
-pub(crate) const LEVELS: [Row; 10] = [
+pub(crate) const LEVELS: [Row; 11] = [
     row(4, 665_856, 4_352, 2_448, 19_975_680, 6, 16), // 3.0
     row(5, 1_065_024, 5_504, 3_096, 31_950_720, 6, 16), // 3.1
     row(8, 2_359_296, 6_144, 3_456, 70_778_880, 8, 32), // 4.0
@@ -56,6 +56,7 @@ pub(crate) const LEVELS: [Row; 10] = [
     row(16, 35_651_584, 16_384, 8_704, 1_069_547_520, 16, 128), // 6.0
     row(17, 35_651_584, 16_384, 8_704, 2_139_095_040, 16, 128), // 6.1
     row(18, 35_651_584, 16_384, 8_704, 4_278_190_080, 16, 128), // 6.2
+    row(19, 35_651_584, 16_384, 8_704, 4_278_190_080, 16, 128), // 6.3 (higher bitrate tier)
 ];
 
 const fn row(
@@ -109,10 +110,10 @@ const MAX_LOG2_TILES: u32 = 6;
 /// Minimum tile width/height in 64x64 superblocks (`4 * 64 = 256` px) before splitting further.
 ///
 /// @limitKind measured
-/// @owner voxl: src/av1/config.rs (Tiling::for_stream)
+/// @owner skiff: src/av1/config.rs (Tiling::for_stream)
 /// @unit superblocks (64 px each)
 /// @scope minimum tile column width and tile row height when choosing 2D tile counts
-/// @evidence live metis-box `voxl stats` on iPad Pro 13" M5 portrait + keyboard (2064x2070, 2026-12-09)
+/// @evidence live metis-box `skiff stats` on iPad Pro 13" M5 portrait + keyboard (2064x2070, 2026-12-09)
 /// @observed 2026-12-09 America/Chicago
 /// @environment AWS r9gd.16xlarge (64-core Neoverse-V3), Ubuntu 26.04, libaom 3.13.1,
 ///   `SPEED = 10`, `QUANTISER = 4`, `ROW_MT = 0`, `MAX_ENCODE_THREADS = 16`
@@ -130,7 +131,7 @@ const MIN_TILE_SIDE: u32 = MIN_TILE_SUPERBLOCKS * SUPERBLOCK;
 /// Realtime speed (`AOME_SET_CPUUSED = 10`).
 ///
 /// @limitKind measured
-/// @owner voxl: src/av1/config.rs (`SPEED`)
+/// @owner skiff: src/av1/config.rs (`SPEED`)
 /// @unit libaom cpu-used level (0..=12 in AOM_USAGE_REALTIME)
 /// @scope encoder speed-vs-quality operating point for every frame
 /// @evidence arm64 NEON libaom 3.13/3.15 screen-content sweep at 2064x2752 (2026-12-09)
@@ -146,7 +147,7 @@ pub(crate) const SPEED: c_int = 10;
 /// Fixed quantiser (`rc_min_quantizer = rc_max_quantizer = 4`, `base_q_idx = 16`).
 ///
 /// @limitKind measured
-/// @owner voxl: src/av1/config.rs (`QUANTISER`)
+/// @owner skiff: src/av1/config.rs (`QUANTISER`)
 /// @unit libaom quantizer step (0..=63)
 /// @scope constant quantizer for every frame (no rate-control pumping)
 /// @evidence arm64 NEON libaom screen-content sweep at 2064x2752 (2026-12-09)
@@ -155,7 +156,7 @@ pub(crate) const SPEED: c_int = 10;
 /// @workload 2064x2752 desktop frames with crisp 1px text and UI chrome
 /// @result q=4 (`base_q_idx = 16`) achieves 74.3 dB Y / 57.2 dB UV with max Y error 3
 /// @decision set fixed quantiser to 4; revalidate against live Graviton5 encode p50/p99 under 8.33 ms
-/// @revalidate live metis-box `voxl stats` encode latency if q=4 eats into 8.33 ms headroom (step to 6)
+/// @revalidate live metis-box `skiff stats` encode latency if q=4 eats into 8.33 ms headroom (step to 6)
 pub(crate) const QUANTISER: u32 = 4;
 
 /// Screen-content tools: palette enabled, intra block copy disabled (avoids MT corruption).
@@ -176,7 +177,7 @@ pub(crate) const ENABLE_CDEF: c_int = 0;
 /// Disable AV1 deblocking loop filter (`AV1E_SET_LOOPFILTER_CONTROL = 0`).
 ///
 /// @limitKind measured
-/// @owner voxl: src/av1/config.rs (`LOOPFILTER_CONTROL`)
+/// @owner skiff: src/av1/config.rs (`LOOPFILTER_CONTROL`)
 /// @unit libaom loop-filter mode (0 = off, 1 = all frames, 2 = ref only, 3 = high motion)
 /// @scope deblocking filter applied to every encoded desktop frame
 /// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 sweep across 2752x2064, 2064x2752,
@@ -194,27 +195,10 @@ pub(crate) const ENABLE_CDEF: c_int = 0;
 /// @revalidate if QUANTISER is raised above 16 where block boundaries become visible
 pub(crate) const LOOPFILTER_CONTROL: c_int = 0;
 
-/// Disable row-based multithreading (`AV1E_SET_ROW_MT = 0`) in favor of lock-free tile-MT.
-///
-/// @limitKind measured
-/// @owner voxl: src/av1/config.rs (`ROW_MT`)
-/// @unit boolean control (0 = tile-MT only, 1 = row-MT + tile-MT)
-/// @scope libaom per-frame thread synchronization across the 2D tile grid
-/// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 `getrusage` + latency sweep (2026-12-09)
-/// @observed 2026-12-09 America/Chicago
-/// @environment AWS r9gd.16xlarge (64-core Neoverse-V3, 2 NUMA nodes), libaom 3.13.1
-/// @workload 24-frame 1400x1100 window drag at 2752x2064 on 32 tiles (8x4)
-/// @result because `Tiling::for_stream` keeps `threads <= tiles` (typically 2 tiles/thread),
-///   `ROW_MT = 0` eliminates per-superblock-row mutex/condvar contention, cutting voluntary
-///   context switches 17.4x (16,251 -> 932) and saving 1-4 ms/frame
-/// @decision set AV1E_SET_ROW_MT = 0
-/// @revalidate if tiling ever assigns fewer tiles than encoder threads
-pub(crate) const ROW_MT: c_int = 0;
-
 /// Upper bound on libaom encoder threads (`g_threads`) across the 2D tile grid.
 ///
 /// @limitKind measured
-/// @owner voxl: src/av1/config.rs (`MAX_ENCODE_THREADS`)
+/// @owner skiff: src/av1/config.rs (`MAX_ENCODE_THREADS`)
 /// @unit worker threads (caller + workers)
 /// @scope `cfg.g_threads` for one `av1::Stream`
 /// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 thread sweep at 8, 12, 16, 24, 32, 64
@@ -233,11 +217,11 @@ pub(crate) const MAX_ENCODE_THREADS: u32 = 16;
 /// Target upper bound on total 2D tiles (`2 * MAX_ENCODE_THREADS = 32`, 2 tiles/thread).
 ///
 /// @limitKind derived
-/// @owner voxl: src/av1/config.rs (`MAX_TILES_FOR_THREADS`)
+/// @owner skiff: src/av1/config.rs (`MAX_TILES_FOR_THREADS`)
 /// @unit tiles
 /// @scope maximum total tiles selected by `Tiling::for_stream` (when level `MAX_TILE_WIDTH` permits)
 /// @derivation `MAX_ENCODE_THREADS * 2`: provides 2 tiles per worker thread for lock-free
-///   tile-MT work stealing (`ROW_MT = 0`) without over-splitting 2064x2070 or 2064x2752 into
+///   tile-MT work stealing (`row_mt = false`) without over-splitting 2064x2070 or 2064x2752 into
 ///   64 tiny tiles (4 tiles/thread) once `MIN_TILE_SUPERBLOCKS = 4`
 /// @from MAX_ENCODE_THREADS
 const MAX_TILES_FOR_THREADS: u32 = MAX_ENCODE_THREADS * 2;
@@ -249,12 +233,17 @@ pub(crate) const CDF_UPDATE_MODE: c_int = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unleveled(pub Shape);
 
-/// Orientation-aware 2D tile grid and thread budget derived from `(shape, level, cores)`.
+/// Orientation-aware 2D tile grid, thread budget, and row-MT selection derived from
+/// `(shape, level, cores)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiling {
     pub log2_cols: u32,
     pub log2_rows: u32,
     pub threads: u32,
+    /// `false` (lock-free tile-MT) when `tiles >= threads * 2` (or single-threaded);
+    /// `true` when resolution limits prevent `2 * threads` tiles so `<=16`-core hosts never
+    /// suffer a single-tile straggler.
+    pub row_mt: bool,
 }
 
 impl Tiling {
@@ -294,12 +283,18 @@ impl Tiling {
             .min(1 << MAX_LOG2_TILES);
         let max_log2_rows = max_rows.ilog2();
 
-        let core_budget = cores
-            .get()
-            .min(MAX_TILES_FOR_THREADS as usize)
-            .min(row.max_tiles as usize)
-            .next_power_of_two() as u32;
-        let max_tiles = row.max_tiles.min(core_budget).max(1 << log2_cols);
+        // Target 2 tiles per encoder thread (up to MAX_TILES_FOR_THREADS / level max_tiles)
+        // so <=16-core hosts get lock-free tile-MT work stealing without single-tile stragglers.
+        let max_threads = cores.get().min(MAX_ENCODE_THREADS as usize) as u32;
+        let target_tiles = if max_threads <= 1 {
+            1
+        } else {
+            (max_threads * 2)
+                .min(MAX_TILES_FOR_THREADS)
+                .min(row.max_tiles)
+                .next_power_of_two()
+        };
+        let max_tiles = row.max_tiles.min(target_tiles).max(1 << log2_cols);
 
         // Greedily double whichever axis has the larger current tile span (`width/cols` vs
         // `height/rows`, compared exactly via `width * rows >= height * cols`) until tile
@@ -324,13 +319,13 @@ impl Tiling {
         }
 
         let tiles = 1u32 << (log2_cols + log2_rows);
-        let threads = tiles
-            .min(cores.get().min(u32::MAX as usize) as u32)
-            .min(MAX_ENCODE_THREADS);
+        let threads = tiles.min(max_threads);
+        let row_mt = threads > 1 && tiles < threads.saturating_mul(2);
         Tiling {
             log2_cols,
             log2_rows,
             threads,
+            row_mt,
         }
     }
 }
@@ -355,6 +350,44 @@ impl Stream {
         })
     }
 
+    /// Like [`Stream::new`], clamping dimensions exceeding the largest representable AV1
+    /// Annex A level (e.g. Xorg `32767x32767` or multi-monitor desktops) so startup never
+    /// fails with [`Unleveled`].
+    pub fn clamped(shape: Shape, cores: std::num::NonZeroUsize) -> Stream {
+        if let Ok(stream) = Stream::new(shape, cores) {
+            return stream;
+        }
+        let top = *LEVELS.last().expect("LEVELS is non-empty");
+        let max_samples = top
+            .picture
+            .min(top.display_rate / u64::from(crate::video::FRAMERATE));
+        let mut w = shape.width.clamp(2, top.width) & !1;
+        let mut h = shape.height.clamp(2, top.height) & !1;
+        if u64::from(w) * u64::from(h) > max_samples {
+            let scale = (max_samples as f64 / (f64::from(w) * f64::from(h))).sqrt();
+            w = ((f64::from(w) * scale).floor() as u32 & !1).clamp(2, top.width);
+            h = ((f64::from(h) * scale).floor() as u32 & !1).clamp(2, top.height);
+            while u64::from(w) * u64::from(h) > max_samples {
+                if w >= h && w > 2 {
+                    w -= 2;
+                } else if h > 2 {
+                    h -= 2;
+                } else {
+                    break;
+                }
+            }
+        }
+        let clamped_shape = Shape {
+            width: w,
+            height: h,
+        };
+        Stream::new(clamped_shape, cores).unwrap_or_else(|_| Stream {
+            shape: clamped_shape,
+            level: top.level,
+            tiling: Tiling::for_stream(clamped_shape, top, cores),
+        })
+    }
+
     /// WebCodecs AV1 codec string (`av01.0.<level>M.08`).
     pub fn codec(&self) -> String {
         format!("av01.0.{:02}M.08", self.level.0)
@@ -369,7 +402,9 @@ impl Stream {
 impl Row {
     fn of(shape: Shape) -> Result<Row, Unleveled> {
         let picture = u64::from(shape.width) * u64::from(shape.height);
-        let rate = picture * u64::from(crate::video::FRAMERATE);
+        let Some(rate) = picture.checked_mul(u64::from(crate::video::FRAMERATE)) else {
+            return Err(Unleveled(shape));
+        };
         LEVELS
             .iter()
             .find(|r| {

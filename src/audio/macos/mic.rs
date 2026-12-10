@@ -1,17 +1,15 @@
-//! macOS Core Audio HAL microphone sink handling.
+//! macOS Core Audio HAL microphone inspection and honest unavailability reporting.
 //!
-//! Queries Core Audio HAL for a virtual microphone audio device (AudioServerPlugIn) or
-//! runs a paced 20 ms drain worker consuming decoded 48 kHz mono frames from
-//! [`JitterBuffer`] cleanly when no virtual HAL driver is present.
+//! Publishing a virtual microphone on macOS requires an installed Core Audio
+//! `AudioServerPlugIn` HAL driver; rather than silently discarding decoded PCM frames,
+//! [`CoreAudioMicSink::start`] reports an explicit error so `AudioController` advertises
+//! `AudioStatus::Unavailable`.
 
-use crate::audio::constants::{MIC_MONO_SAMPLES, SAMPLE_RATE};
 use crate::audio::jitter::JitterBuffer;
 use crate::audio::MicSink;
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 type OSStatus = i32;
 type AudioObjectID = u32;
@@ -95,49 +93,21 @@ pub fn default_input_device() -> Option<AudioObjectID> {
     (status == NO_ERR && id != 0).then_some(id)
 }
 
-/// Active macOS microphone sink draining 20 ms frames from [`JitterBuffer`].
+/// Uninhabited handle until a real macOS Core Audio `AudioServerPlugIn` virtual driver exists.
 pub struct CoreAudioMicSink {
-    stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    _private: (),
 }
 
 impl MicSink for CoreAudioMicSink {}
 
 impl CoreAudioMicSink {
-    pub fn start(jitter: Arc<Mutex<JitterBuffer>>) -> Result<Self, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let frame_time =
-            Duration::from_micros((MIC_MONO_SAMPLES as u64) * 1_000_000 / u64::from(SAMPLE_RATE));
-        let worker = std::thread::Builder::new()
-            .name("macos-mic-sink".into())
-            .spawn(move || {
-                let mut pcm = [0i16; MIC_MONO_SAMPLES];
-                let mut next = Instant::now();
-                while !stop_flag.load(Ordering::Relaxed) {
-                    next += frame_time;
-                    let now = Instant::now();
-                    if next > now {
-                        std::thread::sleep(next - now);
-                    } else if now - next > frame_time * 4 {
-                        next = now;
-                    }
-                    jitter.lock().pop_frame(&mut pcm);
-                }
-            })
-            .map_err(|e| format!("no macos mic sink thread: {e}"))?;
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for CoreAudioMicSink {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+    pub fn start(
+        _jitter: Arc<Mutex<JitterBuffer>>,
+        _on_error: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
+        Err(
+            "macOS virtual microphone requires an AudioServerPlugIn HAL driver (not installed)"
+                .into(),
+        )
     }
 }

@@ -6,7 +6,7 @@
 // on unrecoverable codec/keyframe failures.
 
 import type { Decoder } from './stats.ts';
-import type { Coding } from './wire/index.ts';
+import type { Coding } from './wire/types.ts';
 
 export interface FrameMeta {
 	readonly version: number;

@@ -29,7 +29,7 @@ fn asset<S: Clone + Send + Sync + 'static>(
 macro_rules! bundled {
     ($name:literal) => {
         asset(
-            "text/javascript",
+            "text/javascript; charset=utf-8",
             include_bytes!(concat!(env!("OUT_DIR"), "/web/", $name)),
         )
     };

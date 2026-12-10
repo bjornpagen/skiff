@@ -1,7 +1,7 @@
 //! PipeWire virtual microphone source node (`Audio/Source/Virtual`, 48 kHz mono).
 //!
 //! Feeds decoded PCM frames from [`JitterBuffer`] into a virtual PipeWire microphone
-//! that desktop applications can select directly without FIFO plumbing.
+//! that desktop applications can select directly without FIFO plumbing or speaker echo loops.
 
 use super::ffi::{raw, RawAudioPod, PW_ID_ANY};
 use crate::audio::constants::{channel_count, MIC_CHANNELS, MIC_MONO_SAMPLES, SAMPLE_RATE};
@@ -11,9 +11,14 @@ use parking_lot::Mutex;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Arc;
 
+/// Preallocated fallback scratch capacity (samples) for unaligned SPA buffers.
+const UNALIGNED_SCRATCH_SAMPLES: usize = MIC_MONO_SAMPLES * 4;
+
 struct MicState {
     stream: *mut raw::pw_stream,
     jitter: Arc<Mutex<JitterBuffer>>,
+    scratch: Vec<i16>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 // SAFETY: `MicState` is accessed on the PipeWire thread loop once connected, and dropped
@@ -35,30 +40,36 @@ unsafe impl Send for PipeWireMic {}
 impl MicSink for PipeWireMic {}
 
 impl PipeWireMic {
-    pub(crate) fn start(jitter: Arc<Mutex<JitterBuffer>>) -> Result<Self, String> {
+    pub(crate) fn start(
+        jitter: Arc<Mutex<JitterBuffer>>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
         let mut state = Box::new(MicState {
             stream: std::ptr::null_mut(),
             jitter,
+            scratch: vec![0i16; UNALIGNED_SCRATCH_SAMPLES],
+            on_error,
         });
 
         // SAFETY: PipeWire C API calls with checked non-null return pointers.
         unsafe {
-            let thread_loop = raw::pw_thread_loop_new(c"voxl-mic".as_ptr(), std::ptr::null());
+            let thread_loop = raw::pw_thread_loop_new(c"skiff-mic".as_ptr(), std::ptr::null());
             if thread_loop.is_null() {
                 return Err("pw_thread_loop_new failed".into());
             }
 
+            // Do NOT set `media.category = "Playback"` or `PW_STREAM_FLAG_AUTOCONNECT` on an
+            // `Audio/Source/Virtual` node, otherwise WirePlumber auto-links the virtual mic
+            // straight to the default speaker sink and creates a feedback echo loop.
             let props = raw::pw_properties_new(
                 c"media.type".as_ptr(),
                 c"Audio".as_ptr(),
-                c"media.category".as_ptr(),
-                c"Playback".as_ptr(),
                 c"media.class".as_ptr(),
                 c"Audio/Source/Virtual".as_ptr(),
                 c"node.name".as_ptr(),
-                c"voxl-mic".as_ptr(),
+                c"skiff-mic".as_ptr(),
                 c"node.description".as_ptr(),
-                c"voxl Microphone".as_ptr(),
+                c"skiff Microphone".as_ptr(),
                 c"node.latency".as_ptr(),
                 c"960/48000".as_ptr(),
                 std::ptr::null::<c_char>(),
@@ -76,7 +87,7 @@ impl PipeWireMic {
             let pw_loop = raw::pw_thread_loop_get_loop(thread_loop);
             let stream = raw::pw_stream_new_simple(
                 pw_loop,
-                c"voxl virtual microphone".as_ptr(),
+                c"skiff virtual microphone".as_ptr(),
                 props,
                 &*events,
                 (&mut *state as *mut MicState).cast(),
@@ -89,9 +100,7 @@ impl PipeWireMic {
 
             let pod = RawAudioPod::new(SAMPLE_RATE, channel_count(MIC_CHANNELS) as u32);
             let mut params = [pod.as_pod_ptr()];
-            let flags = raw::PW_STREAM_FLAG_AUTOCONNECT
-                | raw::PW_STREAM_FLAG_MAP_BUFFERS
-                | raw::PW_STREAM_FLAG_RT_PROCESS;
+            let flags = raw::PW_STREAM_FLAG_MAP_BUFFERS | raw::PW_STREAM_FLAG_RT_PROCESS;
             let rc = raw::pw_stream_connect(
                 stream,
                 raw::SPA_DIRECTION_OUTPUT,
@@ -137,14 +146,20 @@ impl Drop for PipeWireMic {
 }
 
 unsafe extern "C" fn on_state_changed(
-    _data: *mut c_void,
+    data: *mut c_void,
     _old: raw::pw_stream_state,
     state: raw::pw_stream_state,
     error: *const c_char,
 ) {
-    if state == raw::PW_STREAM_STATE_ERROR && !error.is_null() {
-        let msg = CStr::from_ptr(error).to_string_lossy();
+    if state == raw::PW_STREAM_STATE_ERROR && !data.is_null() {
+        let msg = if error.is_null() {
+            "PipeWire virtual microphone entered error state".to_string()
+        } else {
+            CStr::from_ptr(error).to_string_lossy().into_owned()
+        };
         log::warn!("PipeWire virtual microphone error: {msg}");
+        let st = &*data.cast::<MicState>();
+        (st.on_error)(msg);
     }
 }
 
@@ -167,12 +182,30 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
                 MIC_MONO_SAMPLES.min(max_frames)
             };
             if requested > 0 {
-                let dst = std::slice::from_raw_parts_mut(d.data.cast::<i16>(), requested);
-                state.jitter.lock().pop_frame(dst);
-                let chunk = &mut *d.chunk;
-                chunk.offset = 0;
-                chunk.stride = stride as i32;
-                chunk.size = (requested as u32) * stride;
+                let dst_ptr = d.data.cast::<i16>();
+                if dst_ptr.is_aligned() {
+                    let dst = std::slice::from_raw_parts_mut(dst_ptr, requested);
+                    state.jitter.lock().pop_frame(dst);
+                    let chunk = &mut *d.chunk;
+                    chunk.offset = 0;
+                    chunk.stride = stride as i32;
+                    chunk.size = (requested as u32) * stride;
+                } else {
+                    // Unaligned SPA buffer fallback: pop into preallocated aligned scratch
+                    // and copy raw bytes without UB or RT allocation.
+                    let n = requested.min(state.scratch.len());
+                    let dst = &mut state.scratch[..n];
+                    state.jitter.lock().pop_frame(dst);
+                    std::ptr::copy_nonoverlapping(
+                        dst.as_ptr().cast::<u8>(),
+                        d.data.cast::<u8>(),
+                        n * std::mem::size_of::<i16>(),
+                    );
+                    let chunk = &mut *d.chunk;
+                    chunk.offset = 0;
+                    chunk.stride = stride as i32;
+                    chunk.size = (n as u32) * stride;
+                }
             }
         }
     }

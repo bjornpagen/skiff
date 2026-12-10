@@ -18,7 +18,7 @@
 			<key>Title</key>
 			<string>Timings</string>
 			<key>Key</key>
-			<string>VoxlTimings</string>
+			<string>SkiffTimings</string>
 			<key>DefaultValue</key>
 			<false/>
 		</dict>
@@ -34,7 +34,7 @@
 			<key>Title</key>
 			<string>Let the display slow down</string>
 			<key>Key</key>
-			<string>VoxlSystemPace</string>
+			<string>SkiffSystemPace</string>
 			<key>DefaultValue</key>
 			<false/>
 		</dict>

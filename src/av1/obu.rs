@@ -2,13 +2,13 @@
 
 use super::config::{Level, Shape};
 
-/// A stream's decoder configuration: shape, level, and sequence header OBU.
+/// A stream's decoder configuration: shape, level, and (in tests) sequence header OBU.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configuration {
     pub shape: Shape,
     #[cfg_attr(not(test), allow(dead_code))]
     pub level: Level,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub sequence_header: Vec<u8>,
 }
 

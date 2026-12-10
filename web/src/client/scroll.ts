@@ -1,7 +1,7 @@
 // Scroll conversion and per-frame batching separating ContinuousScroll (1/256th picture px)
 // from DiscreteScroll (1/120th wheel detent, Wayland axis_value120 / Windows WHEEL_DELTA).
 
-import type { Scroll } from '../wire/index.ts';
+import type { Scroll } from '../wire/types.ts';
 import { cssDeltaToSubpixels, type Fit } from './fit.ts';
 
 /** WheelEvent.deltaMode constants (W3C UI Events). */

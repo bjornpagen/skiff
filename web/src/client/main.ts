@@ -1,12 +1,12 @@
 // Main-thread entrypoint bundled by build.rs (`client=web/src/client/main.ts`).
-// Coordinates layout (Fit & Sight), DisplayWish, physical HID keyboard, sub-pixel pointer
-// & scroll, canonical MIME clipboard, premultiplied BGRA cursor, 48 kHz Opus audio & mic.
+// Coordinates layout (Fit & Sight), DisplayWish, physical HID keyboard, sub-pixel pointer,
+// stylus/tablet & scroll, canonical MIME clipboard, premultiplied BGRA cursor, 48 kHz Opus audio & mic.
 
 import type { FromWorker, ToWorker, WorkerStatus } from '../messages.ts';
-import { describeEnd, isTerminalEnd } from '../session/index.ts';
+import { describeEnd, isTerminalEnd } from '../session/state.ts';
 import { Meter, type Stats } from '../stats.ts';
-import type { Up } from '../wire/index.ts';
-import { el, textarea, type ClientHost } from './app.ts';
+import type { Up } from '../wire/types.ts';
+import { anchor, button, el, textarea, type ClientHost } from './app.ts';
 import { createAudio } from './audio.ts';
 import { createClipboard } from './clipboard.ts';
 import { createCursor } from './cursor.ts';
@@ -45,7 +45,7 @@ function main(): void {
 	const statusEl = el('status');
 	const missing = REQUIRED.filter(([, has]) => !has()).map(([name]) => name);
 	if (missing.length > 0) {
-		statusEl.textContent = `voxl needs a browser with ${missing.join(', ')}. Use a current Chrome or Edge on a desktop, at 127.0.0.1.`;
+		statusEl.textContent = `skiff needs a browser with ${missing.join(', ')}. Use a current Chrome or Edge on a desktop, at 127.0.0.1.`;
 		return;
 	}
 
@@ -58,22 +58,32 @@ function main(): void {
 	const surface = el('surface');
 	const kbd = textarea('kbd');
 	const tools = el('tools');
+	const linkBanner = el('link-banner');
+	const linkAnchor = anchor('link-anchor');
+	const linkClose = button('link-close');
 	const isMac = /Mac|iPhone|iPad/.test(
 		`${navigator.platform} ${navigator.userAgent}`
 	);
 
+	let activeSessionId: number | undefined = undefined;
 	let desk: Size | undefined = undefined;
 	let currentFit: Fit | undefined = undefined;
 	let resetInputs: () => void = noop;
 
 	const host: ClientHost = {
 		sendUp(up: Up, transfer: Transferable[] = []) {
-			post({ t: 'up', up }, transfer);
+			if (activeSessionId === undefined) return;
+			post({ t: 'up', sessionId: activeSessionId, up }, transfer);
 		},
 		post,
 		releaseAll() {
 			resetInputs();
-			post({ t: 'up', up: { kind: 'leave' } }, []);
+			if (activeSessionId !== undefined) {
+				post(
+					{ t: 'up', sessionId: activeSessionId, up: { kind: 'leave' } },
+					[]
+				);
+			}
 		},
 		fit: () => currentFit,
 		surface,
@@ -91,6 +101,34 @@ function main(): void {
 	const audio = createAudio(host);
 	const mic = createMic(host);
 
+	const hideLinkBanner = (): void => {
+		linkBanner.classList.remove('show');
+		linkAnchor.removeAttribute('href');
+		linkAnchor.textContent = '';
+	};
+
+	linkBanner.addEventListener('pointerdown', (e) => e.stopPropagation());
+	linkBanner.addEventListener('mousedown', (e) => e.preventDefault());
+	linkAnchor.addEventListener('click', () => {
+		hideLinkBanner();
+		kbd.focus({ preventScroll: true });
+	});
+	linkClose.addEventListener('click', () => {
+		hideLinkBanner();
+		kbd.focus({ preventScroll: true });
+	});
+
+	function openLink(url: string): void {
+		if (!url.startsWith('https://') && !url.startsWith('http://')) return;
+		const opened = window.open(url, '_blank', 'noopener,noreferrer');
+		if (opened === null) {
+			linkAnchor.href = url;
+			linkAnchor.textContent = url;
+			linkAnchor.title = url;
+			linkBanner.classList.add('show');
+		}
+	}
+
 	const onInteract = (): void => {
 		audio.unlock();
 		clipboard.flush();
@@ -106,7 +144,7 @@ function main(): void {
 	let sight: Sight = HIDDEN;
 
 	const display = createDisplay(
-		(wish) => host.sendUp({ kind: 'display', display: wish }),
+		(wish) => post({ t: 'display', wish }, []),
 		() => {
 			updateSight();
 			video.layout(desk);
@@ -122,7 +160,7 @@ function main(): void {
 		if (diff.metricsChanged) display.notifyMetrics();
 	}
 
-	setupToolbar(tools, () => {
+	setupToolbar(tools, kbd, () => {
 		video.layout(desk);
 		updateSight();
 	});
@@ -131,6 +169,7 @@ function main(): void {
 	sight = currentSight();
 
 	const meter = new Meter(performance.now());
+	const initialDisplay = display.current();
 	post(
 		{
 			t: 'init',
@@ -139,6 +178,7 @@ function main(): void {
 			track: video.track,
 			watch: sight.kind === 'shown',
 			audio: audio.initialWish(),
+			...(initialDisplay !== undefined ? { display: initialDisplay } : {}),
 		},
 		[video.track]
 	);
@@ -148,7 +188,7 @@ function main(): void {
 		| { readonly s: 'codec'; readonly codec: string } = {
 		s: 'nothing',
 	};
-	Object.defineProperty(window, 'voxlStats', {
+	Object.defineProperty(window, 'skiffStats', {
 		get: (): Stats => ({
 			...meter.read(performance.now()),
 			codec: decodes.s === 'codec' ? decodes.codec : null,
@@ -159,9 +199,11 @@ function main(): void {
 	function showStatus(status: WorkerStatus): void {
 		switch (status.s) {
 			case 'connecting':
+				activeSessionId = undefined;
 				desk = undefined;
 				currentFit = undefined;
 				resetInputs();
+				video.setActive(false);
 				statusEl.style.display = '';
 				statusEl.classList.remove('ended');
 				statusEl.textContent = 'Connecting…';
@@ -172,13 +214,15 @@ function main(): void {
 				statusEl.textContent = 'Waiting for the picture…';
 				return;
 			case 'ended': {
+				activeSessionId = undefined;
 				desk = undefined;
 				currentFit = undefined;
 				resetInputs();
 				cursor.clear();
 				mic.onClosed();
 				audio.onClosed();
-				display.closed();
+				clipboard.onClosed();
+				video.setActive(false);
 				statusEl.style.display = '';
 				const terminal = isTerminalEnd(status.end);
 				statusEl.classList.toggle('ended', !terminal);
@@ -191,16 +235,32 @@ function main(): void {
 		}
 	}
 
+	function showWorkerFault(message: string): void {
+		activeSessionId = undefined;
+		desk = undefined;
+		currentFit = undefined;
+		resetInputs();
+		cursor.clear();
+		mic.onClosed();
+		audio.onClosed();
+		clipboard.onClosed();
+		video.setActive(false);
+		statusEl.style.display = '';
+		statusEl.classList.remove('ended');
+		statusEl.textContent = `Worker error: ${message}. Reload the page to reconnect.`;
+	}
+
 	function onWorkerMessage(msg: FromWorker): void {
 		switch (msg.t) {
 			case 'size':
 				desk = { width: msg.w, height: msg.h };
 				statusEl.style.display = 'none';
+				video.setActive(true);
 				video.layout(desk);
 				return;
 			case 'open':
+				activeSessionId = msg.sessionId;
 				resetInputs();
-				display.open();
 				mic.onOpen();
 				return;
 			case 'status':
@@ -213,7 +273,7 @@ function main(): void {
 				clipboard.onRemote(msg.selection);
 				return;
 			case 'link':
-				window.open(msg.url, '_blank', 'noopener,noreferrer');
+				openLink(msg.url);
 				return;
 			case 'audioStatus':
 				audio.onStatus(msg.status);
@@ -228,7 +288,7 @@ function main(): void {
 				decodes = { s: 'nothing' };
 				return;
 			case 'log':
-				console.warn('[voxl]', msg.message);
+				console.warn('[skiff]', msg.message);
 				return;
 		}
 	}
@@ -236,6 +296,14 @@ function main(): void {
 	worker.addEventListener('message', (e: MessageEvent<FromWorker>) =>
 		onWorkerMessage(e.data)
 	);
+	worker.addEventListener('error', (e: ErrorEvent) => {
+		console.error('[skiff] worker error', e.message, e.error);
+		showWorkerFault(e.message.length > 0 ? e.message : 'unexpected failure');
+	});
+	worker.addEventListener('messageerror', () => {
+		console.error('[skiff] worker message deserialization error');
+		showWorkerFault('message serialization failure');
+	});
 
 	statusEl.addEventListener('click', () => {
 		if (statusEl.classList.contains('ended')) {

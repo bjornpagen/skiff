@@ -1,23 +1,17 @@
-//! voxl: low-latency single-seat desktop streaming (AV1 video + 48 kHz Opus audio) over
-//! Edition 2023 protobuf Unix sockets.
+//! skiff: low-latency single-seat desktop streaming (120 fps AV1 video, 48 kHz Opus audio,
+//! and 240 Hz Apple Pencil Pro stylus input) over Edition 2023 protobuf Unix sockets.
 
 pub mod audio;
-#[cfg(any(target_os = "linux", test))]
 mod av1;
-#[cfg(any(target_os = "linux", test))]
+pub mod backend;
 mod convert;
 mod env;
-#[cfg(any(target_os = "linux", test))]
 mod event;
-#[cfg(any(target_os = "linux", test))]
 mod flags;
-#[cfg(any(target_os = "linux", test))]
 mod help;
-#[cfg(any(target_os = "linux", test))]
 mod histogram;
 pub mod keys;
 mod logging;
-#[cfg(any(target_os = "linux", test))]
 mod open;
 #[rustfmt::skip]
 #[allow(
@@ -27,51 +21,46 @@ mod open;
 )]
 pub(crate) mod proto;
 pub mod protocol;
+#[cfg(target_os = "macos")]
+mod quartz;
 mod relay;
-#[cfg(any(target_os = "linux", test))]
 mod seat;
-#[cfg(any(target_os = "linux", test))]
 mod session;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+mod uinput;
 mod video;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
 mod x11;
 #[cfg(test)]
 mod xorshift;
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) use flags::{folder, given, parse_args, Which, FLAGS};
-#[cfg(target_os = "linux")]
 use flags::{Flags, Given};
+use std::ffi::OsString;
+use std::time::Duration;
 
-#[cfg(target_os = "linux")]
 fn runtime(dir: std::path::PathBuf) -> session::Runtime {
     session::Runtime::open(dir.clone()).unwrap_or_else(|e| {
-        eprintln!("voxl: --runtime {}: {e}", dir.display());
+        eprintln!("skiff: --runtime {}: {e}", dir.display());
         std::process::exit(2)
     })
 }
 
 fn version_line() -> String {
-    format!("voxl {}", env!("CARGO_PKG_VERSION"))
+    format!("skiff {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
-    #[cfg(target_os = "linux")]
     Attach,
-    #[cfg(target_os = "linux")]
     Stats,
-    #[cfg(target_os = "linux")]
     Screenshot,
-    #[cfg(target_os = "linux")]
     Open,
     Relay,
-    #[cfg(not(target_os = "linux"))]
-    Version,
 }
 
-#[cfg(target_os = "linux")]
 const COMMANDS: [(&str, Command); 5] = [
     ("attach", Command::Attach),
     ("stats", Command::Stats),
@@ -80,58 +69,109 @@ const COMMANDS: [(&str, Command); 5] = [
     ("relay", Command::Relay),
 ];
 
-#[cfg(not(target_os = "linux"))]
-const COMMANDS: [(&str, Command); 3] = [
-    ("relay", Command::Relay),
-    ("--version", Command::Version),
-    ("-V", Command::Version),
-];
-
-fn command(args: &[String]) -> Option<(Command, &[String])> {
+fn command(args: &[OsString]) -> Option<(Command, &[OsString])> {
     let (word, rest) = args.split_first()?;
-    let (_, command) = COMMANDS.iter().find(|(w, _)| w == word)?;
+    let word = word.to_str()?;
+    let (_, command) = COMMANDS.iter().find(|(w, _)| *w == word)?;
     Some((*command, rest))
 }
 
-/// Entrypoint for the `voxl` binary.
-pub fn run(args: impl IntoIterator<Item = String>) {
-    let args: Vec<String> = args.into_iter().collect();
+fn utf8_args(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            arg.clone().into_string().unwrap_or_else(|bad| {
+                eprintln!("skiff: argument is not valid UTF-8: {bad:?}");
+                std::process::exit(2)
+            })
+        })
+        .collect()
+}
+
+/// Splits `skiff open` arguments into daemon-control flags (`--runtime`) and the single
+/// positional `LINK` target, supporting flags either before or after `LINK` as well as `--`.
+fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>), String> {
+    let mut flag_args = Vec::new();
+    let mut target: Option<OsString> = None;
+    let mut after_dashdash = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dashdash && arg == "--" {
+            after_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !after_dashdash && arg.as_encoded_bytes().starts_with(b"--") {
+            let s = arg
+                .clone()
+                .into_string()
+                .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))?;
+            let takes_next = s == "--runtime";
+            flag_args.push(s);
+            if takes_next {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.as_encoded_bytes().starts_with(b"--") {
+                        let val = next
+                            .clone()
+                            .into_string()
+                            .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))?;
+                        flag_args.push(val);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            if target.is_some() {
+                return Err("usage: skiff open [--runtime DIR] LINK".into());
+            }
+            target = Some(arg.clone());
+        }
+        i += 1;
+    }
+
+    Ok((flag_args, target))
+}
+
+/// Entrypoint for the `skiff` binary.
+pub fn run(args: impl IntoIterator<Item = OsString>) {
+    let args: Vec<OsString> = args.into_iter().collect();
     no_core_dumps();
-    #[cfg(target_os = "linux")]
     match command(&args) {
-        Some((Command::Attach, rest)) => session::attach::run(&control(rest, &[]).0),
+        Some((Command::Attach, rest)) => {
+            let rest = utf8_args(rest);
+            session::attach::run(&control(&rest, &[]).0)
+        }
         Some((Command::Stats, rest)) => {
-            let (control, _) = control(rest, &[]);
+            let rest = utf8_args(rest);
+            let (control, _) = control(&rest, &[]);
             session::query::run(protocol::Opening::Stats, &control)
         }
         Some((Command::Screenshot, rest)) => {
-            let (control, _) = control(rest, &[]);
+            let rest = utf8_args(rest);
+            let (control, _) = control(&rest, &[]);
             session::query::run(protocol::Opening::Screenshot, &control)
         }
-        Some((Command::Open, rest)) => match rest.split_last() {
-            Some((target, flags)) => {
-                open::run(std::ffi::OsStr::new(target), &control(flags, &[]).0)
-            }
-            None => {
-                eprintln!("voxl open: usage: voxl open [--runtime DIR] LINK");
+        Some((Command::Open, rest)) => {
+            let (flag_args, target) = split_open_args(rest).unwrap_or_else(|e| {
+                eprintln!("skiff open: {e}");
                 std::process::exit(2)
-            }
-        },
-        Some((Command::Relay, rest)) => relay::run(rest),
-        None => daemon(args),
-    }
-    #[cfg(not(target_os = "linux"))]
-    match command(&args) {
-        Some((Command::Relay, rest)) => relay::run(rest),
-        Some((Command::Version, _)) => println!("{}", version_line()),
-        None => {
-            eprintln!("voxl: here only `voxl relay ...`: the daemon runs on Linux");
-            std::process::exit(2)
+            });
+            let (control_path, _) = control(&flag_args, &[]);
+            let Some(target) = target else {
+                eprintln!("skiff open: usage: skiff open [--runtime DIR] LINK");
+                std::process::exit(2)
+            };
+            open::run(&target, &control_path)
         }
+        Some((Command::Relay, rest)) => {
+            let rest = utf8_args(rest);
+            relay::run(&rest)
+        }
+        None => daemon(utf8_args(&args)),
     }
 }
 
-#[cfg(target_os = "linux")]
 fn control(
     args: &[String],
     also: &[&'static str],
@@ -143,7 +183,7 @@ fn control(
     let parsed = parse_args(args.iter().cloned(), &known)
         .and_then(|mut a| Ok((folder(given(&mut a, Which::Runtime))?, a)));
     let (dir, a) = parsed.unwrap_or_else(|e| {
-        eprintln!("voxl: {e}");
+        eprintln!("skiff: {e}");
         std::process::exit(2)
     });
     (runtime(dir).control(), a)
@@ -157,28 +197,43 @@ fn no_core_dumps() {
     // SAFETY: setrlimit reads `none` and disables core dumps so capabilities cannot leak.
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
         eprintln!(
-            "voxl: core dumps cannot be turned off ({}): a dump could hold a capability",
+            "skiff: core dumps cannot be turned off ({}): a dump could hold a capability",
             std::io::Error::last_os_error()
         );
         std::process::exit(1)
     }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_DUMPABLE=0 prevents ptrace/core-dump inspection of process memory
+        // holding live session capabilities.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            eprintln!(
+                "skiff: PR_SET_DUMPABLE=0 failed ({}): process memory could leak a capability",
+                std::io::Error::last_os_error()
+            );
+            std::process::exit(1)
+        }
+    }
 }
 
-#[cfg(target_os = "linux")]
 fn daemon(args: Vec<String>) {
     if help::print_if_asked(&args) {
         return;
     }
     let flags = Flags::parse(args).unwrap_or_else(|e| {
-        eprintln!("voxl: {e}");
+        eprintln!("skiff: {e}");
         std::process::exit(2)
     });
     let runtime = runtime(flags.runtime.clone());
     let read = |name: &str| std::env::var_os(name);
-    let (env, desktop) = match (env::Env::read(read), env::Desktop::read(read)) {
+    #[cfg(target_os = "linux")]
+    let desktop_res = env::Desktop::read(flags.backend, read);
+    #[cfg(target_os = "macos")]
+    let desktop_res = env::Desktop::read(read);
+    let (env, desktop) = match (env::Env::read(read), desktop_res) {
         (Ok(env), Ok(desktop)) => (env, desktop),
         (Err(e), Ok(_) | Err(_)) | (Ok(_), Err(e)) => {
-            eprintln!("voxl: {e}");
+            eprintln!("skiff: {e}");
             std::process::exit(2)
         }
     };
@@ -194,29 +249,46 @@ fn daemon(args: Vec<String>) {
     rt.block_on(serve(runtime, desktop));
 }
 
-#[cfg(target_os = "linux")]
-async fn serve(runtime: session::Runtime, env: env::Desktop) {
-    let display = env.display.clone();
-    let (screen, codec) = match x11::Screen::open(&display) {
-        Ok(s) => {
-            log::info!("dynamic resolution on, up to {}x{}", s.max().0, s.max().1);
-            let (width, height) = s.max();
-            let largest = av1::Shape { width, height };
-            match av1::Stream::new(largest, std::num::NonZeroUsize::MIN) {
-                Ok(stream) => (s, stream.protocol_codec()),
-                Err(e) => {
-                    log::error!("no AV1 level holds the largest desktop, {:?}", e.0);
-                    logging::exit(1)
-                }
-            }
-        }
-        Err(e) => {
-            log::error!("dynamic resolution: {e}");
-            logging::exit(1)
-        }
+fn start_backend<F: backend::CaptureFactory, R: backend::Resize>(
+    desk: &std::sync::Arc<seat::Desk>,
+    vcfg: video::VideoConfig,
+    max_shape: (u32, u32),
+    factory: F,
+    screen: R,
+    clipboard: std::sync::Arc<dyn backend::ClipboardSink>,
+    input: event::Input,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let largest = av1::Shape {
+        width: max_shape.0,
+        height: max_shape.1,
     };
+    let stream = av1::Stream::clamped(largest, std::num::NonZeroUsize::MIN);
+    log::info!(
+        "dynamic resolution on, up to {}x{} (AV1 codec {})",
+        max_shape.0,
+        max_shape.1,
+        stream.codec()
+    );
+    desk.set_codec(stream.protocol_codec());
+    desk.set_clipboard(Some(clipboard));
+    desk.set_input(Some(input.events));
+    if let Err(e) = video::spawn(vcfg, desk.clone(), factory, screen) {
+        log::error!("video init failed: {e}");
+        logging::exit(1);
+    }
+    input.finished
+}
 
-    let desk = seat::Desk::new(codec).unwrap_or_else(|e| {
+async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
+    let placeholder_codec = av1::Stream::clamped(
+        av1::Shape {
+            width: 1920,
+            height: 1080,
+        },
+        std::num::NonZeroUsize::MIN,
+    )
+    .protocol_codec();
+    let desk = seat::Desk::new(placeholder_codec).unwrap_or_else(|e| {
         log::error!("the desk's waker: {e}");
         logging::exit(1)
     });
@@ -224,44 +296,91 @@ async fn serve(runtime: session::Runtime, env: env::Desktop) {
         log::error!("the cores this daemon may use: {e}");
         logging::exit(1)
     });
-    let vcfg = video::VideoConfig::new(display.clone(), cores);
-    if let Err(e) = video::spawn(vcfg, desk.clone(), screen) {
-        log::error!("video init failed: {e}");
-        logging::exit(1);
-    }
-    let clipboard = x11::spawn_desktop(display.clone(), desk.clone()).unwrap_or_else(|e| {
-        log::error!("cursor and clipboard: {e}");
-        logging::exit(1)
-    });
-    let finished = match x11::spawn_input(&display, clipboard, runtime.keymap()) {
-        Ok(event::Input { events, finished }) => {
-            desk.set_input(Some(events));
-            finished
+    let vcfg = video::VideoConfig::new(cores);
+
+    let input_finished = match desktop {
+        #[cfg(target_os = "linux")]
+        env::Desktop::Wayland { display } => {
+            log::info!("starting Wayland backend on {display}");
+            let b = wayland::open(display, desk.clone()).unwrap_or_else(|e| {
+                log::error!("Wayland backend init failed: {e}");
+                logging::exit(1)
+            });
+            start_backend(
+                &desk,
+                vcfg,
+                b.max_shape,
+                b.factory,
+                b.screen,
+                b.clipboard,
+                b.input,
+            )
         }
-        Err(e) => {
-            log::error!("input: {e}");
-            logging::exit(1)
+        #[cfg(target_os = "linux")]
+        env::Desktop::X11 { display } => {
+            log::info!("starting X11 backend on {display}");
+            let b = x11::open(display, runtime.keymap(), desk.clone()).unwrap_or_else(|e| {
+                log::error!("X11 backend init failed: {e}");
+                logging::exit(1)
+            });
+            start_backend(
+                &desk,
+                vcfg,
+                b.max_shape,
+                b.factory,
+                b.screen,
+                b.clipboard,
+                b.input,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        env::Desktop::Quartz => {
+            log::info!("starting macOS Quartz/ScreenCaptureKit backend");
+            let b = quartz::open(desk.clone()).unwrap_or_else(|e| {
+                log::error!("Quartz backend init failed: {e}");
+                logging::exit(1)
+            });
+            start_backend(
+                &desk,
+                vcfg,
+                b.max_shape,
+                b.factory,
+                b.screen,
+                b.clipboard,
+                b.input,
+            )
         }
     };
-    match audio::spawn(desk.clone()) {
-        Ok(audio_tx) => desk.set_audio_cmd(Some(audio_tx)),
+
+    let audio_finished = match audio::spawn(desk.clone()) {
+        Ok(audio::AudioHandle { commands, finished }) => {
+            desk.set_audio_cmd(Some(commands));
+            finished
+        }
         Err(e) => {
             log::error!("audio coordinator: {e}");
             logging::exit(1)
         }
-    }
+    };
 
-    tokio::spawn(stop_on_signal(desk.clone(), finished));
-    if let Err(e) = session::serve(&runtime.sockets(), desk).await {
+    let sockets = runtime.sockets();
+    tokio::spawn(stop_on_signal(
+        desk.clone(),
+        sockets.clone(),
+        input_finished,
+        audio_finished,
+    ));
+    if let Err(e) = session::serve(&sockets, desk).await {
         log::error!("{e}");
         logging::exit(1);
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn stop_on_signal(
     desk: std::sync::Arc<seat::Desk>,
-    finished: tokio::sync::oneshot::Receiver<()>,
+    sockets: session::Sockets,
+    input_finished: tokio::sync::oneshot::Receiver<()>,
+    audio_finished: tokio::sync::oneshot::Receiver<()>,
 ) {
     use tokio::signal::unix::{signal, SignalKind};
     let (term, int) = (
@@ -270,17 +389,89 @@ async fn stop_on_signal(
     );
     let (mut term, mut int) = match (term, int) {
         (Ok(term), Ok(int)) => (term, int),
-        (Err(e), _) | (_, Err(e)) => {
+        (Err(e), Ok(_) | Err(_)) | (Ok(_), Err(e)) => {
             log::error!("the daemon's stop signals: {e}");
             logging::exit(1)
         }
     };
     tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
     log::info!("shutting down");
+    sockets.unlink();
+    desk.set_clipboard(None);
     desk.set_audio_cmd(None);
     desk.set_input(None);
-    if finished.await.is_err() {
-        log::info!("the input thread had ended, holding no key");
+    let shutdown = async {
+        let (in_res, aud_res) = tokio::join!(input_finished, audio_finished);
+        if in_res.is_err() {
+            log::info!("the input thread had ended, holding no key");
+        }
+        if aud_res.is_err() {
+            log::info!("the audio thread had ended");
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .is_err()
+    {
+        log::warn!("shutdown timed out waiting for input/audio threads");
     }
     logging::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn split_open_args_accepts_flags_before_or_after_link_and_double_dash() {
+        assert_eq!(
+            split_open_args(&os(&["https://example.com"])),
+            Ok((vec![], Some(OsString::from("https://example.com"))))
+        );
+        assert_eq!(
+            split_open_args(&os(&["--runtime", "/tmp/r", "https://example.com"])),
+            Ok((
+                vec!["--runtime".into(), "/tmp/r".into()],
+                Some(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            split_open_args(&os(&["https://example.com", "--runtime", "/tmp/r"])),
+            Ok((
+                vec!["--runtime".into(), "/tmp/r".into()],
+                Some(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            split_open_args(&os(&["https://example.com", "--runtime=/tmp/r"])),
+            Ok((
+                vec!["--runtime=/tmp/r".into()],
+                Some(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            split_open_args(&os(&["--runtime=/tmp/r", "--", "--not-a-flag"])),
+            Ok((
+                vec!["--runtime=/tmp/r".into()],
+                Some(OsString::from("--not-a-flag"))
+            ))
+        );
+        assert_eq!(
+            split_open_args(&os(&["--runtime", "/tmp/r"])),
+            Ok((vec!["--runtime".into(), "/tmp/r".into()], None))
+        );
+        assert!(split_open_args(&os(&["https://a.example", "https://b.example"])).is_err());
+
+        // Non-UTF-8 link target passes through to `open::run` without panicking.
+        use std::os::unix::ffi::OsStringExt;
+        let bad_link = OsString::from_vec(b"https://example.com/\xff".to_vec());
+        let (flags, target) =
+            split_open_args(std::slice::from_ref(&bad_link)).expect("target preserved");
+        assert!(flags.is_empty());
+        assert_eq!(target, Some(bad_link));
+    }
 }

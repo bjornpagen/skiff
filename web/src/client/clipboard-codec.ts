@@ -1,12 +1,9 @@
 // Pure canonical bare lowercase MIME Selection builder & equality check.
-// Enforces proto/voxl.proto Selection invariants: unique canonical bare type/subtype,
+// Enforces proto/skiff.proto Selection invariants: unique canonical bare type/subtype,
 // text/* <-> UTF-8 string, non-text/* <-> bytes, max 32 items, max 16 MiB total payload.
 
-import {
-	MAX_SELECTION_BYTES,
-	type Representation,
-	type Selection,
-} from '../wire/index.ts';
+import { MAX_SELECTION_BYTES } from '../wire/errors.ts';
+import type { Representation, Selection } from '../wire/types.ts';
 
 const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const MAX_MIME_LEN = 255;

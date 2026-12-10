@@ -1,5 +1,6 @@
 // Microphone capture: 48 kHz mono 20 ms (960 samples) Opus via WebCodecs -> Up.micPacket.
-// Syncs MicWish ('on' | 'off') and reflects daemon Down.micStatus in the toolbar.
+// Follows daemon handshake: sends Up.mic('on') and waits for Down.micStatus('active')
+// before streaming Up.micPacket; reflects Down.micStatus in the toolbar.
 
 import {
 	AUDIO_SAMPLE_RATE,
@@ -7,7 +8,7 @@ import {
 	MIC_FRAME_MICROS,
 	MIC_FRAME_SAMPLES,
 } from '../audio-format.ts';
-import type { AudioStatus } from '../wire/index.ts';
+import type { AudioStatus } from '../wire/types.ts';
 import { button, type ClientHost } from './app.ts';
 
 const MIC_OPUS_CONFIG: AudioEncoderConfig = {
@@ -18,16 +19,21 @@ const MIC_OPUS_CONFIG: AudioEncoderConfig = {
 	opus: { frameDuration: MIC_FRAME_MICROS, application: 'voip' },
 };
 
+interface MicResources {
+	readonly gen: number;
+	readonly stream: MediaStream;
+	readonly ctx: AudioContext;
+	readonly source: MediaStreamAudioSourceNode;
+	readonly node: AudioWorkletNode;
+	readonly enc: AudioEncoder;
+	readonly onTrackEnded: () => void;
+}
+
 type MicState =
 	| { readonly s: 'off' }
 	| { readonly s: 'starting'; readonly gen: number }
-	| {
-			readonly s: 'on';
-			readonly gen: number;
-			readonly stream: MediaStream;
-			readonly ctx: AudioContext;
-			readonly enc: AudioEncoder;
-	  };
+	| ({ readonly s: 'awaitingActive' } & MicResources)
+	| ({ readonly s: 'on' } & MicResources);
 
 export interface MicController {
 	onOpen(): void;
@@ -35,22 +41,39 @@ export interface MicController {
 	onClosed(): void;
 }
 
+function releaseMicResources(res: MicResources): void {
+	for (const track of res.stream.getTracks()) {
+		track.removeEventListener('ended', res.onTrackEnded);
+		track.stop();
+	}
+	res.source.disconnect();
+	res.node.disconnect();
+	res.node.port.close();
+	res.ctx
+		.close()
+		.catch((err: unknown) => console.warn('[skiff] microphone close', err));
+	if (res.enc.state !== 'closed') res.enc.close();
+}
+
 export function createMic(host: ClientHost): MicController {
 	const btn = button('mic-btn');
 	let mic: MicState = { s: 'off' };
 	let sessionOpen = false;
+	let unavailableDetail: string | undefined = undefined;
 	const isSessionOpen = (): boolean => sessionOpen;
 	let gen = 0;
 	let ptsUs = 0;
 
 	function render(errorText?: string): void {
-		const on = mic.s === 'on';
+		const on = mic.s === 'on' || mic.s === 'awaitingActive';
 		btn.classList.toggle('on', on);
 		btn.setAttribute('aria-pressed', String(on));
+		btn.disabled = unavailableDetail !== undefined;
 		host.tools.classList.toggle('mic-on', on);
-		if (errorText !== undefined) {
+		const detail = errorText ?? unavailableDetail;
+		if (detail !== undefined) {
 			btn.classList.add('err');
-			btn.title = errorText;
+			btn.title = detail;
 		} else {
 			btn.classList.remove('err');
 			btn.title = on ? 'Turn microphone off' : 'Turn microphone on';
@@ -62,15 +85,11 @@ export function createMic(host: ClientHost): MicController {
 		const prev = mic;
 		mic = { s: 'off' };
 		ptsUs = 0;
-		if (prev.s === 'on') {
+		if (prev.s === 'on' || prev.s === 'awaitingActive') {
 			if (notifyDaemon && sessionOpen) {
 				host.sendUp({ kind: 'mic', mic: 'off' });
 			}
-			for (const track of prev.stream.getTracks()) track.stop();
-			prev.ctx
-				.close()
-				.catch((err: unknown) => console.warn('[voxl] microphone close', err));
-			if (prev.enc.state !== 'closed') prev.enc.close();
+			releaseMicResources(prev);
 		}
 		render(errorText);
 	}
@@ -95,7 +114,9 @@ export function createMic(host: ClientHost): MicController {
 	}
 
 	async function start(): Promise<void> {
-		if (!sessionOpen || mic.s !== 'off') return;
+		if (!sessionOpen || unavailableDetail !== undefined || mic.s !== 'off') {
+			return;
+		}
 		const myGen = ++gen;
 		mic = { s: 'starting', gen: myGen };
 		render();
@@ -130,7 +151,9 @@ export function createMic(host: ClientHost): MicController {
 			latencyHint: 'interactive',
 		});
 
-		let enc: AudioEncoder;
+		let enc: AudioEncoder | undefined = undefined;
+		let node: AudioWorkletNode | undefined = undefined;
+		let source: MediaStreamAudioSourceNode | undefined = undefined;
 		try {
 			await ctx.audioWorklet.addModule('mic.js');
 			const support = await AudioEncoder.isConfigSupported(MIC_OPUS_CONFIG);
@@ -139,7 +162,7 @@ export function createMic(host: ClientHost): MicController {
 			}
 			enc = new AudioEncoder({
 				output: (chunk) => {
-					if (myGen !== gen || !sessionOpen) return;
+					if (mic.s !== 'on' || myGen !== gen || !sessionOpen) return;
 					if (
 						chunk.byteLength === 0 ||
 						chunk.byteLength > MAX_OPUS_PACKET_BYTES
@@ -168,7 +191,7 @@ export function createMic(host: ClientHost): MicController {
 			});
 			enc.configure(MIC_OPUS_CONFIG);
 
-			const node = new AudioWorkletNode(ctx, 'mic-capture', {
+			node = new AudioWorkletNode(ctx, 'mic-capture', {
 				numberOfInputs: 1,
 				numberOfOutputs: 0,
 				channelCount: 1,
@@ -179,9 +202,16 @@ export function createMic(host: ClientHost): MicController {
 				(e: MessageEvent<Float32Array<ArrayBuffer>>) => onPcmChunk(e.data)
 			);
 			node.port.start();
-			ctx.createMediaStreamSource(stream).connect(node);
+			source = ctx.createMediaStreamSource(stream);
+			source.connect(node);
 			if (ctx.state !== 'running') await ctx.resume();
 		} catch (err) {
+			if (source !== undefined) source.disconnect();
+			if (node !== undefined) {
+				node.disconnect();
+				node.port.close();
+			}
+			if (enc !== undefined && enc.state !== 'closed') enc.close();
 			for (const track of stream.getTracks()) track.stop();
 			ctx.close().catch(() => {});
 			if (myGen === gen) {
@@ -191,45 +221,81 @@ export function createMic(host: ClientHost): MicController {
 		}
 
 		if (myGen !== gen || !isSessionOpen()) {
+			source.disconnect();
+			node.disconnect();
+			node.port.close();
 			for (const track of stream.getTracks()) track.stop();
 			ctx.close().catch(() => {});
 			if (enc.state !== 'closed') enc.close();
 			return;
 		}
 
+		const onTrackEnded = (): void => {
+			if (myGen !== gen) return;
+			stop(true, 'Microphone disconnected');
+		};
+		for (const track of stream.getTracks()) {
+			track.addEventListener('ended', onTrackEnded);
+		}
+
 		ptsUs = 0;
-		mic = { s: 'on', gen: myGen, stream, ctx, enc };
+		mic = {
+			s: 'awaitingActive',
+			gen: myGen,
+			stream,
+			ctx,
+			source,
+			node,
+			enc,
+			onTrackEnded,
+		};
 		host.sendUp({ kind: 'mic', mic: 'on' });
 		render();
 	}
 
 	btn.addEventListener('click', () => {
-		if (mic.s === 'on') stop(true);
-		else if (mic.s === 'off') void start();
+		if (mic.s === 'on' || mic.s === 'awaitingActive') {
+			stop(true);
+		} else if (mic.s === 'starting') {
+			stop(false);
+		} else {
+			void start();
+		}
 	});
 
 	return {
 		onOpen() {
 			sessionOpen = true;
+			unavailableDetail = undefined;
 			host.tools.classList.add('mic');
 			render();
 		},
 		onStatus(status: AudioStatus) {
 			switch (status.kind) {
 				case 'active':
+					unavailableDetail = undefined;
+					if (mic.s === 'awaitingActive') {
+						ptsUs = 0;
+						mic = { ...mic, s: 'on' };
+					}
 					render();
 					return;
 				case 'off':
-					if (mic.s !== 'off') stop(false);
+					unavailableDetail = undefined;
+					// Ignore stale initial micStatus('off') while starting or awaiting activation.
+					if (mic.s === 'on') stop(false);
 					else render();
 					return;
 				case 'unavailable':
-					stop(false, `Microphone unavailable: ${status.detail}`);
+					unavailableDetail = `Microphone unavailable: ${status.detail}`;
+					stop(false, unavailableDetail);
 					return;
 			}
 		},
 		onClosed() {
 			sessionOpen = false;
+			unavailableDetail = undefined;
+			host.tools.classList.remove('mic');
 			stop(false);
 		},
 	};

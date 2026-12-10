@@ -1,47 +1,55 @@
-//! Dedicated X11 desktop thread for cursor updates and two-way MIME `CLIPBOARD` sync.
+//! Dedicated X11 desktop thread for cursor updates and asynchronous two-way MIME `CLIPBOARD`
+//! sync (with full outbound & inbound ICCCM `INCR` transfers).
 //!
-//! Uses its **own** [`crate::seat::Wake`] instance, never sharing the capture thread's pipe.
+//! Uses its **own** [`crate::seat::Wake`] instance and implements [`ClipboardSink`]
+//! asynchronously so viewer clipboard pushes never stall input injection.
 
-use super::clipboard::x11_owner::{answer_request, Atoms};
-use super::clipboard::{build_selection, filter_targets, OwnedSelections};
-use super::connection::{atom_name, said};
+use super::clipboard::x11_owner::{answer_request, AnswerOutcome, Atoms};
+use super::clipboard::{
+    build_selection, filter_targets, InboundIncrState, OutboundIncrTransfer, OwnedSelections,
+    MAX_CONCURRENT_OUTBOUND_INCR,
+};
+use super::connection::{said, AtomCache};
 use super::cursor::publish_cursor;
+use crate::backend::{ClipboardSink, DesktopSink};
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
-use crate::seat::{Desk, Wake};
+use crate::seat::Wake;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsFd;
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 use x11rb::connection::Connection;
 use x11rb::errors::ConnectionError;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, EventMask, WindowClass};
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ConnectionExt as _, EventMask, PropMode, WindowClass,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-/// Handle allowing the input thread to synchronously set X11 `CLIPBOARD` before a paste.
-#[derive(Clone)]
-pub struct ClipboardHandle {
-    tx: mpsc::Sender<(Selection, mpsc::SyncSender<()>)>,
+/// Asynchronous [`ClipboardSink`] waking the dedicated X11 desktop thread without blocking.
+struct X11ClipboardSink {
+    tx: mpsc::Sender<Selection>,
     wake: Arc<Wake>,
 }
 
-impl ClipboardHandle {
-    pub fn set_blocking(&self, selection: Selection) {
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
-        if self.tx.send((selection, done_tx)).is_err() {
-            log::error!("desktop thread ended: clipboard not set");
+impl ClipboardSink for X11ClipboardSink {
+    fn set_selection(&self, selection: Selection) {
+        if self.tx.send(selection).is_err() {
+            log::error!("X11 desktop thread ended: clipboard update dropped");
             return;
         }
         self.wake.signal();
-        if done_rx.recv().is_err() {
-            log::error!("desktop thread ended before confirming clipboard ownership");
-        }
     }
 }
 
-/// Spawns the X11 desktop thread (cursor tracking + MIME clipboard sync).
-pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String> {
+/// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync).
+pub fn spawn(
+    display: String,
+    desk: Arc<dyn DesktopSink>,
+) -> Result<Arc<dyn ClipboardSink>, String> {
     let (conn, n) = RustConnection::connect(Some(&display)).map_err(|e| e.to_string())?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)
@@ -84,8 +92,9 @@ pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String
         atoms,
         desk,
         owned: OwnedSelections::new(),
-        atom_cache: HashMap::new(),
+        atoms_cache: AtomCache::new(),
         fetch: ClipFetch::Idle,
+        outbound_incrs: HashMap::new(),
         last_published: None,
     };
 
@@ -99,18 +108,19 @@ pub fn spawn(display: String, desk: Arc<Desk>) -> Result<ClipboardHandle, String
         })
         .map_err(|e| format!("no desktop thread: {e}"))?;
 
-    Ok(ClipboardHandle { tx, wake })
+    Ok(Arc::new(X11ClipboardSink { tx, wake }))
 }
 
 enum TransferMode {
     Direct,
-    Incr(Vec<u8>),
+    Incr(InboundIncrState),
 }
 
 enum ClipFetch {
     Idle,
     AwaitingTargets,
     Fetching {
+        active_atom: u32,
         active: MimeType,
         mode: TransferMode,
         pending: VecDeque<(u32, MimeType)>,
@@ -122,25 +132,26 @@ struct Desktop {
     conn: RustConnection,
     win: u32,
     atoms: Atoms,
-    desk: Arc<Desk>,
+    desk: Arc<dyn DesktopSink>,
     owned: OwnedSelections,
-    atom_cache: HashMap<String, u32>,
+    atoms_cache: AtomCache,
     fetch: ClipFetch,
+    outbound_incrs: HashMap<(u32, u32), OutboundIncrTransfer>,
     last_published: Option<Selection>,
 }
 
 impl Desktop {
-    fn run(
-        mut self,
-        rx: &mpsc::Receiver<(Selection, mpsc::SyncSender<()>)>,
-        wake: &Wake,
-    ) -> Result<(), ConnectionError> {
-        publish_cursor(&self.conn, &self.desk)?;
+    fn run(mut self, rx: &mpsc::Receiver<Selection>, wake: &Wake) -> Result<(), ConnectionError> {
+        publish_cursor(&self.conn, self.desk.as_ref())?;
         loop {
             wake.drain();
-            while let Ok((selection, done)) = rx.try_recv() {
+            // Coalesce bursts of viewer clipboard pushes so only the latest takes ownership.
+            let mut latest = None;
+            while let Ok(selection) = rx.try_recv() {
+                latest = Some(selection);
+            }
+            if let Some(selection) = latest {
                 self.own(selection)?;
-                let _ = done.send(());
             }
             let Some(ev) = self.conn.poll_for_event()? else {
                 let mut fds = [
@@ -159,7 +170,7 @@ impl Desktop {
 
     fn own(&mut self, selection: Selection) -> Result<(), ConnectionError> {
         // On viewer reconnect with an unchanged local clipboard, avoid claiming PRIMARY if we
-        // already own X11 CLIPBOARD with the identical Selection (preserves any Linux highlight).
+        // already own X11 CLIPBOARD with the identical Selection (preserves Linux highlight).
         let already_owning_same = self.owned.holds_clipboard(&selection)
             && said(self.conn.get_selection_owner(self.atoms.clipboard)?.reply())
                 .is_some_and(|r| r.owner == self.win);
@@ -173,13 +184,13 @@ impl Desktop {
             .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME)?;
         self.conn
             .set_selection_owner(self.win, self.atoms.primary, x11rb::CURRENT_TIME)?;
-        let _ = said(self.conn.get_selection_owner(self.atoms.clipboard)?.reply());
+        self.conn.flush()?;
         Ok(())
     }
 
     fn handle_event(&mut self, ev: Event) -> Result<(), ConnectionError> {
         if let Event::XfixesCursorNotify(_) = ev {
-            publish_cursor(&self.conn, &self.desk)?;
+            publish_cursor(&self.conn, self.desk.as_ref())?;
         } else if let Event::XfixesSelectionNotify(e) = ev {
             if e.owner != self.win && e.owner != x11rb::NONE {
                 self.fetch = ClipFetch::AwaitingTargets;
@@ -195,9 +206,16 @@ impl Desktop {
         } else if let Event::SelectionNotify(e) = ev {
             self.on_selection_notify(e)?;
         } else if let Event::PropertyNotify(e) = ev {
-            if e.atom == self.atoms.prop && e.state == xproto::Property::NEW_VALUE {
+            if e.window == self.win
+                && e.atom == self.atoms.prop
+                && e.state == xproto::Property::NEW_VALUE
+            {
                 self.on_incr_chunk()?;
+            } else if e.state == xproto::Property::DELETE {
+                self.on_outbound_incr_delete(e.window, e.atom)?;
             }
+        } else if let Event::DestroyNotify(e) = ev {
+            self.outbound_incrs.retain(|&(win, _), _| win != e.window);
         } else if let Event::SelectionRequest(e) = ev {
             self.on_selection_request(e)?;
         } else if let Event::SelectionClear(e) = ev {
@@ -212,46 +230,84 @@ impl Desktop {
         &mut self,
         e: xproto::SelectionNotifyEvent,
     ) -> Result<(), ConnectionError> {
-        if e.property == x11rb::NONE {
-            match std::mem::replace(&mut self.fetch, ClipFetch::Idle) {
-                ClipFetch::Idle | ClipFetch::AwaitingTargets => {}
-                ClipFetch::Fetching {
-                    pending, fetched, ..
-                } => {
-                    self.advance_fetch(pending, fetched)?;
-                }
-            }
+        if e.selection != self.atoms.clipboard {
             return Ok(());
         }
-        let reply = self
-            .conn
-            .get_property(
-                true,
-                self.win,
-                self.atoms.prop,
-                AtomEnum::ANY,
-                0,
-                u32::MAX / 4,
-            )?
-            .reply();
-        let Some(r) = said(reply) else {
-            return Ok(());
-        };
+
         if e.target == self.atoms.targets {
             if !matches!(self.fetch, ClipFetch::AwaitingTargets) {
+                if e.property != x11rb::NONE {
+                    let _ = self.conn.delete_property(self.win, e.property);
+                }
                 return Ok(());
             }
+            if e.property == x11rb::NONE {
+                self.fetch = ClipFetch::Idle;
+                return Ok(());
+            }
+            let reply = self
+                .conn
+                .get_property(true, self.win, e.property, AtomEnum::ANY, 0, u32::MAX / 4)?
+                .reply();
+            let Some(r) = said(reply) else {
+                self.fetch = ClipFetch::Idle;
+                return Ok(());
+            };
             let offered: Vec<(u32, String)> = r
                 .value32()
                 .map(|it| {
-                    it.filter_map(|atom| atom_name(&self.conn, atom).map(|n| (atom, n)))
+                    it.filter_map(|atom| self.atoms_cache.name(&self.conn, atom).map(|n| (atom, n)))
                         .collect()
                 })
                 .unwrap_or_default();
             self.advance_fetch(filter_targets(&offered).into(), Vec::new())?;
-        } else if r.type_ == self.atoms.incr {
+            self.conn.flush()?;
+            return Ok(());
+        }
+
+        // Verify `e.target` strictly matches the currently awaited target atom so stale
+        // notifications from an earlier aborted fetch never corrupt our state machine.
+        let target_matches = matches!(
+            self.fetch,
+            ClipFetch::Fetching { active_atom, .. } if active_atom == e.target
+        );
+        if !target_matches {
+            if e.property != x11rb::NONE {
+                let _ = self.conn.delete_property(self.win, e.property);
+                self.conn.flush()?;
+            }
+            return Ok(());
+        }
+
+        if e.property == x11rb::NONE {
+            if let ClipFetch::Fetching {
+                pending, fetched, ..
+            } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
+            {
+                self.advance_fetch(pending, fetched)?;
+            }
+            self.conn.flush()?;
+            return Ok(());
+        }
+
+        let reply = self
+            .conn
+            .get_property(true, self.win, e.property, AtomEnum::ANY, 0, u32::MAX / 4)?
+            .reply();
+        let Some(r) = said(reply) else {
+            if let ClipFetch::Fetching {
+                pending, fetched, ..
+            } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
+            {
+                self.advance_fetch(pending, fetched)?;
+            }
+            self.conn.flush()?;
+            return Ok(());
+        };
+
+        if r.type_ == self.atoms.incr {
             if let ClipFetch::Fetching { mode, .. } = &mut self.fetch {
-                *mode = TransferMode::Incr(Vec::new());
+                *mode = TransferMode::Incr(InboundIncrState::new());
             }
         } else if let ClipFetch::Fetching {
             active,
@@ -260,7 +316,15 @@ impl Desktop {
             ..
         } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
         {
-            fetched.push((active, r.value));
+            if r.value.len() <= MAX_SELECTION_BYTES {
+                fetched.push((active, r.value));
+            } else {
+                log::warn!(
+                    "dropping X11 clipboard representation {} ({} bytes > {MAX_SELECTION_BYTES})",
+                    active.as_str(),
+                    r.value.len()
+                );
+            }
             self.advance_fetch(pending, fetched)?;
         }
         self.conn.flush()?;
@@ -292,22 +356,60 @@ impl Desktop {
             if r.value.is_empty() {
                 if let ClipFetch::Fetching {
                     active,
-                    mode: TransferMode::Incr(data),
+                    mode: TransferMode::Incr(state),
                     pending,
                     mut fetched,
+                    ..
                 } = std::mem::replace(&mut self.fetch, ClipFetch::Idle)
                 {
-                    fetched.push((active, data));
+                    if let Some(data) = state.finish() {
+                        fetched.push((active, data));
+                    } else {
+                        log::warn!(
+                            "aborted oversized X11 INCR clipboard representation {}",
+                            active.as_str()
+                        );
+                    }
                     self.advance_fetch(pending, fetched)?;
                 }
             } else if let ClipFetch::Fetching {
-                mode: TransferMode::Incr(buf),
+                mode: TransferMode::Incr(state),
                 ..
             } = &mut self.fetch
             {
-                if buf.len().saturating_add(r.value.len()) <= MAX_SELECTION_BYTES {
-                    buf.extend_from_slice(&r.value);
+                state.push_chunk(&r.value);
+            }
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn on_outbound_incr_delete(
+        &mut self,
+        requestor: u32,
+        prop: u32,
+    ) -> Result<(), ConnectionError> {
+        let key = (requestor, prop);
+        let Some(transfer) = self.outbound_incrs.get_mut(&key) else {
+            return Ok(());
+        };
+        let target = transfer.target;
+        match transfer.next_chunk() {
+            Some(chunk) => {
+                if let Err(e) =
+                    self.conn
+                        .change_property8(PropMode::REPLACE, requestor, prop, target, chunk)
+                {
+                    self.outbound_incrs.remove(&key);
+                    return Err(e);
                 }
+            }
+            None => {
+                // Send zero-length terminator completing the ICCCM INCR transfer.
+                let _ = self
+                    .conn
+                    .change_property8(PropMode::REPLACE, requestor, prop, target, &[]);
+                self.outbound_incrs.remove(&key);
             }
         }
         self.conn.flush()?;
@@ -321,6 +423,7 @@ impl Desktop {
     ) -> Result<(), ConnectionError> {
         if let Some((atom, mime)) = pending.pop_front() {
             self.fetch = ClipFetch::Fetching {
+                active_atom: atom,
                 active: mime,
                 mode: TransferMode::Direct,
                 pending,
@@ -350,16 +453,45 @@ impl Desktop {
         &mut self,
         e: xproto::SelectionRequestEvent,
     ) -> Result<(), ConnectionError> {
+        // Evict stale outbound INCR transfers before starting a new one.
+        let now = Instant::now();
+        self.outbound_incrs.retain(|_, tr| !tr.is_expired(now));
+
         let prop = std::num::NonZeroU32::new(e.property).map_or(e.target, |p| p.get());
-        let given = match self
+        let outcome = match self
             .atoms
             .slot_for(e.selection)
             .and_then(|slot| self.owned.get(slot))
         {
-            Some(sel) => {
-                answer_request(&self.conn, &self.atoms, sel, &e, prop, &mut self.atom_cache)?
+            Some(sel) => answer_request(
+                &self.conn,
+                self.win,
+                &self.atoms,
+                sel,
+                &e,
+                prop,
+                &mut self.atoms_cache,
+            )?,
+            None => AnswerOutcome::Refused,
+        };
+        let given = match outcome {
+            AnswerOutcome::Refused => false,
+            AnswerOutcome::Direct => true,
+            AnswerOutcome::Incr(transfer) => {
+                if self.outbound_incrs.len() >= MAX_CONCURRENT_OUTBOUND_INCR {
+                    // Drop the oldest transfer to keep memory strictly bounded.
+                    if let Some(&oldest_key) = self
+                        .outbound_incrs
+                        .iter()
+                        .min_by_key(|(_, tr)| tr.started)
+                        .map(|(k, _)| k)
+                    {
+                        self.outbound_incrs.remove(&oldest_key);
+                    }
+                }
+                self.outbound_incrs.insert((e.requestor, prop), transfer);
+                true
             }
-            None => false,
         };
         let notify = xproto::SelectionNotifyEvent {
             response_type: xproto::SELECTION_NOTIFY_EVENT,

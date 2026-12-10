@@ -4,7 +4,11 @@
 // synchronous InputState button-balance rules across 10,000 randomized runs.
 
 import { computeFit } from './client/fit.ts';
-import { PointerState, domButtonToHid } from './client/pointer-state.ts';
+import {
+	PointerState,
+	bitOfDomButton,
+	domButtonToHid,
+} from './client/pointer-state.ts';
 import {
 	DELTA_MODE_LINE,
 	DELTA_MODE_PAGE,
@@ -38,6 +42,79 @@ assert(domButtonToHid(3) === 'back', 'button 3 -> back');
 assert(domButtonToHid(4) === 'forward', 'button 4 -> forward');
 assert(domButtonToHid(5) === undefined, 'unknown button -> undefined');
 assert(domButtonToHid(-1) === undefined, 'negative button -> undefined');
+
+assert(bitOfDomButton(0) === 1, 'button 0 -> bit 1 (primary)');
+assert(bitOfDomButton(1) === 4, 'button 1 -> bit 4 (tertiary)');
+assert(bitOfDomButton(2) === 2, 'button 2 -> bit 2 (secondary)');
+assert(bitOfDomButton(3) === 8, 'button 3 -> bit 8 (back)');
+assert(bitOfDomButton(4) === 16, 'button 4 -> bit 16 (forward)');
+assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
+
+// 1b. W3C chorded `buttons` bitmask reconciliation (LMB down -> RMB chord on move -> LMB up on move -> RMB up).
+{
+	const ptr = new PointerState();
+	const p0 = { x: 256, y: 256 };
+	const p1 = { x: 512, y: 256 };
+
+	// pointerdown LMB (buttons=1)
+	const f1 = ptr.reconcile(p0, 1);
+	assert(
+		f1?.buttons.length === 1 &&
+			f1.buttons[0].button === 'primary' &&
+			f1.buttons[0].state === 'pressed',
+		'LMB down pressed'
+	);
+	if (f1 !== undefined) encodeUp({ kind: 'pointer', pointer: f1 });
+
+	// pointermove with chorded RMB pressed (buttons=3)
+	const f2 = ptr.reconcile(p1, 3);
+	assert(
+		f2?.buttons.length === 1 &&
+			f2.buttons[0].button === 'secondary' &&
+			f2.buttons[0].state === 'pressed',
+		'chorded RMB pressed on move'
+	);
+	if (f2 !== undefined) encodeUp({ kind: 'pointer', pointer: f2 });
+
+	// pointermove with LMB released while RMB still held (buttons=2)
+	const f3 = ptr.reconcile(p1, 2);
+	assert(
+		f3?.at === undefined &&
+			f3?.buttons.length === 1 &&
+			f3.buttons[0].button === 'primary' &&
+			f3.buttons[0].state === 'released',
+		'chorded LMB released on move (fixes stuck LMB!)'
+	);
+	if (f3 !== undefined) encodeUp({ kind: 'pointer', pointer: f3 });
+
+	// pointerup RMB (buttons=0)
+	const f4 = ptr.reconcile(p1, 0);
+	assert(
+		f4?.buttons.length === 1 &&
+			f4.buttons[0].button === 'secondary' &&
+			f4.buttons[0].state === 'released',
+		'RMB released'
+	);
+	if (f4 !== undefined) encodeUp({ kind: 'pointer', pointer: f4 });
+	assert(ptr.heldCount === 0, 'no stuck buttons after chorded click');
+
+	// Simultaneous button swap in one frame + lostpointercapture releaseAllHeld():
+	const f5 = ptr.reconcile(p0, 1 | 4);
+	assert(f5?.buttons.length === 2, 'simultaneous 2 presses');
+	if (f5 !== undefined) encodeUp({ kind: 'pointer', pointer: f5 });
+	const f6 = ptr.releaseAllHeld();
+	assert(
+		f6?.buttons.length === 2 &&
+			f6.buttons.every((b) => b.state === 'released') &&
+			ptr.heldCount === 0,
+		'releaseAllHeld releases every held button cleanly'
+	);
+	if (f6 !== undefined) encodeUp({ kind: 'pointer', pointer: f6 });
+	assert(
+		ptr.releaseAllHeld() === undefined,
+		'releaseAllHeld when empty -> undefined'
+	);
+}
 
 // 2. ScrollAccumulator: continuous vs discrete separation and fractional remainder.
 {
@@ -117,6 +194,8 @@ const STEPS = 50;
 const reached = {
 	move: 0,
 	dedupMove: 0,
+	reconcile: 0,
+	releaseAllHeld: 0,
 	press: 0,
 	doublePressIgnored: 0,
 	release: 0,
@@ -155,14 +234,21 @@ for (let seed = 1; seed <= RUNS; seed++) {
 	for (let step = 0; step < STEPS; step++) {
 		const at = { x: draw(4) * 256, y: draw(4) * 256 };
 		const r = draw(100);
-		if (r < 25) {
+		if (r < 18) {
 			const f = ptr.move(at);
 			if (f === undefined) reached.dedupMove++;
 			else {
 				reached.move++;
 				applyFrame(f, `seed ${seed} move`);
 			}
-		} else if (r < 50) {
+		} else if (r < 40) {
+			const mask = draw(32);
+			const f = ptr.reconcile(at, mask);
+			if (f !== undefined) {
+				reached.reconcile++;
+				applyFrame(f, `seed ${seed} reconcile`);
+			}
+		} else if (r < 55) {
 			const btn = domButtonToHid(draw(5));
 			if (btn !== undefined) {
 				const wasHeld = daemonHeld.has(btn);
@@ -171,7 +257,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 				else reached.press++;
 				if (f !== undefined) applyFrame(f, `seed ${seed} press`);
 			}
-		} else if (r < 75) {
+		} else if (r < 70) {
 			const btn = domButtonToHid(draw(5));
 			if (btn !== undefined) {
 				const wasHeld = daemonHeld.has(btn);
@@ -179,6 +265,12 @@ for (let seed = 1; seed <= RUNS; seed++) {
 				if (!wasHeld) reached.unheldReleaseIgnored++;
 				else reached.release++;
 				if (f !== undefined) applyFrame(f, `seed ${seed} release`);
+			}
+		} else if (r < 78) {
+			const f = ptr.releaseAllHeld();
+			if (f !== undefined) {
+				reached.releaseAllHeld++;
+				applyFrame(f, `seed ${seed} releaseAllHeld`);
 			}
 		} else if (r < 92 && fit !== undefined) {
 			const mode = [DELTA_MODE_PIXEL, DELTA_MODE_LINE, DELTA_MODE_PAGE][

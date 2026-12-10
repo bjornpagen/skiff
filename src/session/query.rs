@@ -1,16 +1,11 @@
-//! Local control-socket queries (`voxl stats`, `voxl screenshot`, `voxl open`) using
+//! Local control-socket queries (`skiff stats`, `skiff screenshot`, `skiff open`) using
 //! protobuf `Opening` / `Answer` messages over varint framing.
 
-#[cfg(target_os = "linux")]
-use crate::protocol::Framer;
-use crate::protocol::{Answer, Failure, Opening, Png, StatsJson, Told, WireMessage as _};
+use crate::protocol::{Answer, Failure, Framer, Opening, Png, StatsJson, Told, WireMessage as _};
 use crate::seat::Desk;
-#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-#[cfg(target_os = "linux")]
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 /// Packed BGRX screen capture (`width * 4` bytes/row) used to encode PNG screenshots.
@@ -107,8 +102,7 @@ pub async fn answer(
     }
 }
 
-#[cfg(target_os = "linux")]
-/// Runs `voxl stats`, `voxl screenshot`, or `voxl open` against `$RUNTIME/control`.
+/// Runs `skiff stats`, `skiff screenshot`, or `skiff open` against `$RUNTIME/control`.
 pub fn run(opening: Opening, control: &Path) -> ! {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -116,7 +110,7 @@ pub fn run(opening: Opening, control: &Path) -> ! {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("voxl: no runtime: {e}");
+            eprintln!("skiff: no runtime: {e}");
             std::process::exit(1)
         }
     };
@@ -124,18 +118,18 @@ pub fn run(opening: Opening, control: &Path) -> ! {
         let socket = match tokio::net::UnixStream::connect(control).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("voxl: {}: {e}", control.display());
+                eprintln!("skiff: {}: {e}", control.display());
                 return 1;
             }
         };
         match ask(opening, socket, tokio::io::stdout()).await {
             Ok(Asked::Answered) => 0,
             Ok(Asked::Refused(why)) => {
-                eprintln!("voxl: {why}");
+                eprintln!("skiff: {why}");
                 1
             }
             Err(e) => {
-                eprintln!("voxl: {e}");
+                eprintln!("skiff: {e}");
                 1
             }
         }
@@ -143,14 +137,12 @@ pub fn run(opening: Opening, control: &Path) -> ! {
     std::process::exit(code)
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Answered,
     Refused(String),
 }
 
-#[cfg(target_os = "linux")]
 pub async fn ask(
     opening: Opening,
     socket: tokio::net::UnixStream,
@@ -190,21 +182,28 @@ pub async fn ask(
         framer.push(&buf[..n]);
     };
 
-    match answer {
-        Answer::StatsJson(json) => {
+    match (opening, answer) {
+        (Opening::Stats, Answer::StatsJson(json)) => {
             output.write_all(json.as_str().as_bytes()).await?;
             output.flush().await?;
             Ok(Asked::Answered)
         }
-        Answer::Png(png) => {
+        (Opening::Screenshot, Answer::Png(png)) => {
             output.write_all(png.as_bytes()).await?;
             output.flush().await?;
             Ok(Asked::Answered)
         }
-        Answer::Told(Told::Viewer) => Ok(Asked::Answered),
-        Answer::Told(Told::Nobody) => Ok(Asked::Refused(
+        (Opening::Open(_), Answer::Told(Told::Viewer)) => Ok(Asked::Answered),
+        (Opening::Open(_), Answer::Told(Told::Nobody)) => Ok(Asked::Refused(
             "no viewer is attached to open the link".into(),
         )),
-        Answer::Failed(f) => Ok(Asked::Refused(f.into_string())),
+        (_, Answer::Failed(f)) => Ok(Asked::Refused(f.into_string())),
+        (
+            Opening::Stats | Opening::Screenshot | Opening::Open(_) | Opening::Join,
+            Answer::StatsJson(_) | Answer::Png(_) | Answer::Told(_),
+        ) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "daemon returned mismatched Answer variant for Opening",
+        )),
     }
 }

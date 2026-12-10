@@ -8,6 +8,7 @@ pub(crate) type AudioObjectID = u32;
 pub(crate) type AudioDeviceIOProcID = *mut c_void;
 pub(crate) type CFTypeRef = *const c_void;
 pub(crate) type CFStringRef = *const c_void;
+pub(crate) type CFNumberRef = *const c_void;
 pub(crate) type CFArrayRef = *const c_void;
 pub(crate) type CFDictionaryRef = *const c_void;
 
@@ -19,6 +20,7 @@ const K_PROP_TRANSLATE_PID: u32 = u32::from_be_bytes(*b"id2p");
 const K_PROP_TAP_UID: u32 = u32::from_be_bytes(*b"tuid");
 const K_PROP_TAP_FORMAT: u32 = u32::from_be_bytes(*b"tfmt");
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 
 #[repr(C)]
 struct AudioObjectPropertyAddress {
@@ -91,6 +93,8 @@ extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut c_void;
     fn sel_registerName(name: *const c_char) -> *mut c_void;
     fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
 
     fn CFStringCreateWithBytes(
         alloc: CFTypeRef,
@@ -99,6 +103,11 @@ extern "C" {
         encoding: u32,
         is_external: u8,
     ) -> CFStringRef;
+    fn CFNumberCreate(
+        allocator: CFTypeRef,
+        the_type: isize,
+        value_ptr: *const c_void,
+    ) -> CFNumberRef;
     fn CFArrayCreate(
         allocator: CFTypeRef,
         values: *const CFTypeRef,
@@ -114,10 +123,25 @@ extern "C" {
         value_callbacks: *const c_void,
     ) -> CFDictionaryRef;
     pub(crate) fn CFRelease(cf: CFTypeRef);
-    static kCFBooleanTrue: CFTypeRef;
     static kCFTypeArrayCallBacks: c_void;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+}
+
+/// RAII Objective-C autorelease pool guard preventing leaks on non-Cocoa worker threads.
+struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    unsafe fn push() -> Self {
+        Self(objc_autoreleasePoolPush())
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        // SAFETY: paired 1:1 with `objc_autoreleasePoolPush` on the same thread.
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
 }
 
 pub(crate) fn translate_self_pid() -> Result<AudioObjectID, String> {
@@ -156,8 +180,10 @@ pub(crate) fn create_global_stereo_tap_excluding(
     type MsgInt = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
     type MsgVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
-    // SAFETY: typed `objc_msgSend` signatures matching Foundation / CoreAudio headers.
+    // SAFETY: typed `objc_msgSend` signatures matching Foundation / CoreAudio headers,
+    // wrapped in an autorelease pool so temporary `NSNumber`/`NSArray` objects are drained.
     unsafe {
+        let _pool = AutoreleasePool::push();
         let cls_num = objc_getClass(c"NSNumber".as_ptr());
         let cls_arr = objc_getClass(c"NSArray".as_ptr());
         let cls_desc = objc_getClass(c"CATapDescription".as_ptr());
@@ -268,19 +294,34 @@ fn cf_str(s: &str) -> CFStringRef {
     }
 }
 
+fn cf_i32(val: i32) -> CFNumberRef {
+    // SAFETY: valid `i32` pointer matching `kCFNumberSInt32Type`; released with `CFRelease`.
+    unsafe {
+        CFNumberCreate(
+            std::ptr::null(),
+            K_CF_NUMBER_SINT32_TYPE,
+            (&val as *const i32).cast(),
+        )
+    }
+}
+
 pub(crate) fn create_tap_aggregate_device(tap_uid: CFStringRef) -> Result<AudioObjectID, String> {
+    let uid_str = format!("skiff.process-tap.aggregate.{}", std::process::id());
     // SAFETY: balanced CoreFoundation allocations and `CFRelease` calls.
+    // CoreAudio `kAudioAggregateDeviceIsPrivateKey` and `kAudioSubTapDriftCompensationKey`
+    // require `CFNumber` (not `CFBoolean`).
     unsafe {
         let k_uid = cf_str("uid");
         let k_name = cf_str("name");
         let k_private = cf_str("private");
         let k_taps = cf_str("taps");
         let k_drift = cf_str("drift");
-        let v_uid = cf_str("voxl.process-tap.aggregate");
-        let v_name = cf_str("voxl Desktop Audio Tap");
+        let v_uid = cf_str(&uid_str);
+        let v_name = cf_str("skiff Desktop Audio Tap");
+        let v_one = cf_i32(1);
 
         let sub_keys = [k_uid, k_drift];
-        let sub_vals = [tap_uid, kCFBooleanTrue];
+        let sub_vals = [tap_uid, v_one];
         let sub_tap = CFDictionaryCreate(
             std::ptr::null(),
             sub_keys.as_ptr(),
@@ -292,7 +333,7 @@ pub(crate) fn create_tap_aggregate_device(tap_uid: CFStringRef) -> Result<AudioO
         let tap_list = CFArrayCreate(std::ptr::null(), &sub_tap, 1, &kCFTypeArrayCallBacks);
 
         let keys = [k_uid, k_name, k_private, k_taps];
-        let vals = [v_uid, v_name, kCFBooleanTrue, tap_list];
+        let vals = [v_uid, v_name, v_one, tap_list];
         let desc = CFDictionaryCreate(
             std::ptr::null(),
             keys.as_ptr(),
@@ -305,7 +346,8 @@ pub(crate) fn create_tap_aggregate_device(tap_uid: CFStringRef) -> Result<AudioO
         let mut device_id: AudioObjectID = 0;
         let status = AudioHardwareCreateAggregateDevice(desc, &mut device_id);
         for obj in [
-            desc, tap_list, sub_tap, v_name, v_uid, k_drift, k_taps, k_private, k_name, k_uid,
+            desc, tap_list, sub_tap, v_one, v_name, v_uid, k_drift, k_taps, k_private, k_name,
+            k_uid,
         ] {
             if !obj.is_null() {
                 CFRelease(obj);

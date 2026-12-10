@@ -16,17 +16,23 @@ pub enum Viewer {
     /// Watching, not yet in the active chain: the next open-gate capture decides whether
     /// it resumes with a delta (if holding `head`) or starts on a keyframe.
     Watching(Holds),
-    /// A keyframe has been planned for this viewer and is in flight at the encoder.
-    Promised,
+    /// A keyframe with version `>= min_version` (wrapping-aware) has been planned for this
+    /// viewer and is in flight at the encoder.
+    Promised(u32),
     /// Active in the delta chain through `through`.
     Started { through: u32 },
+}
+
+/// Returns `true` iff `version` is at least `min_version` in modular `u32` sequence order.
+pub const fn version_at_least(version: u32, min_version: u32) -> bool {
+    version.wrapping_sub(min_version) < (1u32 << 31)
 }
 
 /// Stream rebuild (resolution change): any watching viewer resets to `Watching(Nothing)`.
 pub fn restarted(viewer: Viewer) -> Viewer {
     match viewer {
         Viewer::NotWatching(_) => Viewer::NotWatching(Holds::Nothing),
-        Viewer::Watching(_) | Viewer::Promised | Viewer::Started { .. } => {
+        Viewer::Watching(_) | Viewer::Promised(_) | Viewer::Started { .. } => {
             Viewer::Watching(Holds::Nothing)
         }
     }
@@ -36,7 +42,9 @@ pub fn restarted(viewer: Viewer) -> Viewer {
 pub fn reattached(viewer: Viewer, holds: Holds) -> Viewer {
     match viewer {
         Viewer::NotWatching(_) => Viewer::NotWatching(holds),
-        Viewer::Watching(_) | Viewer::Promised | Viewer::Started { .. } => Viewer::Watching(holds),
+        Viewer::Watching(_) | Viewer::Promised(_) | Viewer::Started { .. } => {
+            Viewer::Watching(holds)
+        }
     }
 }
 
@@ -45,17 +53,17 @@ pub fn stopped(viewer: Viewer) -> Viewer {
     match viewer {
         Viewer::Started { through } => Viewer::NotWatching(Holds::Through(through)),
         Viewer::NotWatching(holds) | Viewer::Watching(holds) => Viewer::NotWatching(holds),
-        Viewer::Promised => Viewer::NotWatching(Holds::Nothing),
+        Viewer::Promised(_) => Viewer::NotWatching(Holds::Nothing),
     }
 }
 
 /// `Up::Watch(holds)`: transitions from **every** state (including `Promised` and
 /// `Started`) to `Watching(holds)`.
 ///
-/// If an encode job was in flight while `Viewer` was `Promised` and `Watch(Holds::Nothing)`
-/// arrives mid-encode, `Viewer` becomes `Watching(Holds::Nothing)`; when the stale encode
-/// completes, it sees `Viewer != Promised` and does not deliver or advance to `Started`,
-/// so the next capture immediately encodes a fresh recovery keyframe.
+/// If an encode job was in flight while `Viewer` was `Promised(v0)` and `Watch(Holds::Nothing)`
+/// arrives mid-encode (even if a second keyframe `v1` is immediately planned under 2-slot
+/// pipelining, moving `Viewer` to `Promised(v1)`), when the stale `v0` encode completes it
+/// fails `version_at_least(v0, v1)` and never delivers or advances to `Started`.
 pub fn watching(_viewer: Viewer, holds: Holds) -> Viewer {
     Viewer::Watching(holds)
 }
@@ -71,23 +79,37 @@ pub enum Part {
     Skipped,
 }
 
-/// Pure transition for planning one capture against `gate` and current chain `head`.
-pub fn planned(viewer: Viewer, gate: Gate, head: Option<u32>) -> (Part, Viewer) {
+/// Pure transition for planning one capture against `gate`, current chain `head`, and the
+/// next frame version to be assigned when `head` is `None`.
+pub fn planned_at(
+    viewer: Viewer,
+    gate: Gate,
+    head: Option<u32>,
+    next_version: u32,
+) -> (Part, Viewer) {
     match (viewer, gate) {
-        (viewer @ (Viewer::Started { .. } | Viewer::Promised), Gate::Open) => (Part::Sent, viewer),
+        (viewer @ (Viewer::Started { .. } | Viewer::Promised(_)), Gate::Open) => {
+            (Part::Sent, viewer)
+        }
         (Viewer::Watching(Holds::Through(through)), Gate::Open) if Some(through) == head => {
             (Part::Sent, Viewer::Started { through })
         }
         (Viewer::Watching(Holds::Through(_) | Holds::Nothing), Gate::Open) => {
-            (Part::Starts, Viewer::Promised)
+            let min_version = head.map_or(next_version, |h| h.wrapping_add(1));
+            (Part::Starts, Viewer::Promised(min_version))
         }
         (Viewer::Started { through }, Gate::Late) => {
             (Part::Skipped, Viewer::Watching(Holds::Through(through)))
         }
-        (Viewer::Promised, Gate::Late) => (Part::Skipped, Viewer::Watching(Holds::Nothing)),
+        (Viewer::Promised(_), Gate::Late) => (Part::Skipped, Viewer::Watching(Holds::Nothing)),
         (viewer @ Viewer::Watching(_), Gate::Late)
         | (viewer @ Viewer::NotWatching(_), Gate::Open | Gate::Late) => (Part::Skipped, viewer),
     }
+}
+
+/// Pure transition for planning one capture against `gate` and current chain `head`.
+pub fn planned(viewer: Viewer, gate: Gate, head: Option<u32>) -> (Part, Viewer) {
+    planned_at(viewer, gate, head, 0)
 }
 
 /// What a capture right now would be for, given the single seated viewer (if any).

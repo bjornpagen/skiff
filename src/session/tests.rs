@@ -2,14 +2,18 @@
 
 use super::control::connection;
 use crate::audio::AudioCommand;
+use crate::backend::ClipboardSink;
 use crate::event::DesktopInput;
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Answer, AudioChannels, AudioPacket, AudioSamples, AudioWish, Capability, Coding, DisplayWish,
     Down, Ended, Frame, Framer, Holds, Key, KeyState, KeyboardEnter, LaneOpening, Link as WebLink,
-    MicWish, Opening, Told, Took, Up, Watch, WireMessage as _,
+    MicWish, MimeType, Opening, Point, Representation, Selection, TabletFrame, TabletMotion,
+    TabletProximityIn, TabletSample, TabletTip, TabletTool, Told, Took, Up, Watch,
+    WireMessage as _,
 };
 use crate::seat::{Desk, Viewer};
+use parking_lot::Mutex;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -370,15 +374,15 @@ async fn audio_and_mic_commands_travel_on_control_stream() {
 
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::SetAudio(AudioWish::On)
+        AudioCommand::SetAudio(_, AudioWish::On)
     ));
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::SetMic(MicWish::On)
+        AudioCommand::SetMic(_, MicWish::On)
     ));
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::MicPacket(_)
+        AudioCommand::MicPacket(_, _)
     ));
     assert_eq!(
         *desk.resize_req.lock(),
@@ -386,12 +390,117 @@ async fn audio_and_mic_commands_travel_on_control_stream() {
     );
 }
 
+#[tokio::test]
+async fn control_routes_tablet_through_input_state_and_selection_to_clipboard_sink() {
+    struct RecClip(Mutex<Vec<Selection>>);
+    impl ClipboardSink for RecClip {
+        fn set_selection(&self, selection: Selection) {
+            self.0.lock().push(selection);
+        }
+    }
+
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel();
+    desk.set_input(Some(in_tx));
+    let clip = Arc::new(RecClip(Mutex::new(Vec::new())));
+    desk.set_clipboard(Some(clip.clone()));
+
+    let mut peer = Peer::open(&desk).await;
+    let _cap = peer.open_greeted().await;
+
+    let sel = Selection::new(vec![Representation::text(
+        MimeType::parse("text/plain").unwrap(),
+        "clipboard-via-sink",
+    )
+    .unwrap()])
+    .unwrap();
+    peer.send_up(Up::Selection(sel.clone())).await;
+
+    let pose = TabletSample::new(Point::new(1000, 2000).unwrap(), 0, 512, 0, 0, 0, 0).unwrap();
+    let prox_in = TabletFrame::ProximityIn(TabletProximityIn {
+        tool: TabletTool::Pen,
+        pose,
+    });
+    let motion =
+        TabletFrame::Motion(TabletMotion::new(vec![pose], Some(TabletTip::Down), vec![]).unwrap());
+    peer.send_up(Up::Tablet(prox_in.clone())).await;
+    peer.send_up(Up::Tablet(motion.clone())).await;
+    settle().await;
+
+    assert_eq!(clip.0.lock().as_slice(), &[sel]);
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(prox_in));
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(motion));
+
+    // Invalid tablet transition (double tip down) refuses and releases all inputs.
+    peer.send_up(Up::Tablet(TabletFrame::Motion(
+        TabletMotion::new(vec![], Some(TabletTip::Down), vec![]).unwrap(),
+    )))
+    .await;
+    let Some(Down::Ended(Ended::Refused(detail))) = peer.next_down().await else {
+        panic!("expected Down::Ended(Refused)");
+    };
+    assert!(detail.detail().contains("tablet tip already down"));
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
+    assert!(desk.is_empty());
+}
+
+#[tokio::test]
+async fn control_writer_overflow_vacates_seat_immediately_without_zombie_reader() {
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel();
+    desk.set_input(Some(in_tx));
+
+    // Open a control session whose client NEVER reads from the socket.
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(connection(server, desk.clone()));
+    client
+        .write_all(&Opening::Join.encode_framed().unwrap())
+        .await
+        .unwrap();
+    settle().await;
+    assert!(!desk.is_empty());
+
+    // Overflow the discrete control sink by flooding Down::Link messages while client stalls.
+    // Even if OS socket buffer absorbs some messages, closing client's read half triggers EPIPE
+    // or overflow immediately; here we drop the client's read side via write shutdown/flood
+    // by sending MAX_DISCRETE + 2 links synchronously before yielding so ControlSink overflows.
+    let link = WebLink::parse("https://example.com/overflow").unwrap();
+    for _ in 0..=crate::seat::sink::MAX_DISCRETE + 4 {
+        let _ = desk.open_link(link.clone());
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("overflowed control session must exit promptly instead of hanging as a zombie")
+        .unwrap();
+    assert!(desk.is_empty());
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
+}
+
+#[tokio::test]
+async fn query_ask_rejects_mismatched_answer_variant() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let reply_task = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        let _ = server.read(&mut buf).await;
+        let wrong = Answer::Told(Told::Viewer).encode_framed().unwrap();
+        server.write_all(&wrong).await.unwrap();
+        server.shutdown().await.unwrap();
+    });
+    let mut out = Vec::new();
+    let err = super::query::ask(Opening::Stats, client, &mut out)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    reply_task.await.unwrap();
+}
+
 #[test]
 fn runtime_folder_validation_and_private_file_permissions() {
     use super::{Runtime, Untrusted};
     use std::os::unix::fs::PermissionsExt;
 
-    let base = std::env::temp_dir().join(format!("voxl-runtime-test-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("skiff-runtime-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).unwrap();
     let dir = base.join("run");
@@ -405,6 +514,21 @@ fn runtime_folder_validation_and_private_file_permissions() {
     super::private_file(&rt.keymap(), b"92 109").unwrap();
     let mode = std::fs::metadata(rt.keymap()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+
+    // Symlink target must be rejected via O_NOFOLLOW.
+    let target = base.join("target");
+    std::fs::write(&target, b"keep").unwrap();
+    let sym = dir.join("sym");
+    std::os::unix::fs::symlink(&target, &sym).unwrap();
+    assert!(super::private_file(&sym, b"overwrite").is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+    // Group-writable directory must be rejected (0o022 check).
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o730)).unwrap();
+    assert_eq!(
+        Runtime::open(dir.clone()),
+        Err(Untrusted::OthersWrite(0o730))
+    );
 
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert_eq!(

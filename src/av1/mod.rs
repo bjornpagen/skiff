@@ -12,6 +12,7 @@ mod obu;
 #[cfg(test)]
 mod tests;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod ffi {
     include!(concat!(env!("OUT_DIR"), "/aom.rs"));
 }
