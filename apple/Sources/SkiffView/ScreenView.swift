@@ -125,6 +125,7 @@
         var pointer = Pointer()
         var tablet = Tablet()
         weak var activePencilTouch: UITouch?
+        weak var pencilHoverRecognizer: UIHoverGestureRecognizer?
         lazy var pencilInteraction = UIPencilInteraction(delegate: self)
         lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
         var presses: [UIGestureRecognizer: (FingerGesture.Press, Button)] = [:]

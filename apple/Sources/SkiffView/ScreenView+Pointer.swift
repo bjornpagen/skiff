@@ -24,31 +24,43 @@
             return false
         }
 
+        /// True strictly while a live Apple Pencil touch is in progress (self-healing if
+        /// UIKit ended or cancelled the touch without notifying `touchesEnded`).
+        var isPencilTouching: Bool {
+            guard let touch = activePencilTouch else { return false }
+            if touch.phase == .ended || touch.phase == .cancelled {
+                activePencilTouch = nil
+                return false
+            }
+            return true
+        }
+
+        /// True strictly while UIKit's Pencil hover recognizer is actively hovering (`began`/`changed`).
+        /// Never depends on `tablet.isInProximity`, making stuck palm isolation unrepresentable.
+        var isPencilHovering: Bool {
+            guard let rec = pencilHoverRecognizer else { return false }
+            return rec.state == .began || rec.state == .changed
+        }
+
+        /// Leaves tablet proximity cleanly whenever neither Pencil contact nor Pencil hover is active.
+        private func releaseStaleTabletProximityIfNeeded() {
+            guard !isPencilTouching, !isPencilHovering, tablet.isInProximity else { return }
+            let ups = tablet.leave()
+            if case .open = running, !ups.isEmpty {
+                say(ups)
+            }
+        }
+
         func gestureRecognizer(
             _ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch
         ) -> Bool {
             if isChromeView(touch.view) || isOverChrome(touch.location(in: self)) {
                 return false
             }
-            // Palm isolation: ignore direct finger touches while Apple Pencil is hovering or active.
-            if touch.type == .direct, tablet.isInProximity || activePencilTouch != nil {
+            // Palm isolation: reject direct finger touches ONLY while Apple Pencil is
+            // genuinely touching or actively hovering right now.
+            if touch.type == .direct, isPencilTouching || isPencilHovering {
                 return false
-            }
-            return true
-        }
-
-        func gestureRecognizer(
-            _ recognizer: UIGestureRecognizer, shouldReceive event: UIEvent
-        ) -> Bool {
-            if let touches = event.allTouches, !touches.isEmpty {
-                for touch in touches {
-                    if isChromeView(touch.view) || isOverChrome(touch.location(in: self)) {
-                        return false
-                    }
-                    if touch.type == .direct, tablet.isInProximity || activePencilTouch != nil {
-                        return false
-                    }
-                }
             }
             return true
         }
@@ -94,6 +106,7 @@
             pencilHover.allowedTouchTypes = [
                 NSNumber(value: UITouch.TouchType.pencil.rawValue)
             ]
+            pencilHoverRecognizer = pencilHover
 
             let scrollRecognizers = makeScrollRecognizers()
 
@@ -218,7 +231,11 @@
             // its native hardware squeeze haptic automatically.
             withLiveDesktop { surface, desk in
                 let sample = hoverPose.flatMap { Self.sample(from: $0, on: surface, of: desk) }
-                return tablet.squeeze(phase: phase, hoverSample: sample)
+                var ups = tablet.squeeze(phase: phase, hoverSample: sample)
+                if (phase == .ended || phase == .cancelled), !isPencilTouching, !isPencilHovering {
+                    ups += tablet.leave()
+                }
+                return ups
             }
         }
 
@@ -408,7 +425,11 @@
                 withLiveDesktop { surface, desk in
                     let samples = buildPencilSamples(
                         for: pencil, event: event, on: surface, of: desk)
-                    return tablet.touchEnded(samples: samples)
+                    var ups = tablet.touchEnded(samples: samples)
+                    if !isPencilHovering {
+                        ups += tablet.leave()
+                    }
+                    return ups
                 }
             }
         }
@@ -428,14 +449,19 @@
             }
             if pencilTouch(in: touches) != nil {
                 activePencilTouch = nil
-                say(tablet.touchCancelled())
+                var ups = tablet.touchCancelled()
+                if !isPencilHovering {
+                    ups += tablet.leave()
+                }
+                say(ups)
             }
         }
 
         // MARK: Direct finger tap, long-press, and 1-finger drag
 
         @objc private func fingerPressed(_ recognizer: UIGestureRecognizer) {
-            guard !tablet.isInProximity, activePencilTouch == nil else { return }
+            guard !isPencilTouching, !isPencilHovering else { return }
+            releaseStaleTabletProximityIfNeeded()
             guard case let (press, button)? = presses[recognizer] else { return }
             let stamp: Stamp
             switch (press, recognizer.state) {
@@ -458,7 +484,8 @@
         }
 
         @objc private func fingerSlid(_ pan: UIPanGestureRecognizer) {
-            guard !tablet.isInProximity, activePencilTouch == nil else { return }
+            guard !isPencilTouching, !isPencilHovering else { return }
+            releaseStaleTabletProximityIfNeeded()
             switch slides[pan] {
             case .drag(let button)?: handleDrag(button, pan)
             case .pan?: handleFingerPan(pan)

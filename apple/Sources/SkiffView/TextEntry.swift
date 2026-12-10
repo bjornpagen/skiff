@@ -60,28 +60,15 @@
 
         var hasText: Bool { true }
 
-        private func mutateDocument(_ body: () -> Void) {
-            inputDelegate?.textWillChange(self)
-            inputDelegate?.selectionWillChange(self)
-            body()
-            inputDelegate?.selectionDidChange(self)
-            inputDelegate?.textDidChange(self)
-        }
-
+        // Per Apple's UITextInput contract, inputDelegate change notifications are strictly
+        // for external mutations, NEVER called re-entrantly inside UITextInput callbacks
+        // initiated by UIKit / third-party keyboards (e.g. Wispr Flow).
         func insertText(_ text: String) {
-            var produced: Typed?
-            mutateDocument {
-                produced = keyboard.insert(text)
-            }
-            if let typed = produced { type(typed) }
+            if let typed = keyboard.insert(text) { type(typed) }
         }
 
         func deleteBackward() {
-            var produced: Typed?
-            mutateDocument {
-                produced = keyboard.deleteBackward()
-            }
-            if let typed = produced { type(typed) }
+            if let typed = keyboard.deleteBackward() { type(typed) }
         }
 
         var autocorrectionType = UITextAutocorrectionType.no
@@ -114,11 +101,7 @@
 
         func replace(_ range: UITextRange, withText text: String) {
             guard let span = span(of: range) else { return }
-            var produced: [Typed] = []
-            mutateDocument {
-                produced = keyboard.replaceDocumentRange(span, with: text)
-            }
-            for typed in produced {
+            for typed in keyboard.replaceDocumentRange(span, with: text) {
                 type(typed)
             }
         }
@@ -134,17 +117,11 @@
         var markedTextStyle: [NSAttributedString.Key: Any]?
 
         func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-            mutateDocument {
-                keyboard.compose(markedText ?? "")
-            }
+            keyboard.compose(markedText ?? "")
         }
 
         func unmarkText() {
-            var produced: Typed?
-            mutateDocument {
-                produced = keyboard.settle()
-            }
-            if let typed = produced { type(typed) }
+            if let typed = keyboard.settle() { type(typed) }
         }
 
         var beginningOfDocument: UITextPosition { Position(0) }
