@@ -261,28 +261,31 @@ public protocol Pasteboard {
 
 /// Why a client is asking to sync the device pasteboard to the remote desktop.
 public enum ClipboardTrigger: Equatable, Sendable {
-    /// Re-deliver an already-cached local selection (e.g. on reconnect) without ever
-    /// reading the platform pasteboard or triggering an OS paste permission prompt.
-    case cachedOnly
-    /// Speculative sync on an ambiguous action (e.g. right-click or macOS window focus).
-    /// Reads an unseen `changeCount` at most once and respects `.denied(changeCount)` for
-    /// the entire lifetime of that copy.
+    /// Automatic unified-clipboard sync on foreground return, session open, or right-click.
+    /// Reads an unseen `changeCount` at most once and respects `.denied(changeCount)` for the
+    /// entire lifetime of that copy (preventing modal re-prompt loops when iPadOS is set to Ask).
     case automatic
-    /// Explicit user paste intent (e.g. `Ctrl+V`, `Shift+Insert`, 3-finger middle-click,
-    /// KeyBar `Ctrl+v`). Retries a previously `.denied(changeCount)` so the user can approve
-    /// pasting an item they earlier declined.
+    /// Explicit user paste intent (`Ctrl+V`, `Ctrl+Shift+V`, `Cmd+V`, `Shift+Insert`,
+    /// KeyBar `Ctrl+v`, 3-finger middle-click, mouse middle-click). Retries a previously
+    /// `.denied(changeCount)` so the user can approve pasting an item they earlier declined.
     case explicitPaste
+}
+
+/// Outcome reported to a paste continuation after `offerClipboard` finishes syncing.
+public enum ClipboardSyncOutcome: Equatable, Sendable {
+    case synced
+    case unchanged
+    case denied
 }
 
 /// Tracks the device pasteboard's `changeCount` and provenance so:
 /// - inbound desktop selections written by `take(_:into:)` are never echoed back (even across
 ///   reconnects),
 /// - concealed pasteboard entries (`org.nspasteboard.ConcealedType`) are never read or sent,
-/// - a cached local clipboard is re-delivered once per open session on `.cachedOnly` reconnects
-///   without re-reading `UIPasteboard`,
-/// - a `.denied(changeCount)` is permanently silenced for `.cachedOnly` and `.automatic` triggers
-///   (making modal alert loops unrepresentable) and only retried on `.explicitPaste` or a new
-///   `changeCount`, and
+/// - a cached local clipboard is re-delivered once per open session on reconnect without
+///   re-reading `UIPasteboard`,
+/// - a `.denied(changeCount)` is permanently silenced for `.automatic` triggers (making modal
+///   alert loops unrepresentable) and only retried on `.explicitPaste` or a new `changeCount`, and
 /// - `offer(_:session:trigger:)` only consumes a `changeCount` when a session is `.open` (keyed),
 ///   so detached or still-connecting sessions never drop a clipboard change into the void.
 public struct ClipboardRegister: Sendable {
@@ -337,18 +340,10 @@ public struct ClipboardRegister: Sendable {
             guard syncedSession != sessionID else { return .skip }
             entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
             return .send(selection)
-        case (.denied(let count), .cachedOnly) where count == now,
-            (.denied(let count), .automatic) where count == now:
+        case (.denied(let count), .automatic) where count == now:
             return .skip
         case (.denied(let count), .explicitPaste) where count == now:
             return .readNeeded
-        case (.nothing, .cachedOnly),
-            (.remote, .cachedOnly),
-            (.concealed, .cachedOnly),
-            (.empty, .cachedOnly),
-            (.denied, .cachedOnly),
-            (.local, .cachedOnly):
-            return .skip
         case (.nothing, .automatic),
             (.remote, .automatic),
             (.concealed, .automatic),

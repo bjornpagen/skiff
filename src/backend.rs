@@ -21,8 +21,10 @@ pub trait DesktopSink: Send + Sync + 'static {
     fn set_selection(&self, selection: Selection) -> bool;
 }
 
-/// Asynchronous sink for pushing viewer clipboard updates to the desktop backend,
-/// decoupled from the latency-sensitive [`crate::event::DesktopInput`] channel.
+/// Sink for pushing viewer clipboard updates to the desktop backend, decoupled from the
+/// latency-sensitive [`crate::event::DesktopInput`] channel for lazy payload serving (`INCR`),
+/// while synchronizing display-server ownership before returning so an immediately following
+/// paste shortcut (`Up::Key` / `Up::Pointer`) can never observe the previous clipboard.
 pub trait ClipboardSink: Send + Sync + 'static {
     fn set_selection(&self, selection: Selection);
 }

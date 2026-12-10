@@ -579,6 +579,73 @@ private struct ReferenceDaemonInputState {
         try freshDaemon.apply(keyboard.releaseHID(0x2A, modifiers: []))
         #expect(freshDaemon.heldKeys.isEmpty)
     }
+
+    @Test func hardwarePasteGateOrdersKeysAndRecoversCleanlyAcrossAlertFocusLoss() throws {
+        var keyboard = Keyboard()
+        var gate = HardwarePasteGate()
+        var daemon = ReferenceDaemonInputState()
+
+        // Case 1: Normal async paste read (no focus loss, e.g. Paste from Other Apps = Allow).
+        // Ctrl is already pressed; V triggers gate, and user releases V & Ctrl while read runs.
+        try daemon.apply(keyboard.press(usage: .controlLeft, modifiers: [.control]))
+        #expect(daemon.heldKeys == [.controlLeft])
+
+        let vDown = HardwarePasteGate.QueuedEvent.press(
+            hid: KeyUsage.keyV.hid, modifiers: [.control], locks: [], unmodified: "v")
+        gate.begin(
+            triggerUsage: .keyV,
+            triggerModifiers: [.control],
+            triggerLocks: [],
+            initialEvent: vDown)
+        #expect(gate.isGating)
+        let queuedVUp = gate.enqueue(.release(hid: KeyUsage.keyV.hid, modifiers: [.control]))
+        let queuedCtrlUp = gate.enqueue(.release(hid: KeyUsage.controlLeft.hid, modifiers: []))
+        #expect(queuedVUp && queuedCtrlUp)
+
+        // Paste read completes and sends Up.selection first, then flushes gate in exact order.
+        let flushed = gate.finish(outcome: .synced, into: &keyboard)
+        #expect(!gate.isGating)
+        try daemon.apply(flushed)
+        #expect(
+            flushed == [
+                .key(Key(usage: .keyV, state: .pressed)),
+                .key(Key(usage: .keyV, state: .released)),
+                .key(Key(usage: .controlLeft, state: .released)),
+            ])
+        #expect(daemon.heldKeys.isEmpty)
+
+        // Case 2: iOS "Allow Paste" alert steals focus mid-read -> releaseFocus() sends Up.leave,
+        // user taps "Allow Paste" -> gate replays one clean balanced Ctrl+Shift+V chord!
+        try daemon.apply(keyboard.press(usage: .controlLeft, modifiers: [.control]))
+        try daemon.apply(keyboard.press(usage: .shiftLeft, modifiers: [.control, .shift]))
+        gate.begin(
+            triggerUsage: .keyV,
+            triggerModifiers: [.control, .shift],
+            triggerLocks: [],
+            initialEvent: .press(
+                hid: KeyUsage.keyV.hid, modifiers: [.control, .shift], locks: [], unmodified: "v"))
+        gate.focusLost()
+        try daemon.apply(keyboard.leave())
+        #expect(!daemon.focused && daemon.heldKeys.isEmpty)
+
+        let replayed = gate.finish(outcome: .synced, into: &keyboard)
+        try daemon.apply(replayed)
+        #expect(daemon.focused && daemon.heldKeys.isEmpty)
+        #expect(
+            replayed.contains(.key(Key(usage: .keyV, state: .pressed)))
+                && replayed.contains(.key(Key(usage: .keyV, state: .released))))
+
+        // Case 3: Focus lost and user taps "Don't Allow" -> gate cancels cleanly without pasting.
+        gate.begin(
+            triggerUsage: .keyV,
+            triggerModifiers: [.control],
+            triggerLocks: [],
+            initialEvent: vDown)
+        gate.focusLost()
+        try daemon.apply(keyboard.leave())
+        #expect(gate.finish(outcome: .denied, into: &keyboard).isEmpty)
+        #expect(!daemon.focused && daemon.heldKeys.isEmpty)
+    }
 }
 
 @Suite struct ClipboardTests {
@@ -672,37 +739,32 @@ private struct ReferenceDaemonInputState {
         board.changeCount = 10
 
         // 1. Detached & connecting sessions MUST NEVER read or consume changeCount!
-        #expect(register.offer(board, session: .detached, trigger: .explicitPaste) == nil)
-        #expect(register.offer(board, session: .connecting(1), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .detached, trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .connecting(1), trigger: .automatic) == nil)
         #expect(board.readCount == 0)
 
-        // 2. `.cachedOnly` (e.g. iOS session open / reconnect) NEVER reads an unseen pasteboard!
-        #expect(register.offer(board, session: .open(1), trigger: .cachedOnly) == nil)
-        #expect(board.readCount == 0)
-
-        // 3. Explicit paste or automatic trigger on session 1 reads & sends once.
-        #expect(register.offer(board, session: .open(1), trigger: .explicitPaste) == sel1)
+        // 2. Once session 1 opens, `.automatic` (unified clipboard) reads & sends once.
+        #expect(register.offer(board, session: .open(1), trigger: .automatic) == sel1)
         #expect(board.readCount == 1)
-        #expect(register.offer(board, session: .open(1), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .open(1), trigger: .automatic) == nil)
         #expect(board.readCount == 1)
 
-        // 4. Reconnect to session 2 with unchanged local clipboard: `.cachedOnly` delivers cached
-        //    selection to session 2 WITHOUT re-reading UIPasteboard (zero paste prompts!).
-        #expect(register.offer(board, session: .detached, trigger: .cachedOnly) == nil)
-        #expect(register.offer(board, session: .connecting(2), trigger: .cachedOnly) == nil)
-        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == sel1)
+        // 3. Reconnect to session 2 with unchanged local clipboard: `.automatic` delivers cached
+        //    selection to session 2 WITHOUT re-reading UIPasteboard (zero extra paste prompts!).
+        #expect(register.offer(board, session: .detached, trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .connecting(2), trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .automatic) == sel1)
         #expect(board.readCount == 1)
-        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
         #expect(board.readCount == 1)
 
-        // 5. Denied read is permanently silenced for `.cachedOnly` and `.automatic` (no modal
-        //    re-prompt loop!), and ONLY retries on `.explicitPaste` or a new `changeCount`!
+        // 4. Denied read is permanently silenced for `.automatic` (no modal re-prompt loop on
+        //    sceneActive / sessionOpened!), and ONLY retries on `.explicitPaste` or new changeCount!
         board.result = .denied
         board.changeCount = 11
         #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
         #expect(board.readCount == 2)
-        // Repeated `.cachedOnly` and `.automatic` offers NEVER re-query pasteboard!
-        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == nil)
+        // Repeated `.automatic` offers NEVER re-query pasteboard!
         #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
         #expect(register.offer(board, session: .open(3), trigger: .automatic) == nil)
         #expect(board.readCount == 2)
@@ -713,53 +775,51 @@ private struct ReferenceDaemonInputState {
         #expect(register.offer(board, session: .open(2), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 3)
 
-        // 6. Genuinely empty pasteboard caches .empty(changeCount) and does not re-scan.
+        // 5. Genuinely empty pasteboard caches .empty(changeCount) and does not re-scan.
         board.result = .empty
         board.changeCount = 12
         #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
         #expect(register.offer(board, session: .open(2), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 4)
 
-        // 7. Background -> copy new text -> return -> new session connecting -> open:
-        //    detached & connecting never eat the new changeCount; `.cachedOnly` never reads it;
-        //    `.explicitPaste` syncs sel2!
+        // 6. Background -> copy new text in Safari -> return -> new session connecting -> open:
+        //    detached & connecting never eat the new changeCount; `.open(3)` automatic syncs sel2!
         board.result = .selection(sel2)
         board.changeCount = 13
-        #expect(register.offer(board, session: .detached, trigger: .explicitPaste) == nil)
-        #expect(register.offer(board, session: .connecting(3), trigger: .explicitPaste) == nil)
-        #expect(register.offer(board, session: .open(3), trigger: .cachedOnly) == nil)
+        #expect(register.offer(board, session: .detached, trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .connecting(3), trigger: .automatic) == nil)
         #expect(board.readCount == 4)
-        #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == sel2)
+        #expect(register.offer(board, session: .open(3), trigger: .automatic) == sel2)
         #expect(board.readCount == 5)
-        #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .open(3), trigger: .automatic) == nil)
         #expect(board.readCount == 5)
 
-        // 8. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
+        // 7. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
         register.take(fromDesktop, into: board)
         #expect(board.changeCount == 14)
         #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == nil)
         #expect(register.offer(board, session: .open(4), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 5)
 
-        // 9. Concealed entry (password manager) is never read or sent on current OR new sessions.
+        // 8. Concealed entry (password manager) is never read or sent on current OR new sessions.
         board.changeCount = 15
         board.isConcealed = true
         #expect(register.offer(board, session: .open(4), trigger: .explicitPaste) == nil)
         #expect(register.offer(board, session: .open(5), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 5)
 
-        // 10. Subsequent non-concealed copy syncs cleanly again.
+        // 9. Subsequent non-concealed copy syncs cleanly again.
         board.result = .selection(sel1)
         board.isConcealed = false
         board.changeCount = 16
         #expect(register.offer(board, session: .open(5), trigger: .automatic) == sel1)
         #expect(board.readCount == 6)
 
-        // 11. A no-op write (unsupported MIME that does not advance changeCount) does not mark
+        // 10. A no-op write (unsupported MIME that does not advance changeCount) does not mark
         //     the current local count as remote.
         board.writeAdvancesCount = false
         register.take(fromDesktop, into: board)
-        #expect(register.offer(board, session: .open(6), trigger: .cachedOnly) == sel1)
+        #expect(register.offer(board, session: .open(6), trigger: .automatic) == sel1)
         #expect(board.readCount == 6)
     }
 }

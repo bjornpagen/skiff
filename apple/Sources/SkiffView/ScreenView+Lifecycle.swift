@@ -249,6 +249,10 @@
                 presenter.restoreIfNeeded()
                 boostPace()
             }
+            // Unified clipboard on foreground return (e.g. switching back from Safari):
+            // `.automatic` reads an unseen `changeCount` at most once and never resets `.denied`,
+            // so declining an iOS paste prompt can never trigger an infinite alert loop.
+            offerClipboard(trigger: .automatic, allowAsyncImage: true)
         }
 
         @objc private func sceneLostFocus(_ notification: Notification) {

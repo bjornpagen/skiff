@@ -205,6 +205,51 @@ public struct Keyboard: Sendable {
         return ups
     }
 
+    /// Synthesizes a single balanced modifier+key chord (e.g. `Ctrl+V`, `Ctrl+Shift+V`,
+    /// `Cmd+V`, `Shift+Insert`), ensuring `KeyboardEnter` first and releasing every modifier
+    /// pressed for the chord so no key is ever left stuck held.
+    public mutating func tapChord(
+        usage: KeyUsage,
+        modifiers: Set<ModifierFamily>,
+        locks: Set<Lock> = []
+    ) -> [Up] {
+        var ups: [Up] = []
+        let wasEntered = entered
+        ensureEntered(modifiers: modifiers, locks: locks, excluding: usage, into: &ups)
+
+        var temporaryMods: [KeyUsage] = []
+        if wasEntered {
+            for family in ModifierFamily.allCases where modifiers.contains(family) {
+                let alreadyHeld = held.contains { $0.modifierFamily == family }
+                if !alreadyHeld {
+                    let modUsage = family.leftUsage
+                    held.insert(modUsage)
+                    temporaryMods.append(modUsage)
+                    ups.append(.key(Key(usage: modUsage, state: .pressed)))
+                }
+            }
+        }
+
+        if held.contains(usage) {
+            held.remove(usage)
+            enteredMods.remove(usage)
+            trackedRepeats.removeAll { $0.usage == usage }
+            ups.append(.key(Key(usage: usage, state: .released)))
+        }
+        ups.append(.key(Key(usage: usage, state: .pressed)))
+        ups.append(.key(Key(usage: usage, state: .released)))
+
+        for modUsage in temporaryMods.reversed() {
+            if held.remove(modUsage) != nil {
+                ups.append(.key(Key(usage: modUsage, state: .released)))
+            }
+        }
+        if !wasEntered {
+            reconcileEnteredMods(against: [], excluding: nil, into: &ups)
+        }
+        return ups
+    }
+
     /// Loses keyboard focus: resets all held state and emits `Up.leave`.
     public mutating func leave() -> [Up] {
         entered = false
@@ -253,6 +298,122 @@ public struct Keyboard: Sendable {
             enteredMods.remove(usage)
             if held.remove(usage) != nil {
                 ups.append(.key(Key(usage: usage, state: .released)))
+            }
+        }
+    }
+}
+
+/// Pure event-ordering gate holding a hardware paste shortcut (and any subsequent hardware key
+/// events) while an off-main-actor `UIPasteboard` read is in flight, guaranteeing `Up.selection`
+/// lands on the wire strictly before the paste keystroke without violating daemon `InputState`.
+public struct HardwarePasteGate: Sendable {
+    public enum QueuedEvent: Equatable, Sendable {
+        case press(
+            hid: UInt32,
+            modifiers: Set<ModifierFamily>,
+            locks: Set<Lock>,
+            unmodified: String)
+        case release(hid: UInt32, modifiers: Set<ModifierFamily>?)
+    }
+
+    private enum State: Equatable, Sendable {
+        case idle
+        case gating(
+            triggerUsage: KeyUsage,
+            triggerModifiers: Set<ModifierFamily>,
+            triggerLocks: Set<Lock>,
+            queued: [QueuedEvent])
+        case interruptedByFocusLoss(
+            triggerUsage: KeyUsage,
+            triggerModifiers: Set<ModifierFamily>,
+            triggerLocks: Set<Lock>)
+    }
+
+    private var state = State.idle
+
+    public init() {}
+
+    public var isGating: Bool {
+        if case .gating = state { return true }
+        return false
+    }
+
+    public mutating func begin(
+        triggerUsage: KeyUsage,
+        triggerModifiers: Set<ModifierFamily>,
+        triggerLocks: Set<Lock>,
+        initialEvent: QueuedEvent
+    ) {
+        state = .gating(
+            triggerUsage: triggerUsage,
+            triggerModifiers: triggerModifiers,
+            triggerLocks: triggerLocks,
+            queued: [initialEvent])
+    }
+
+    /// Queues a hardware key event while a paste read is actively gating, returning `true` iff
+    /// captured (caller must not forward directly to `Keyboard`).
+    public mutating func enqueue(_ event: QueuedEvent) -> Bool {
+        guard case .gating(let usage, let modifiers, let locks, var queued) = state else {
+            return false
+        }
+        queued.append(event)
+        state = .gating(
+            triggerUsage: usage,
+            triggerModifiers: modifiers,
+            triggerLocks: locks,
+            queued: queued)
+        return true
+    }
+
+    /// Transitions an active gate when focus leaves (e.g. an iOS `"Allow Paste"` alert popped up
+    /// and triggered `releaseFocus()`), discarding raw partial keyups so completion replays one
+    /// clean balanced paste chord if allowed.
+    public mutating func focusLost() {
+        switch state {
+        case .gating(let usage, let modifiers, let locks, _):
+            state = .interruptedByFocusLoss(
+                triggerUsage: usage,
+                triggerModifiers: modifiers,
+                triggerLocks: locks)
+        case .idle, .interruptedByFocusLoss:
+            break
+        }
+    }
+
+    public mutating func reset() {
+        state = .idle
+    }
+
+    /// Flushes queued hardware events (or replays the interrupted chord if approved) into
+    /// `keyboard` immediately after `Up.selection` has been sent.
+    public mutating func finish(
+        outcome: ClipboardSyncOutcome,
+        into keyboard: inout Keyboard
+    ) -> [Up] {
+        let current = state
+        state = .idle
+        switch current {
+        case .idle:
+            return []
+        case .gating(_, _, _, let queued):
+            var ups: [Up] = []
+            for event in queued {
+                switch event {
+                case .press(let hid, let modifiers, let locks, let unmodified):
+                    ups += keyboard.pressHID(
+                        hid, modifiers: modifiers, locks: locks, unmodified: unmodified)
+                case .release(let hid, let modifiers):
+                    ups += keyboard.releaseHID(hid, modifiers: modifiers)
+                }
+            }
+            return ups
+        case .interruptedByFocusLoss(let usage, let modifiers, let locks):
+            switch outcome {
+            case .synced, .unchanged:
+                return keyboard.tapChord(usage: usage, modifiers: modifiers, locks: locks)
+            case .denied:
+                return []
             }
         }
     }

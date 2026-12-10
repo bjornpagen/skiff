@@ -333,11 +333,51 @@
             let at = touch.location(in: self)
             pressing = .at(at)
             let held = Button.down(inMouseMask: event.buttonMask.rawValue)
+            if case .awaitingClipboard(let button, _, let pendingStamp, let released) = mousePasteGate {
+                mousePasteGate = .awaitingClipboard(
+                    button: button, at: at, stamp: pendingStamp, released: released)
+                drawCursor()
+                return
+            }
             let newlyPressed = held.subtracting(pointer.heldButtons)
-            if newlyPressed.contains(.tertiary) {
+            if pointer.heldButtons.isEmpty,
+                held == [.tertiary] || held == [.secondary],
+                let button = newlyPressed.first
+            {
+                let trigger: ClipboardTrigger = button == .tertiary ? .explicitPaste : .automatic
+                let deferred = offerClipboard(
+                    trigger: trigger,
+                    allowAsyncImage: true,
+                    onAsync: { [weak self] in
+                        self?.mousePasteGate = .awaitingClipboard(
+                            button: button, at: at, stamp: stamp, released: false)
+                    },
+                    then: { [weak self] _ in
+                        guard let self,
+                            case .awaitingClipboard(let gatedButton, let gatedAt, let gatedStamp, let released) =
+                                self.mousePasteGate
+                        else { return }
+                        self.mousePasteGate = .idle
+                        if released {
+                            self.withPoint(at: gatedAt, gatedStamp) { place, surface, desk in
+                                self.pointer.click(gatedButton, at: place, on: surface, of: desk)
+                            }
+                        } else {
+                            self.withPoint(at: gatedAt, gatedStamp) { place, surface, desk in
+                                self.pointer.mouse(
+                                    at: place, holding: [gatedButton], on: surface, of: desk)
+                            }
+                        }
+                        self.drawCursor()
+                    })
+                if deferred {
+                    drawCursor()
+                    return
+                }
+            } else if newlyPressed.contains(.tertiary) {
                 offerClipboard(trigger: .explicitPaste, allowAsyncImage: true)
             } else if newlyPressed.contains(.secondary) {
-                offerClipboard(trigger: .automatic)
+                offerClipboard(trigger: .automatic, allowAsyncImage: true)
             }
             withPoint(at: at, stamp) { place, surface, desk in
                 pointer.mouse(at: place, holding: held, on: surface, of: desk)
@@ -414,10 +454,16 @@
                 } else {
                     pressing = .at(at)
                 }
-                withPoint(at: at) { place, surface, desk in
-                    pointer.mouse(at: place, holding: remaining, on: surface, of: desk)
+                if case .awaitingClipboard(let button, _, let pendingStamp, _) = mousePasteGate {
+                    mousePasteGate = .awaitingClipboard(
+                        button: button, at: at, stamp: pendingStamp, released: true)
+                    drawCursor()
+                } else {
+                    withPoint(at: at) { place, surface, desk in
+                        pointer.mouse(at: place, holding: remaining, on: surface, of: desk)
+                    }
+                    drawCursor()
                 }
-                drawCursor()
             }
             if let pencil = pencilTouch(in: touches) {
                 activePencilTouch = nil
@@ -443,6 +489,10 @@
             }
             if indirectTouch(in: touches) != nil {
                 pressing = .away
+                if case .awaitingClipboard(let button, let at, let pendingStamp, _) = mousePasteGate {
+                    mousePasteGate = .awaitingClipboard(
+                        button: button, at: at, stamp: pendingStamp, released: true)
+                }
                 say(pointer.releaseAllButtons())
                 drawCursor()
             }
@@ -477,17 +527,25 @@
             let location = recognizer.location(in: self)
             switch button {
             case .tertiary:
-                offerClipboard(trigger: .explicitPaste, allowAsyncImage: true) { [weak self] in
-                    guard let self else { return }
-                    self.withPoint(at: location, stamp) { place, surface, desk in
-                        self.pointer.click(.tertiary, at: place, on: surface, of: desk)
-                    }
-                }
+                offerClipboard(
+                    trigger: .explicitPaste,
+                    allowAsyncImage: true,
+                    then: { [weak self] _ in
+                        guard let self else { return }
+                        self.withPoint(at: location, stamp) { place, surface, desk in
+                            self.pointer.click(.tertiary, at: place, on: surface, of: desk)
+                        }
+                    })
             case .secondary:
-                offerClipboard(trigger: .automatic)
-                withPoint(at: location, stamp) { place, surface, desk in
-                    pointer.click(.secondary, at: place, on: surface, of: desk)
-                }
+                offerClipboard(
+                    trigger: .automatic,
+                    allowAsyncImage: true,
+                    then: { [weak self] _ in
+                        guard let self else { return }
+                        self.withPoint(at: location, stamp) { place, surface, desk in
+                            self.pointer.click(.secondary, at: place, on: surface, of: desk)
+                        }
+                    })
             case .primary, .back, .forward:
                 withPoint(at: location, stamp) { place, surface, desk in
                     pointer.click(button, at: place, on: surface, of: desk)

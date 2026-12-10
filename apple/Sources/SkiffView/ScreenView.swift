@@ -147,7 +147,7 @@
                 sessionID: UInt64,
                 changeCount: Int,
                 task: Task<Void, Never>,
-                continuations: [@MainActor () -> Void])
+                continuations: [@MainActor (ClipboardSyncOutcome) -> Void])
 
             mutating func cancel() {
                 if case .reading(_, _, let task, _) = self {
@@ -157,8 +157,15 @@
             }
         }
 
+        enum IndirectMousePasteGate {
+            case idle
+            case awaitingClipboard(button: Button, at: CGPoint, stamp: Stamp, released: Bool)
+        }
+
         static var clipboardRegister = ClipboardRegister()
         var clipboardRead = ClipboardReadState.idle
+        var pasteGate = HardwarePasteGate()
+        var mousePasteGate = IndirectMousePasteGate.idle
 
         init() {
             super.init(frame: .zero)
@@ -226,6 +233,8 @@
         }
 
         private func resetInputState() {
+            pasteGate.reset()
+            mousePasteGate = .idle
             _ = keyboard.leave()
             _ = pointer.leave()
             tablet.reset()

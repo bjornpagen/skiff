@@ -18,7 +18,7 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsFd;
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::errors::ConnectionError;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
@@ -29,19 +29,41 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-/// Asynchronous [`ClipboardSink`] waking the dedicated X11 desktop thread without blocking.
+/// Upper bound waiting for the X11 desktop thread to claim `CLIPBOARD` + `PRIMARY` ownership
+/// and complete an X11 server round-trip so an immediately following paste keystroke or middle-click
+/// cannot race ahead on the separate `input` X11 connection and paste the previous selection.
+const CLIPBOARD_OWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct ClipboardCommand {
+    selection: Selection,
+    ack: mpsc::SyncSender<()>,
+}
+
+/// [`ClipboardSink`] forwarding viewer selections to the dedicated X11 desktop thread and
+/// synchronizing X11 ownership establishment before returning to the control reader.
 struct X11ClipboardSink {
-    tx: mpsc::Sender<Selection>,
+    tx: mpsc::Sender<ClipboardCommand>,
     wake: Arc<Wake>,
 }
 
 impl ClipboardSink for X11ClipboardSink {
     fn set_selection(&self, selection: Selection) {
-        if self.tx.send(selection).is_err() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(ClipboardCommand {
+                selection,
+                ack: ack_tx,
+            })
+            .is_err()
+        {
             log::error!("X11 desktop thread ended: clipboard update dropped");
             return;
         }
         self.wake.signal();
+        if let Err(mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT) {
+            log::warn!("X11 clipboard ownership sync timed out after {CLIPBOARD_OWN_TIMEOUT:?}");
+        }
     }
 }
 
@@ -141,17 +163,27 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn run(mut self, rx: &mpsc::Receiver<Selection>, wake: &Wake) -> Result<(), ConnectionError> {
+    fn run(
+        mut self,
+        rx: &mpsc::Receiver<ClipboardCommand>,
+        wake: &Wake,
+    ) -> Result<(), ConnectionError> {
         publish_cursor(&self.conn, self.desk.as_ref())?;
         loop {
             wake.drain();
-            // Coalesce bursts of viewer clipboard pushes so only the latest takes ownership.
+            // Coalesce bursts of viewer clipboard pushes so only the latest takes ownership,
+            // acknowledging every sender once Xvfb/Xorg confirms ownership via round-trip.
             let mut latest = None;
-            while let Ok(selection) = rx.try_recv() {
-                latest = Some(selection);
+            let mut acks = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                latest = Some(cmd.selection);
+                acks.push(cmd.ack);
             }
             if let Some(selection) = latest {
                 self.own(selection)?;
+                for ack in acks {
+                    let _ = ack.try_send(());
+                }
             }
             let Some(ev) = self.conn.poll_for_event()? else {
                 let mut fds = [
@@ -177,6 +209,11 @@ impl Desktop {
         if already_owning_same {
             return Ok(());
         }
+        log::debug!(
+            "X11 clipboard own: {} item(s), {} bytes",
+            selection.representations().len(),
+            selection.total_bytes()
+        );
         self.last_published = Some(selection.clone());
         self.owned.set_both(selection);
         self.fetch = ClipFetch::Idle;
@@ -184,7 +221,10 @@ impl Desktop {
             .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME)?;
         self.conn
             .set_selection_owner(self.win, self.atoms.primary, x11rb::CURRENT_TIME)?;
-        self.conn.flush()?;
+        // Complete an X11 round-trip so the server is guaranteed to have processed both
+        // SetSelectionOwner requests before any subsequent input event on the separate
+        // `input` X11 connection can inject Ctrl+V / middle-click.
+        let _ = said(self.conn.get_input_focus()?.reply());
         Ok(())
     }
 

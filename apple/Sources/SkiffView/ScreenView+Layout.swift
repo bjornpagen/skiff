@@ -40,7 +40,7 @@
             if micWanted {
                 say([.mic(.on)])
             }
-            offerClipboard(trigger: .cachedOnly)
+            offerClipboard(trigger: .automatic, allowAsyncImage: true)
         }
 
         func notifyEvent(_ event: ViewerEvent, sessionID: UInt64) {
@@ -112,14 +112,22 @@
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
+        /// Syncs `UIPasteboard.general` to the remote desktop before invoking `afterSync`.
+        ///
+        /// If the clipboard is already synced, cached, concealed, or empty, `afterSync` runs
+        /// synchronously (after emitting any cached `Up.selection`). If an off-main-actor read is
+        /// required, invokes `onAsync` immediately before returning `true`, then runs `afterSync`
+        /// strictly after `Up.selection` has been enqueued on the control stream.
+        @discardableResult
         func offerClipboard(
             trigger: ClipboardTrigger,
             allowAsyncImage: Bool = false,
-            then afterSync: (@MainActor () -> Void)? = nil
-        ) {
+            onAsync: (() -> Void)? = nil,
+            then afterSync: (@MainActor (ClipboardSyncOutcome) -> Void)? = nil
+        ) -> Bool {
             guard case .open(let active) = running else {
-                afterSync?()
-                return
+                afterSync?(.unchanged)
+                return false
             }
             let board = DevicePasteboard()
             let count = board.changeCount
@@ -131,12 +139,12 @@
                 trigger: trigger)
             {
             case .skip:
-                afterSync?()
-                return
+                afterSync?(.unchanged)
+                return false
             case .send(let cached):
                 say([.selection(cached)])
-                afterSync?()
-                return
+                afterSync?(.synced)
+                return false
             case .readNeeded:
                 break
             }
@@ -144,18 +152,18 @@
             guard sceneActivity == .foregroundActive,
                 window?.windowScene?.activationState == .foregroundActive
             else {
-                afterSync?()
-                return
+                afterSync?(.unchanged)
+                return false
             }
             if board.isConcealed {
                 Self.clipboardRegister.recordConcealed(changeCount: count)
-                afterSync?()
-                return
+                afterSync?(.unchanged)
+                return false
             }
             if !board.hasReadableContent {
                 Self.clipboardRegister.recordEmpty(changeCount: count)
-                afterSync?()
-                return
+                afterSync?(.unchanged)
+                return false
             }
             // Deduplicate concurrent off-main-actor reads for the same (sessionID, changeCount)
             // without dropping explicit-paste continuations waiting on this read.
@@ -164,6 +172,7 @@
                 activeSessionID == sessionID,
                 activeCount == count
             {
+                onAsync?()
                 if let afterSync {
                     continuations.append(afterSync)
                     clipboardRead = .reading(
@@ -172,17 +181,18 @@
                         task: task,
                         continuations: continuations)
                 }
-                return
+                return true
             }
 
             clipboardRead.cancel()
+            onAsync?()
             let transcodeImages = allowAsyncImage || board.needsAsyncImageTranscode
             let task = Task.detached(priority: .userInitiated) { [weak self] in
                 let result = DevicePasteboard.readSelectionOffMain(
                     allowImageTranscode: transcodeImages)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    let continuations: [@MainActor () -> Void]
+                    let continuations: [@MainActor (ClipboardSyncOutcome) -> Void]
                     if case .reading(let activeSessionID, let activeCount, _, let pending) =
                         self.clipboardRead,
                         activeSessionID == sessionID,
@@ -197,6 +207,7 @@
                         case .open(let current) = self.running,
                         current.id == sessionID
                     else { return }
+                    let outcome: ClipboardSyncOutcome
                     if DevicePasteboard().changeCount == count {
                         switch result {
                         case .selection(let selection):
@@ -205,14 +216,19 @@
                             {
                                 self.say([.selection(selection)])
                             }
+                            outcome = .synced
                         case .empty:
                             Self.clipboardRegister.recordEmpty(changeCount: count)
+                            outcome = .unchanged
                         case .denied:
                             Self.clipboardRegister.recordDenied(changeCount: count)
+                            outcome = .denied
                         }
+                    } else {
+                        outcome = .unchanged
                     }
                     for run in continuations {
-                        run()
+                        run(outcome)
                     }
                 }
             }
@@ -221,6 +237,7 @@
                 changeCount: count,
                 task: task,
                 continuations: afterSync.map { [$0] } ?? [])
+            return true
         }
     }
 #endif

@@ -31,6 +31,11 @@
         }
 
         func releaseFocus() {
+            pasteGate.focusLost()
+            if case .awaitingClipboard(let button, let at, let stamp, _) = mousePasteGate {
+                mousePasteGate = .awaitingClipboard(
+                    button: button, at: at, stamp: stamp, released: true)
+            }
             let hadPointer = !pointer.heldButtons.isEmpty
             let tabletUps = tablet.leave()
             activePencilTouch = nil
@@ -160,12 +165,15 @@
                 text == "v" || text == "V"
             {
                 keyboard.controlLatch = keyboard.controlLatch.consumed
-                offerClipboard(trigger: .explicitPaste, allowAsyncImage: true) { [weak self] in
-                    guard let self else { return }
-                    self.say(
-                        self.keyboard.tapWithControl(usage: .keyV),
-                        .event(.typed, Stopwatch.began()))
-                }
+                offerClipboard(
+                    trigger: .explicitPaste,
+                    allowAsyncImage: true,
+                    then: { [weak self] _ in
+                        guard let self else { return }
+                        self.say(
+                            self.keyboard.tapWithControl(usage: .keyV),
+                            .event(.typed, Stopwatch.began()))
+                    })
                 return
             }
             say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
@@ -196,23 +204,57 @@
             }
         }
 
+        private static func isPasteShortcut(
+            usage: KeyUsage,
+            modifiers: Set<ModifierFamily>
+        ) -> Bool {
+            (usage == .keyV && !modifiers.isDisjoint(with: [.control, .meta]))
+                || (usage == .insert && modifiers.contains(.shift))
+        }
+
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             boostPace()
             if case .open = running {
                 for (key, at) in sortedKeys(in: presses) {
                     guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
                     let modifiers = Self.modifierFamilies(key.modifierFlags)
+                    let locks = Self.locks(key.modifierFlags)
+                    let unmodified = key.charactersIgnoringModifiers
+                    let queued = HardwarePasteGate.QueuedEvent.press(
+                        hid: hid, modifiers: modifiers, locks: locks, unmodified: unmodified)
+                    if pasteGate.enqueue(queued) {
+                        continue
+                    }
                     if let usage = KeyUsage.fromHID(hid),
-                        (usage == .keyV && !modifiers.isDisjoint(with: [.control, .meta]))
-                            || (usage == .insert && modifiers.contains(.shift))
+                        Self.isPasteShortcut(usage: usage, modifiers: modifiers)
                     {
-                        offerClipboard(trigger: .explicitPaste, allowAsyncImage: true)
+                        let deferred = offerClipboard(
+                            trigger: .explicitPaste,
+                            allowAsyncImage: true,
+                            onAsync: { [weak self] in
+                                self?.pasteGate.begin(
+                                    triggerUsage: usage,
+                                    triggerModifiers: modifiers,
+                                    triggerLocks: locks,
+                                    initialEvent: queued)
+                            },
+                            then: { [weak self] outcome in
+                                guard let self else { return }
+                                let ups = self.pasteGate.finish(
+                                    outcome: outcome, into: &self.keyboard)
+                                if !ups.isEmpty {
+                                    self.say(ups, .event(.key, at))
+                                }
+                            })
+                        if deferred {
+                            continue
+                        }
                     }
                     let ups = keyboard.pressHID(
                         hid,
                         modifiers: modifiers,
-                        locks: Self.locks(key.modifierFlags),
-                        unmodified: key.charactersIgnoringModifiers)
+                        locks: locks,
+                        unmodified: unmodified)
                     say(ups, .event(.key, at))
                 }
             }
@@ -231,10 +273,11 @@
             if case .open = running {
                 for (key, _) in sortedKeys(in: presses) {
                     guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
-                    say(
-                        keyboard.releaseHID(
-                            hid,
-                            modifiers: Self.modifierFamilies(key.modifierFlags)))
+                    let modifiers = Self.modifierFamilies(key.modifierFlags)
+                    if pasteGate.enqueue(.release(hid: hid, modifiers: modifiers)) {
+                        continue
+                    }
+                    say(keyboard.releaseHID(hid, modifiers: modifiers))
                 }
             }
             super.pressesEnded(presses, with: event)
@@ -244,6 +287,9 @@
             if case .open = running {
                 for (key, _) in sortedKeys(in: presses) {
                     guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
+                    if pasteGate.enqueue(.release(hid: hid, modifiers: nil)) {
+                        continue
+                    }
                     say(keyboard.releaseHID(hid))
                 }
             }

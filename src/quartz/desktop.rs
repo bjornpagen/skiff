@@ -162,15 +162,35 @@ pub fn build_pasteboard_selection(candidates: Vec<(MimeType, Vec<u8>)>) -> Optio
     Selection::new(chosen).ok()
 }
 
-/// Asynchronous [`ClipboardSink`] forwarding viewer selections to the `quartz-desktop` thread.
+const CLIPBOARD_OWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct ClipboardCommand {
+    selection: Selection,
+    ack: mpsc::SyncSender<()>,
+}
+
+/// [`ClipboardSink`] forwarding viewer selections to the `quartz-desktop` thread and
+/// waiting until `NSPasteboard` has been written so a following `Cmd+V` sees the new clipboard.
 pub struct QuartzClipboard {
-    tx: mpsc::Sender<Selection>,
+    tx: mpsc::Sender<ClipboardCommand>,
 }
 
 impl ClipboardSink for QuartzClipboard {
     fn set_selection(&self, selection: Selection) {
-        if self.tx.send(selection).is_err() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(ClipboardCommand {
+                selection,
+                ack: ack_tx,
+            })
+            .is_err()
+        {
             log::warn!("quartz-desktop thread exited before applying viewer clipboard");
+            return;
+        }
+        if let Err(mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT) {
+            log::warn!("quartz clipboard sync timed out after {CLIPBOARD_OWN_TIMEOUT:?}");
         }
     }
 }
@@ -180,7 +200,7 @@ pub fn spawn(
     sink: Arc<dyn DesktopSink>,
     geometry: Arc<Mutex<DisplayGeometry>>,
 ) -> Result<Arc<dyn ClipboardSink>, String> {
-    let (tx, rx) = mpsc::channel::<Selection>();
+    let (tx, rx) = mpsc::channel::<ClipboardCommand>();
     std::thread::Builder::new()
         .name("quartz-desktop".into())
         .spawn(move || desktop_loop(sink, geometry, rx))
@@ -191,7 +211,7 @@ pub fn spawn(
 fn desktop_loop(
     sink: Arc<dyn DesktopSink>,
     geometry: Arc<Mutex<DisplayGeometry>>,
-    rx: mpsc::Receiver<Selection>,
+    rx: mpsc::Receiver<ClipboardCommand>,
 ) {
     let mut last_change_count: isize = {
         let _pool = AutoreleasePool::new();
@@ -205,14 +225,19 @@ fn desktop_loop(
 
     loop {
         // Wait up to 33ms for an inbound viewer clipboard write, waking immediately if one arrives.
+        let mut acks = Vec::new();
         let mut inbound = match rx.recv_timeout(CURSOR_POLL_INTERVAL) {
-            Ok(sel) => Some(sel),
+            Ok(cmd) => {
+                acks.push(cmd.ack);
+                Some(cmd.selection)
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         // Coalesce bursty inbound clipboard updates to the latest selection.
         while let Ok(newer) = rx.try_recv() {
-            inbound = Some(newer);
+            acks.push(newer.ack);
+            inbound = Some(newer.selection);
         }
 
         let _pool = AutoreleasePool::new();
@@ -223,6 +248,9 @@ fn desktop_loop(
                 last_change_count = new_cc;
                 last_written_count = Some(new_cc);
                 pending_outbound = None;
+            }
+            for ack in acks {
+                let _ = ack.try_send(());
             }
         }
 

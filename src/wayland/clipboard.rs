@@ -170,6 +170,12 @@ mod linux {
     };
 
     const MAX_CONCURRENT_WRITES: usize = 16;
+    const CLIPBOARD_OWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+    struct ClipboardCommand {
+        selection: Selection,
+        ack: mpsc::SyncSender<()>,
+    }
 
     struct NoopClipboardSink;
     impl ClipboardSink for NoopClipboardSink {
@@ -177,17 +183,31 @@ mod linux {
     }
 
     struct WaylandClipboardSink {
-        tx: mpsc::Sender<Selection>,
+        tx: mpsc::Sender<ClipboardCommand>,
         wake: Arc<Wake>,
     }
 
     impl ClipboardSink for WaylandClipboardSink {
         fn set_selection(&self, selection: Selection) {
-            if self.tx.send(selection).is_err() {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if self
+                .tx
+                .send(ClipboardCommand {
+                    selection,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
                 log::error!("Wayland clipboard thread ended: update dropped");
                 return;
             }
             self.wake.signal();
+            if let Err(mpsc::RecvTimeoutError::Timeout) = ack_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT)
+            {
+                log::warn!(
+                    "Wayland clipboard ownership sync timed out after {CLIPBOARD_OWN_TIMEOUT:?}"
+                );
+            }
         }
     }
 
@@ -511,15 +531,24 @@ mod linux {
     }
 
     impl ClipboardWorker {
-        fn run(mut self, rx: mpsc::Receiver<Selection>, wake: Arc<Wake>) -> Result<(), String> {
+        fn run(
+            mut self,
+            rx: mpsc::Receiver<ClipboardCommand>,
+            wake: Arc<Wake>,
+        ) -> Result<(), String> {
             loop {
                 wake.drain();
                 let mut latest = None;
-                while let Ok(sel) = rx.try_recv() {
-                    latest = Some(sel);
+                let mut acks = Vec::new();
+                while let Ok(cmd) = rx.try_recv() {
+                    latest = Some(cmd.selection);
+                    acks.push(cmd.ack);
                 }
                 if let Some(sel) = latest {
                     self.own(sel)?;
+                    for ack in acks {
+                        let _ = ack.try_send(());
+                    }
                 }
 
                 self.queue
@@ -666,9 +695,11 @@ mod linux {
                 }
             }
             self.pending_self_selections = self.pending_self_selections.saturating_add(1);
+            // Complete a Wayland roundtrip so the compositor registers the new data source
+            // before any subsequent input event on the separate input connection pastes it.
             self.queue
-                .flush()
-                .map_err(|e| format!("Wayland clipboard own flush: {e}"))?;
+                .roundtrip(&mut self.state)
+                .map_err(|e| format!("Wayland clipboard own roundtrip: {e}"))?;
             Ok(())
         }
 

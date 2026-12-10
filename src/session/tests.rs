@@ -445,6 +445,74 @@ async fn control_routes_tablet_through_input_state_and_selection_to_clipboard_si
 }
 
 #[tokio::test]
+async fn selection_synchronizes_before_following_paste_input() {
+    struct SyncingClip {
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl ClipboardSink for SyncingClip {
+        fn set_selection(&self, _selection: Selection) {
+            // Simulate backend ownership round-trip before returning.
+            std::thread::sleep(Duration::from_millis(15));
+            self.order.lock().push("selection_owned");
+        }
+    }
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel();
+    desk.set_input(Some(in_tx));
+    desk.set_clipboard(Some(Arc::new(SyncingClip {
+        order: order.clone(),
+    })));
+
+    let input_order = order.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let consumer = std::thread::spawn(move || {
+        while let Ok(ev) = in_rx.recv() {
+            if matches!(ev, DesktopInput::Key(_)) {
+                input_order.lock().push("paste_key");
+                let _ = done_tx.send(());
+                break;
+            }
+        }
+    });
+
+    let mut peer = Peer::open(&desk).await;
+    let _cap = peer.open_greeted().await;
+
+    let sel = Selection::new(vec![Representation::text(
+        MimeType::parse("text/plain").unwrap(),
+        "fresh-from-safari",
+    )
+    .unwrap()])
+    .unwrap();
+    // Send Selection and paste key back-to-back in one write.
+    let mut batch = Up::Selection(sel).encode_framed().unwrap();
+    batch.extend(
+        Up::KeyboardEnter(KeyboardEnter::new(vec![KeyUsage::ControlLeft], vec![]).unwrap())
+            .encode_framed()
+            .unwrap(),
+    );
+    batch.extend(
+        Up::Key(Key {
+            usage: KeyUsage::KeyV,
+            state: KeyState::Pressed,
+        })
+        .encode_framed()
+        .unwrap(),
+    );
+    peer.socket.write_all(&batch).await.unwrap();
+    done_rx.await.unwrap();
+    consumer.join().unwrap();
+
+    assert_eq!(
+        order.lock().as_slice(),
+        &["selection_owned", "paste_key"],
+        "clipboard ownership must complete before a back-to-back paste key reaches the input thread"
+    );
+}
+
+#[tokio::test]
 async fn control_writer_overflow_vacates_seat_immediately_without_zombie_reader() {
     let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
     let (in_tx, in_rx) = mpsc::channel();
