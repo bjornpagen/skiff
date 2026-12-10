@@ -17,7 +17,7 @@ mod screen;
 mod tests;
 
 #[cfg(target_os = "linux")]
-pub use capture::{WaylandCaptureFactory, WaylandCapturer};
+pub use capture::WaylandCaptureFactory;
 #[cfg(target_os = "linux")]
 pub use screen::WaylandScreen;
 

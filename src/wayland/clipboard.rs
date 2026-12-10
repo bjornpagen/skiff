@@ -147,7 +147,7 @@ pub fn build_selection(items: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
 mod linux {
     use super::*;
     use crate::backend::{ClipboardSink, DesktopSink};
-    use crate::seat::{wake_pipe, Wake};
+    use crate::seat::wake::{wake_pipe, Wake};
     use crate::wayland::connect_wayland;
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};

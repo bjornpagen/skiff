@@ -28,7 +28,7 @@ mod tests;
 mod text;
 
 #[cfg(target_os = "linux")]
-pub use capture::{Capturer, X11CaptureFactory};
+pub use capture::X11CaptureFactory;
 #[cfg(target_os = "linux")]
 pub use screen::Screen;
 
