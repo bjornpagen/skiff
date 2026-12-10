@@ -432,7 +432,7 @@
             if micWanted {
                 say([.mic(.on)])
             }
-            offerClipboard()
+            offerClipboard(trigger: .automatic)
         }
 
         func notifyEvent(_ event: ViewerEvent, sessionID: UInt64) {
@@ -516,11 +516,11 @@
             Self.clipboardRegister.take(selection, into: MacPasteboard())
         }
 
-        private func offerClipboard() {
+        private func offerClipboard(trigger: ClipboardTrigger) {
             guard case .open = running else { return }
             let board = MacPasteboard()
             if let selection = Self.clipboardRegister.offer(
-                board, session: running.clipboardSessionState)
+                board, session: running.clipboardSessionState, trigger: trigger)
             {
                 say([.selection(selection)])
             }
@@ -639,10 +639,9 @@
             updateSceneActivity()
             switch name {
             case NSWindow.didBecomeKeyNotification:
-                Self.clipboardRegister.resetDenied()
                 window?.makeFirstResponder(self)
                 see()
-                offerClipboard()
+                offerClipboard(trigger: .automatic)
             case NSWindow.didResignKeyNotification:
                 releaseFocus()
                 see()
@@ -805,10 +804,10 @@
                 say(keyboard.repeatKey(usage: usage, modifiers: mods, locks: locks))
             } else {
                 if let usage = KeyUsage.fromMacVirtualKey(event.keyCode),
-                    (usage == .keyV || usage == .insert),
-                    !mods.isDisjoint(with: [.control, .meta, .shift])
+                    (usage == .keyV && !mods.isDisjoint(with: [.control, .meta]))
+                        || (usage == .insert && mods.contains(.shift))
                 {
-                    offerClipboard()
+                    offerClipboard(trigger: .explicitPaste)
                 }
                 say(
                     keyboard.pressMacVirtualKey(
@@ -894,7 +893,7 @@
 
         override func mouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
-            offerClipboard()
+            offerClipboard(trigger: .automatic)
             if handleIfTablet(event) { return }
             handleMouseButton(event, forced: (.primary, true))
         }
@@ -911,7 +910,7 @@
 
         override func rightMouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
-            offerClipboard()
+            offerClipboard(trigger: .automatic)
             if handleIfTablet(event) { return }
             handleMouseButton(event, forced: (.secondary, true))
         }
@@ -928,9 +927,9 @@
 
         override func otherMouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
-            offerClipboard()
-            if handleIfTablet(event) { return }
             let button = Self.otherButton(for: event.buttonNumber)
+            offerClipboard(trigger: button == .tertiary ? .explicitPaste : .automatic)
+            if handleIfTablet(event) { return }
             handleMouseButton(event, forced: button.map { ($0, true) })
         }
 

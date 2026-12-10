@@ -3,7 +3,7 @@
 //! `wl_shm` (`memfd_create`) buffers.
 //!
 //! - Collects compositor-reported `damage` rects into [`crate::video::Damage`].
-//! - Implements [`crate::backend::Capture`] with pollable Wayland socket fd (`fd() -> Some`),
+//! - Implements [`crate::backend::Capture`] with pollable Wayland socket fd (`EventSource::Poll`),
 //!   idle pause/resume (`set_active`), parallel band conversion (`Rows::convert_bands`), and
 //!   clean `snapshot()`.
 //! - Captures hardware cursor shapes via `ext_image_copy_capture_cursor_session_v1` and pushes
@@ -97,9 +97,8 @@ pub fn cursor_from_shm_bgra(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::backend::{Capture, CaptureFactory, DesktopSink};
+    use crate::backend::{Capture, CaptureFactory, DesktopSink, EventSource};
     use crate::convert::{Rows, I420};
-    use crate::seat::Waitable;
     use crate::video::{ActiveMap, Band, Damage, Pending};
     use crate::wayland::{connect_wayland, pack_size};
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
@@ -1174,8 +1173,12 @@ mod linux {
             (self.width, self.height)
         }
 
-        fn fd(&self) -> Option<Waitable<'_>> {
-            Some(self.conn.as_fd())
+        fn event_source(&self) -> EventSource<'_> {
+            if self.needs_rebuild {
+                EventSource::Ready
+            } else {
+                EventSource::Poll(self.conn.as_fd())
+            }
         }
 
         fn pump(&mut self) -> Result<(), String> {

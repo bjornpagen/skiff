@@ -108,51 +108,157 @@ import Testing
         #endif
     }
 
-    @Test func onScreenKeyboardVirtualAnchorComposesSettlesAndDeletes() {
+    @Test func onScreenKeyboardRollingCushionSupportsRepeatedBackspaceAndWisprFlowProxy() {
         var osk = OnScreenKeyboard()
-        // Empty composing still exposes the 1-char virtual anchor (" ") so UITextInput /
-        // RTIInputSystemSession / Wispr Flow always see non-empty documentContextBeforeInput!
-        #expect(osk.documentText == " ")
-        #expect(osk.documentUTF16Length == 1)
+        let initial = OnScreenKeyboard.targetCushionCount
+        #expect(osk.cushionCount == initial)
+        #expect(osk.documentUTF16Length == initial)
+        #expect(osk.selectedUTF16Range == initial..<initial)
         #expect(osk.markedUTF16Range == nil)
-        #expect(osk.documentSubstring(in: 0..<1) == " ")
-        #expect(osk.deleteBackward() == .delete(before: 1, after: 0))
+        #expect(osk.normalizationNeed == .none)
+        #expect(osk.documentSubstring(in: (initial - 1)..<initial) == " ")
+
+        // Simulate an out-of-process third-party keyboard extension (e.g. Wispr Flow) whose local
+        // UITextDocumentProxy optimistically removes 1 char per deleteBackward() and receives a
+        // fresh snapshot whenever TextEntry asynchronously runs normalize() at low-water.
+        var proxyBeforeInput = osk.documentText
+        var remoteDeletes = 0
+        var normalizations = 0
+        for _ in 0..<500 {
+            #expect(!proxyBeforeInput.isEmpty, "proxy context must never drain to empty")
+            // iPadOS 27+ selects the last code unit right before calling deleteBackward().
+            let len = osk.documentUTF16Length
+            osk.selectDocumentRange((len - 1)..<len)
+            #expect(osk.selection == .trailing(utf16Count: 1))
+            #expect(osk.selectedUTF16Range == (len - 1)..<len)
+
+            let emitted = osk.deleteBackward()
+            #expect(emitted == [.delete(before: 1, after: 0)])
+            remoteDeletes += 1
+            #expect(osk.selection == .caretAtEnd)
+            #expect(osk.cushionCount >= 1)
+            #expect(osk.documentUTF16Length >= 1)
+
+            proxyBeforeInput.removeLast()
+            if osk.normalizationNeed == .immediate {
+                let normalized = osk.normalize()
+                #expect(normalized)
+                proxyBeforeInput = osk.documentText
+                normalizations += 1
+                #expect(osk.cushionCount == initial)
+                #expect(osk.normalizationNeed == .none)
+            }
+        }
+        #expect(remoteDeletes == 500)
+        #expect(normalizations > 5)
+        #expect(!proxyBeforeInput.isEmpty)
+
+        // Idle normalization refills when cushion dropped below idleCushionFloor.
+        var idleOsk = OnScreenKeyboard()
+        for _ in 0..<(OnScreenKeyboard.targetCushionCount - OnScreenKeyboard.idleCushionFloor) {
+            #expect(idleOsk.deleteBackward() == [.delete(before: 1, after: 0)])
+            #expect(idleOsk.normalizationNeed == .none)
+        }
+        #expect(idleOsk.deleteBackward() == [.delete(before: 1, after: 0)])
+        #expect(idleOsk.normalizationNeed == .whenIdle)
+        let idleNormalized = idleOsk.normalize()
+        #expect(idleNormalized)
+        #expect(idleOsk.cushionCount == initial)
+        #expect(idleOsk.normalizationNeed == .none)
+
+        // OS hold-to-delete acceleration selecting all synthetic cushion spaces MUST clamp to 1
+        // remote delete and request immediate proxy sync rather than nuking 64 remote chars!
+        var accel = OnScreenKeyboard()
+        accel.selectDocumentRange(0..<accel.documentUTF16Length)
+        #expect(accel.deleteBackward() == [.delete(before: 1, after: 0)])
+        #expect(accel.cushionCount == initial - 1)
+        #expect(accel.normalizationNeed == .immediate)
+        let accelNormalized = accel.normalize()
+        #expect(accelNormalized)
+        #expect(accel.cushionCount == initial)
 
         // Pure insertion at offset 0 (0..<0) MUST NOT emit a spurious backward delete!
-        #expect(osk.replaceDocumentRange(0..<0, with: "") == [])
-        #expect(osk.replaceDocumentRange(0..<0, with: "hello") == [.commit("hello")])
+        var pure = OnScreenKeyboard()
+        #expect(pure.replaceDocumentRange(0..<0, with: "") == [])
+        #expect(pure.replaceDocumentRange(0..<0, with: "hello") == [.commit("hello")])
+        #expect(pure.history == "hello")
+        #expect(pure.normalizationNeed == .immediate)
+        let pureNormalized = pure.normalize()
+        #expect(pureNormalized)
 
-        // Deleting the virtual anchor via UITextInput.replace(0..<1, withText: "") also emits
-        // backward delete!
-        #expect(osk.replaceDocumentRange(0..<1, with: "") == [.delete(before: 1, after: 0)])
-        #expect(osk.replaceDocumentRange(0..<1, with: " ") == [])
-        #expect(osk.replaceDocumentRange(0..<1, with: " hi") == [.commit("hi")])
+        // Cushion boundary edits: preserving space prefix emits no delete; replacing cushion
+        // emits exactly 1 delete plus replacement text.
+        var boundary = OnScreenKeyboard()
+        let end = boundary.documentUTF16Length
+        #expect(boundary.replaceDocumentRange((end - 1)..<end, with: " ") == [])
+        #expect(boundary.replaceDocumentRange((end - 1)..<end, with: " hi") == [.commit("hi")])
+        #expect(boundary.history == "hi")
+        boundary.dismissed()
+        let end2 = boundary.documentUTF16Length
         #expect(
-            osk.replaceDocumentRange(0..<1, with: "x")
+            boundary.replaceDocumentRange((end2 - 1)..<end2, with: "x")
                 == [.delete(before: 1, after: 0), .commit("x")])
+        #expect(boundary.history == "x")
 
-        osk.compose("hel")
-        #expect(osk.composing == "hel")
-        #expect(osk.documentText == " hel")
-        #expect(osk.documentUTF16Length == 4)
-        #expect(osk.markedUTF16Range == 1..<4)
-        #expect(osk.documentSubstring(in: 1..<4) == "hel")
-        #expect(osk.deleteBackward() == nil)
-        #expect(osk.composing == "he")
-        #expect(osk.replace(1..<2, with: "i") == .commit("hi"))
-        #expect(osk.composing.isEmpty)
-        #expect(osk.documentUTF16Length == 1)
+        // Wispr Flow word rewrite inside history strips common prefix and deletes exact chars!
+        var rewrite = OnScreenKeyboard()
+        #expect(rewrite.insert("teh") == [.commit("teh")])
+        let rStart = rewrite.cushionCount
+        let rEnd = rewrite.documentUTF16Length
+        #expect(
+            rewrite.replaceDocumentRange(rStart..<rEnd, with: "the")
+                == [.delete(before: 2, after: 0), .commit("he")])
+        #expect(rewrite.history == "the")
 
-        osk.compose("abc")
-        #expect(osk.replaceDocumentRange(2..<4, with: "z") == [.commit("az")])
-        #expect(osk.composing.isEmpty)
+        // Emoji (2 UTF-16 code units, 1 Character): iPadOS selects (len-2)..<len and deletes 1 char!
+        #expect(rewrite.insert("😀") == [.commit("😀")])
+        let emojiEnd = rewrite.documentUTF16Length
+        rewrite.selectDocumentRange((emojiEnd - 2)..<emojiEnd)
+        #expect(rewrite.deleteBackward() == [.delete(before: 1, after: 0)])
+        #expect(rewrite.history == "the")
 
-        osk.compose("world")
-        #expect(osk.settle() == .commit("world"))
-        #expect(osk.insert("") == nil)
-        osk.compose("dropped")
-        osk.dismissed()
-        #expect(osk.composing.isEmpty)
+        // Return (\n) clears history so documentContextBeforeInput never ends in a newline,
+        // and flags immediate async proxy sync so subsequent Backspace works immediately.
+        #expect(rewrite.insert("\n") == [.commit("\n")])
+        #expect(rewrite.history.isEmpty)
+        #expect(rewrite.normalizationNeed == .immediate)
+        let rewriteNormalized = rewrite.normalize()
+        #expect(rewriteNormalized)
+        #expect(rewrite.deleteBackward() == [.delete(before: 1, after: 0)])
+
+        // Active IME composition suppresses normalization until settled or dismissed.
+        var ime = OnScreenKeyboard()
+        for _ in 0..<50 { _ = ime.deleteBackward() }
+        #expect(ime.normalizationNeed == .immediate)
+        ime.compose("hel")
+        #expect(ime.composing == "hel")
+        #expect(ime.normalizationNeed == .none)
+        let imeNormalized = ime.normalize()
+        #expect(!imeNormalized)
+        let cStart = ime.settledUTF16Length
+        #expect(ime.markedUTF16Range == cStart..<(cStart + 3))
+        #expect(ime.documentSubstring(in: cStart..<(cStart + 3)) == "hel")
+        #expect(ime.deleteBackward() == [])
+        #expect(ime.composing == "he")
+        #expect(ime.replace(1..<2, with: "i") == [.commit("hi")])
+        #expect(ime.composing.isEmpty)
+        #expect(ime.history == "hi")
+        #expect(ime.normalizationNeed == .immediate)
+
+        ime.compose("abc")
+        let abcStart = ime.settledUTF16Length
+        #expect(ime.replaceDocumentRange((abcStart + 1)..<(abcStart + 3), with: "z") == [.commit("az")])
+        #expect(ime.composing.isEmpty)
+
+        ime.compose("world")
+        #expect(ime.settle() == [.commit("world")])
+        #expect(ime.insert("") == [])
+        ime.compose("dropped")
+        ime.dismissed()
+        #expect(ime.composing.isEmpty)
+        #expect(ime.history.isEmpty)
+        #expect(ime.cushionCount == initial)
+        #expect(ime.normalizationNeed == .none)
     }
 
     @Test func screenShowingStaysLiveAcrossVisibilityChangesWithoutFramesAndDimsOnlyOnSessionStop()

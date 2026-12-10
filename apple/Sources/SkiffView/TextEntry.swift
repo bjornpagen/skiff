@@ -7,6 +7,12 @@
         private final class Position: UITextPosition {
             let offset: Int
             init(_ offset: Int) { self.offset = offset }
+
+            override func isEqual(_ object: Any?) -> Bool {
+                (object as? Position)?.offset == offset
+            }
+
+            override var hash: Int { offset.hashValue }
         }
 
         private final class Span: UITextRange {
@@ -19,9 +25,37 @@
             override var start: UITextPosition { Position(from) }
             override var end: UITextPosition { Position(to) }
             override var isEmpty: Bool { from == to }
+
+            override func isEqual(_ object: Any?) -> Bool {
+                guard let other = object as? Span else { return false }
+                return from == other.from && to == other.to
+            }
+
+            override var hash: Int {
+                var hasher = Hasher()
+                hasher.combine(from)
+                hasher.combine(to)
+                return hasher.finalize()
+            }
         }
 
+        private enum NormalizeSchedule {
+            case idle
+            case nextTurn
+            case debounced(Timer)
+
+            mutating func cancel() {
+                if case .debounced(let timer) = self {
+                    timer.invalidate()
+                }
+                self = .idle
+            }
+        }
+
+        private static let idleNormalizeDelay: TimeInterval = 0.25
+
         private var keyboard = OnScreenKeyboard()
+        private var normalizeSchedule = NormalizeSchedule.idle
         private let type: (Typed) -> Void
         private let firstResponder: (Bool) -> Void
 
@@ -38,6 +72,10 @@
             fatalError("a text entry is made by its screen")
         }
 
+        isolated deinit {
+            normalizeSchedule.cancel()
+        }
+
         override var canBecomeFirstResponder: Bool { true }
 
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
@@ -52,6 +90,7 @@
         override func resignFirstResponder() -> Bool {
             let resigned = super.resignFirstResponder()
             if resigned {
+                normalizeSchedule.cancel()
                 keyboard.dismissed()
                 firstResponder(false)
             }
@@ -62,13 +101,69 @@
 
         // Per Apple's UITextInput contract, inputDelegate change notifications are strictly
         // for external mutations, NEVER called re-entrantly inside UITextInput callbacks
-        // initiated by UIKit / third-party keyboards (e.g. Wispr Flow).
+        // initiated by UIKit / third-party keyboards (e.g. Wispr Flow). Rolling-cushion
+        // normalization is scheduled asynchronously on a later main-loop turn.
+        private func scheduleNormalizationIfNeeded() {
+            guard isFirstResponder else {
+                normalizeSchedule.cancel()
+                return
+            }
+            switch keyboard.normalizationNeed {
+            case .none:
+                normalizeSchedule.cancel()
+            case .immediate:
+                switch normalizeSchedule {
+                case .nextTurn:
+                    return
+                case .idle, .debounced:
+                    normalizeSchedule.cancel()
+                    normalizeSchedule = .nextTurn
+                    DispatchQueue.main.async { [weak self] in
+                        self?.runScheduledNormalization(expectedImmediate: true)
+                    }
+                }
+            case .whenIdle:
+                switch normalizeSchedule {
+                case .nextTurn:
+                    return
+                case .idle, .debounced:
+                    normalizeSchedule.cancel()
+                    let timer = Timer(
+                        timeInterval: Self.idleNormalizeDelay, repeats: false
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.runScheduledNormalization(expectedImmediate: false)
+                        }
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    normalizeSchedule = .debounced(timer)
+                }
+            }
+        }
+
+        private func runScheduledNormalization(expectedImmediate: Bool) {
+            switch (expectedImmediate, normalizeSchedule) {
+            case (true, .nextTurn), (false, .debounced):
+                normalizeSchedule = .idle
+            case (true, .idle), (true, .debounced), (false, .idle), (false, .nextTurn):
+                return
+            }
+            guard isFirstResponder, keyboard.normalizationNeed != .none else { return }
+            inputDelegate?.textWillChange(self)
+            inputDelegate?.selectionWillChange(self)
+            _ = keyboard.normalize()
+            inputDelegate?.selectionDidChange(self)
+            inputDelegate?.textDidChange(self)
+        }
+
         func insertText(_ text: String) {
-            if let typed = keyboard.insert(text) { type(typed) }
+            for typed in keyboard.insert(text) { type(typed) }
+            scheduleNormalizationIfNeeded()
         }
 
         func deleteBackward() {
-            if let typed = keyboard.deleteBackward() { type(typed) }
+            for typed in keyboard.deleteBackward() { type(typed) }
+            scheduleNormalizationIfNeeded()
         }
 
         var autocorrectionType = UITextAutocorrectionType.no
@@ -104,11 +199,26 @@
             for typed in keyboard.replaceDocumentRange(span, with: text) {
                 type(typed)
             }
+            scheduleNormalizationIfNeeded()
         }
 
         var selectedTextRange: UITextRange? {
-            get { Span(length, length) }
-            set {}
+            get {
+                let range = keyboard.selectedUTF16Range
+                return Span(range.lowerBound, range.upperBound)
+            }
+            set {
+                if let newValue {
+                    if let range = span(of: newValue) {
+                        keyboard.selectDocumentRange(range)
+                    } else {
+                        keyboard.selectDocumentRange(0..<0)
+                    }
+                } else {
+                    keyboard.selectDocumentRange(nil)
+                }
+                scheduleNormalizationIfNeeded()
+            }
         }
 
         var markedTextRange: UITextRange? {
@@ -118,10 +228,12 @@
 
         func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
             keyboard.compose(markedText ?? "")
+            scheduleNormalizationIfNeeded()
         }
 
         func unmarkText() {
-            if let typed = keyboard.settle() { type(typed) }
+            for typed in keyboard.settle() { type(typed) }
+            scheduleNormalizationIfNeeded()
         }
 
         var beginningOfDocument: UITextPosition { Position(0) }

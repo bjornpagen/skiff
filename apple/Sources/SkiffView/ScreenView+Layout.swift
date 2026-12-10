@@ -40,7 +40,7 @@
             if micWanted {
                 say([.mic(.on)])
             }
-            offerClipboard(allowAsyncImage: true)
+            offerClipboard(trigger: .cachedOnly)
         }
 
         func notifyEvent(_ event: ViewerEvent, sessionID: UInt64) {
@@ -112,80 +112,115 @@
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
-        func offerClipboard(allowAsyncImage: Bool = false) {
-            guard sceneActivity == .foregroundActive,
-                window?.windowScene?.activationState == .foregroundActive,
-                case .open(let active) = running
-            else { return }
+        func offerClipboard(
+            trigger: ClipboardTrigger,
+            allowAsyncImage: Bool = false,
+            then afterSync: (@MainActor () -> Void)? = nil
+        ) {
+            guard case .open(let active) = running else {
+                afterSync?()
+                return
+            }
             let board = DevicePasteboard()
             let count = board.changeCount
             let sessionID = active.id
 
             switch Self.clipboardRegister.lookup(
-                changeCount: count, session: running.clipboardSessionState)
+                changeCount: count,
+                session: running.clipboardSessionState,
+                trigger: trigger)
             {
             case .skip:
+                afterSync?()
                 return
             case .send(let cached):
                 say([.selection(cached)])
+                afterSync?()
                 return
             case .readNeeded:
                 break
             }
 
+            guard sceneActivity == .foregroundActive,
+                window?.windowScene?.activationState == .foregroundActive
+            else {
+                afterSync?()
+                return
+            }
             if board.isConcealed {
                 Self.clipboardRegister.recordConcealed(changeCount: count)
+                afterSync?()
                 return
             }
             if !board.hasReadableContent {
                 Self.clipboardRegister.recordEmpty(changeCount: count)
+                afterSync?()
                 return
             }
-            // Deduplicate concurrent off-main-actor reads for the same (sessionID, changeCount).
-            if let inFlight = clipboardReadInFlight,
-                inFlight.sessionID == sessionID,
-                inFlight.changeCount == count
+            // Deduplicate concurrent off-main-actor reads for the same (sessionID, changeCount)
+            // without dropping explicit-paste continuations waiting on this read.
+            if case .reading(let activeSessionID, let activeCount, let task, var continuations) =
+                clipboardRead,
+                activeSessionID == sessionID,
+                activeCount == count
             {
+                if let afterSync {
+                    continuations.append(afterSync)
+                    clipboardRead = .reading(
+                        sessionID: activeSessionID,
+                        changeCount: activeCount,
+                        task: task,
+                        continuations: continuations)
+                }
                 return
             }
-            clipboardReadInFlight = (sessionID, count)
-            clipboardTask?.cancel()
 
+            clipboardRead.cancel()
             let transcodeImages = allowAsyncImage || board.needsAsyncImageTranscode
-            clipboardTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
                 let result = DevicePasteboard.readSelectionOffMain(
                     allowImageTranscode: transcodeImages)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    if let inFlight = self.clipboardReadInFlight,
-                        inFlight.sessionID == sessionID,
-                        inFlight.changeCount == count
+                    let continuations: [@MainActor () -> Void]
+                    if case .reading(let activeSessionID, let activeCount, _, let pending) =
+                        self.clipboardRead,
+                        activeSessionID == sessionID,
+                        activeCount == count
                     {
-                        self.clipboardReadInFlight = nil
+                        continuations = pending
+                        self.clipboardRead = .idle
+                    } else {
+                        continuations = []
                     }
                     guard !Task.isCancelled,
                         case .open(let current) = self.running,
-                        current.id == sessionID,
-                        DevicePasteboard().changeCount == count
+                        current.id == sessionID
                     else { return }
-                    switch result {
-                    case .selection(let selection):
-                        if Self.clipboardRegister.recordLocal(
-                            selection, changeCount: count, sessionID: sessionID)
-                        {
-                            self.say([.selection(selection)])
+                    if DevicePasteboard().changeCount == count {
+                        switch result {
+                        case .selection(let selection):
+                            if Self.clipboardRegister.recordLocal(
+                                selection, changeCount: count, sessionID: sessionID)
+                            {
+                                self.say([.selection(selection)])
+                            }
+                        case .empty:
+                            Self.clipboardRegister.recordEmpty(changeCount: count)
+                        case .denied:
+                            Self.clipboardRegister.recordDenied(changeCount: count)
                         }
-                    case .empty:
-                        Self.clipboardRegister.recordEmpty(changeCount: count)
-                    case .denied:
-                        Self.clipboardRegister.recordDenied(changeCount: count)
+                    }
+                    for run in continuations {
+                        run()
                     }
                 }
             }
-        }
-
-        @objc func pasteboardChanged(_ notification: Notification) {
-            Task { [weak self] in self?.offerClipboard(allowAsyncImage: true) }
+            clipboardRead = .reading(
+                sessionID: sessionID,
+                changeCount: count,
+                task: task,
+                continuations: afterSync.map { [$0] } ?? [])
         }
     }
 #endif

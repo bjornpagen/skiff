@@ -27,16 +27,30 @@ pub trait ClipboardSink: Send + Sync + 'static {
     fn set_selection(&self, selection: Selection);
 }
 
+/// How the capture loop waits for the next backend event when pacing chooses [`crate::video::pacing::On::Event`].
+///
+/// Unifies pull-based OS fds, push-based wake sources, and already-buffered userspace
+/// events into one closed sum type so blocking in `poll` while events sit buffered in
+/// userspace is unrepresentable.
+pub enum EventSource<'a> {
+    /// Backend already holds buffered userspace events or unsubtracted damage;
+    /// skip blocking in `poll` and pump immediately.
+    Ready,
+    /// Pull-based backend with no buffered userspace events; wait on this OS descriptor
+    /// alongside `Desk::waker`.
+    Poll(Waitable<'a>),
+    /// Push-based backend (e.g. macOS ScreenCaptureKit) that wakes `Desk::waker` directly.
+    Push,
+}
+
 /// Platform screen-capture source (supports both pull-based X11/Wayland SHM and push-based
 /// macOS ScreenCaptureKit / Wayland PipeWire).
 pub trait Capture: Send {
     fn size(&self) -> (u32, u32);
 
-    /// Optional pollable OS descriptor for pull-based backends.
-    ///
-    /// Push-based backends (e.g. macOS ScreenCaptureKit) return `None` and call `desk.wake()`
-    /// whenever a new frame or resize arrives.
-    fn fd(&self) -> Option<Waitable<'_>>;
+    /// Reports whether the backend already has buffered userspace work (`Ready`), exposes a
+    /// pollable OS descriptor (`Poll`), or wakes `Desk` via push callbacks (`Push`).
+    fn event_source(&self) -> EventSource<'_>;
 
     /// Drains backend events and updates pending damage / rebuild flags without blocking.
     fn pump(&mut self) -> Result<(), String>;

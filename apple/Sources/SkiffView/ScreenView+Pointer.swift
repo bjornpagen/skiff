@@ -334,8 +334,10 @@
             pressing = .at(at)
             let held = Button.down(inMouseMask: event.buttonMask.rawValue)
             let newlyPressed = held.subtracting(pointer.heldButtons)
-            if newlyPressed.contains(.secondary) || newlyPressed.contains(.tertiary) {
-                offerClipboard()
+            if newlyPressed.contains(.tertiary) {
+                offerClipboard(trigger: .explicitPaste, allowAsyncImage: true)
+            } else if newlyPressed.contains(.secondary) {
+                offerClipboard(trigger: .automatic)
             }
             withPoint(at: at, stamp) { place, surface, desk in
                 pointer.mouse(at: place, holding: held, on: surface, of: desk)
@@ -346,9 +348,6 @@
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             takeKeys()
             boostPace()
-            // O(1) changeCount check catches Split View / Stage Manager / Universal Clipboard
-            // copies from Safari the instant the user touches Skiff.
-            offerClipboard()
             let stamp: Stamp = event.map { .event(.pointer, $0.timestamp) } ?? .untimed
 
             // Independent `if` checks so simultaneous indirect mouse + Pencil both work cleanly.
@@ -475,11 +474,24 @@
             case (.tap, _), (.hold, _):
                 return
             }
-            if button == .secondary || button == .tertiary {
-                offerClipboard()
-            }
-            withPoint(at: recognizer.location(in: self), stamp) { place, surface, desk in
-                pointer.click(button, at: place, on: surface, of: desk)
+            let location = recognizer.location(in: self)
+            switch button {
+            case .tertiary:
+                offerClipboard(trigger: .explicitPaste, allowAsyncImage: true) { [weak self] in
+                    guard let self else { return }
+                    self.withPoint(at: location, stamp) { place, surface, desk in
+                        self.pointer.click(.tertiary, at: place, on: surface, of: desk)
+                    }
+                }
+            case .secondary:
+                offerClipboard(trigger: .automatic)
+                withPoint(at: location, stamp) { place, surface, desk in
+                    pointer.click(.secondary, at: place, on: surface, of: desk)
+                }
+            case .primary, .back, .forward:
+                withPoint(at: location, stamp) { place, surface, desk in
+                    pointer.click(button, at: place, on: surface, of: desk)
+                }
             }
         }
 

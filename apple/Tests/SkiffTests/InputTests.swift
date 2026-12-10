@@ -672,87 +672,94 @@ private struct ReferenceDaemonInputState {
         board.changeCount = 10
 
         // 1. Detached & connecting sessions MUST NEVER read or consume changeCount!
-        #expect(register.offer(board, session: .detached) == nil)
-        #expect(register.offer(board, session: .connecting(1)) == nil)
+        #expect(register.offer(board, session: .detached, trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .connecting(1), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 0)
 
-        // 2. Once session 1 opens (Down.open arrived), pre-existing clipboard is read & sent once.
-        #expect(register.offer(board, session: .open(1)) == sel1)
+        // 2. `.cachedOnly` (e.g. iOS session open / reconnect) NEVER reads an unseen pasteboard!
+        #expect(register.offer(board, session: .open(1), trigger: .cachedOnly) == nil)
+        #expect(board.readCount == 0)
+
+        // 3. Explicit paste or automatic trigger on session 1 reads & sends once.
+        #expect(register.offer(board, session: .open(1), trigger: .explicitPaste) == sel1)
         #expect(board.readCount == 1)
-        #expect(register.offer(board, session: .open(1)) == nil)
+        #expect(register.offer(board, session: .open(1), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 1)
 
-        // 3. Reconnect to session 2 with unchanged local clipboard: delivers cached selection
-        //    to session 2 WITHOUT re-reading UIPasteboard (no extra paste-permission prompt!).
-        #expect(register.offer(board, session: .detached) == nil)
-        #expect(register.offer(board, session: .connecting(2)) == nil)
-        #expect(register.offer(board, session: .open(2)) == sel1)
+        // 4. Reconnect to session 2 with unchanged local clipboard: `.cachedOnly` delivers cached
+        //    selection to session 2 WITHOUT re-reading UIPasteboard (zero paste prompts!).
+        #expect(register.offer(board, session: .detached, trigger: .cachedOnly) == nil)
+        #expect(register.offer(board, session: .connecting(2), trigger: .cachedOnly) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == sel1)
         #expect(board.readCount == 1)
-        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == nil)
         #expect(board.readCount == 1)
 
-        // 4. Denied read caches transiently for the same changeCount (no XPC storm on every
-        //    touch!), and retries once scene re-activates (resetDenied) or changeCount advances!
+        // 5. Denied read is permanently silenced for `.cachedOnly` and `.automatic` (no modal
+        //    re-prompt loop!), and ONLY retries on `.explicitPaste` or a new `changeCount`!
         board.result = .denied
         board.changeCount = 11
-        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
         #expect(board.readCount == 2)
-        // Repeated offers while denied with same changeCount do NOT re-query pasteboard!
-        #expect(register.offer(board, session: .open(2)) == nil)
+        // Repeated `.cachedOnly` and `.automatic` offers NEVER re-query pasteboard!
+        #expect(register.offer(board, session: .open(2), trigger: .cachedOnly) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .open(3), trigger: .automatic) == nil)
         #expect(board.readCount == 2)
-        // Scene re-activation clears transient denied cache -> retries and succeeds!
-        register.resetDenied()
+        // Explicit user paste retries the previously denied changeCount and succeeds!
         board.result = .selection(sel2)
-        #expect(register.offer(board, session: .open(2)) == sel2)
+        #expect(register.offer(board, session: .open(2), trigger: .explicitPaste) == sel2)
         #expect(board.readCount == 3)
-        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 3)
 
-        // 5. Genuinely empty pasteboard caches .empty(changeCount) and does not re-scan.
+        // 6. Genuinely empty pasteboard caches .empty(changeCount) and does not re-scan.
         board.result = .empty
         board.changeCount = 12
-        #expect(register.offer(board, session: .open(2)) == nil)
-        #expect(register.offer(board, session: .open(2)) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .automatic) == nil)
+        #expect(register.offer(board, session: .open(2), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 4)
 
-        // 6. Background -> copy new text -> return -> new session connecting -> open:
-        //    detached & connecting never eat the new changeCount; .open(3) syncs sel2!
+        // 7. Background -> copy new text -> return -> new session connecting -> open:
+        //    detached & connecting never eat the new changeCount; `.cachedOnly` never reads it;
+        //    `.explicitPaste` syncs sel2!
         board.result = .selection(sel2)
         board.changeCount = 13
-        #expect(register.offer(board, session: .detached) == nil)
-        #expect(register.offer(board, session: .connecting(3)) == nil)
+        #expect(register.offer(board, session: .detached, trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .connecting(3), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .open(3), trigger: .cachedOnly) == nil)
         #expect(board.readCount == 4)
-        #expect(register.offer(board, session: .open(3)) == sel2)
+        #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == sel2)
         #expect(board.readCount == 5)
-        #expect(register.offer(board, session: .open(3)) == nil)
+        #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 5)
 
-        // 7. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
+        // 8. Inbound desktop selection via take(_:into:) NEVER echoes back on current OR new sessions.
         register.take(fromDesktop, into: board)
         #expect(board.changeCount == 14)
-        #expect(register.offer(board, session: .open(3)) == nil)
-        #expect(register.offer(board, session: .open(4)) == nil)
+        #expect(register.offer(board, session: .open(3), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .open(4), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 5)
 
-        // 8. Concealed entry (password manager) is never read or sent on current OR new sessions.
+        // 9. Concealed entry (password manager) is never read or sent on current OR new sessions.
         board.changeCount = 15
         board.isConcealed = true
-        #expect(register.offer(board, session: .open(4)) == nil)
-        #expect(register.offer(board, session: .open(5)) == nil)
+        #expect(register.offer(board, session: .open(4), trigger: .explicitPaste) == nil)
+        #expect(register.offer(board, session: .open(5), trigger: .explicitPaste) == nil)
         #expect(board.readCount == 5)
 
-        // 9. Subsequent non-concealed copy syncs cleanly again.
+        // 10. Subsequent non-concealed copy syncs cleanly again.
         board.result = .selection(sel1)
         board.isConcealed = false
         board.changeCount = 16
-        #expect(register.offer(board, session: .open(5)) == sel1)
+        #expect(register.offer(board, session: .open(5), trigger: .automatic) == sel1)
         #expect(board.readCount == 6)
 
-        // 10. A no-op write (unsupported MIME that does not advance changeCount) does not mark
-        //    the current local count as remote.
+        // 11. A no-op write (unsupported MIME that does not advance changeCount) does not mark
+        //     the current local count as remote.
         board.writeAdvancesCount = false
         register.take(fromDesktop, into: board)
-        #expect(register.offer(board, session: .open(6)) == sel1)
+        #expect(register.offer(board, session: .open(6), trigger: .cachedOnly) == sel1)
         #expect(board.readCount == 6)
     }
 }

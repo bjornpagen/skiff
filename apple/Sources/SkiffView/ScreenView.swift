@@ -141,9 +141,24 @@
         var remoteMicStatus = AudioStatus.off
         var micPermissionTask: Task<Void, Never>?
 
+        enum ClipboardReadState {
+            case idle
+            case reading(
+                sessionID: UInt64,
+                changeCount: Int,
+                task: Task<Void, Never>,
+                continuations: [@MainActor () -> Void])
+
+            mutating func cancel() {
+                if case .reading(_, _, let task, _) = self {
+                    task.cancel()
+                }
+                self = .idle
+            }
+        }
+
         static var clipboardRegister = ClipboardRegister()
-        var clipboardReadInFlight: (sessionID: UInt64, changeCount: Int)?
-        var clipboardTask: Task<Void, Never>?
+        var clipboardRead = ClipboardReadState.idle
 
         init() {
             super.init(frame: .zero)
@@ -171,7 +186,7 @@
             cooldownTimer?.invalidate()
             paceLink?.invalidate()
             micPermissionTask?.cancel()
-            clipboardTask?.cancel()
+            clipboardRead.cancel()
             micCapture.stop()
             audioPlayer.stop()
             if let active = running.activeSession {
@@ -221,9 +236,7 @@
         private func stopCurrentSession(notifyEnd: Bool, clearPicture: Bool) {
             micPermissionTask?.cancel()
             micPermissionTask = nil
-            clipboardTask?.cancel()
-            clipboardTask = nil
-            clipboardReadInFlight = nil
+            clipboardRead.cancel()
             micCapture.stop()
             audioPlayer.stop()
             micWanted = false
@@ -318,9 +331,7 @@
             }
             micPermissionTask?.cancel()
             micPermissionTask = nil
-            clipboardTask?.cancel()
-            clipboardTask = nil
-            clipboardReadInFlight = nil
+            clipboardRead.cancel()
             running = .detached
             presenter.endSession(id: active.id)
             audioPlayer.endSession(id: active.id)

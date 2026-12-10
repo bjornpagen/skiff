@@ -155,8 +155,18 @@
         func type(_ typed: Typed) {
             boostPace()
             guard case .open = running else { return }
-            if keyboard.controlLatch.isActive {
-                offerClipboard()
+            if keyboard.controlLatch.isActive,
+                case .commit(let text) = typed,
+                text == "v" || text == "V"
+            {
+                keyboard.controlLatch = keyboard.controlLatch.consumed
+                offerClipboard(trigger: .explicitPaste, allowAsyncImage: true) { [weak self] in
+                    guard let self else { return }
+                    self.say(
+                        self.keyboard.tapWithControl(usage: .keyV),
+                        .event(.typed, Stopwatch.began()))
+                }
+                return
             }
             say(keyboard.type(typed), .event(.typed, Stopwatch.began()))
         }
@@ -193,10 +203,10 @@
                     guard let hid = UInt32(exactly: key.keyCode.rawValue) else { continue }
                     let modifiers = Self.modifierFamilies(key.modifierFlags)
                     if let usage = KeyUsage.fromHID(hid),
-                        (usage == .keyV || usage == .insert),
-                        !modifiers.isDisjoint(with: [.control, .meta, .shift])
+                        (usage == .keyV && !modifiers.isDisjoint(with: [.control, .meta]))
+                            || (usage == .insert && modifiers.contains(.shift))
                     {
-                        offerClipboard()
+                        offerClipboard(trigger: .explicitPaste, allowAsyncImage: true)
                     }
                     let ups = keyboard.pressHID(
                         hid,

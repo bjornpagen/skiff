@@ -1,13 +1,12 @@
 //! Standard X11 screen capture: MIT-SHM `XShmGetImage` into one reusable attached SHM
-//! segment, driven by `XDamage` (`ReportLevel::DELTA_RECTANGLES` + `damage_subtract` +
+//! segment, driven by `XDamage` (`ReportLevel::NON_EMPTY` + `damage_subtract` +
 //! `XFixesFetchRegion`).
 //!
 //! Works uniformly on headless `Xorg` (`xf86-video-dummy`), GPU `Xorg`, and `Xvfb` with
 //! zero server-specific hacks and zero live-framebuffer aliasing UB.
 
-use crate::backend::{Capture, CaptureFactory};
+use crate::backend::{Capture, CaptureFactory, EventSource};
 use crate::convert::{Rows, I420};
-use crate::seat::Waitable;
 use crate::video::{ActiveMap, Band, Damage, Pending};
 use std::os::fd::AsFd;
 use std::time::Instant;
@@ -132,7 +131,36 @@ impl Drop for ShmSegment {
     }
 }
 
-/// Standard MIT-SHM + `XDamage` (`DELTA_RECTANGLES` + `XFixesFetchRegion`) capturer.
+/// Closed lifecycle of the root window's `XDamage` subscription (`ReportLevel::NON_EMPTY`).
+///
+/// By construction, `server_dirty` exists only while subscribed: pausing destroys the X11
+/// damage object and drops the flag, and subscribing always begins in `server_dirty: true`
+/// because `XDamageCreate` initializes the server's damage region to the entire root window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DamageWatch {
+    Paused,
+    Active {
+        id: damage::Damage,
+        server_dirty: bool,
+    },
+}
+
+impl DamageWatch {
+    fn create(conn: &RustConnection, root: u32) -> Result<Self, String> {
+        let id = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+            .map_err(|e| format!("damage_create send: {e}"))?
+            .check()
+            .map_err(|e| format!("damage_create: {e}"))?;
+        conn.flush().map_err(|e| e.to_string())?;
+        Ok(Self::Active {
+            id,
+            server_dirty: true,
+        })
+    }
+}
+
+/// Standard MIT-SHM + `XDamage` (`NON_EMPTY` + `XFixesFetchRegion`) capturer.
 pub struct Capturer {
     conn: RustConnection,
     root: u32,
@@ -140,8 +168,8 @@ pub struct Capturer {
     pub height: u32,
     stride: usize,
     resize_pending: bool,
+    watch: DamageWatch,
     shm: ShmSegment,
-    damage_id: Option<damage::Damage>,
     parts_region: xfixes::Region,
     damage: Damage,
     rows: Rows,
@@ -205,27 +233,48 @@ impl Capturer {
             .check()
             .map_err(|e| e.to_string())?;
 
-        let damage_id = conn.generate_id().map_err(|e| e.to_string())?;
-        conn.damage_create(damage_id, root, damage::ReportLevel::DELTA_RECTANGLES)
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())?;
-        conn.flush().map_err(|e| e.to_string())?;
+        let watch = DamageWatch::create(&conn, root)?;
 
-        log::info!("X11 MIT-SHM + XDamage (DELTA_RECTANGLES) capture ready ({width}x{height})");
-        Ok(Self {
+        log::info!("X11 MIT-SHM + XDamage (NON_EMPTY) capture ready ({width}x{height})");
+        let mut cap = Self {
             conn,
             root,
             width,
             height,
             stride,
             resize_pending: false,
+            watch,
             shm,
-            damage_id: Some(damage_id),
             parts_region,
             damage: Damage::new(width, height),
             rows: Rows::new(convert_threads)?,
-        })
+        };
+        cap.drain_x11_events()?;
+        Ok(cap)
+    }
+
+    /// Non-blockingly drains every event already buffered inside `x11rb`'s userspace queue
+    /// (e.g. pulled off the socket during synchronous `.reply()`/`.check()` calls) plus any
+    /// bytes currently readable on the X11 socket, updating `resize_pending` and `watch` so
+    /// `EventSource` can never ask `ppoll(fd)` to sleep on an already-read `DamageNotify`.
+    fn drain_x11_events(&mut self) -> Result<(), String> {
+        while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
+            if let Event::ConfigureNotify(e) = &ev {
+                if e.window == self.root
+                    && (u32::from(e.width), u32::from(e.height)) != (self.width, self.height)
+                {
+                    self.resize_pending = true;
+                }
+            }
+            if let Event::DamageNotify(e) = ev {
+                if let DamageWatch::Active { id, server_dirty } = &mut self.watch {
+                    if e.damage == *id {
+                        *server_dirty = true;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn grab_strips(&mut self, strips: &[(u32, u32)]) -> Result<(), String> {
@@ -261,13 +310,17 @@ impl Capturer {
                 .reply()
                 .map_err(|e| format!("XShmGetImage reply: {e}"))?;
         }
-        Ok(())
+        // Any DamageNotify/ConfigureNotify arriving during XShmGetImage().reply() was read
+        // out of the kernel socket into x11rb's userspace queue; drain it immediately.
+        self.drain_x11_events()
     }
 }
 
 impl Drop for Capturer {
     fn drop(&mut self) {
-        if let Some(id) = self.damage_id.take() {
+        if let DamageWatch::Active { id, .. } =
+            std::mem::replace(&mut self.watch, DamageWatch::Paused)
+        {
             let _ = self.conn.damage_destroy(id);
         }
         let _ = self.conn.xfixes_destroy_region(self.parts_region);
@@ -281,28 +334,32 @@ impl Capture for Capturer {
         (self.width, self.height)
     }
 
-    fn fd(&self) -> Option<Waitable<'_>> {
-        Some(self.conn.stream().as_fd())
+    fn event_source(&self) -> EventSource<'_> {
+        match (self.resize_pending, self.watch) {
+            (true, _)
+            | (
+                _,
+                DamageWatch::Active {
+                    server_dirty: true, ..
+                },
+            ) => EventSource::Ready,
+            (
+                false,
+                DamageWatch::Paused
+                | DamageWatch::Active {
+                    server_dirty: false,
+                    ..
+                },
+            ) => EventSource::Poll(self.conn.stream().as_fd()),
+        }
     }
 
     fn pump(&mut self) -> Result<(), String> {
-        let mut saw_damage = false;
-        while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
-            if let Event::ConfigureNotify(e) = &ev {
-                if e.window == self.root
-                    && (u32::from(e.width), u32::from(e.height)) != (self.width, self.height)
-                {
-                    self.resize_pending = true;
-                }
-            }
-            if let Event::DamageNotify(e) = ev {
-                if Some(e.damage) == self.damage_id {
-                    saw_damage = true;
-                }
-            }
-        }
-        if saw_damage {
-            if let Some(dmg_id) = self.damage_id {
+        self.drain_x11_events()?;
+        if let DamageWatch::Active { id, server_dirty } = &mut self.watch {
+            if *server_dirty {
+                let dmg_id = *id;
+                *server_dirty = false;
                 self.conn
                     .damage_subtract(dmg_id, x11rb::NONE, self.parts_region)
                     .map_err(|e| format!("damage_subtract: {e}"))?;
@@ -328,26 +385,27 @@ impl Capture for Capturer {
                         self.damage.add_rect(left, top, right, bot, now);
                     }
                 }
+                // Drain any DamageNotify/ConfigureNotify buffered by x11rb while waiting
+                // for xfixes_fetch_region().reply() so `event_source()` stays exact.
+                self.drain_x11_events()?;
             }
         }
         Ok(())
     }
 
     fn set_active(&mut self, active: bool) -> Result<(), String> {
-        if active {
-            if self.damage_id.is_none() {
-                let id = self.conn.generate_id().map_err(|e| e.to_string())?;
-                self.conn
-                    .damage_create(id, self.root, damage::ReportLevel::DELTA_RECTANGLES)
-                    .map_err(|e| format!("damage_create send: {e}"))?
-                    .check()
-                    .map_err(|e| format!("damage_create: {e}"))?;
-                self.conn.flush().map_err(|e| e.to_string())?;
-                self.damage_id = Some(id);
+        match (active, self.watch) {
+            (true, DamageWatch::Paused) => {
+                self.watch = DamageWatch::create(&self.conn, self.root)?;
+                self.drain_x11_events()?;
             }
-        } else if let Some(id) = self.damage_id.take() {
-            let _ = self.conn.damage_destroy(id);
-            self.conn.flush().map_err(|e| e.to_string())?;
+            (true, DamageWatch::Active { .. }) | (false, DamageWatch::Paused) => {}
+            (false, DamageWatch::Active { id, .. }) => {
+                self.watch = DamageWatch::Paused;
+                let _ = self.conn.damage_destroy(id);
+                self.conn.flush().map_err(|e| e.to_string())?;
+                self.drain_x11_events()?;
+            }
         }
         Ok(())
     }
@@ -362,6 +420,13 @@ impl Capture for Capturer {
 
     fn clear_damage(&mut self) {
         self.damage.clear();
+        // Reset the X server's damage region before full-screen capture (StartKey) so
+        // NON_EMPTY is armed for any draw occurring during or after XShmGetImage.
+        if let DamageWatch::Active { id, server_dirty } = &mut self.watch {
+            *server_dirty = false;
+            let _ = self.conn.damage_subtract(*id, x11rb::NONE, x11rb::NONE);
+            let _ = self.conn.flush();
+        }
     }
 
     fn take_damage_into(&mut self, dst: &mut ActiveMap) -> Pending {

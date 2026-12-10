@@ -9,7 +9,7 @@ use super::pacing::{
 use super::stats::counted;
 use super::{VideoConfig, FRAMERATE};
 use crate::av1;
-pub use crate::backend::{Capture, CaptureFactory, Resize};
+pub use crate::backend::{Capture, CaptureFactory, EventSource, Resize};
 use crate::protocol::DisplayWish;
 use crate::seat::{wait_slice, Chain, Desk};
 use std::sync::{mpsc, Arc};
@@ -96,9 +96,12 @@ pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32,
 fn wait_for(wait: Wait, cap: &impl Capture, desk: &Desk) -> Result<(), String> {
     let mut waited = Ok(());
     wait.through(|on, timeout| {
-        waited = match (on, cap.fd()) {
-            (On::Event, Some(fd)) => wait_slice(&[fd, desk.waker.waitable()], timeout),
-            (On::Event, None) | (On::Wake, _) => wait_slice(&[desk.waker.waitable()], timeout),
+        waited = match (on, cap.event_source()) {
+            (On::Event, EventSource::Ready) => Ok(()),
+            (On::Event, EventSource::Poll(fd)) => wait_slice(&[fd, desk.waker.waitable()], timeout),
+            (On::Event, EventSource::Push) | (On::Wake, _) => {
+                wait_slice(&[desk.waker.waitable()], timeout)
+            }
         };
     });
     waited.map_err(|e| format!("the capture loop's wait: {e}"))
@@ -167,6 +170,13 @@ fn flush_clean_slot(
     Ok((waited, t0))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureActivity {
+    Unknown,
+    Paused,
+    Active,
+}
+
 enum Pipeline {
     Stopped,
     Running {
@@ -204,7 +214,7 @@ pub(crate) fn capture_loop(
     let mut pipeline = Pipeline::Stopped;
     let mut chain = Chain::default();
     let mut hold = Hold::new();
-    let mut cap_active: Option<bool> = None;
+    let mut activity = CaptureActivity::Unknown;
     let mut bands: Vec<Band> = Vec::with_capacity(16);
 
     loop {
@@ -251,18 +261,25 @@ pub(crate) fn capture_loop(
         let audience = chain.audience(seen);
         // Zero timer wakes and pause backend damage tracking when seat is empty or unwatched.
         let Some((_, gate)) = seen else {
-            if cap_active != Some(false) {
+            if activity != CaptureActivity::Paused {
                 cap.set_active(false)?;
-                cap_active = Some(false);
+                activity = CaptureActivity::Paused;
             }
             let pending = cap.pending();
             hold.look(audience, pending, now);
             wait_for(Wait::Change, cap, &desk)?;
             continue;
         };
-        if cap_active != Some(true) {
+        if activity != CaptureActivity::Active {
             cap.set_active(true)?;
-            cap_active = Some(true);
+            activity = CaptureActivity::Active;
+            // Drain any initial damage or resize event produced by resuming capture (e.g.
+            // XDamageCreate's initial full-screen DamageNotify buffered during `.check()`)
+            // before computing `pending` so `watching_holding` resumes never sleep forever.
+            cap.pump()?;
+            if cap.needs_rebuild() {
+                return Ok(());
+            }
         }
         let pending = cap.pending();
         hold.look(audience, pending, now);

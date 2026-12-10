@@ -205,9 +205,6 @@
             ] {
                 center.addObserver(self, selector: action, name: name, object: nil)
             }
-            center.addObserver(
-                self, selector: #selector(pasteboardChanged(_:)),
-                name: UIPasteboard.changedNotification, object: UIPasteboard.general)
             for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
                 center.addObserver(
                     self, selector: #selector(keyboardsChanged), name: name, object: nil)
@@ -242,7 +239,6 @@
         @objc private func sceneActive(_ notification: Notification) {
             guard isOurs(notification) else { return }
             sceneActivity = .foregroundActive
-            Self.clipboardRegister.resetDenied()
             takeKeys()
             see()
             if audioWanted {
@@ -253,7 +249,6 @@
                 presenter.restoreIfNeeded()
                 boostPace()
             }
-            offerClipboard(allowAsyncImage: true)
         }
 
         @objc private func sceneLostFocus(_ notification: Notification) {

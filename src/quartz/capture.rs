@@ -5,13 +5,13 @@
 //! `showsCursor = false` (cursor images stream separately via `Down::Cursor`). Frame
 //! delivery pushes directly into a single-slot retained `CVPixelBufferRef` mailbox (zero
 //! leaks when unconsumed frames are replaced) and wakes [`crate::seat::Desk`] via
-//! `desk.wake()`, so `Capture::fd()` returns `None`.
+//! `desk.wake()`, so `Capture::event_source()` returns `EventSource::Push`.
 
 use super::ffi::*;
 use super::DisplayGeometry;
-use crate::backend::{Capture, CaptureFactory};
+use crate::backend::{Capture, CaptureFactory, EventSource};
 use crate::convert::{Rows, I420};
-use crate::seat::{Desk, Waitable};
+use crate::seat::Desk;
 use crate::video::{ActiveMap, Band, Damage, Pending};
 use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
@@ -870,9 +870,9 @@ impl Capture for QuartzCapturer {
         (self.width, self.height)
     }
 
-    /// Push-based ScreenCaptureKit backend: returns `None` and wakes `Desk` on frame arrival.
-    fn fd(&self) -> Option<Waitable<'_>> {
-        None
+    /// Push-based ScreenCaptureKit backend: wakes `Desk` directly on frame arrival.
+    fn event_source(&self) -> EventSource<'_> {
+        EventSource::Push
     }
 
     fn pump(&mut self) -> Result<(), String> {

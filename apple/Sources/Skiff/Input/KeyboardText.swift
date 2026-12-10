@@ -68,7 +68,9 @@ extension Keyboard {
         }
     }
 
-    private mutating func tapWithControl(usage: KeyUsage) -> [Up] {
+    /// Synthesizes a single `Control + usage` chord (ensuring keyboard focus first and
+    /// releasing any temporary Control modifier afterward).
+    public mutating func tapWithControl(usage: KeyUsage) -> [Up] {
         var ups: [Up] = []
         let pressedCtrl = pressTemporaryControl(into: &ups)
         if held.contains(usage) {

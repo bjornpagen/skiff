@@ -259,15 +259,32 @@ public protocol Pasteboard {
     func write(_ selection: Selection)
 }
 
+/// Why a client is asking to sync the device pasteboard to the remote desktop.
+public enum ClipboardTrigger: Equatable, Sendable {
+    /// Re-deliver an already-cached local selection (e.g. on reconnect) without ever
+    /// reading the platform pasteboard or triggering an OS paste permission prompt.
+    case cachedOnly
+    /// Speculative sync on an ambiguous action (e.g. right-click or macOS window focus).
+    /// Reads an unseen `changeCount` at most once and respects `.denied(changeCount)` for
+    /// the entire lifetime of that copy.
+    case automatic
+    /// Explicit user paste intent (e.g. `Ctrl+V`, `Shift+Insert`, 3-finger middle-click,
+    /// KeyBar `Ctrl+v`). Retries a previously `.denied(changeCount)` so the user can approve
+    /// pasting an item they earlier declined.
+    case explicitPaste
+}
+
 /// Tracks the device pasteboard's `changeCount` and provenance so:
 /// - inbound desktop selections written by `take(_:into:)` are never echoed back (even across
 ///   reconnects),
 /// - concealed pasteboard entries (`org.nspasteboard.ConcealedType`) are never read or sent,
-/// - a pre-existing local clipboard is delivered once per open session without re-reading
-///   `UIPasteboard` (avoiding repeated iOS paste-permission prompts on reconnect),
-/// - a `.denied` read never poisons `changeCount` so subsequent activations/clicks/pastes retry, and
-/// - `offer(_:session:)` only consumes a `changeCount` when a session is `.open` (keyed), so
-///   detached or still-connecting sessions can never drop a clipboard change into the void.
+/// - a cached local clipboard is re-delivered once per open session on `.cachedOnly` reconnects
+///   without re-reading `UIPasteboard`,
+/// - a `.denied(changeCount)` is permanently silenced for `.cachedOnly` and `.automatic` triggers
+///   (making modal alert loops unrepresentable) and only retried on `.explicitPaste` or a new
+///   `changeCount`, and
+/// - `offer(_:session:trigger:)` only consumes a `changeCount` when a session is `.open` (keyed),
+///   so detached or still-connecting sessions never drop a clipboard change into the void.
 public struct ClipboardRegister: Sendable {
     public enum SessionState: Equatable, Sendable {
         case detached
@@ -294,14 +311,6 @@ public struct ClipboardRegister: Sendable {
 
     public init() {}
 
-    /// Clears a transient `.denied` cache entry (e.g. on scene re-activation) so the next
-    /// clipboard offer retries reading the current `changeCount`.
-    public mutating func resetDenied() {
-        if case .denied = entry {
-            entry = .nothing
-        }
-    }
-
     public mutating func take(_ selection: Selection, into board: some Pasteboard) {
         let before = board.changeCount
         board.write(selection)
@@ -313,33 +322,57 @@ public struct ClipboardRegister: Sendable {
 
     /// O(1) metadata check determining whether `changeCount` can be skipped, sent from cache,
     /// or requires reading the platform pasteboard (potentially off `@MainActor`).
-    public mutating func lookup(changeCount now: Int, session: SessionState) -> Lookup {
+    public mutating func lookup(
+        changeCount now: Int,
+        session: SessionState,
+        trigger: ClipboardTrigger
+    ) -> Lookup {
         guard case .open(let sessionID) = session else { return .skip }
-        switch entry {
-        case .remote(let count) where count == now:
+        switch (entry, trigger) {
+        case (.remote(let count), _) where count == now,
+            (.concealed(let count), _) where count == now,
+            (.empty(let count), _) where count == now:
             return .skip
-        case .concealed(let count) where count == now:
-            return .skip
-        case .empty(let count) where count == now:
-            return .skip
-        case .denied(let count) where count == now:
-            return .skip
-        case .local(let count, let selection, let syncedSession) where count == now:
+        case (.local(let count, let selection, let syncedSession), _) where count == now:
             guard syncedSession != sessionID else { return .skip }
             entry = .local(changeCount: now, selection: selection, syncedSession: sessionID)
             return .send(selection)
-        case .nothing, .remote, .concealed, .empty, .denied, .local:
+        case (.denied(let count), .cachedOnly) where count == now,
+            (.denied(let count), .automatic) where count == now:
+            return .skip
+        case (.denied(let count), .explicitPaste) where count == now:
+            return .readNeeded
+        case (.nothing, .cachedOnly),
+            (.remote, .cachedOnly),
+            (.concealed, .cachedOnly),
+            (.empty, .cachedOnly),
+            (.denied, .cachedOnly),
+            (.local, .cachedOnly):
+            return .skip
+        case (.nothing, .automatic),
+            (.remote, .automatic),
+            (.concealed, .automatic),
+            (.empty, .automatic),
+            (.denied, .automatic),
+            (.local, .automatic),
+            (.nothing, .explicitPaste),
+            (.remote, .explicitPaste),
+            (.concealed, .explicitPaste),
+            (.empty, .explicitPaste),
+            (.denied, .explicitPaste),
+            (.local, .explicitPaste):
             return .readNeeded
         }
     }
 
     public mutating func offer(
         _ board: some Pasteboard,
-        session: SessionState
+        session: SessionState,
+        trigger: ClipboardTrigger
     ) -> Selection? {
         guard case .open(let sessionID) = session else { return nil }
         let now = board.changeCount
-        switch lookup(changeCount: now, session: session) {
+        switch lookup(changeCount: now, session: session, trigger: trigger) {
         case .skip:
             return nil
         case .send(let selection):

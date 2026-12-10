@@ -523,9 +523,8 @@ fn dirty_bands_prevents_l_shape_fullscreen_inflation() {
 
 #[test]
 fn capture_loop_supports_push_backend_set_active_and_single_call_capture_into() {
-    use super::capture::{capture_loop, Capture};
+    use super::capture::{capture_loop, Capture, EventSource};
     use crate::convert::I420;
-    use crate::seat::Waitable;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -542,8 +541,8 @@ fn capture_loop_supports_push_backend_set_active_and_single_call_capture_into() 
         fn size(&self) -> (u32, u32) {
             (self.w, self.h)
         }
-        fn fd(&self) -> Option<Waitable<'_>> {
-            None
+        fn event_source(&self) -> EventSource<'_> {
+            EventSource::Push
         }
         fn pump(&mut self) -> Result<(), String> {
             Ok(())
@@ -643,6 +642,168 @@ fn capture_loop_supports_push_backend_set_active_and_single_call_capture_into() 
     assert_eq!(active_transitions.lock().as_slice(), &[false, true]);
 
     // Signal rebuild -> capture_loop exits cleanly with Ok(()).
+    rebuild.store(true, Ordering::Release);
+    desk.wake();
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() {
+    use super::capture::{capture_loop, Capture, EventSource};
+    use crate::convert::I420;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Models X11 Capturer::set_active(true) + x11rb userspace event buffering:
+    // - `set_active(true)` buffers an initial damage notification (just like XDamageCreate().check())
+    //   without making any OS fd readable!
+    // - `capture_into()` also buffers a follow-up damage notification once (just like
+    //   XShmGetImage().reply() pulling a DamageNotify off the socket into userspace).
+    // - Only `pump()` converts `buffered_damage` into `self.damage` rects.
+    struct BufferedMockCapture {
+        w: u32,
+        h: u32,
+        damage: Damage,
+        buffered_damage: bool,
+        inject_damage_during_grab: bool,
+        rebuild: Arc<AtomicBool>,
+        capture_into_calls: Arc<AtomicUsize>,
+    }
+
+    impl Capture for BufferedMockCapture {
+        fn size(&self) -> (u32, u32) {
+            (self.w, self.h)
+        }
+        fn event_source(&self) -> EventSource<'_> {
+            if self.buffered_damage {
+                EventSource::Ready
+            } else {
+                EventSource::Push
+            }
+        }
+        fn pump(&mut self) -> Result<(), String> {
+            if self.buffered_damage {
+                self.buffered_damage = false;
+                self.damage.add_rect(0, 0, self.w, self.h, Instant::now());
+            }
+            Ok(())
+        }
+        fn set_active(&mut self, active: bool) -> Result<(), String> {
+            self.buffered_damage = active;
+            Ok(())
+        }
+        fn needs_rebuild(&self) -> bool {
+            self.rebuild.load(Ordering::Acquire)
+        }
+        fn pending(&self) -> Pending {
+            self.damage.pending()
+        }
+        fn clear_damage(&mut self) {
+            self.damage.clear();
+            self.buffered_damage = false;
+        }
+        fn take_damage_into(&mut self, dst: &mut ActiveMap) -> Pending {
+            self.damage.take_into(dst)
+        }
+        fn full(&self) -> Band {
+            Band {
+                x0: 0,
+                y0: 0,
+                x1: self.w,
+                y1: self.h,
+            }
+        }
+        fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+            Ok(vec![0u8; (self.w * self.h * 4) as usize])
+        }
+        fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+            assert!(!bands.is_empty());
+            let n = self.capture_into_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 2 && self.inject_damage_during_grab {
+                self.inject_damage_during_grab = false;
+                self.buffered_damage = true;
+            }
+            dst.y_mut().fill((n as u8).wrapping_mul(31));
+            Ok(())
+        }
+    }
+
+    struct NoopResize;
+    impl Resize for NoopResize {
+        fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
+            Ok((wish.width(), wish.height()))
+        }
+    }
+
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let rebuild = Arc::new(AtomicBool::new(false));
+    let capture_into_calls = Arc::new(AtomicUsize::new(0));
+    let mut cap = BufferedMockCapture {
+        w: 64,
+        h: 64,
+        damage: Damage::new(64, 64),
+        buffered_damage: false,
+        inject_damage_during_grab: true,
+        rebuild: rebuild.clone(),
+        capture_into_calls: capture_into_calls.clone(),
+    };
+    let coded = test_stream(64, 64);
+    let desk_t = desk.clone();
+    let handle = std::thread::spawn(move || {
+        let mut screen = NoopResize;
+        capture_loop(&mut cap, coded, desk_t, &mut screen)
+    });
+
+    // 1. Join, attach, watch -> captures initial keyframe (call #1).
+    let mut joined = desk.join().unwrap();
+    let Down::Open(open) = futures_util::FutureExt::now_or_never(joined.control_rx.recv())
+        .flatten()
+        .unwrap()
+    else {
+        panic!("expected Open");
+    };
+    let (token, writer) = desk
+        .attach(&LaneOpening {
+            capability: open.capability,
+            holds: Holds::Nothing,
+        })
+        .unwrap();
+    let lane = desk.lane_for_writer(token, &writer).unwrap();
+    desk.watch(token, Holds::Nothing);
+
+    let take_frame = |lane: &Arc<parking_lot::Mutex<crate::session::sender::Lane>>| -> u32 {
+        for _ in 0..200 {
+            let frames = lane.lock().frames();
+            if let Some(last) = frames.last() {
+                return last.version();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for frame on lane");
+    };
+
+    let v1 = take_frame(&lane);
+    desk.took(token, v1);
+    assert_eq!(capture_into_calls.load(Ordering::Acquire), 1);
+
+    // 2. Unwatch (simulating iPad switching to Safari -> set_active(false)), then re-watch
+    //    with Holds::Through(v1) (watching_holding -> set_active(true) with buffered damage!).
+    //    Before our fix, capture_loop slept forever here!
+    desk.unwatch(token);
+    std::thread::sleep(Duration::from_millis(20));
+    desk.watch(token, Holds::Through(v1));
+
+    let v2 = take_frame(&lane);
+    assert!(v2 > v1);
+    desk.took(token, v2);
+
+    // 3. Call #2 also injected buffered damage during capture_into() (modeling XShmGetImage
+    //    pulling a DamageNotify off the socket): has_buffered_events() must prevent sleeping
+    //    forever and produce call #3!
+    let v3 = take_frame(&lane);
+    assert!(v3 > v2);
+    assert!(capture_into_calls.load(Ordering::Acquire) >= 3);
+
     rebuild.store(true, Ordering::Release);
     desk.wake();
     handle.join().unwrap().unwrap();
