@@ -589,3 +589,54 @@ fn encoder_rejects_short_planes_or_invalid_strides_without_ub() {
     )
     .is_err());
 }
+
+#[test]
+fn high_bitrate_burst_at_level_5_1_does_not_abort_decoder_model() {
+    // Regression test for libaom av1/encoder/level.c decoder_model_process_frame assert(0):
+    // encoding rapid high-entropy 2064x2108 @ 120 fps (Level 5.1) frames at fixed QUANTISER=4
+    // bursts far above Level 5.1 Main-tier MaxBitrate and must never abort or error.
+    let shape = Shape {
+        width: 2064,
+        height: 2108,
+    };
+    let stream = Stream::new(shape, NonZeroUsize::new(16).unwrap()).unwrap();
+    assert_eq!(stream.codec(), "av01.0.13M.08");
+
+    let mut buf = I420::new(shape.width as usize, shape.height as usize);
+    let mut rng = Xorshift::new(0x9e37_79b9_7f4a_7c15);
+    let mut fill_noise = |b: &mut I420| {
+        for chunk in b.y_mut().as_chunks_mut::<8>().0 {
+            *chunk = rng.next().to_le_bytes();
+        }
+        for chunk in b.u_mut().as_chunks_mut::<8>().0 {
+            *chunk = rng.next().to_le_bytes();
+        }
+        for chunk in b.v_mut().as_chunks_mut::<8>().0 {
+            *chunk = rng.next().to_le_bytes();
+        }
+    };
+
+    fill_noise(&mut buf);
+    let mut out = Vec::with_capacity(1 << 20);
+    fn planes(b: &I420) -> Planes<'_> {
+        Planes {
+            y: b.y(),
+            u: b.u(),
+            v: b.v(),
+            stride_y: b.stride_y(),
+            stride_uv: b.stride_uv(),
+        }
+    }
+    let mut enc = Encoder::start(&stream, &planes(&buf), &mut out).unwrap();
+    assert!(!out.is_empty());
+
+    for _ in 0..8 {
+        fill_noise(&mut buf);
+        out.clear();
+        let coding = enc
+            .encode(&planes(&buf), FrameCoding::DeltaFull, &mut out)
+            .unwrap();
+        assert_eq!(coding, Coding::Delta);
+        assert!(!out.is_empty());
+    }
+}

@@ -85,7 +85,9 @@ const AOM_VALUES: &[&str] = &[
     "AV1E_SET_MATRIX_COEFFICIENTS",
     "AV1E_SET_COLOR_RANGE",
     "AV1E_SET_ROW_MT",
-    "AV1E_SET_TARGET_SEQ_LEVEL_IDX",
+    // Intentionally excluded (compile-time unrepresentable): AV1E_SET_TARGET_SEQ_LEVEL_IDX
+    // activates libaom's HRD decoder_model_process_frame(), which aborts with assert(0) when
+    // constant-quantiser realtime desktop bursts exceed a level's Main-tier MaxBitrate.
     "AV1E_SET_TILE_COLUMNS",
     "AV1E_SET_TILE_ROWS",
     "AV1E_SET_SUPERBLOCK_SIZE",

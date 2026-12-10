@@ -186,11 +186,11 @@ impl Context {
                 ffi::AV1E_SET_ROW_MT,
                 c_int::from(stream.tiling.row_mt),
             )?;
-            e.control(
-                "target seq level",
-                ffi::AV1E_SET_TARGET_SEQ_LEVEL_IDX,
-                c_int::from(stream.level.0),
-            )?;
+            // Do NOT set AV1E_SET_TARGET_SEQ_LEVEL_IDX here: enabling an explicit target level
+            // activates libaom's HRD decoder_model_process_frame() checker, which hits assert(0)
+            // in av1/encoder/level.c when constant-quantiser realtime bursts exceed a level's
+            // Main-tier MaxBitrate. Leaving seq_level_idx at libaom's default (31 / max params)
+            // avoids the HRD abort while Stream::codec() continues advertising the Annex A level.
             e.control(
                 "tile columns",
                 ffi::AV1E_SET_TILE_COLUMNS,
