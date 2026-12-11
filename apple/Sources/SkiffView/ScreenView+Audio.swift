@@ -5,49 +5,51 @@
     import UIKit
 
     extension ScreenView {
-        static let audioOnFace = Control.Face(
-            symbol: "speaker.wave.2.fill", says: "Mute desktop audio", lit: true)
-        static let audioOffFace = Control.Face(
-            symbol: "speaker.slash", says: "Enable desktop audio", lit: false)
-        static let micOnFace = Control.Face(
-            symbol: "mic.fill", says: "Mute microphone", lit: true)
-        static let micOffFace = Control.Face(
-            symbol: "mic.slash", says: "Enable microphone", lit: false)
-
-        @objc func toggleAudio() {
-            switch audioState {
-            case .muted:
-                audioState = .enabled
-                audioPlayer.setMuted(false)
-                tell([.wantsAudio(true)])
-            case .enabled:
+        /// Applies the session's Settings preferences for desktop audio (ON by default) and
+        /// microphone forwarding (OFF by default). Audio & mic controls live in Settings rather
+        /// than floating side buttons over the desktop.
+        func configureAudioPreferences(
+            audioEnabled: Bool,
+            micEnabled: Bool,
+            liveSync: Bool = false
+        ) {
+            if audioEnabled {
+                if case .unavailable = audioState {
+                    audioState = .unavailable(restoreOnReconnect: true)
+                } else {
+                    audioState = sceneActivity == .background ? .backgroundSilenced : .enabled
+                }
+                if liveSync, audioState == .enabled {
+                    audioPlayer.setMuted(false)
+                    tell([.wantsAudio(true)])
+                }
+            } else {
                 audioState = .muted
                 audioPlayer.setMuted(true)
                 audioPlayer.stop()
-                tell([.wantsAudio(false)])
-            case .backgroundSilenced:
-                audioState = .muted
-                audioPlayer.setMuted(true)
-                audioPlayer.stop()
-            case .unavailable:
-                return
+                if liveSync {
+                    tell([.wantsAudio(false)])
+                }
             }
-            updateAudioControls()
-        }
-
-        @objc func toggleMic() {
-            switch micState {
-            case .off:
-                micState.transition(to: .requested)
-                say([.mic(.on)])
-            case .requested, .awaitingPermission, .capturing:
-                micState.transition(to: .off)
+            if micEnabled {
+                if case .off = micState {
+                    micState.transition(to: .requested)
+                    if liveSync, case .open = running {
+                        say([.mic(.on)])
+                    }
+                }
+            } else {
+                let wasActive = micState.isWanted || micCapture.isRunning
+                if case .unavailable = micState {
+                    // keep unavailable until session reconnect
+                } else {
+                    micState.transition(to: .off)
+                }
                 micCapture.stop()
-                say([.mic(.off)])
-            case .unavailable:
-                return
+                if liveSync, wasActive {
+                    say([.mic(.off)])
+                }
             }
-            updateAudioControls()
         }
 
         /// Immediately silences mic & audio when entering background so no hot microphone or
@@ -75,7 +77,6 @@
             case .muted, .backgroundSilenced, .unavailable(restoreOnReconnect: false):
                 break
             }
-            updateAudioControls()
         }
 
         /// Resumes desktop audio when returning to foreground if it was enabled before
@@ -86,7 +87,6 @@
                 audioState = .enabled
                 audioPlayer.setMuted(false)
                 tell([.wantsAudio(true)])
-                updateAudioControls()
             case .enabled:
                 audioPlayer.setMuted(false)
                 tell([.wantsAudio(true)])
@@ -115,7 +115,6 @@
                     }
                 }
             }
-            updateAudioControls()
         }
 
         func updateMicStatus(_ status: AudioStatus, sessionID: UInt64) {
@@ -140,15 +139,6 @@
             case (.off, .off), (.off, .active):
                 micCapture.stop()
             }
-            updateAudioControls()
-        }
-
-        func updateAudioControls() {
-            audioControl.face = audioState.isControlLit ? Self.audioOnFace : Self.audioOffFace
-            audioControl.isEnabled = audioState.isControlEnabled
-
-            micControl.face = micState.isControlLit ? Self.micOnFace : Self.micOffFace
-            micControl.isEnabled = micState.isControlEnabled
         }
 
         private func requestAndStartMicCapture(sessionID: UInt64) {
@@ -177,7 +167,6 @@
                         self.micState.transition(to: .off)
                         self.say([.mic(.off)])
                     }
-                    self.updateAudioControls()
                 }
                 micState.transition(to: .awaitingPermission(sessionID: sessionID, task: task))
             @unknown default:

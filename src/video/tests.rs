@@ -654,7 +654,7 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    // Models X11 Capturer::set_active(true) + x11rb userspace event buffering:
+    // Models X11 Capturer::set_active(true) + X11 userspace event buffering:
     // - `set_active(true)` buffers an initial damage notification (just like XDamageCreate().check())
     //   without making any OS fd readable!
     // - `capture_into()` also buffers a follow-up damage notification once (just like

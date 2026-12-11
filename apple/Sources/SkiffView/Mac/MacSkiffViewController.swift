@@ -101,6 +101,10 @@
             controller?.onSyncClipboard = { [weak vc] text in
                 vc?.pushClipboardText(text)
             }
+            controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
+                vc?.setAudioEnabled(audioEnabled)
+                vc?.setMicEnabled(micEnabled)
+            }
         }
     }
 #endif

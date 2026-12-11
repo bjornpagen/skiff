@@ -278,10 +278,12 @@ impl TabletEncoder {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn active_tool(&self) -> Option<TabletTool> {
         self.active_tool
     }
 
+    #[cfg(test)]
     pub fn tip_down(&self) -> bool {
         self.tip_down
     }
@@ -482,6 +484,7 @@ impl TabletEncoder {
 }
 
 /// Pure testable entry point encoding one [`TabletFrame`] against `state`.
+#[cfg(test)]
 pub fn encode_tablet_events(
     state: &mut TabletEncoder,
     frame: &TabletFrame,

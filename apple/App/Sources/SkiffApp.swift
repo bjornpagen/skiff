@@ -17,6 +17,13 @@ import UIKit
 struct SkiffApp: App {
     private let build = Build(of: .main)
 
+    init() {
+        UserDefaults.standard.register(defaults: [
+            "SkiffAudioEnabled": true,
+            "SkiffMicEnabled": false,
+        ])
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -118,6 +125,8 @@ private struct DeskView: View {
             transport: transport,
             diagnostics: Self.diagnostics,
             pace: Self.pace,
+            audioEnabled: Self.audioEnabled,
+            micEnabled: Self.micEnabled,
             onLive: { happen(.live(id)) },
             onEvent: { event in self.handleEvent(event) },
             onEnd: { end in happen(.ended(id, end)) })
@@ -170,6 +179,13 @@ private struct DeskView: View {
         ) { _ in
             // Screen locked: tear down sockets & IOSurface immediately for zero overnight power.
             sleepNow()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+        ) { _ in
+            screenController.applyAudioPreferences(
+                audioEnabled: Self.audioEnabled,
+                micEnabled: Self.micEnabled)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)
@@ -365,6 +381,14 @@ private struct DeskView: View {
 
     private static var pace: Pace {
         UserDefaults.standard.bool(forKey: "SkiffSystemPace") ? .systems : .full
+    }
+
+    private static var audioEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "SkiffAudioEnabled")
+    }
+
+    private static var micEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "SkiffMicEnabled")
     }
 
     private func handleEvent(_ event: ViewerEvent) {

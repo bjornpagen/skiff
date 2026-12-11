@@ -46,6 +46,14 @@
         public func pushClipboardText(_ text: String? = nil) {
             screen.pushClipboardText(text)
         }
+
+        /// Applies updated desktop audio / microphone preferences from Settings live.
+        public func applyAudioPreferences(audioEnabled: Bool, micEnabled: Bool) {
+            screen.configureAudioPreferences(
+                audioEnabled: audioEnabled,
+                micEnabled: micEnabled,
+                liveSync: true)
+        }
     }
 
     /// SwiftUI wrapper for the single-lifetime `SkiffViewController`.
@@ -96,6 +104,9 @@
             }
             controller?.onSyncClipboard = { [weak vc] text in
                 vc?.pushClipboardText(text)
+            }
+            controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
+                vc?.applyAudioPreferences(audioEnabled: audioEnabled, micEnabled: micEnabled)
             }
         }
     }

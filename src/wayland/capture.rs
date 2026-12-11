@@ -1401,4 +1401,4 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{WaylandCaptureFactory, WaylandCapturer};
+pub use linux::WaylandCaptureFactory;

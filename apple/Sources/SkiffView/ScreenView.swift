@@ -221,10 +221,8 @@
 
         let keyboardControl = Control(ScreenView.keyboardDown)
         let keyBarControl = Control(ScreenView.keyBarHidden)
-        let audioControl = Control(ScreenView.audioOffFace)
-        let micControl = Control(ScreenView.micOffFace)
         lazy var controlStack = UIStackView(
-            arrangedSubviews: [audioControl, micControl, keyboardControl, keyBarControl])
+            arrangedSubviews: [keyBarControl, keyboardControl])
         lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
         let room = UILayoutGuide()
 
@@ -240,7 +238,7 @@
 
         let audioPlayer = AudioPlayer()
         let micCapture = MicCapture()
-        var audioState = AudioPlaybackState.muted
+        var audioState = AudioPlaybackState.enabled
         var micState = MicrophoneState.off
 
         enum ClipboardReadState {
@@ -318,6 +316,9 @@
 
             configurePace(attachment.pace)
             configureMeasuring(attachment.diagnostics)
+            configureAudioPreferences(
+                audioEnabled: attachment.audioEnabled,
+                micEnabled: attachment.micEnabled)
             showing.attach()
             running = .unseen(attachment)
             see()
@@ -356,7 +357,6 @@
             micCapture.stop()
             audioPlayer.stop()
             audioState.resetForSessionEnd(inBackground: sceneActivity == .background)
-            updateAudioControls()
             resetInputState()
 
             let onEndCallback: (@MainActor @Sendable (End) -> Void)?
@@ -396,7 +396,6 @@
             if case .unavailable = micState {
                 micState.transition(to: .off)
             }
-            updateAudioControls()
 
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
             let sessionID = attachment.id

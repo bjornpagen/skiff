@@ -24,6 +24,8 @@ public struct SessionAttachment: Sendable {
     public let transport: any Transport
     public let diagnostics: Diagnostics
     public let pace: Pace
+    public let audioEnabled: Bool
+    public let micEnabled: Bool
     public let decoder: DecoderFactory
     public let onLive: @MainActor @Sendable () -> Void
     public let onEvent: @MainActor @Sendable (ViewerEvent) -> Void
@@ -34,6 +36,8 @@ public struct SessionAttachment: Sendable {
         transport: any Transport,
         diagnostics: Diagnostics = .off,
         pace: Pace = .full,
+        audioEnabled: Bool = true,
+        micEnabled: Bool = false,
         decoder: @escaping DecoderFactory = { show in VideoToolboxAV1Decoder(show: show) },
         onLive: @escaping @MainActor @Sendable () -> Void = {},
         onEvent: @escaping @MainActor @Sendable (ViewerEvent) -> Void = { _ in },
@@ -43,6 +47,8 @@ public struct SessionAttachment: Sendable {
         self.transport = transport
         self.diagnostics = diagnostics
         self.pace = pace
+        self.audioEnabled = audioEnabled
+        self.micEnabled = micEnabled
         self.decoder = decoder
         self.onLive = onLive
         self.onEvent = onEvent
@@ -57,6 +63,7 @@ public struct SessionAttachment: Sendable {
 public final class SkiffScreenController {
     var onDetach: (@MainActor (_ clearPicture: Bool) -> Void)?
     var onSyncClipboard: (@MainActor (_ text: String?) -> Void)?
+    var onAudioPreferences: (@MainActor (_ audioEnabled: Bool, _ micEnabled: Bool) -> Void)?
 
     public init() {}
 
@@ -71,6 +78,11 @@ public final class SkiffScreenController {
     /// for instant, zero-prompt clipboard handoff to the desktop.
     public func pushClipboardText(_ text: String? = nil) {
         onSyncClipboard?(text)
+    }
+
+    /// Applies updated desktop audio / microphone preferences from Settings live.
+    public func applyAudioPreferences(audioEnabled: Bool, micEnabled: Bool) {
+        onAudioPreferences?(audioEnabled, micEnabled)
     }
 }
 

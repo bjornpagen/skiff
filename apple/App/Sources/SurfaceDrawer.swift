@@ -1155,45 +1155,34 @@ private struct SurfaceCollapsedPill: View {
     let onClose: () -> Void
 
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Button(action: onRestore) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "doc.text")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(title)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 180, alignment: .leading)
-                        if pageCount > 1 {
-                            Text("\(pageCount)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.14), in: .capsule)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .contentShape(.capsule)
+        Button(action: onRestore) {
+            HStack(spacing: 7) {
+                Image(systemName: "doc.text")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 180, alignment: .leading)
+                if pageCount > 1 {
+                    Text("\(pageCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.14), in: .capsule)
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .accessibilityLabel("Restore \(title)")
-
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 34, height: 34)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .accessibilityLabel("Close surface")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .contentShape(.capsule)
         }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .contextMenu {
+            Button("Close", systemImage: "xmark", role: .destructive, action: onClose)
+        }
+        .accessibilityLabel("Restore \(title)")
     }
 }
 
@@ -1295,41 +1284,11 @@ private struct SurfaceToolbar: View {
         VStack(spacing: 0) {
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 6) {
-                    // Navigation controls
-                    HStack(spacing: 2) {
-                        toolbarIconButton(
-                            systemName: "chevron.left",
-                            label: "Back",
-                            disabled: !page.canGoBack,
-                            action: { surface.goBack() })
-                        toolbarIconButton(
-                            systemName: "chevron.right",
-                            label: "Forward",
-                            disabled: !page.canGoForward,
-                            action: { surface.goForward() })
-                        toolbarIconButton(
-                            systemName: "arrow.clockwise",
-                            label: "Reload",
-                            action: { surface.reload() })
-                    }
-
-                    // Live title (or native page switcher Menu when multiple pages are open)
-                    titleView
+                    // Title menu folds recent pages + browser actions cleanly out of the bar.
+                    titleMenu
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Presentation & handoff controls
                     HStack(spacing: 2) {
-                        if canToggleSplit {
-                            toolbarIconButton(
-                                systemName: isSplit
-                                    ? "rectangle.on.rectangle" : "rectangle.split.2x1",
-                                label: isSplit ? "Switch to overlay" : "Switch to split view",
-                                action: { surface.toggleSplitAndOverlay(in: containerSize) })
-                        }
-                        toolbarIconButton(
-                            systemName: "safari",
-                            label: "Open in Safari",
-                            action: { surface.openActiveInSafari() })
                         toolbarIconButton(
                             systemName: isSplit ? "chevron.right.2" : "chevron.down",
                             label: "Collapse to pill",
@@ -1368,42 +1327,58 @@ private struct SurfaceToolbar: View {
     }
 
     @ViewBuilder
-    private var titleView: some View {
-        if surface.pages.count > 1 {
-            Menu {
-                ForEach(surface.pages) { item in
-                    Button {
-                        surface.selectPage(item.id)
-                    } label: {
-                        if item.id == page.id {
-                            Label(item.displayTitle, systemImage: "checkmark")
-                        } else {
-                            Text(item.displayTitle)
+    private var titleMenu: some View {
+        Menu {
+            if surface.pages.count > 1 {
+                Section("Pages") {
+                    ForEach(surface.pages) { item in
+                        Button {
+                            surface.selectPage(item.id)
+                        } label: {
+                            if item.id == page.id {
+                                Label(item.displayTitle, systemImage: "checkmark")
+                            } else {
+                                Text(item.displayTitle)
+                            }
                         }
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(page.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .contentShape(.capsule)
             }
-            .buttonStyle(.plain)
-        } else {
-            Text(page.displayTitle)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 6)
+            Section {
+                if page.canGoBack {
+                    Button("Back", systemImage: "chevron.left") { surface.goBack() }
+                }
+                if page.canGoForward {
+                    Button("Forward", systemImage: "chevron.right") { surface.goForward() }
+                }
+                Button("Reload", systemImage: "arrow.clockwise") { surface.reload() }
+                if canToggleSplit {
+                    Button(
+                        isSplit ? "Switch to Overlay" : "Switch to Split View",
+                        systemImage: isSplit ? "rectangle.on.rectangle" : "rectangle.split.2x1"
+                    ) {
+                        surface.toggleSplitAndOverlay(in: containerSize)
+                    }
+                }
+                Button("Open in Safari", systemImage: "safari") {
+                    surface.openActiveInSafari()
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(page.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(.capsule)
         }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder

@@ -182,7 +182,7 @@ impl<T: Copy + Default + Send> SpscConsumer<T> {
 
     /// Blocks until at least one sample is read into `dst` (up to `dst.len()`), returning
     /// `0` only after the producer has closed and the ring is empty.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn pop_some_blocking(&mut self, dst: &mut [T]) -> usize {
         if dst.is_empty() {
             return 0;

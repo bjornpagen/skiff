@@ -8,6 +8,34 @@
 			<key>Type</key>
 			<string>PSGroupSpecifier</string>
 			<key>Title</key>
+			<string>Audio</string>
+			<key>FooterText</key>
+			<string>Desktop audio plays automatically while connected. Microphone forwarding stays off unless enabled here.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Desktop audio</string>
+			<key>Key</key>
+			<string>SkiffAudioEnabled</string>
+			<key>DefaultValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Microphone</string>
+			<key>Key</key>
+			<string>SkiffMicEnabled</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
 			<string>Diagnostics</string>
 			<key>FooterText</key>
 			<string>Draws, in a corner of the desktop, how long each key, each pointer button and each scroll takes to be answered by a picture, and logs each, and how long the decoder takes over an update. It applies from the next connection.</string>

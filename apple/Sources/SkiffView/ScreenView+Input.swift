@@ -80,14 +80,12 @@
             waiting.translatesAutoresizingMaskIntoConstraints = false
             addSubview(waiting)
 
-            audioControl.addTarget(self, action: #selector(toggleAudio), for: .primaryActionTriggered)
-            micControl.addTarget(self, action: #selector(toggleMic), for: .primaryActionTriggered)
             keyboardControl.addTarget(
                 self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
             keyBarControl.addTarget(
                 self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
 
-            controlStack.axis = .vertical
+            controlStack.axis = .horizontal
             controlStack.spacing = UIStackView.spacingUseSystem
             controlStack.translatesAutoresizingMaskIntoConstraints = false
             addSubview(controlStack)
@@ -96,7 +94,6 @@
             addSubview(keyBar)
             showKeyBar(false)
             keyboardsChanged()
-            updateAudioControls()
 
             let resting = controlStack.bottomAnchor.constraint(
                 equalTo: layoutMarginsGuide.bottomAnchor)
@@ -116,9 +113,9 @@
                     greaterThanOrEqualToSystemSpacingBelow: controlStack.bottomAnchor,
                     multiplier: 1),
                 resting,
-                controlStack.leadingAnchor.constraint(
-                    equalToSystemSpacingAfter: keyBar.trailingAnchor, multiplier: 1),
-                keyBar.centerYAnchor.constraint(equalTo: keyBarControl.centerYAnchor),
+                controlStack.topAnchor.constraint(
+                    equalToSystemSpacingBelow: keyBar.bottomAnchor, multiplier: 1),
+                keyBar.trailingAnchor.constraint(equalTo: controlStack.trailingAnchor),
                 keyBar.leadingAnchor.constraint(
                     greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
             ])
