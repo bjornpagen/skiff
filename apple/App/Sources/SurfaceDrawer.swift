@@ -1850,33 +1850,44 @@ private struct SurfaceCollapsedPill: View {
     let onClose: () -> Void
 
     var body: some View {
-        Button(action: onRestore) {
-            HStack(spacing: 7) {
-                Image(systemName: "doc.text")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 180, alignment: .leading)
-                if pageCount > 1 {
-                    Text("\(pageCount)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.14), in: .capsule)
+        HStack(spacing: 4) {
+            Button(action: onRestore) {
+                HStack(spacing: 7) {
+                    Image(systemName: "doc.text")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 180, alignment: .leading)
+                    if pageCount > 1 {
+                        Text("\(pageCount)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.14), in: .capsule)
+                    }
                 }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 9)
+                .contentShape(.capsule)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .contentShape(.capsule)
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 5)
+            .accessibilityLabel("Dismiss \(title)")
         }
-        .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .capsule)
-        .contextMenu {
-            Button("Close", systemImage: "xmark", role: .destructive, action: onClose)
-        }
         .accessibilityLabel("Restore \(title)")
     }
 }
@@ -1962,7 +1973,8 @@ private struct SurfaceDrawerPanel: View {
                     SurfaceLoadErrorOverlay(
                         message: error,
                         onReload: { surface.reload() },
-                        onOpenInSafari: { surface.openActiveInSafari() })
+                        onOpenInSafari: { surface.openActiveInSafari() },
+                        onClose: { surface.closeActivePage() })
                 }
 
                 if let toast = surface.toastMessage {
@@ -2133,6 +2145,7 @@ private struct SurfaceLoadErrorOverlay: View {
     let message: String
     let onReload: () -> Void
     let onOpenInSafari: () -> Void
+    let onClose: () -> Void
 
     var body: some View {
         GlassEffectContainer(spacing: 16) {
@@ -2153,6 +2166,7 @@ private struct SurfaceLoadErrorOverlay: View {
                 HStack(spacing: 10) {
                     Button("Reload", action: onReload).buttonStyle(.glassProminent)
                     Button("Open in Safari", action: onOpenInSafari).buttonStyle(.glass)
+                    Button("Close", action: onClose).buttonStyle(.glass)
                 }
             }
             .padding(24)
