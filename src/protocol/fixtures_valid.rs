@@ -5,6 +5,7 @@ use super::{
 };
 use crate::proto::skiff::fixtures as fpb;
 use crate::protocol::*;
+use std::num::NonZeroU64;
 
 fn cap_a() -> Capability {
     Capability::from_bytes([0x11; 32])
@@ -75,7 +76,19 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         "valid/opening/open_surface_show",
         K::MESSAGE_KIND_OPENING,
         &Opening::Open(OpenTarget::Surface(SurfaceAction::Show(
-            Url::parse("https://example.org/surface").unwrap(),
+            SurfaceShow::url_only(Url::parse("https://example.org/surface").unwrap()),
+        ))),
+    ));
+    v.push(valid_roundtrip(
+        "valid/opening/open_surface_show_with_target",
+        K::MESSAGE_KIND_OPENING,
+        &Opening::Open(OpenTarget::Surface(SurfaceAction::Show(
+            SurfaceShow::new(
+                Url::parse("https://example.org/surface").unwrap(),
+                NonZeroU64::new(0x0240_0007),
+                None,
+            )
+            .unwrap(),
         ))),
     ));
     v.push(valid_roundtrip(
@@ -196,7 +209,19 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         "valid/down/open_target_surface_show",
         K::MESSAGE_KIND_DOWN,
         &Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
-            Url::parse("https://example.org/app").unwrap(),
+            SurfaceShow::url_only(Url::parse("https://example.org/app").unwrap()),
+        ))),
+    ));
+    v.push(valid_roundtrip(
+        "valid/down/open_target_surface_show_with_target_and_origin",
+        K::MESSAGE_KIND_DOWN,
+        &Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
+            SurfaceShow::new(
+                Url::parse("https://example.org/app").unwrap(),
+                NonZeroU64::new(7),
+                Some("agent-1 — bash".to_string()),
+            )
+            .unwrap(),
         ))),
     ));
     v.push(valid_roundtrip(
@@ -683,6 +708,15 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         "valid/up/up_deliver_text_submit",
         K::MESSAGE_KIND_UP,
         &Up::Deliver(Deliver::text("hello\nworld — 日本語 🎉", true).unwrap()),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/up_deliver_text_submit_targeted",
+        K::MESSAGE_KIND_UP,
+        &Up::Deliver(
+            Deliver::text("reply to origin", true)
+                .unwrap()
+                .with_target(NonZeroU64::new(7)),
+        ),
     ));
     v.push(valid_roundtrip(
         "valid/up/up_deliver_png_no_submit",

@@ -237,17 +237,17 @@ pub mod surface_action {
     use super::*;
     #[derive(Clone, PartialEq, Debug)]
     pub enum Is {
-        Show(::buffa::alloc::boxed::Box<super::super::super::Url>),
+        Show(::buffa::alloc::boxed::Box<super::super::super::SurfaceShow>),
         Dismiss(::buffa::alloc::boxed::Box<super::super::super::SurfaceDismiss>),
     }
     impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::Url> for Is {
-        fn from(v: super::super::super::Url) -> Self {
+    impl From<super::super::super::SurfaceShow> for Is {
+        fn from(v: super::super::super::SurfaceShow) -> Self {
             Self::Show(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::Url> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::Url) -> Self {
+    impl From<super::super::super::SurfaceShow> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::SurfaceShow) -> Self {
             Self::Some(Is::from(v))
         }
     }

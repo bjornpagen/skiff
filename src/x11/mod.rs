@@ -33,6 +33,8 @@ pub use capture::X11CaptureFactory;
 pub use screen::Screen;
 
 #[cfg(target_os = "linux")]
+use parking_lot::Mutex;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -44,27 +46,30 @@ pub struct X11Backend {
     pub factory: X11CaptureFactory,
     pub screen: Screen,
     pub clipboard: Arc<dyn crate::backend::ClipboardSink>,
+    pub windows: Arc<dyn crate::backend::WindowResolver>,
     pub input: crate::event::Input,
 }
 
 /// Opens the X11 desktop backend on `display` (RandR screen, MIT-SHM capture factory,
-/// async XFixes cursor + clipboard thread, and XTEST/uinput input thread).
+/// async XFixes cursor + clipboard + window-resolver thread, and XTEST/uinput input thread).
 #[cfg(target_os = "linux")]
 pub fn open(
     display: String,
     keymap: PathBuf,
     desk: Arc<dyn crate::backend::DesktopSink>,
+    targets: Arc<Mutex<crate::backend::SurfaceTargetRegistry>>,
 ) -> Result<X11Backend, String> {
     let screen = Screen::open(&display)?;
     let max_shape = screen.max();
-    let (clipboard, delivery) = desktop::spawn(display.clone(), desk)?;
-    let input = input::spawn(&display, keymap, delivery)?;
+    let desktop = desktop::spawn(display.clone(), desk)?;
+    let input = input::spawn(&display, keymap, desktop.delivery, targets)?;
     let factory = X11CaptureFactory::new(display);
     Ok(X11Backend {
         max_shape,
         factory,
         screen,
-        clipboard,
+        clipboard: desktop.clipboard,
+        windows: desktop.windows,
         input,
     })
 }

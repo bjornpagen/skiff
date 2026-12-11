@@ -9,9 +9,9 @@ use crate::protocol::{
     Answer, AudioChannels, AudioPacket, AudioSamples, ButtonState, Capability, Coding, ContactPose,
     Deliver, DisplayWish, Down, Ended, Frame, Framer, Holds, HoverPose, Key, KeyState,
     KeyboardEnter, LaneOpening, MimeType, OpenTarget, Opening, Point, Representation, Selection,
-    StreamWish, SurfaceAction, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
-    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Up,
-    Url, WatchState, WireMessage as _,
+    StreamWish, SurfaceAction, SurfaceShow, TabletButton, TabletButtonChange, TabletButtons,
+    TabletFrame, TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool,
+    TabletUpdate, Told, Up, Url, WatchState, WireMessage as _,
 };
 use crate::seat::{Desk, Viewer};
 use parking_lot::Mutex;
@@ -319,14 +319,68 @@ async fn queries_use_opening_and_answer_and_respect_single_seat() {
     );
     assert_eq!(peer.next_down().await, Some(Down::OpenTarget(external)));
 
-    let surface_show = OpenTarget::Surface(SurfaceAction::Show(
+    let surface_show = OpenTarget::Surface(SurfaceAction::Show(SurfaceShow::url_only(
         Url::parse("https://example.com/app").unwrap(),
-    ));
+    )));
     assert_eq!(
         ask_query(&desk, Opening::Open(surface_show.clone())).await,
         Answer::Told(Told::Viewer)
     );
     assert_eq!(peer.next_down().await, Some(Down::OpenTarget(surface_show)));
+
+    // Unverified caller target/origin are stripped before reaching the viewer.
+    let forged_show = OpenTarget::Surface(SurfaceAction::Show(
+        SurfaceShow::new(
+            Url::parse("https://example.com/forged").unwrap(),
+            std::num::NonZeroU64::new(0xDEAD_BEEF),
+            Some("spoofed-title".into()),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(
+        ask_query(&desk, Opening::Open(forged_show)).await,
+        Answer::Told(Told::Viewer)
+    );
+    assert_eq!(
+        peer.next_down().await,
+        Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
+            SurfaceShow::url_only(Url::parse("https://example.com/forged").unwrap()),
+        ))))
+    );
+
+    // Verified WindowResolver translates raw native ID into an opaque reply token + origin title.
+    struct MockResolver;
+    impl crate::backend::WindowResolver for MockResolver {
+        fn resolve_origin(&self, raw_window_id: u64) -> Option<crate::backend::ResolvedWindow> {
+            (raw_window_id == 0x0240_0007).then(|| crate::backend::ResolvedWindow {
+                native_id: 0x0240_0007,
+                title: Some("  agent-1\n— bash  ".into()),
+            })
+        }
+    }
+    desk.set_window_resolver(Arc::new(MockResolver));
+    let verified_req = OpenTarget::Surface(SurfaceAction::Show(
+        SurfaceShow::new(
+            Url::parse("https://example.com/origin").unwrap(),
+            std::num::NonZeroU64::new(0x0240_0007),
+            Some("caller-supplied-ignored".into()),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(
+        ask_query(&desk, Opening::Open(verified_req)).await,
+        Answer::Told(Told::Viewer)
+    );
+    let Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(delivered)))) =
+        peer.next_down().await
+    else {
+        panic!("expected Down::OpenTarget(Surface::Show)");
+    };
+    assert_eq!(delivered.url().as_str(), "https://example.com/origin");
+    let token = delivered.target().expect("opaque daemon reply token");
+    assert_ne!(token.get(), 0x0240_0007, "raw native ID must never leak");
+    assert_eq!(delivered.origin(), Some("agent-1 — bash"));
+    assert_eq!(desk.surface_targets().lock().lookup(token), Some(0x0240_0007));
 
     let surface_dismiss = OpenTarget::Surface(SurfaceAction::Dismiss);
     assert_eq!(
@@ -558,12 +612,20 @@ async fn deliver_forwards_without_keyboard_enter() {
     let _cap = peer.open_greeted().await;
 
     let d_text = Deliver::text("atomic handoff", true).unwrap();
+    let d_targeted = Deliver::text("reply to origin", true)
+        .unwrap()
+        .with_target(std::num::NonZeroU64::new(7));
     let d_png = Deliver::png(vec![0x89, 0x50, 0x4e, 0x47], false).unwrap();
     peer.send_up(Up::Deliver(d_text.clone())).await;
+    peer.send_up(Up::Deliver(d_targeted.clone())).await;
     peer.send_up(Up::Deliver(d_png.clone())).await;
     settle().await;
 
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_text));
+    assert_eq!(
+        in_rx.try_recv().unwrap(),
+        DesktopInput::Deliver(d_targeted)
+    );
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_png));
     assert!(!desk.is_empty());
 }

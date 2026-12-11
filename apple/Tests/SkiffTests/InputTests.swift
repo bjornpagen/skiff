@@ -302,6 +302,12 @@ private struct ReferenceDaemonInputState {
         let longDeliver = try #require(Deliver.normalizedText("\(longLine)\ntail\n", submit: true))
         #expect(longDeliver == (try Deliver(text: "\(longLine)\ntail", submit: true)))
         try daemon.apply([.deliver(longDeliver)])
+
+        // 6. Optional reply target token propagates cleanly and rejects 0.
+        #expect(Deliver.normalizedText("reply", submit: true, target: 0) == nil)
+        let targeted = try #require(Deliver.normalizedText("reply  \n", submit: true, target: 7))
+        #expect(targeted == (try Deliver(text: "reply", submit: true, target: 7)))
+        try daemon.apply([.deliver(targeted)])
         #expect(!daemon.focused && daemon.heldKeys.isEmpty)
     }
 }

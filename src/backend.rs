@@ -13,11 +13,12 @@ use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ButtonState, ContinuousScroll, Cursor, DisplayWish, MimeType, Point, Representation,
     Scroll, ScrollStop, Selection, TabletButton, TabletButtonChange, TabletFrame, TabletGesture,
-    TabletPose, TabletUpdate, MAX_SELECTION_BYTES,
+    TabletPose, TabletUpdate, MAX_SELECTION_BYTES, MAX_SURFACE_ORIGIN_BYTES,
 };
 use crate::seat::Waitable;
 use crate::video::{ActiveMap, Band, Pending};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 /// Narrow sink for desktop-to-seat events (cursor image and desktop clipboard changes),
@@ -34,6 +35,104 @@ pub trait DesktopSink: Send + Sync + 'static {
 /// paste shortcut (`Up::Key` / `Up::Pointer`) can never observe the previous clipboard.
 pub trait ClipboardSink: Send + Sync + 'static {
     fn set_selection(&self, selection: Selection);
+}
+
+/// Verified desktop origin window resolved from a local caller's raw window handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedWindow {
+    pub native_id: u64,
+    pub title: Option<String>,
+}
+
+/// Platform-neutral resolver verifying a caller-supplied native window ID against the live
+/// desktop display server and returning its canonical native handle + sanitized title.
+pub trait WindowResolver: Send + Sync + 'static {
+    fn resolve_origin(&self, raw_window_id: u64) -> Option<ResolvedWindow>;
+}
+
+/// Default [`WindowResolver`] for backends that do not resolve caller window origins.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopWindowResolver;
+
+impl WindowResolver for NoopWindowResolver {
+    fn resolve_origin(&self, _raw_window_id: u64) -> Option<ResolvedWindow> {
+        None
+    }
+}
+
+/// Sanitizes a raw desktop window title into a valid [`crate::protocol::SurfaceOrigin`] string:
+/// collapses whitespace (including newlines/tabs) into single ASCII spaces, strips other control
+/// characters, trims leading/trailing whitespace, and truncates safely on a UTF-8 char boundary
+/// to `<= MAX_SURFACE_ORIGIN_BYTES` (128) bytes. Returns `None` if nothing remains.
+pub fn sanitize_origin_title(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_SURFACE_ORIGIN_BYTES));
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        let sep_len = usize::from(pending_space && !out.is_empty());
+        let ch_len = ch.len_utf8();
+        if out.len() + sep_len + ch_len > MAX_SURFACE_ORIGIN_BYTES {
+            break;
+        }
+        if sep_len == 1 {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Bounded ring mapping opaque daemon-issued [`NonZeroU64`] surface reply tokens back to
+/// verified native desktop window IDs so viewers never receive or forge raw window handles.
+#[derive(Clone, Debug)]
+pub struct SurfaceTargetRegistry {
+    next_token: u64,
+    entries: VecDeque<(NonZeroU64, u64)>,
+}
+
+impl Default for SurfaceTargetRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SurfaceTargetRegistry {
+    pub const CAPACITY: usize = 64;
+
+    pub fn new() -> Self {
+        Self {
+            next_token: 1,
+            entries: VecDeque::with_capacity(Self::CAPACITY),
+        }
+    }
+
+    pub fn register(&mut self, native_id: u64) -> NonZeroU64 {
+        let token = NonZeroU64::new(self.next_token).expect("monotonic non-zero token");
+        self.next_token = self.next_token.checked_add(1).unwrap_or(1);
+        if self.entries.len() >= Self::CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((token, native_id));
+        token
+    }
+
+    pub fn lookup(&self, token: NonZeroU64) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|&(t, native_id)| (t == token).then_some(native_id))
+    }
 }
 
 /// How the capture loop waits for the next backend event when pacing chooses [`crate::video::pacing::On::Event`].
@@ -130,6 +229,10 @@ pub const ALL_MODIFIERS: [KeyUsage; 8] = [
 
 // ---------------------------------------------------------------------------
 // Platform-neutral atomic content delivery (`Up::Deliver`) primitives.
+
+/// Settle delay after focusing a targeted desktop window before emitting a paste chord,
+/// giving GTK/VTE and GUI toolkits time to complete FocusIn state transitions.
+pub const DELIVER_FOCUS_SETTLE: Duration = Duration::from_millis(40);
 
 /// Settle delay after the focused window consumes a delivered payload before tapping Return,
 /// giving terminal emulators (VTE/GTK) and rich text editors time to ingest bracketed paste.
@@ -1250,5 +1353,82 @@ mod tests {
             assert!(saw_enter_press);
             assert_eq!(&state, initial);
         }
+    }
+
+    #[test]
+    fn sanitize_origin_title_strips_controls_collapses_whitespace_and_truncates_utf8() {
+        assert_eq!(sanitize_origin_title(""), None);
+        assert_eq!(sanitize_origin_title("   \t\r\n\0\x07\x1b\x7f  "), None);
+        assert_eq!(
+            sanitize_origin_title("  agent-1 — bash  "),
+            Some("agent-1 — bash".to_string())
+        );
+        assert_eq!(
+            sanitize_origin_title("line1\nline2\r\n\t\tline3"),
+            Some("line1 line2 line3".to_string())
+        );
+        assert_eq!(
+            sanitize_origin_title("foo\0bar\x07baz\x1b[0m"),
+            Some("foobarbaz[0m".to_string())
+        );
+
+        // Exact 128-byte ASCII cap.
+        let exact = "a".repeat(MAX_SURFACE_ORIGIN_BYTES);
+        assert_eq!(
+            sanitize_origin_title(&format!("{exact}extra")),
+            Some(exact.clone())
+        );
+
+        // Multi-byte UTF-8 character straddling byte 128 must never be split.
+        let prefix_127 = "a".repeat(MAX_SURFACE_ORIGIN_BYTES - 1);
+        let with_emoji = format!("{prefix_127}😀");
+        let truncated = sanitize_origin_title(&with_emoji).unwrap();
+        assert_eq!(truncated, prefix_127);
+        assert!(truncated.len() <= MAX_SURFACE_ORIGIN_BYTES);
+
+        // Space right before the 128-byte cap must not leave a trailing space.
+        let prefix_127_word = format!("{prefix_127} next");
+        let no_trailing = sanitize_origin_title(&prefix_127_word).unwrap();
+        assert_eq!(no_trailing, prefix_127);
+        assert!(!no_trailing.ends_with(' '));
+
+        // Output always satisfies protocol SurfaceOrigin invariants.
+        for sample in [
+            "vim src/main.rs",
+            &with_emoji,
+            &prefix_127_word,
+            "日本語タイトル — 🚀🔥",
+            "a\nb\x00c",
+        ] {
+            let s = sanitize_origin_title(sample).unwrap();
+            assert!(crate::protocol::SurfaceOrigin::new(s).is_ok());
+        }
+    }
+
+    #[test]
+    fn surface_target_registry_is_monotonic_bounded_at_64_and_evicts_oldest() {
+        let mut reg = SurfaceTargetRegistry::new();
+        assert_eq!(reg.lookup(NonZeroU64::new(1).unwrap()), None);
+
+        let mut tokens = Vec::new();
+        for i in 1..=SurfaceTargetRegistry::CAPACITY as u64 {
+            let tok = reg.register(0x1000 + i);
+            assert_eq!(tok.get(), i);
+            tokens.push(tok);
+        }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            assert_eq!(reg.lookup(tok), Some(0x1000 + (idx as u64) + 1));
+        }
+
+        // Registering entry 65 evicts token 1 while preserving tokens 2..=65.
+        let tok65 = reg.register(0x9999);
+        assert_eq!(tok65.get(), 65);
+        assert_eq!(reg.lookup(tokens[0]), None);
+        assert_eq!(reg.lookup(tokens[1]), Some(0x1002));
+        assert_eq!(reg.lookup(tokens[63]), Some(0x1040));
+        assert_eq!(reg.lookup(tok65), Some(0x9999));
+
+        // NoopWindowResolver always returns None.
+        assert_eq!(NoopWindowResolver.resolve_origin(0x2400007), None);
     }
 }

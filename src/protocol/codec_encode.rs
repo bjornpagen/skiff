@@ -7,7 +7,7 @@ use super::{
     Ended, Failure, Frame, FromPage, Holds, HoverPose, Key, KeyState, KeyUsage, KeyboardEnter,
     LaneOpening, Lock, Open, OpenTarget, Opening, Point, PointerButtons, PointerEvent, PointerMove,
     ProtocolError, RelayEnded, Representation, RepresentationPayload, Scroll, ScrollMove,
-    ScrollMovePhase, ScrollStop, Selection, StreamWish, SurfaceAction, TabletButton,
+    ScrollMovePhase, ScrollStop, Selection, StreamWish, SurfaceAction, SurfaceShow, TabletButton,
     TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses,
     TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url,
     WatchState, WireMessage,
@@ -15,6 +15,7 @@ use super::{
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
 use buffa::{Enumeration as _, Message as _, MessageField};
+use std::num::NonZeroU64;
 
 fn encode_key_usage(k: KeyUsage) -> pb::KeyUsage {
     // Every KeyUsage discriminant equals its proto enum number (verified by src/keys.rs tests).
@@ -226,10 +227,19 @@ fn encode_url(v: &Url) -> pb::Url {
     }
 }
 
+fn encode_surface_show(v: &SurfaceShow) -> pb::SurfaceShow {
+    pb::SurfaceShow {
+        url: MessageField::some(encode_url(v.url())),
+        target: v.target().map(NonZeroU64::get),
+        origin: v.origin().map(str::to_owned),
+        ..Default::default()
+    }
+}
+
 fn encode_surface_action(v: &SurfaceAction) -> pb::SurfaceAction {
     pb::SurfaceAction {
         is: Some(match v {
-            SurfaceAction::Show(u) => oneof::surface_action::Is::from(encode_url(u)),
+            SurfaceAction::Show(s) => oneof::surface_action::Is::from(encode_surface_show(s)),
             SurfaceAction::Dismiss => {
                 oneof::surface_action::Is::from(pb::SurfaceDismiss::default())
             }
@@ -485,6 +495,7 @@ fn encode_deliver(v: &Deliver) -> pb::Deliver {
             DeliverPayload::Png(b) => oneof::deliver::Payload::Png(b.clone()),
         }),
         submit: Some(v.submit()),
+        target: v.target().map(NonZeroU64::get),
         ..Default::default()
     }
 }

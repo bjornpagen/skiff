@@ -512,6 +512,12 @@ impl QuartzInjector {
     }
 
     fn handle_deliver(&mut self, deliver: Deliver) {
+        if let Some(token) = deliver.target() {
+            log::warn!(
+                "Quartz delivery cannot target window token {token} (window targeting unsupported); aborting delivery to prevent misrouting"
+            );
+            return;
+        }
         let submit = deliver.submit();
         self.clipboard.set_selection(deliver.into_selection());
         let paste_steps = plan_paste_chord(PasteChord::CmdV, &self.all_held_usages());

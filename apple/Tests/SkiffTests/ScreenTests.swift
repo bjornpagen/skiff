@@ -418,24 +418,31 @@ import Testing
     @Test func screenControllerDeliverReturnsFalseWhenUnboundAndForwardsWhenBound() {
         let controller = SkiffScreenController()
         #expect(!controller.deliverText("hello", submit: true))
+        #expect(!controller.deliverText("hello", submit: true, target: 42))
         #expect(!controller.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false))
+        #expect(!controller.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false, target: 42))
 
-        var recordedText: (String, Bool)?
-        var recordedPNG: (Data, Bool)?
-        controller.onDeliverText = { text, submit in
-            recordedText = (text, submit)
+        var recordedText: (String, Bool, UInt64?)?
+        var recordedPNG: (Data, Bool, UInt64?)?
+        controller.onDeliverText = { text, submit, target in
+            recordedText = (text, submit, target)
             return true
         }
-        controller.onDeliverPNG = { data, submit in
-            recordedPNG = (data, submit)
+        controller.onDeliverPNG = { data, submit, target in
+            recordedPNG = (data, submit, target)
             return true
         }
 
         let png = Data([0x89, 0x50, 0x4E, 0x47])
         #expect(controller.deliverText("ship it", submit: true))
-        #expect(recordedText?.0 == "ship it" && recordedText?.1 == true)
+        #expect(recordedText?.0 == "ship it" && recordedText?.1 == true && recordedText?.2 == nil)
+        #expect(controller.deliverText("targeted", submit: false, target: 77))
+        #expect(recordedText?.0 == "targeted" && recordedText?.1 == false && recordedText?.2 == 77)
+
         #expect(controller.deliverPNG(png, submit: false))
-        #expect(recordedPNG?.0 == png && recordedPNG?.1 == false)
+        #expect(recordedPNG?.0 == png && recordedPNG?.1 == false && recordedPNG?.2 == nil)
+        #expect(controller.deliverPNG(png, submit: true, target: 88))
+        #expect(recordedPNG?.0 == png && recordedPNG?.1 == true && recordedPNG?.2 == 88)
     }
 
     #if canImport(AppKit) && !canImport(UIKit)
@@ -446,7 +453,9 @@ import Testing
             #expect(view.isFlipped)
             #expect(view.wantsLayer)
             #expect(!vc.deliverText("hello", submit: true))
+            #expect(!vc.deliverText("hello", submit: true, target: 42))
             #expect(!vc.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false))
+            #expect(!vc.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false, target: 42))
             vc.detach(clearPicture: true)
             vc.close()
         }

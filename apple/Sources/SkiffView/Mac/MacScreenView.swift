@@ -543,9 +543,9 @@
         }
 
         @discardableResult
-        func deliverText(_ text: String, submit: Bool) -> Bool {
+        func deliverText(_ text: String, submit: Bool, target: UInt64? = nil) -> Bool {
             guard case .open = running,
-                let deliver = Deliver.normalizedText(text, submit: submit)
+                let deliver = Deliver.normalizedText(text, submit: submit, target: target)
             else {
                 return false
             }
@@ -554,9 +554,9 @@
         }
 
         @discardableResult
-        func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+        func deliverPNG(_ pngData: Data, submit: Bool, target: UInt64? = nil) -> Bool {
             guard case .open = running,
-                let deliver = try? Deliver(png: pngData, submit: submit)
+                let deliver = try? Deliver(png: pngData, submit: submit, target: target)
             else {
                 return false
             }

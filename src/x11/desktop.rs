@@ -11,16 +11,20 @@ use super::clipboard::{
 };
 use super::connection::{said, AtomCache};
 use super::cursor::publish_cursor;
-use crate::backend::{ClipboardSink, DeliveryOutcome, DesktopSink};
+use crate::backend::{
+    sanitize_origin_title, ClipboardSink, DeliveryOutcome, DesktopSink, ResolvedWindow,
+    WindowResolver,
+};
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
 use crate::seat::Wake;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsFd;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::errors::ConnectionError;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, EventMask, PropMode, WindowClass,
@@ -43,6 +47,10 @@ enum ClipboardCommand {
         selection: Selection,
         armed_ack: mpsc::SyncSender<()>,
         consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
+    },
+    ResolveWindow {
+        raw_id: u64,
+        reply: mpsc::SyncSender<Option<ResolvedWindow>>,
     },
 }
 
@@ -116,11 +124,60 @@ impl X11DeliveryBridge {
     }
 }
 
-/// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync).
+/// [`WindowResolver`] querying the dedicated X11 desktop thread (strictly acyclic
+/// `query -> desktop`, bounded timeout) to verify window existence and read its title.
+struct X11WindowResolver {
+    tx: mpsc::Sender<ClipboardCommand>,
+    wake: Arc<Wake>,
+}
+
+impl WindowResolver for X11WindowResolver {
+    fn resolve_origin(&self, raw_window_id: u64) -> Option<ResolvedWindow> {
+        if raw_window_id == 0 || u32::try_from(raw_window_id).is_err() {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(ClipboardCommand::ResolveWindow {
+                raw_id: raw_window_id,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            log::error!("X11 desktop thread ended: window resolution dropped");
+            return None;
+        }
+        self.wake.signal();
+        match reply_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT) {
+            Ok(resolved) => resolved,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!(
+                    "X11 window resolution for 0x{raw_window_id:x} timed out after {CLIPBOARD_OWN_TIMEOUT:?}"
+                );
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                log::error!("X11 desktop thread ended while resolving window 0x{raw_window_id:x}");
+                None
+            }
+        }
+    }
+}
+
+/// Handles exposed by the dedicated X11 desktop thread.
+pub(crate) struct X11DesktopHandles {
+    pub clipboard: Arc<dyn ClipboardSink>,
+    pub delivery: X11DeliveryBridge,
+    pub windows: Arc<dyn WindowResolver>,
+}
+
+/// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync +
+/// verified window origin resolution).
 pub fn spawn(
     display: String,
     desk: Arc<dyn DesktopSink>,
-) -> Result<(Arc<dyn ClipboardSink>, X11DeliveryBridge), String> {
+) -> Result<X11DesktopHandles, String> {
     let (conn, n) = RustConnection::connect(Some(&display)).map_err(|e| e.to_string())?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)
@@ -184,7 +241,15 @@ pub fn spawn(
         tx: tx.clone(),
         wake: wake.clone(),
     };
-    Ok((Arc::new(X11ClipboardSink { tx, wake }), delivery))
+    let windows: Arc<dyn WindowResolver> = Arc::new(X11WindowResolver {
+        tx: tx.clone(),
+        wake: wake.clone(),
+    });
+    Ok(X11DesktopHandles {
+        clipboard: Arc::new(X11ClipboardSink { tx, wake }),
+        delivery,
+        windows,
+    })
 }
 
 enum TransferMode {
@@ -260,6 +325,10 @@ impl Desktop {
                         self.own_for_deliver(selection, consumed_tx)?;
                         let _ = armed_ack.try_send(());
                     }
+                    ClipboardCommand::ResolveWindow { raw_id, reply } => {
+                        let resolved = self.resolve_window(raw_id)?;
+                        let _ = reply.try_send(resolved);
+                    }
                 }
             }
             if let Some((selection, acks)) = pending_set {
@@ -333,6 +402,56 @@ impl Desktop {
         // SetSelectionOwner before the `input` X11 connection injects the paste chord.
         let _ = said(self.conn.get_input_focus()?.reply());
         Ok(())
+    }
+
+    fn read_window_title(&self, wid: u32) -> Result<Option<String>, ConnectionError> {
+        let net_title = reply_or_none(
+            self.conn
+                .get_property(false, wid, self.atoms.net_wm_name, AtomEnum::ANY, 0, 256)?
+                .reply(),
+        )?
+        .and_then(|reply| {
+            std::str::from_utf8(&reply.value)
+                .ok()
+                .and_then(sanitize_origin_title)
+        });
+        if net_title.is_some() {
+            return Ok(net_title);
+        }
+        let Some(reply) = reply_or_none(
+            self.conn
+                .get_property(false, wid, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 256)?
+                .reply(),
+        )?
+        else {
+            return Ok(None);
+        };
+        if reply.value.is_empty() {
+            return Ok(None);
+        }
+        let raw = match std::str::from_utf8(&reply.value) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(reply.value.iter().map(|&b| char::from(b)).collect()),
+        };
+        Ok(sanitize_origin_title(&raw))
+    }
+
+    fn resolve_window(&self, raw_id: u64) -> Result<Option<ResolvedWindow>, ConnectionError> {
+        let Ok(wid) = u32::try_from(raw_id) else {
+            return Ok(None);
+        };
+        if wid == x11rb::NONE {
+            return Ok(None);
+        }
+        if reply_or_none(self.conn.get_window_attributes(wid)?.reply())?.is_none() {
+            log::debug!("X11 window 0x{wid:x} does not exist on this display");
+            return Ok(None);
+        }
+        let title = self.read_window_title(wid)?;
+        Ok(Some(ResolvedWindow {
+            native_id: u64::from(wid),
+            title,
+        }))
     }
 
     fn handle_event(&mut self, ev: Event) -> Result<(), ConnectionError> {
@@ -681,5 +800,13 @@ impl Desktop {
             }
         }
         Ok(())
+    }
+}
+
+fn reply_or_none<T>(res: Result<T, ReplyError>) -> Result<Option<T>, ConnectionError> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(ReplyError::X11Error(_)) => Ok(None),
+        Err(ReplyError::ConnectionError(e)) => Err(e),
     }
 }

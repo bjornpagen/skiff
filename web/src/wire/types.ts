@@ -58,8 +58,14 @@ export type TabletGesture = (typeof TABLET_GESTURES)[number];
 // ---------------------------------------------------------------------------
 // Local control socket: Opening & Answer.
 
+export interface SurfaceShow {
+	readonly url: string;
+	readonly target?: bigint;
+	readonly origin?: string;
+}
+
 export type SurfaceAction =
-	| { readonly is: 'show'; readonly url: string }
+	| { readonly is: 'show'; readonly show: SurfaceShow }
 	| { readonly is: 'dismiss' };
 
 export type OpenTarget =
@@ -285,6 +291,7 @@ export type DeliverPayload =
 export interface Deliver {
 	readonly payload: DeliverPayload;
 	readonly submit: boolean;
+	readonly target?: bigint;
 }
 
 export type Up =

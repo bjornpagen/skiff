@@ -545,7 +545,14 @@ const WEB_TRACES: readonly SessionTraceSpec[] = [
 						kind: 'openTarget',
 						target: {
 							kind: 'surface',
-							action: { is: 'show', url: 'https://example.com/surface' },
+							action: {
+								is: 'show',
+								show: {
+									url: 'https://example.com/surface',
+									target: 42n,
+									origin: 'Ghostty',
+								},
+							},
 						},
 					},
 				},
@@ -554,7 +561,14 @@ const WEB_TRACES: readonly SessionTraceSpec[] = [
 						kind: 'openTarget',
 						target: {
 							kind: 'surface',
-							action: { is: 'show', url: 'https://example.com/surface' },
+							action: {
+								is: 'show',
+								show: {
+									url: 'https://example.com/surface',
+									target: 42n,
+									origin: 'Ghostty',
+								},
+							},
 						},
 					},
 				],

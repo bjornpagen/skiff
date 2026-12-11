@@ -74,6 +74,7 @@ export {
 	type Selection,
 	type StreamWish,
 	type SurfaceAction,
+	type SurfaceShow,
 	type TabletButton,
 	type TabletButtonChange,
 	type TabletFrame,

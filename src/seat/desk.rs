@@ -7,7 +7,9 @@ use super::stats::Stats;
 use super::token::{SeatToken, TokenMint};
 use super::wake::Wake;
 use crate::audio::AudioCommand;
-use crate::backend::ClipboardSink;
+use crate::backend::{
+    ClipboardSink, NoopWindowResolver, ResolvedWindow, SurfaceTargetRegistry, WindowResolver,
+};
 use crate::event::DesktopInput;
 use crate::protocol::{
     AudioPacket, Capability, Codec, Cursor, DisplayWish, Down, Failure, Holds, LaneOpening, Open,
@@ -16,6 +18,7 @@ use crate::protocol::{
 use crate::session::query::Snapshot;
 use crate::session::sender::{Lane, Writer};
 use parking_lot::Mutex;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -43,6 +46,8 @@ pub struct Desk {
     input: Mutex<Option<mpsc::Sender<DesktopInput>>>,
     audio_cmd: Mutex<Option<mpsc::Sender<AudioCommand>>>,
     clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
+    window_resolver: Mutex<Arc<dyn WindowResolver>>,
+    surface_targets: Arc<Mutex<SurfaceTargetRegistry>>,
     pub resize_req: Mutex<Option<DisplayWish>>,
     pub snapshots: Mutex<Vec<oneshot::Sender<Arc<Snapshot>>>>,
     pub stats: Stats,
@@ -62,6 +67,8 @@ impl Desk {
             input: Mutex::new(None),
             audio_cmd: Mutex::new(None),
             clipboard: Mutex::new(None),
+            window_resolver: Mutex::new(Arc::new(NoopWindowResolver)),
+            surface_targets: Arc::new(Mutex::new(SurfaceTargetRegistry::new())),
             resize_req: Mutex::new(None),
             snapshots: Mutex::new(Vec::new()),
             stats: Stats::default(),
@@ -79,6 +86,24 @@ impl Desk {
 
     pub fn set_clipboard(&self, sink: Option<Arc<dyn ClipboardSink>>) {
         *self.clipboard.lock() = sink;
+    }
+
+    pub fn set_window_resolver(&self, resolver: Arc<dyn WindowResolver>) {
+        *self.window_resolver.lock() = resolver;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn surface_targets(&self) -> Arc<Mutex<SurfaceTargetRegistry>> {
+        self.surface_targets.clone()
+    }
+
+    pub fn resolve_surface_origin(&self, raw_window_id: NonZeroU64) -> Option<ResolvedWindow> {
+        let resolver = self.window_resolver.lock().clone();
+        resolver.resolve_origin(raw_window_id.get())
+    }
+
+    pub fn register_surface_target(&self, native_id: u64) -> NonZeroU64 {
+        self.surface_targets.lock().register(native_id)
     }
 
     pub fn set_codec(&self, codec: Codec) {

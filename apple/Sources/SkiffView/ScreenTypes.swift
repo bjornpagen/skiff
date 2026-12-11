@@ -62,8 +62,8 @@ public struct SessionAttachment: Sendable {
 @MainActor
 public final class SkiffScreenController {
     var onDetach: (@MainActor (_ clearPicture: Bool) -> Void)?
-    var onDeliverText: (@MainActor (_ text: String, _ submit: Bool) -> Bool)?
-    var onDeliverPNG: (@MainActor (_ pngData: Data, _ submit: Bool) -> Bool)?
+    var onDeliverText: (@MainActor (_ text: String, _ submit: Bool, _ target: UInt64?) -> Bool)?
+    var onDeliverPNG: (@MainActor (_ pngData: Data, _ submit: Bool, _ target: UInt64?) -> Bool)?
     var onAudioPreferences: (@MainActor (_ audioEnabled: Bool, _ micEnabled: Bool) -> Void)?
 
     public init() {}
@@ -74,18 +74,20 @@ public final class SkiffScreenController {
         onDetach?(clearPicture)
     }
 
-    /// Atomically delivers UTF-8 text directly into the focused desktop window via `Up.deliver`,
-    /// bypassing the viewer's system clipboard. Returns `true` when queued on an open session.
+    /// Atomically delivers UTF-8 text directly into the target desktop window via `Up.deliver`,
+    /// bypassing the viewer's system clipboard (`target == nil` delivers to the focused window).
+    /// Returns `true` when queued on an open session.
     @discardableResult
-    public func deliverText(_ text: String, submit: Bool) -> Bool {
-        onDeliverText?(text, submit) ?? false
+    public func deliverText(_ text: String, submit: Bool, target: UInt64? = nil) -> Bool {
+        onDeliverText?(text, submit, target) ?? false
     }
 
-    /// Atomically delivers PNG bytes directly into the focused desktop window via `Up.deliver`,
-    /// bypassing the viewer's system clipboard. Returns `true` when queued on an open session.
+    /// Atomically delivers PNG bytes directly into the target desktop window via `Up.deliver`,
+    /// bypassing the viewer's system clipboard (`target == nil` delivers to the focused window).
+    /// Returns `true` when queued on an open session.
     @discardableResult
-    public func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
-        onDeliverPNG?(pngData, submit) ?? false
+    public func deliverPNG(_ pngData: Data, submit: Bool, target: UInt64? = nil) -> Bool {
+        onDeliverPNG?(pngData, submit, target) ?? false
     }
 
     /// Applies updated desktop audio / microphone preferences from Settings live.

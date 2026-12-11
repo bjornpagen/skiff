@@ -1,8 +1,9 @@
 //! Local control-socket queries (`skiff stats`, `skiff screenshot`, `skiff open`) using
 //! protobuf `Opening` / `Answer` messages over varint framing.
 
+use crate::backend::sanitize_origin_title;
 use crate::protocol::{
-    Answer, Failure, Framer, OpenTarget, Opening, Png, StatsJson, SurfaceAction, Told,
+    Answer, Failure, Framer, OpenTarget, Opening, Png, StatsJson, SurfaceAction, SurfaceShow, Told,
     WireMessage as _,
 };
 use crate::seat::Desk;
@@ -80,14 +81,51 @@ pub async fn answer(
             Err(e) => Answer::Failed(failure(&e)),
         },
         Opening::Open(target) => {
-            let told = desk.open_target(target.clone());
+            let viewer_target = match target {
+                OpenTarget::External(url) => OpenTarget::External(url),
+                OpenTarget::Surface(SurfaceAction::Dismiss) => {
+                    OpenTarget::Surface(SurfaceAction::Dismiss)
+                }
+                OpenTarget::Surface(SurfaceAction::Show(show)) => {
+                    let resolved = show
+                        .target()
+                        .and_then(|raw_win| desk.resolve_surface_origin(raw_win));
+                    let viewer_show = match resolved {
+                        Some(resolved) => {
+                            let token = desk.register_surface_target(resolved.native_id);
+                            let origin = resolved
+                                .title
+                                .as_deref()
+                                .and_then(sanitize_origin_title);
+                            SurfaceShow::new(show.into_url(), Some(token), origin)
+                                .expect("sanitized origin title always satisfies SurfaceShow")
+                        }
+                        None => SurfaceShow::url_only(show.into_url()),
+                    };
+                    OpenTarget::Surface(SurfaceAction::Show(viewer_show))
+                }
+            };
+            let told = desk.open_target(viewer_target.clone());
             if told == Told::Viewer {
-                match &target {
+                match &viewer_target {
                     OpenTarget::External(url) => {
                         log::info!("opened external {} on seated viewer", url.as_str());
                     }
-                    OpenTarget::Surface(SurfaceAction::Show(url)) => {
-                        log::info!("opened surface {} on seated viewer", url.as_str());
+                    OpenTarget::Surface(SurfaceAction::Show(show)) => {
+                        match (show.target(), show.origin()) {
+                            (Some(token), Some(origin)) => log::info!(
+                                "opened surface {} on seated viewer (target={token}, origin={origin})",
+                                show.url().as_str()
+                            ),
+                            (Some(token), None) => log::info!(
+                                "opened surface {} on seated viewer (target={token})",
+                                show.url().as_str()
+                            ),
+                            (None, _) => log::info!(
+                                "opened surface {} on seated viewer",
+                                show.url().as_str()
+                            ),
+                        }
                     }
                     OpenTarget::Surface(SurfaceAction::Dismiss) => {
                         log::info!("dismissed surface on seated viewer");

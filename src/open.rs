@@ -3,8 +3,9 @@
 //! the seated viewer opens it in its system browser (`External`) or native in-app web surface
 //! (`Surface::Show` / `Surface::Dismiss`).
 
-use crate::protocol::{OpenTarget, Opening, SurfaceAction};
+use crate::protocol::{OpenTarget, Opening, SurfaceAction, SurfaceShow};
 use std::ffi::OsStr;
+use std::num::NonZeroU64;
 use std::path::Path;
 
 /// A validated web URL wrapping [`crate::protocol::Url`].
@@ -67,11 +68,44 @@ impl std::fmt::Display for Url {
     }
 }
 
+/// Parses a positive desktop window ID from decimal (`"37748743"`) or `0x`/`0X`-prefixed
+/// hexadecimal (`"0x2400007"`), returning `None` for zero, signed, empty, or malformed inputs.
+pub fn parse_window_id(raw: &str) -> Option<NonZeroU64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return None;
+    }
+    let value = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() || hex.starts_with('+') {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    NonZeroU64::new(value)
+}
+
+/// Resolves the caller's native window ID from an explicit `--window` value or, when absent,
+/// silently falls back to parsing `env_window_id` (e.g. `WINDOWID`).
+pub fn resolve_surface_window(
+    explicit: Option<NonZeroU64>,
+    env_window_id: Option<&str>,
+) -> Option<NonZeroU64> {
+    explicit.or_else(|| env_window_id.and_then(parse_window_id))
+}
+
 /// CLI open invocation mode parsed by `skiff open`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target<'a> {
     External(&'a OsStr),
-    SurfaceShow(&'a OsStr),
+    SurfaceShow {
+        url: &'a OsStr,
+        window: Option<NonZeroU64>,
+    },
     SurfaceDismiss,
 }
 
@@ -82,9 +116,13 @@ pub fn build_target(target: Target<'_>) -> Result<OpenTarget, (String, Refused)>
         Target::External(arg) => Url::parse(arg.as_bytes())
             .map(|u| OpenTarget::External(u.into_protocol()))
             .map_err(|why| (arg.to_string_lossy().into_owned(), why)),
-        Target::SurfaceShow(arg) => Url::parse(arg.as_bytes())
-            .map(|u| OpenTarget::Surface(SurfaceAction::Show(u.into_protocol())))
-            .map_err(|why| (arg.to_string_lossy().into_owned(), why)),
+        Target::SurfaceShow { url, window } => Url::parse(url.as_bytes())
+            .map(|u| {
+                let show = SurfaceShow::new(u.into_protocol(), window, None)
+                    .expect("SurfaceShow with no origin is always valid");
+                OpenTarget::Surface(SurfaceAction::Show(show))
+            })
+            .map_err(|why| (url.to_string_lossy().into_owned(), why)),
         Target::SurfaceDismiss => Ok(OpenTarget::Surface(SurfaceAction::Dismiss)),
     }
 }
@@ -161,6 +199,58 @@ mod tests {
     }
 
     #[test]
+    fn parse_window_id_accepts_decimal_and_hex_and_rejects_zero_or_malformed() {
+        assert_eq!(parse_window_id("1"), NonZeroU64::new(1));
+        assert_eq!(parse_window_id("37748743"), NonZeroU64::new(37_748_743));
+        assert_eq!(parse_window_id("0x2400007"), NonZeroU64::new(0x0240_0007));
+        assert_eq!(parse_window_id("0X2400007"), NonZeroU64::new(0x0240_0007));
+        assert_eq!(parse_window_id(" 0xFF "), NonZeroU64::new(0xFF));
+        assert_eq!(
+            parse_window_id("18446744073709551615"),
+            NonZeroU64::new(u64::MAX)
+        );
+        assert_eq!(
+            parse_window_id("0xffffffffffffffff"),
+            NonZeroU64::new(u64::MAX)
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "0x0",
+            "0X0000",
+            "0x",
+            "0X",
+            "+1",
+            "-1",
+            "0x+1",
+            "0x-1",
+            "abc",
+            "123abc",
+            "0x2400007z",
+            "12 34",
+            "18446744073709551616",
+            "0x10000000000000000",
+        ] {
+            assert_eq!(parse_window_id(bad), None, "expected None for {bad:?}");
+        }
+
+        // Explicit --window takes precedence over WINDOWID; malformed WINDOWID yields None.
+        assert_eq!(
+            resolve_surface_window(NonZeroU64::new(9), Some("0x2400007")),
+            NonZeroU64::new(9)
+        );
+        assert_eq!(
+            resolve_surface_window(None, Some("0x2400007")),
+            NonZeroU64::new(0x0240_0007)
+        );
+        assert_eq!(resolve_surface_window(None, Some("0")), None);
+        assert_eq!(resolve_surface_window(None, Some("not-a-window")), None);
+        assert_eq!(resolve_surface_window(None, None), None);
+    }
+
+    #[test]
     fn build_target_maps_external_surface_show_and_dismiss() {
         assert_eq!(
             build_target(Target::External(OsStr::new("HTTPS://example.com/a"))),
@@ -169,15 +259,38 @@ mod tests {
             ))
         );
         assert_eq!(
-            build_target(Target::SurfaceShow(OsStr::new("http://localhost:3000"))),
+            build_target(Target::SurfaceShow {
+                url: OsStr::new("http://localhost:3000"),
+                window: None,
+            }),
             Ok(OpenTarget::Surface(SurfaceAction::Show(
-                crate::protocol::Url::parse("http://localhost:3000").unwrap()
+                SurfaceShow::url_only(
+                    crate::protocol::Url::parse("http://localhost:3000").unwrap()
+                )
+            )))
+        );
+        assert_eq!(
+            build_target(Target::SurfaceShow {
+                url: OsStr::new("http://localhost:3000"),
+                window: NonZeroU64::new(0x0240_0007),
+            }),
+            Ok(OpenTarget::Surface(SurfaceAction::Show(
+                SurfaceShow::new(
+                    crate::protocol::Url::parse("http://localhost:3000").unwrap(),
+                    NonZeroU64::new(0x0240_0007),
+                    None,
+                )
+                .unwrap()
             )))
         );
         assert_eq!(
             build_target(Target::SurfaceDismiss),
             Ok(OpenTarget::Surface(SurfaceAction::Dismiss))
         );
-        assert!(build_target(Target::SurfaceShow(OsStr::new("ftp://example.com"))).is_err());
+        assert!(build_target(Target::SurfaceShow {
+            url: OsStr::new("ftp://example.com"),
+            window: None,
+        })
+        .is_err());
     }
 }

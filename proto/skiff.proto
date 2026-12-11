@@ -106,9 +106,19 @@ message OpenTarget {
 
 message SurfaceAction {
   oneof is {
-    Url show = 1;
+    SurfaceShow show = 1;
     SurfaceDismiss dismiss = 2;
   }
+}
+
+message SurfaceShow {
+  Url url = 1;
+  // Optional non-zero routing handle:
+  // - On local Opening.open: caller's native desktop window ID (e.g. X11 WINDOWID).
+  // - On Down.open_target: opaque daemon-issued reply token echoed back on Deliver.target.
+  uint64 target = 2;
+  // Optional human-readable origin label (e.g. desktop window title, 1..=128 bytes).
+  string origin = 3;
 }
 message SurfaceDismiss {}
 
@@ -195,7 +205,9 @@ message Deliver {
     string text = 1;                // non-empty UTF-8 text (1..=16 MiB, no NUL bytes)
     bytes png = 2;                  // non-empty PNG bytes (1..=16 MiB)
   }
-  bool submit = 3;                  // tap Return after the focused window consumes the payload
+  bool submit = 3;                  // tap Return after the target window consumes the payload
+  // Optional non-zero reply token from SurfaceShow.target; absent delivers to the focused window.
+  uint64 target = 4;
 }
 
 // ---------------------------------------------------------------------------

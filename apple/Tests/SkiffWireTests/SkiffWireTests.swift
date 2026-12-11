@@ -260,7 +260,7 @@ private func roundTripMessage(
             Opening.join.encode(),
             Opening.stats.encode(),
             Opening.open(.external(try SkiffURL("https://example.com/a?x=1"))).encode(),
-            Opening.open(.surface(.show(try SkiffURL("http://localhost:3000/app")))).encode(),
+            Opening.open(.surface(.show(try SurfaceShow(url: try SkiffURL("http://localhost:3000/app"))))).encode(),
             Opening.open(.surface(.dismiss)).encode(),
             Data(repeating: 0xAB, count: 300),
         ]
@@ -344,7 +344,13 @@ private func roundTripMessage(
         // OpenTarget round-trips on Opening & Down.
         for target in [
             OpenTarget.external(ok1),
-            OpenTarget.surface(.show(try SkiffURL("https://example.com/preview"))),
+            OpenTarget.surface(.show(try SurfaceShow(url: try SkiffURL("https://example.com/preview")))),
+            OpenTarget.surface(
+                .show(
+                    try SurfaceShow(
+                        url: try SkiffURL("http://127.0.0.1:8787/brief.html"),
+                        target: 42,
+                        origin: "Terminal - ◑ metis"))),
             OpenTarget.surface(.dismiss),
         ] {
             let opening = Opening.open(target)
@@ -647,15 +653,25 @@ private func roundTripMessage(
         let validDelivers: [Deliver] = [
             try Deliver(text: "hello world", submit: false),
             try Deliver(text: "line 1\nline 2\n🎉", submit: true),
+            try Deliver(text: "targeted reply", submit: true, target: 42),
+            try Deliver(text: "max target", submit: false, target: UInt64.max),
             try Deliver(png: samplePNG, submit: false),
             try Deliver(png: samplePNG, submit: true),
+            try Deliver(png: samplePNG, submit: false, target: 1),
             try Deliver(payload: .text("via payload"), submit: false),
+            try Deliver(payload: .text("via targeted payload"), submit: true, target: 99),
             try Deliver(payload: .png(samplePNG), submit: true),
+            try Deliver(payload: .png(samplePNG), submit: false, target: 777),
         ]
         for deliver in validDelivers {
             let up = Up.deliver(deliver)
             let encoded = up.encode()
             #expect(try Up.decode(encoded) == up)
+            let rawProto = try Skiff_Up(serializedBytes: encoded)
+            #expect(rawProto.deliver.hasTarget == (deliver.target != nil))
+            if let expectedTarget = deliver.target {
+                #expect(rawProto.deliver.target == expectedTarget)
+            }
             let fromPage = FromPage.up(up)
             #expect(try FromPage.decode(fromPage.encode()) == fromPage)
         }
@@ -686,6 +702,18 @@ private func roundTripMessage(
         }
         #expect(throws: ProtocolError.invalidLength("deliver.png")) {
             _ = try Deliver(png: Data(count: Deliver.maxBytes + 1), submit: false)
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Deliver(text: "hello", submit: true, target: 0)
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Deliver(png: samplePNG, submit: false, target: 0)
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Deliver(payload: .text("hello"), submit: true, target: 0)
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Deliver(payload: .png(samplePNG), submit: false, target: 0)
         }
 
         // Wire-level strict decoding refusals.
@@ -740,6 +768,35 @@ private func roundTripMessage(
             _ = try Up.decode(try nulTextWire.serializedData())
         }
 
+        var zeroTargetTextWire = Skiff_Up()
+        zeroTargetTextWire.deliver = Skiff_Deliver.with {
+            $0.text = "hi"
+            $0.submit = true
+            $0.target = 0
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Up.decode(try zeroTargetTextWire.serializedData())
+        }
+
+        var zeroTargetPNGWire = Skiff_Up()
+        zeroTargetPNGWire.deliver = Skiff_Deliver.with {
+            $0.png = samplePNG
+            $0.submit = false
+            $0.target = 0
+        }
+        #expect(throws: ProtocolError.outOfRange("deliver.target")) {
+            _ = try Up.decode(try zeroTargetPNGWire.serializedData())
+        }
+
+        // Wire-type mismatch on Deliver.target (field 4, wire type 2 length-delimited: 0x22) -> wireDecode.
+        do {
+            let badTargetWireType = Data([0x7A, 0x08, 0x0A, 0x01, 0x61, 0x18, 0x01, 0x22, 0x01, 0x01])
+            _ = try Up.decode(badTargetWireType)
+            Issue.record("expected wireDecode for Deliver.target wire type mismatch")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
         // Unknown field inside Deliver (field 99 varint = 1):
         // Up.deliver (field 15, wire 2 = 0x7A), length 7:
         // text="a" (0x0A, 0x01, 0x61), submit=true (0x18, 0x01), field 99 varint 1 (0x98, 0x06, 0x01) -> len 8.
@@ -790,5 +847,167 @@ private func roundTripMessage(
                 == nil)
         #expect(
             Deliver.normalizedText(maxText + "  \r\n", submit: false)?.byteLength == Deliver.maxBytes)
+
+        // Target propagation and zero target refusal in normalizedText.
+        #expect(Deliver.normalizedText("hello", submit: true, target: 0) == nil)
+        #expect(
+            Deliver.normalizedText("reply text  \r\n", submit: true, target: 55)
+                == (try Deliver(text: "reply text", submit: true, target: 55)))
+    }
+
+    @Test func surfaceShowRoundTripAndStrictValidation() throws {
+        let url = try SkiffURL("http://abc123.localhost:8787/brief.html")
+        let exact128ASCII = String(repeating: "a", count: SurfaceShow.maxOriginBytes)
+        let exact128Emoji = String(repeating: "🎉", count: SurfaceShow.maxOriginBytes / 4) // 32 scalars = 128 UTF-8 bytes
+
+        let validShows: [SurfaceShow] = [
+            try SurfaceShow(url: url),
+            try SurfaceShow(url: url, target: 1),
+            try SurfaceShow(url: url, target: UInt64.max),
+            try SurfaceShow(url: url, origin: "Terminal - ◑ metis"),
+            try SurfaceShow(url: url, target: 42, origin: "Terminal - ◑ metis"),
+            try SurfaceShow(url: url, target: 7, origin: exact128ASCII),
+            try SurfaceShow(url: url, target: 8, origin: exact128Emoji),
+        ]
+
+        for show in validShows {
+            let down = Down.openTarget(.surface(.show(show)))
+            let encodedDown = down.encode()
+            #expect(try Down.decode(encodedDown) == down)
+            let rawDown = try Skiff_Down(serializedBytes: encodedDown)
+            let rawShow = rawDown.openTarget.surface.show
+            #expect(rawShow.hasURL)
+            #expect(rawShow.hasTarget == (show.target != nil))
+            #expect(rawShow.hasOrigin == (show.origin != nil))
+            if let target = show.target {
+                #expect(rawShow.target == target)
+            }
+            if let origin = show.origin {
+                #expect(rawShow.origin == origin)
+            }
+
+            let opening = Opening.open(.surface(.show(show)))
+            #expect(try Opening.decode(opening.encode()) == opening)
+        }
+
+        // Domain constructor refusals.
+        #expect(throws: ProtocolError.outOfRange("surface_show.target")) {
+            _ = try SurfaceShow(url: url, target: 0)
+        }
+        #expect(throws: ProtocolError.outOfRange("surface_show.target")) {
+            _ = try SurfaceShow(url: url, target: 0, origin: "Terminal")
+        }
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            _ = try SurfaceShow(url: url, origin: "")
+        }
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            _ = try SurfaceShow(url: url, origin: String(repeating: "a", count: SurfaceShow.maxOriginBytes + 1))
+        }
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            // 33 emoji scalars = 132 UTF-8 bytes (> 128 bytes).
+            _ = try SurfaceShow(url: url, origin: String(repeating: "🎉", count: 33))
+        }
+        for badOrigin in [
+            "a\u{0000}b",
+            "line1\nline2",
+            "line1\rline2",
+            "col1\tcol2",
+            "esc\u{001B}[31m",
+            "del\u{007F}char",
+            "c1\u{0085}nel",
+        ] {
+            #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+                _ = try SurfaceShow(url: url, origin: badOrigin)
+            }
+        }
+
+        // Wire-level strict decoding refusals.
+        func wrapDown(_ show: Skiff_SurfaceShow) throws -> Data {
+            var down = Skiff_Down()
+            down.openTarget = Skiff_OpenTarget.with {
+                $0.surface = Skiff_SurfaceAction.with {
+                    $0.show = show
+                }
+            }
+            return try down.serializedData()
+        }
+
+        // Missing url.
+        #expect(throws: ProtocolError.missingRequired("surface_show.url")) {
+            _ = try Down.decode(try wrapDown(Skiff_SurfaceShow.with { $0.target = 1 }))
+        }
+
+        // Explicit target == 0 on wire.
+        #expect(throws: ProtocolError.outOfRange("surface_show.target")) {
+            let wire = try wrapDown(Skiff_SurfaceShow.with {
+                $0.url = Skiff_Url.with { $0.raw = url.raw }
+                $0.target = 0
+            })
+            _ = try Down.decode(wire)
+        }
+
+        // Explicit empty origin on wire.
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            let wire = try wrapDown(Skiff_SurfaceShow.with {
+                $0.url = Skiff_Url.with { $0.raw = url.raw }
+                $0.origin = ""
+            })
+            _ = try Down.decode(wire)
+        }
+
+        // Control char in origin on wire.
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            let wire = try wrapDown(Skiff_SurfaceShow.with {
+                $0.url = Skiff_Url.with { $0.raw = url.raw }
+                $0.origin = "term\ninjected"
+            })
+            _ = try Down.decode(wire)
+        }
+
+        // >128 UTF-8 byte origin on wire.
+        #expect(throws: ProtocolError.invalidLength("surface_show.origin")) {
+            let wire = try wrapDown(Skiff_SurfaceShow.with {
+                $0.url = Skiff_Url.with { $0.raw = url.raw }
+                $0.origin = String(repeating: "x", count: SurfaceShow.maxOriginBytes + 1)
+            })
+            _ = try Down.decode(wire)
+        }
+
+        // Unknown field (field 99 varint 1) inside SurfaceShow -> unknownField.
+        let baseShowBytes = try Skiff_SurfaceShow.with {
+            $0.url = Skiff_Url.with { $0.raw = "http://localhost/" }
+        }.serializedData()
+        let showWithUnknown = baseShowBytes + Data([0x98, 0x06, 0x01])
+        func wrapRawShowBytes(_ showBytes: Data) -> Data {
+            var surfaceAction = Data([0x0A])
+            encodeVarint(UInt64(showBytes.count), into: &surfaceAction)
+            surfaceAction.append(showBytes)
+            var openTarget = Data([0x12])
+            encodeVarint(UInt64(surfaceAction.count), into: &openTarget)
+            openTarget.append(surfaceAction)
+            var down = Data([0x2A]) // Down.open_target = field 5, wire 2
+            encodeVarint(UInt64(openTarget.count), into: &down)
+            down.append(openTarget)
+            return down
+        }
+        #expect(throws: ProtocolError.unknownField) {
+            _ = try Down.decode(wrapRawShowBytes(showWithUnknown))
+        }
+
+        // Wire-type mismatch on SurfaceShow.target (field 2, wire 2 = 0x12) -> wireDecode.
+        do {
+            _ = try Down.decode(wrapRawShowBytes(baseShowBytes + Data([0x12, 0x01, 0x01])))
+            Issue.record("expected wireDecode for SurfaceShow.target wire type mismatch")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Wire-type mismatch on SurfaceShow.origin (field 3, wire 0 = 0x18) -> wireDecode.
+        do {
+            _ = try Down.decode(wrapRawShowBytes(baseShowBytes + Data([0x18, 0x01])))
+            Issue.record("expected wireDecode for SurfaceShow.origin wire type mismatch")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
     }
 }

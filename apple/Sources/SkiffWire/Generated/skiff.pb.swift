@@ -845,10 +845,10 @@ nonisolated struct Skiff_SurfaceAction: Sendable {
 
   var `is`: Skiff_SurfaceAction.OneOf_Is? = nil
 
-  var show: Skiff_Url {
+  var show: Skiff_SurfaceShow {
     get {
       if case .show(let v)? = `is` {return v}
-      return Skiff_Url()
+      return Skiff_SurfaceShow()
     }
     set {`is` = .show(newValue)}
   }
@@ -864,12 +864,57 @@ nonisolated struct Skiff_SurfaceAction: Sendable {
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Is: Equatable, Sendable {
-    case show(Skiff_Url)
+    case show(Skiff_SurfaceShow)
     case dismiss(Skiff_SurfaceDismiss)
 
   }
 
   init() {}
+}
+
+nonisolated struct Skiff_SurfaceShow: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var url: Skiff_Url {
+    get {_url ?? Skiff_Url()}
+    set {_url = newValue}
+  }
+  /// Returns true if `url` has been explicitly set.
+  var hasURL: Bool {self._url != nil}
+  /// Clears the value of `url`. Subsequent reads from it will return its default value.
+  mutating func clearURL() {self._url = nil}
+
+  /// Optional non-zero routing handle:
+  /// - On local Opening.open: caller's native desktop window ID (e.g. X11 WINDOWID).
+  /// - On Down.open_target: opaque daemon-issued reply token echoed back on Deliver.target.
+  var target: UInt64 {
+    get {_target ?? 0}
+    set {_target = newValue}
+  }
+  /// Returns true if `target` has been explicitly set.
+  var hasTarget: Bool {self._target != nil}
+  /// Clears the value of `target`. Subsequent reads from it will return its default value.
+  mutating func clearTarget() {self._target = nil}
+
+  /// Optional human-readable origin label (e.g. desktop window title, 1..=128 bytes).
+  var origin: String {
+    get {_origin ?? String()}
+    set {_origin = newValue}
+  }
+  /// Returns true if `origin` has been explicitly set.
+  var hasOrigin: Bool {self._origin != nil}
+  /// Clears the value of `origin`. Subsequent reads from it will return its default value.
+  mutating func clearOrigin() {self._origin = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+
+  fileprivate var _url: Skiff_Url? = nil
+  fileprivate var _target: UInt64? = nil
+  fileprivate var _origin: String? = nil
 }
 
 nonisolated struct Skiff_SurfaceDismiss: Sendable {
@@ -1273,7 +1318,7 @@ nonisolated struct Skiff_Deliver: Sendable {
     set {payload = .png(newValue)}
   }
 
-  /// tap Return after the focused window consumes the payload
+  /// tap Return after the target window consumes the payload
   var submit: Bool {
     get {_submit ?? false}
     set {_submit = newValue}
@@ -1282,6 +1327,16 @@ nonisolated struct Skiff_Deliver: Sendable {
   var hasSubmit: Bool {self._submit != nil}
   /// Clears the value of `submit`. Subsequent reads from it will return its default value.
   mutating func clearSubmit() {self._submit = nil}
+
+  /// Optional non-zero reply token from SurfaceShow.target; absent delivers to the focused window.
+  var target: UInt64 {
+    get {_target ?? 0}
+    set {_target = newValue}
+  }
+  /// Returns true if `target` has been explicitly set.
+  var hasTarget: Bool {self._target != nil}
+  /// Clears the value of `target`. Subsequent reads from it will return its default value.
+  mutating func clearTarget() {self._target = nil}
 
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1296,6 +1351,7 @@ nonisolated struct Skiff_Deliver: Sendable {
   init() {}
 
   fileprivate var _submit: Bool? = nil
+  fileprivate var _target: UInt64? = nil
 }
 
 nonisolated struct Skiff_TabletButtonChange: Sendable {
@@ -3420,7 +3476,7 @@ nonisolated extension Skiff_SurfaceAction: SwiftProtobuf.Message, SwiftProtobuf.
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try {
-        var v: Skiff_Url?
+        var v: Skiff_SurfaceShow?
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
@@ -3471,6 +3527,50 @@ nonisolated extension Skiff_SurfaceAction: SwiftProtobuf.Message, SwiftProtobuf.
 
   static func ==(lhs: Skiff_SurfaceAction, rhs: Skiff_SurfaceAction) -> Bool {
     if lhs.`is` != rhs.`is` {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skiff_SurfaceShow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".SurfaceShow"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}url\0\u{1}target\0\u{1}origin\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._url) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self._target) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self._origin) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._url {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try { if let v = self._target {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 2)
+    } }()
+    try { if let v = self._origin {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 3)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Skiff_SurfaceShow, rhs: Skiff_SurfaceShow) -> Bool {
+    if lhs._url != rhs._url {return false}
+    if lhs._target != rhs._target {return false}
+    if lhs._origin != rhs._origin {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4100,7 +4200,7 @@ nonisolated extension Skiff_Up: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 
 nonisolated extension Skiff_Deliver: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Deliver"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}text\0\u{1}png\0\u{1}submit\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}text\0\u{1}png\0\u{1}submit\0\u{1}target\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4125,6 +4225,7 @@ nonisolated extension Skiff_Deliver: SwiftProtobuf.Message, SwiftProtobuf._Messa
         }
       }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self._submit) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self._target) }()
       default: break
       }
     }
@@ -4149,12 +4250,16 @@ nonisolated extension Skiff_Deliver: SwiftProtobuf.Message, SwiftProtobuf._Messa
     try { if let v = self._submit {
       try visitor.visitSingularBoolField(value: v, fieldNumber: 3)
     } }()
+    try { if let v = self._target {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 4)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Skiff_Deliver, rhs: Skiff_Deliver) -> Bool {
     if lhs.payload != rhs.payload {return false}
     if lhs._submit != rhs._submit {return false}
+    if lhs._target != rhs._target {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

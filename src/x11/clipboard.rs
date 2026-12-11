@@ -220,6 +220,7 @@ pub(crate) mod x11_owner {
         pub text_plain: u32,
         pub incr: u32,
         pub prop: u32,
+        pub net_wm_name: u32,
     }
 
     impl Atoms {
@@ -234,6 +235,7 @@ pub(crate) mod x11_owner {
                 text_plain: intern_atom(conn, "text/plain")?,
                 incr: intern_atom(conn, "INCR")?,
                 prop: intern_atom(conn, "SKIFF_CLIP")?,
+                net_wm_name: intern_atom(conn, "_NET_WM_NAME")?,
             })
         }
 

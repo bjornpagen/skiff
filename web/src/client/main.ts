@@ -160,7 +160,7 @@ function main(): void {
 			case 'surface': {
 				switch (target.action.is) {
 					case 'show': {
-						const { url } = target.action;
+						const { url } = target.action.show;
 						if (!url.startsWith('https://') && !url.startsWith('http://')) {
 							return;
 						}

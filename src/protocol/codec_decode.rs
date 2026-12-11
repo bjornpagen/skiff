@@ -9,14 +9,15 @@ use super::{
     KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MimeType, Open, OpenTarget, Opening, Png,
     Point, PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded, Representation,
     RepresentationPayload, SchemaDigest, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
-    Selection, StatsJson, StreamWish, SurfaceAction, TabletButton, TabletButtonChange,
-    TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses, TabletProximityIn,
-    TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url, WatchState,
-    MAX_MESSAGE,
+    Selection, StatsJson, StreamWish, SurfaceAction, SurfaceShow, TabletButton,
+    TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses,
+    TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url,
+    WatchState, MAX_MESSAGE,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
 use buffa::{DecodeError, DecodeOptions, Enumeration as _, ExtensionSet, Message};
+use std::num::NonZeroU64;
 
 pub(crate) fn decode_proto<M: Message>(bytes: &[u8]) -> Result<M, ProtocolError> {
     if bytes.len() > MAX_MESSAGE {
@@ -363,13 +364,28 @@ fn decode_url(m: pb::Url) -> Result<Url, ProtocolError> {
     Url::parse(raw)
 }
 
+fn decode_surface_show(m: pb::SurfaceShow) -> Result<SurfaceShow, ProtocolError> {
+    check_unknown(&m)?;
+    let url = m
+        .url
+        .into_option()
+        .ok_or(ProtocolError::MissingRequired("surface_show.url"))?;
+    let url = decode_url(url)?;
+    let target = match m.target {
+        Some(0) => return Err(ProtocolError::OutOfRange("surface_show.target")),
+        Some(n) => NonZeroU64::new(n),
+        None => None,
+    };
+    SurfaceShow::new(url, target, m.origin)
+}
+
 fn decode_surface_action(m: pb::SurfaceAction) -> Result<SurfaceAction, ProtocolError> {
     check_unknown(&m)?;
     match m
         .is
         .ok_or(ProtocolError::MissingOneof("surface_action.is"))?
     {
-        oneof::surface_action::Is::Show(u) => Ok(SurfaceAction::Show(decode_url(*u)?)),
+        oneof::surface_action::Is::Show(s) => Ok(SurfaceAction::Show(decode_surface_show(*s)?)),
         oneof::surface_action::Is::Dismiss(d) => {
             check_unknown(d.as_ref())?;
             Ok(SurfaceAction::Dismiss)
@@ -701,10 +717,16 @@ fn decode_deliver(m: pb::Deliver) -> Result<Deliver, ProtocolError> {
     let submit = m
         .submit
         .ok_or(ProtocolError::MissingRequired("deliver.submit"))?;
-    match payload {
-        oneof::deliver::Payload::Text(s) => Deliver::text(s, submit),
-        oneof::deliver::Payload::Png(b) => Deliver::png(b, submit),
-    }
+    let target = match m.target {
+        Some(0) => return Err(ProtocolError::OutOfRange("deliver.target")),
+        Some(n) => NonZeroU64::new(n),
+        None => None,
+    };
+    let deliver = match payload {
+        oneof::deliver::Payload::Text(s) => Deliver::text(s, submit)?,
+        oneof::deliver::Payload::Png(b) => Deliver::png(b, submit)?,
+    };
+    Ok(deliver.with_target(target))
 }
 
 fn decode_display_wish(m: pb::DisplayWish) -> Result<DisplayWish, ProtocolError> {

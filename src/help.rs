@@ -6,7 +6,7 @@ Usage: skiff [--runtime DIR] [--backend auto|wayland|x11]
        skiff stats [--runtime DIR]           pipeline metrics and seated session, as JSON
        skiff screenshot [--runtime DIR]      the screen as a PNG on stdout
        skiff open [--runtime DIR] URL        open a URL in the seated viewer's browser
-       skiff open [--runtime DIR] --surface URL
+       skiff open [--runtime DIR] --surface [--window ID] URL
                                              show a URL in the seated viewer's web surface
        skiff open [--runtime DIR] --dismiss  dismiss the seated viewer's web surface
        skiff relay ...

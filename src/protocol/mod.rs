@@ -40,6 +40,9 @@ const FRAMER_SHRINK_CAP: usize = 64 * 1024;
 /// Maximum combined payload bytes across all representations in a [`Selection`] (16 MiB).
 pub const MAX_SELECTION_BYTES: usize = 16 << 20;
 
+/// Maximum UTF-8 byte length of a [`SurfaceShow`] origin label.
+pub const MAX_SURFACE_ORIGIN_BYTES: usize = 128;
+
 /// Capability byte length (256 bits).
 pub const CAPABILITY_LEN: usize = 32;
 

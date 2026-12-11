@@ -107,11 +107,11 @@ private struct DeskView: View {
         self.mounter = mounter
         let controller = SkiffScreenController()
         let surfaceState = SurfaceState(
-            onDeliverText: { text, submit in
-                controller.deliverText(text, submit: submit)
+            onDeliverText: { text, submit, target in
+                controller.deliverText(text, submit: submit, target: target)
             },
-            onDeliverPNG: { pngData, submit in
-                controller.deliverPNG(pngData, submit: submit)
+            onDeliverPNG: { pngData, submit, target in
+                controller.deliverPNG(pngData, submit: submit, target: target)
             },
             onOpenExternal: { url in
                 UIApplication.shared.open(url)
@@ -408,10 +408,8 @@ private struct DeskView: View {
                 if let foundationURL = url.foundationURL {
                     UIApplication.shared.open(foundationURL)
                 }
-            case .surface(.show(let url)):
-                if let foundationURL = url.foundationURL {
-                    surface.open(foundationURL)
-                }
+            case .surface(.show(let show)):
+                surface.open(show)
             case .surface(.dismiss):
                 surface.dismiss()
             }

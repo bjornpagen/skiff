@@ -6,6 +6,7 @@
 // reloading. Injects a clean WKUserScript bridge exposing `window.skiffSurface.commit(...)`
 // on loopback origins, an Apple Pencil scroll-guard preventing accidental Scribble ink while
 // scrolling, a Pencil highlight-to-Quote/Cut pill, and native PencilKit Red-Pen markup.
+import SkiffWire
 import SwiftUI
 import UIKit
 import WebKit
@@ -129,6 +130,29 @@ enum SurfaceURLPolicy {
             return true
         }
         return raw.hasSuffix(".localhost")
+    }
+
+    /// Returns `true` when a `skiffCommit` message comes from a local loopback main frame.
+    ///
+    /// Pages served with `Content-Security-Policy: sandbox` (without `allow-same-origin`) have an
+    /// opaque security origin (`securityOriginHost == ""`), so we fall back to the main frame's
+    /// request URL host or the web view's current URL host.
+    static func isLocalCommitOrigin(
+        isMainFrame: Bool,
+        securityOriginHost: String,
+        requestURL: URL?,
+        webViewURL: URL?
+    ) -> Bool {
+        guard isMainFrame else { return false }
+        let commitHost: String?
+        if !securityOriginHost.isEmpty {
+            commitHost = securityOriginHost
+        } else if let requestHost = requestURL?.host(), !requestHost.isEmpty {
+            commitHost = requestHost
+        } else {
+            commitHost = webViewURL?.host()
+        }
+        return isLocalSurfaceHost(commitHost)
     }
 
     /// Returns `true` when an activated link or popup should hand off to Safari / iOS.
@@ -937,10 +961,14 @@ final class SurfacePage: Identifiable {
     var isLoading: Bool = false
     var estimatedProgress: Double = 0
     var lastLoadError: String?
+    var replyTarget: UInt64?
+    var originTitle: String?
 
-    init(url: URL) {
+    init(url: URL, replyTarget: UInt64? = nil, originTitle: String? = nil) {
         self.initialURL = url
         self.currentURL = url
+        self.replyTarget = replyTarget
+        self.originTitle = originTitle
     }
 
     var displayTitle: String {
@@ -973,7 +1001,8 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
 {
     let page: SurfacePage
     let webView: WKWebView
-    private let onCommit: @MainActor (String, Bool) -> (ok: Bool, reason: String?)
+    private let onCommit:
+        @MainActor (String, Bool) -> (ok: Bool, reason: String?, finalize: (@MainActor () -> Void)?)
     private let onToast: @MainActor (String) -> Void
     private let onOpenExternal: @MainActor (URL) -> Void
     private var observations: [NSKeyValueObservation] = []
@@ -981,7 +1010,9 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
 
     init(
         page: SurfacePage,
-        onCommit: @escaping @MainActor (String, Bool) -> (ok: Bool, reason: String?),
+        onCommit: @escaping @MainActor (String, Bool) -> (
+            ok: Bool, reason: String?, finalize: (@MainActor () -> Void)?
+        ),
         onToast: @escaping @MainActor (String) -> Void,
         onOpenExternal: @escaping @MainActor (URL) -> Void
     ) {
@@ -1014,12 +1045,12 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         super.init()
 
         let weakReplyHandler = WeakScriptMessageHandlerWithReply(target: self)
-        configuration.userContentController.addScriptMessageHandler(
+        webView.configuration.userContentController.addScriptMessageHandler(
             weakReplyHandler,
             contentWorld: .page,
             name: SurfaceBridge.commitHandlerName)
         let weakHandler = WeakScriptMessageHandler(target: self)
-        configuration.userContentController.add(
+        webView.configuration.userContentController.add(
             weakHandler, name: SurfaceBridge.toastHandlerName)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -1111,7 +1142,12 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
             replyHandler(["ok": false, "reason": "unsupported"], nil)
             return
         }
-        guard SurfaceURLPolicy.isLocalSurfaceHost(message.frameInfo.securityOrigin.host) else {
+        guard SurfaceURLPolicy.isLocalCommitOrigin(
+            isMainFrame: message.frameInfo.isMainFrame,
+            securityOriginHost: message.frameInfo.securityOrigin.host,
+            requestURL: message.frameInfo.request.url,
+            webViewURL: webView.url)
+        else {
             replyHandler(["ok": false, "reason": "origin"], nil)
             return
         }
@@ -1138,7 +1174,10 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         if let reason = result.reason {
             reply["reason"] = reason
         }
+        // Deliver the JS promise reply BEFORE `finalize()` evicts the slot and tears down
+        // script message handlers on `webView`.
         replyHandler(reply, nil)
+        result.finalize?()
     }
 
     // MARK: WKScriptMessageHandler
@@ -1284,16 +1323,16 @@ final class SurfaceState {
     @ObservationIgnored private var lastSplitFraction: CGFloat = SurfaceLayout.defaultSplitFraction
     @ObservationIgnored private var slots: [SurfacePage.ID: SurfaceWebSlot] = [:]
     @ObservationIgnored private var slotLRU: [SurfacePage.ID] = []
-    @ObservationIgnored private let onDeliverText: @MainActor (String, Bool) -> Bool
-    @ObservationIgnored private let onDeliverPNG: @MainActor (Data, Bool) -> Bool
+    @ObservationIgnored private let onDeliverText: @MainActor (String, Bool, UInt64?) -> Bool
+    @ObservationIgnored private let onDeliverPNG: @MainActor (Data, Bool, UInt64?) -> Bool
     @ObservationIgnored private let onOpenExternal: @MainActor (URL) -> Void
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var markupCaptureTask: Task<Void, Never>?
     @ObservationIgnored private var markupSendTask: Task<Void, Never>?
 
     init(
-        onDeliverText: @escaping @MainActor (String, Bool) -> Bool,
-        onDeliverPNG: @escaping @MainActor (Data, Bool) -> Bool = { _, _ in false },
+        onDeliverText: @escaping @MainActor (String, Bool, UInt64?) -> Bool,
+        onDeliverPNG: @escaping @MainActor (Data, Bool, UInt64?) -> Bool = { _, _, _ in false },
         onOpenExternal: @escaping @MainActor (URL) -> Void
     ) {
         self.onDeliverText = onDeliverText
@@ -1335,14 +1374,23 @@ final class SurfaceState {
         SurfaceLayout(presentation: presentation, containerSize: containerSize).desktopWidth
     }
 
+    /// Opens or focuses a wire `SurfaceShow` payload, preserving its optional reply target token
+    /// and origin title on the page.
+    func open(_ show: SurfaceShow) {
+        guard let url = show.url.foundationURL else { return }
+        open(url, replyTarget: show.target, originTitle: show.origin)
+    }
+
     /// Opens or focuses `url` in the in-app surface without reloading an already-warm page.
-    func open(_ url: URL) {
+    func open(_ url: URL, replyTarget: UInt64? = nil, originTitle: String? = nil) {
         cancelMarkup()
         let page: SurfacePage
         if let existingIndex = pages.firstIndex(where: { $0.currentURL == url })
             ?? pages.firstIndex(where: { $0.initialURL == url })
         {
             page = pages.remove(at: existingIndex)
+            page.replyTarget = replyTarget ?? page.replyTarget
+            page.originTitle = originTitle ?? page.originTitle
             pages.insert(page, at: 0)
             activePageID = page.id
             if let slot = slots[page.id] {
@@ -1356,7 +1404,7 @@ final class SurfaceState {
                 slot.load(url)
             }
         } else {
-            page = SurfacePage(url: url)
+            page = SurfacePage(url: url, replyTarget: replyTarget, originTitle: originTitle)
             pages.insert(page, at: 0)
             while pages.count > Self.maxPages {
                 let removed = pages.removeLast()
@@ -1560,28 +1608,48 @@ final class SurfaceState {
         return true
     }
 
-    /// Atomically delivers `text` to the desktop and closes the active surface on success.
-    /// When disconnected, leaves the page and all unsent notes untouched.
-    func commitActivePage(text: String, submit: Bool) -> (ok: Bool, reason: String?) {
+    /// Atomically delivers `text` to the page's bound desktop target (or focused window), returning
+    /// a `finalize` closure that closes the active surface and evicts its `WKWebView` after the
+    /// caller has delivered its `WKScriptMessageHandlerWithReply` response.
+    func prepareCommitActivePage(
+        text: String,
+        submit: Bool
+    ) -> (ok: Bool, reason: String?, finalize: (@MainActor () -> Void)?) {
         guard !text.isEmpty else {
-            return (false, "empty")
+            return (false, "empty", nil)
         }
-        let delivered = onDeliverText(text, submit)
+        let current = activePage
+        let target = current?.replyTarget
+        let origin = current?.originTitle
+        let delivered = onDeliverText(text, submit, target)
         guard delivered else {
             showToast("Desktop disconnected — not sent", isError: true)
-            return (false, "disconnected")
+            return (false, "disconnected", nil)
         }
 
-        cancelMarkup()
-        recordExpandedPreference()
-        if let current = activePage {
-            evictSlot(current.id)
-            pages.removeAll(where: { $0.id == current.id })
+        let pageID = current?.id
+        let finalize: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.cancelMarkup()
+            self.recordExpandedPreference()
+            if let pageID {
+                self.evictSlot(pageID)
+                self.pages.removeAll(where: { $0.id == pageID })
+            }
+            self.activePageID = self.pages.first?.id
+            self.presentation = self.pages.isEmpty ? .hidden : .collapsed
+            self.showToast(origin.map { "Sent to \($0)" } ?? "Sent to desktop")
         }
-        activePageID = pages.first?.id
-        presentation = pages.isEmpty ? .hidden : .collapsed
-        showToast("Sent to desktop")
-        return (true, nil)
+        return (true, nil, finalize)
+    }
+
+    /// Atomically delivers `text` to the page's bound desktop target (or focused window) and
+    /// closes the active surface on success. When disconnected, leaves the page and all unsent
+    /// notes untouched.
+    func commitActivePage(text: String, submit: Bool) -> (ok: Bool, reason: String?) {
+        let result = prepareCommitActivePage(text: text, submit: submit)
+        result.finalize?()
+        return (result.ok, result.reason)
     }
 
     func cancelMarkup() {
@@ -1615,13 +1683,15 @@ final class SurfaceState {
                 self.showToast("Could not export image", isError: true)
                 return
             }
-            let delivered = self.onDeliverPNG(pngData, false)
+            let target = self.activePage?.replyTarget
+            let origin = self.activePage?.originTitle
+            let delivered = self.onDeliverPNG(pngData, false, target)
             guard delivered else {
                 self.showToast("Desktop disconnected — not sent", isError: true)
                 return
             }
             self.collapse()
-            self.showToast("Image sent to desktop")
+            self.showToast(origin.map { "Image sent to \($0)" } ?? "Image sent to desktop")
         }
     }
 
@@ -1680,9 +1750,9 @@ final class SurfaceState {
             page: page,
             onCommit: { [weak self] text, submit in
                 guard let self, self.isExpanded, self.activePage?.id == pageID else {
-                    return (false, "inactive")
+                    return (false, "inactive", nil)
                 }
-                return self.commitActivePage(text: text, submit: submit)
+                return self.prepareCommitActivePage(text: text, submit: submit)
             },
             onToast: { [weak self] message in
                 self?.showToast(message)
@@ -1935,10 +2005,13 @@ struct SurfaceOverlayLayer: View {
                     .foregroundStyle(surface.toastIsError ? .orange : .green)
                     Text(toast)
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .glassEffect(.regular, in: .capsule)
+                .padding(.horizontal, 16)
                 .padding(.top, max(insets.top, 12) + 8)
                 .frame(
                     width: containerSize.width,
@@ -2161,6 +2234,9 @@ private struct SurfaceToolbar: View {
                             } else {
                                 Text(item.displayTitle)
                             }
+                            if let origin = item.originTitle {
+                                Text(origin)
+                            }
                         }
                     }
                 }
@@ -2187,17 +2263,32 @@ private struct SurfaceToolbar: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Text(page.displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(page.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let origin = page.originTitle {
+                        HStack(spacing: 3) {
+                            if page.replyTarget != nil {
+                                Image(systemName: "arrow.turn.up.left")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            Text(origin)
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .contentShape(.capsule)
+            .padding(.vertical, page.originTitle == nil ? 5 : 3)
+            .contentShape(.rect(cornerRadius: 10))
         }
         .buttonStyle(.plain)
     }

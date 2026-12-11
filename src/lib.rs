@@ -39,6 +39,7 @@ mod xorshift;
 pub(crate) use flags::{folder, given, parse_args, Which, FLAGS};
 use flags::{Flags, Given};
 use std::ffi::OsString;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 fn runtime(dir: std::path::PathBuf) -> session::Runtime {
@@ -87,17 +88,22 @@ fn utf8_args(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
-const OPEN_USAGE: &str = "usage: skiff open [--runtime DIR] [--surface] URL | --dismiss";
+const OPEN_USAGE: &str =
+    "usage: skiff open [--runtime DIR] [--surface [--window ID]] URL | --dismiss";
 
 #[derive(Debug, PartialEq, Eq)]
 enum OpenRequest {
     External(OsString),
-    SurfaceShow(OsString),
+    SurfaceShow {
+        url: OsString,
+        window: Option<NonZeroU64>,
+    },
     SurfaceDismiss,
 }
 
-/// Splits `skiff open` arguments into flags (`--runtime`, `--surface`, `--dismiss`) and at most
-/// one positional `URL` target, supporting flags either before or after `URL` as well as `--`.
+/// Splits `skiff open` arguments into flags (`--runtime`, `--surface`, `--window`, `--dismiss`)
+/// and at most one positional `URL` target, supporting flags either before or after `URL` as well
+/// as `--`.
 fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>), String> {
     let mut flag_args = Vec::new();
     let mut target: Option<OsString> = None;
@@ -116,7 +122,7 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
                 .clone()
                 .into_string()
                 .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))?;
-            let takes_next = s == "--runtime";
+            let takes_next = s == "--runtime" || s == "--window";
             flag_args.push(s);
             if takes_next {
                 if let Some(next) = args.get(i + 1) {
@@ -156,11 +162,30 @@ fn resolve_open_request(
         Some(Given::Alone) => true,
         Some(other) => return Err(format!("--dismiss {other}: takes no value")),
     };
+    let window = match flags.remove("window") {
+        None => None,
+        Some(Given::Value(raw)) => match open::parse_window_id(&raw) {
+            Some(id) => Some(id),
+            None => {
+                return Err(format!(
+                    "--window {raw:?}: takes a positive integer or 0x-prefixed hex window ID"
+                ));
+            }
+        },
+        Some(Given::Alone) => {
+            return Err(
+                "--window alone: takes a positive integer or 0x-prefixed hex window ID".into(),
+            );
+        }
+    };
+    if window.is_some() && !surface {
+        return Err("--window requires --surface".into());
+    }
     match (surface, dismiss, target) {
         (true, true, _) => Err("--surface and --dismiss cannot be used together".into()),
         (false, true, Some(_)) => Err("--dismiss does not take a URL".into()),
         (false, true, None) => Ok(OpenRequest::SurfaceDismiss),
-        (true, false, Some(url)) => Ok(OpenRequest::SurfaceShow(url)),
+        (true, false, Some(url)) => Ok(OpenRequest::SurfaceShow { url, window }),
         (true, false, None) => Err("--surface requires a URL".into()),
         (false, false, Some(url)) => Ok(OpenRequest::External(url)),
         (false, false, None) => Err(OPEN_USAGE.into()),
@@ -200,7 +225,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) {
                 eprintln!("skiff open: {e}");
                 std::process::exit(2)
             });
-            let (control_path, mut flags) = control(&flag_args, &["surface", "dismiss"]);
+            let (control_path, mut flags) = control(&flag_args, &["surface", "dismiss", "window"]);
             let req = resolve_open_request(&mut flags, target).unwrap_or_else(|e| {
                 eprintln!("skiff open: {e}");
                 std::process::exit(2)
@@ -209,8 +234,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) {
                 OpenRequest::External(url) => {
                     open::run(open::Target::External(&url), &control_path)
                 }
-                OpenRequest::SurfaceShow(url) => {
-                    open::run(open::Target::SurfaceShow(&url), &control_path)
+                OpenRequest::SurfaceShow { url, window } => {
+                    let env_wid = std::env::var("WINDOWID").ok();
+                    let window = open::resolve_surface_window(window, env_wid.as_deref());
+                    open::run(
+                        open::Target::SurfaceShow { url: &url, window },
+                        &control_path,
+                    )
                 }
                 OpenRequest::SurfaceDismiss => {
                     open::run(open::Target::SurfaceDismiss, &control_path)
@@ -302,6 +332,7 @@ fn daemon(args: Vec<String>) {
     rt.block_on(serve(runtime, desktop));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_backend<F: backend::CaptureFactory, R: backend::Resize>(
     desk: &std::sync::Arc<seat::Desk>,
     vcfg: video::VideoConfig,
@@ -309,6 +340,7 @@ fn start_backend<F: backend::CaptureFactory, R: backend::Resize>(
     factory: F,
     screen: R,
     clipboard: std::sync::Arc<dyn backend::ClipboardSink>,
+    windows: std::sync::Arc<dyn backend::WindowResolver>,
     input: event::Input,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let largest = av1::Shape {
@@ -324,6 +356,7 @@ fn start_backend<F: backend::CaptureFactory, R: backend::Resize>(
     );
     desk.set_codec(stream.protocol_codec());
     desk.set_clipboard(Some(clipboard));
+    desk.set_window_resolver(windows);
     desk.set_input(Some(input.events));
     if let Err(e) = video::spawn(vcfg, desk.clone(), factory, screen) {
         log::error!("video init failed: {e}");
@@ -366,16 +399,18 @@ async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
                 b.factory,
                 b.screen,
                 b.clipboard,
+                b.windows,
                 b.input,
             )
         }
         #[cfg(target_os = "linux")]
         env::Desktop::X11 { display } => {
             log::info!("starting X11 backend on {display}");
-            let b = x11::open(display, runtime.keymap(), desk.clone()).unwrap_or_else(|e| {
-                log::error!("X11 backend init failed: {e}");
-                logging::exit(1)
-            });
+            let b = x11::open(display, runtime.keymap(), desk.clone(), desk.surface_targets())
+                .unwrap_or_else(|e| {
+                    log::error!("X11 backend init failed: {e}");
+                    logging::exit(1)
+                });
             start_backend(
                 &desk,
                 vcfg,
@@ -383,6 +418,7 @@ async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
                 b.factory,
                 b.screen,
                 b.clipboard,
+                b.windows,
                 b.input,
             )
         }
@@ -400,6 +436,7 @@ async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
                 b.factory,
                 b.screen,
                 b.clipboard,
+                b.windows,
                 b.input,
             )
         }
@@ -451,6 +488,7 @@ async fn stop_on_signal(
     log::info!("shutting down");
     sockets.unlink();
     desk.set_clipboard(None);
+    desk.set_window_resolver(std::sync::Arc::new(backend::NoopWindowResolver));
     desk.set_audio_cmd(None);
     desk.set_input(None);
     let shutdown = async {
@@ -530,8 +568,8 @@ mod tests {
 
     fn parse_open(items: &[&str]) -> Result<(std::path::PathBuf, OpenRequest), String> {
         let (flag_args, target) = split_open_args(&os(items))?;
-        let mut parsed =
-            parse_args(flag_args, &["runtime", "surface", "dismiss"]).map_err(|e| e.to_string())?;
+        let mut parsed = parse_args(flag_args, &["runtime", "surface", "dismiss", "window"])
+            .map_err(|e| e.to_string())?;
         let dir = folder(given(&mut parsed, Which::Runtime)).map_err(|e| e.to_string())?;
         let req = resolve_open_request(&mut parsed, target)?;
         Ok((dir, req))
@@ -550,21 +588,77 @@ mod tests {
             parse_open(&["--runtime", "/tmp/r", "--surface", "https://example.com"]),
             Ok((
                 std::path::PathBuf::from("/tmp/r"),
-                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: None,
+                }
             ))
         );
         assert_eq!(
             parse_open(&["--surface", "--runtime", "/tmp/r", "https://example.com"]),
             Ok((
                 std::path::PathBuf::from("/tmp/r"),
-                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: None,
+                }
             ))
         );
         assert_eq!(
             parse_open(&["https://example.com", "--surface"]),
             Ok((
                 std::path::PathBuf::from("/run/skiff"),
-                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: None,
+                }
+            ))
+        );
+        assert_eq!(
+            parse_open(&[
+                "--surface",
+                "--window",
+                "0x2400007",
+                "https://example.com"
+            ]),
+            Ok((
+                std::path::PathBuf::from("/run/skiff"),
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: NonZeroU64::new(0x0240_0007),
+                }
+            ))
+        );
+        assert_eq!(
+            parse_open(&[
+                "--surface",
+                "--window=37748743",
+                "--",
+                "https://example.com"
+            ]),
+            Ok((
+                std::path::PathBuf::from("/run/skiff"),
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: NonZeroU64::new(37_748_743),
+                }
+            ))
+        );
+        assert_eq!(
+            parse_open(&[
+                "https://example.com",
+                "--surface",
+                "--window",
+                "42",
+                "--runtime",
+                "/tmp/r"
+            ]),
+            Ok((
+                std::path::PathBuf::from("/tmp/r"),
+                OpenRequest::SurfaceShow {
+                    url: OsString::from("https://example.com"),
+                    window: NonZeroU64::new(42),
+                }
             ))
         );
         assert_eq!(
@@ -591,5 +685,14 @@ mod tests {
         assert!(parse_open(&["--dismiss", "--", "https://example.com"]).is_err());
         assert!(parse_open(&["--surface=https://example.com"]).is_err());
         assert!(parse_open(&["--dismiss=1"]).is_err());
+        // --window must be rejected without --surface, with --dismiss, or with zero/invalid IDs.
+        assert!(parse_open(&["--window", "42", "https://example.com"]).is_err());
+        assert!(parse_open(&["--dismiss", "--window", "42"]).is_err());
+        assert!(parse_open(&["--surface", "--dismiss", "--window", "42"]).is_err());
+        assert!(parse_open(&["--surface", "--window", "0", "https://example.com"]).is_err());
+        assert!(parse_open(&["--surface", "--window", "0x0", "https://example.com"]).is_err());
+        assert!(parse_open(&["--surface", "--window", "nope", "https://example.com"]).is_err());
+        assert!(parse_open(&["--surface", "--window=", "https://example.com"]).is_err());
+        assert!(parse_open(&["--surface", "--window", "--", "https://example.com"]).is_err());
     }
 }

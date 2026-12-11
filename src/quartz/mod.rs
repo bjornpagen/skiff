@@ -24,7 +24,7 @@ mod tests;
 pub use capture::QuartzCaptureFactory;
 pub use screen::QuartzScreen;
 
-use crate::backend::ClipboardSink;
+use crate::backend::{ClipboardSink, NoopWindowResolver, WindowResolver};
 use crate::event::Input;
 use crate::seat::Desk;
 use ffi::{
@@ -127,6 +127,7 @@ pub struct QuartzBackend {
     pub factory: QuartzCaptureFactory,
     pub screen: QuartzScreen,
     pub clipboard: Arc<dyn ClipboardSink>,
+    pub windows: Arc<dyn WindowResolver>,
     pub input: Input,
 }
 
@@ -163,6 +164,7 @@ pub fn open(desk: Arc<Desk>) -> Result<QuartzBackend, String> {
         factory,
         screen,
         clipboard,
+        windows: Arc::new(NoopWindowResolver),
         input,
     })
 }

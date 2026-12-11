@@ -72,7 +72,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
         try Representation.text(mime: ClipboardMIME.plainText, "hello from desktop")
     ])
     let target = OpenTarget.external(try SkiffURL("https://example.com/docs"))
-    let surfaceShow = OpenTarget.surface(.show(try SkiffURL("https://example.com/preview")))
+    let surfaceShow = OpenTarget.surface(
+        .show(try SurfaceShow(url: try SkiffURL("https://example.com/preview"))))
     let surfaceDismiss = OpenTarget.surface(.dismiss)
     let display = try DisplayWish(width: 2388, height: 1668, scale120: 240)
     let unavail = try Failure("no audio device")

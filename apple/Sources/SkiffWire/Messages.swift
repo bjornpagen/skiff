@@ -18,8 +18,40 @@ public protocol WireMessage: Equatable, Sendable {
 // ---------------------------------------------------------------------------
 // Web targets (`skiff open`).
 
+/// Request to show a URL in the viewer's native in-app web surface, optionally bound to an
+/// opaque non-zero reply token (`target`) and human-readable desktop origin label (`origin`,
+/// `1...128` UTF-8 bytes without Unicode control characters).
+public struct SurfaceShow: Equatable, Hashable, Sendable {
+    public static let maxOriginBytes = 128
+
+    public let url: SkiffURL
+    public let target: UInt64?
+    public let origin: String?
+
+    public init(
+        url: SkiffURL,
+        target: UInt64? = nil,
+        origin: String? = nil
+    ) throws(ProtocolError) {
+        if target == 0 {
+            throw .outOfRange("surface_show.target")
+        }
+        if let origin {
+            let count = origin.utf8.count
+            if count == 0 || count > Self.maxOriginBytes
+                || origin.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+            {
+                throw .invalidLength("surface_show.origin")
+            }
+        }
+        self.url = url
+        self.target = target
+        self.origin = origin
+    }
+}
+
 public enum SurfaceAction: Equatable, Hashable, Sendable {
-    case show(SkiffURL)
+    case show(SurfaceShow)
     case dismiss
 }
 
@@ -271,13 +303,17 @@ public enum DeliverPayload: Equatable, Hashable, Sendable {
     case png(Data)
 }
 
-/// Atomic content handoff from the viewer directly into the focused desktop window
+/// Atomic content handoff from the viewer directly into the target desktop window
 /// (`1...16 MiB`), bypassing the viewer's system clipboard.
+///
+/// When `target` is non-nil (guaranteed non-zero), it echoes an opaque reply token received on
+/// `SurfaceShow.target`; when `nil`, the daemon delivers to the currently focused desktop window.
 public struct Deliver: Equatable, Hashable, Sendable {
     public static let maxBytes: Int = maxSelectionBytes
 
     public let payload: DeliverPayload
     public let submit: Bool
+    public let target: UInt64?
 
     public var byteLength: Int {
         switch payload {
@@ -286,38 +322,53 @@ public struct Deliver: Equatable, Hashable, Sendable {
         }
     }
 
-    public init(payload: DeliverPayload, submit: Bool) throws(ProtocolError) {
+    public init(
+        payload: DeliverPayload,
+        submit: Bool,
+        target: UInt64? = nil
+    ) throws(ProtocolError) {
         switch payload {
         case .text(let text):
-            try self.init(text: text, submit: submit)
+            try self.init(text: text, submit: submit, target: target)
         case .png(let png):
-            try self.init(png: png, submit: submit)
+            try self.init(png: png, submit: submit, target: target)
         }
     }
 
-    public init(text: String, submit: Bool) throws(ProtocolError) {
+    public init(text: String, submit: Bool, target: UInt64? = nil) throws(ProtocolError) {
         if text.isEmpty || text.utf8.count > Self.maxBytes {
             throw .invalidLength("deliver.text")
         }
         if text.utf8.contains(0) {
             throw .deliverTextNul
         }
+        if target == 0 {
+            throw .outOfRange("deliver.target")
+        }
         self.payload = .text(text)
         self.submit = submit
+        self.target = target
     }
 
-    public init(png: Data, submit: Bool) throws(ProtocolError) {
+    public init(png: Data, submit: Bool, target: UInt64? = nil) throws(ProtocolError) {
         if png.isEmpty || png.count > Self.maxBytes {
             throw .invalidLength("deliver.png")
         }
+        if target == 0 {
+            throw .outOfRange("deliver.target")
+        }
         self.payload = .png(png)
         self.submit = submit
+        self.target = target
     }
 
     /// Normalizes viewer-authored text for atomic delivery: converts `\r\n` and `\r` to `\n`,
     /// strips NUL (`\0`) scalars, and trims trailing whitespace/newlines while preserving internal
-    /// newlines. Returns `nil` if the result is empty or exceeds `maxBytes`.
-    public static func normalizedText(_ raw: String, submit: Bool) -> Deliver? {
+    /// newlines. Returns `nil` if the result is empty, exceeds `maxBytes`, or `target == 0`.
+    public static func normalizedText(_ raw: String, submit: Bool, target: UInt64? = nil) -> Deliver? {
+        if target == 0 {
+            return nil
+        }
         var out = String.UnicodeScalarView()
         out.reserveCapacity(raw.unicodeScalars.count)
         var previousWasCR = false
@@ -343,7 +394,7 @@ public struct Deliver: Equatable, Hashable, Sendable {
             out.removeLast()
         }
         let normalized = String(out)
-        return try? Deliver(text: normalized, submit: submit)
+        return try? Deliver(text: normalized, submit: submit, target: target)
     }
 }
 

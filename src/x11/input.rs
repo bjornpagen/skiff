@@ -2,7 +2,7 @@
 //! scrolling (XI2 / uinput hi-res / discrete buttons 4–7), and shared `/dev/uinput` Apple
 //! Pencil Pro tablet support (with core-pointer fallback when `/dev/uinput` is unavailable).
 
-use super::connection::sent;
+use super::connection::{intern_atom, sent};
 use super::desktop::X11DeliveryBridge;
 use super::keys::{
     caps_lock_active, plan_key, repeat_off, set_caps_lock, set_repeat, sync_locks, x_keycode,
@@ -13,8 +13,9 @@ use super::text::{tap_strokes, ScratchKeymap};
 use crate::backend::{
     classify_wm_class, plan_paste_chord, plan_submit_enter, x11_paste_chord, ChordStep,
     DeliveryOutcome, FallbackPointerOp, FocusKind, PasteChord, ScrollAccumulator,
-    TabletPointerFallback, DELIVER_CONSUME_TIMEOUT, DELIVER_FALLBACK_REMAINING,
-    DELIVER_FALLBACK_WAIT, DELIVER_SUBMIT_SETTLE, NON_SHIFT_MODIFIERS,
+    SurfaceTargetRegistry, TabletPointerFallback, DELIVER_CONSUME_TIMEOUT,
+    DELIVER_FALLBACK_REMAINING, DELIVER_FALLBACK_WAIT, DELIVER_FOCUS_SETTLE, DELIVER_SUBMIT_SETTLE,
+    NON_SHIFT_MODIFIERS,
 };
 use crate::event::{DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
@@ -23,9 +24,11 @@ use crate::protocol::{
     TextCommit, TextDelete,
 };
 use crate::uinput::{VirtualPointer, VirtualTablet};
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
@@ -50,6 +53,36 @@ enum TabletInjector {
     CorePointer(TabletPointerFallback),
 }
 
+/// Polling interval while waiting for EWMH workspace switch or target window focus.
+const DELIVER_FOCUS_POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound waiting for the window manager to finish switching `_NET_CURRENT_DESKTOP`
+/// before sending `_NET_ACTIVE_WINDOW` (prevents `xfwm4` `activate_action=bring` from
+/// pulling the target window off its own workspace).
+const DELIVER_DESKTOP_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Upper bound waiting for the target X11 window to acquire input focus after `_NET_ACTIVE_WINDOW`.
+const DELIVER_FOCUS_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// EWMH sentinel indicating a sticky window visible on all workspaces.
+const EWMH_ALL_DESKTOPS: u32 = 0xFFFF_FFFF;
+
+struct EwmhAtoms {
+    wm_desktop: u32,
+    current_desktop: u32,
+    active_window: u32,
+}
+
+impl EwmhAtoms {
+    fn intern(conn: &RustConnection) -> Result<Self, String> {
+        Ok(Self {
+            wm_desktop: intern_atom(conn, "_NET_WM_DESKTOP")?,
+            current_desktop: intern_atom(conn, "_NET_CURRENT_DESKTOP")?,
+            active_window: intern_atom(conn, "_NET_ACTIVE_WINDOW")?,
+        })
+    }
+}
+
 struct Injector {
     conn: RustConnection,
     root: u32,
@@ -63,10 +96,17 @@ struct Injector {
     scratch: ScratchKeymap,
     keymap_dirty: bool,
     delivery: X11DeliveryBridge,
+    ewmh: EwmhAtoms,
+    targets: Arc<Mutex<SurfaceTargetRegistry>>,
 }
 
 impl Injector {
-    fn open(display: &str, keymap: PathBuf, delivery: X11DeliveryBridge) -> Result<Self, String> {
+    fn open(
+        display: &str,
+        keymap: PathBuf,
+        delivery: X11DeliveryBridge,
+        targets: Arc<Mutex<SurfaceTargetRegistry>>,
+    ) -> Result<Self, String> {
         let (conn, n) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
         let (root, screen_w, screen_h) = {
             let s = &conn.setup().roots[n];
@@ -91,6 +131,7 @@ impl Injector {
 
         let current_repeat = repeat_off(&conn)?;
         let scratch = ScratchKeymap::open(&conn, keymap, current_repeat)?;
+        let ewmh = EwmhAtoms::intern(&conn)?;
 
         let scroll_method = match SmoothScroll::detect(&conn) {
             Ok(smooth) => {
@@ -142,6 +183,8 @@ impl Injector {
             scratch,
             keymap_dirty: false,
             delivery,
+            ewmh,
+            targets,
         })
     }
 
@@ -500,9 +543,174 @@ impl Injector {
         sent(self.conn.flush());
     }
 
+    fn read_u32_property(&self, win: u32, prop: u32, ty: AtomEnum) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(false, win, prop, ty, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value32()?.next()
+    }
+
+    /// Returns `true` iff the currently focused X11 window or any of its up-to-8 ancestors
+    /// (stopping at root) equals `target_wid`.
+    fn focused_window_matches(&self, target_wid: u32) -> bool {
+        let Ok(cookie) = self.conn.get_input_focus() else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let mut win = reply.focus;
+        for _ in 0..8 {
+            if win == x11rb::NONE
+                || win == u32::from(xproto::InputFocus::POINTER_ROOT)
+                || win == self.root
+            {
+                break;
+            }
+            if win == target_wid {
+                return true;
+            }
+            let Ok(tree_cookie) = self.conn.query_tree(win) else {
+                break;
+            };
+            let Ok(tree) = tree_cookie.reply() else {
+                break;
+            };
+            if tree.parent == x11rb::NONE || tree.parent == win {
+                break;
+            }
+            win = tree.parent;
+        }
+        false
+    }
+
+    /// Workspace-safely activates and focuses `target_wid` before targeted `Up::Deliver`:
+    /// switches `_NET_CURRENT_DESKTOP` and waits for completion BEFORE sending
+    /// `_NET_ACTIVE_WINDOW` so `xfwm4` with `activate_action=bring` never pulls the window
+    /// off its own workspace, then confirms focus arrival and waits [`DELIVER_FOCUS_SETTLE`].
+    fn activate_target_window(&self, target_wid: u32) -> bool {
+        let alive = self
+            .conn
+            .get_window_attributes(target_wid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some();
+        if !alive {
+            log::warn!(
+                "X11 target window 0x{target_wid:x} is gone; aborting delivery to prevent misrouting"
+            );
+            return false;
+        }
+        if self.focused_window_matches(target_wid) {
+            return true;
+        }
+
+        let target_desk =
+            self.read_u32_property(target_wid, self.ewmh.wm_desktop, AtomEnum::CARDINAL);
+        let cur_desk =
+            self.read_u32_property(self.root, self.ewmh.current_desktop, AtomEnum::CARDINAL);
+        let root_mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+
+        if let Some((target_desk, cur_desk)) = target_desk
+            .zip(cur_desk)
+            .filter(|&(t, c)| t != c && t != EWMH_ALL_DESKTOPS)
+        {
+            let switch_msg = xproto::ClientMessageEvent::new(
+                32,
+                self.root,
+                self.ewmh.current_desktop,
+                [target_desk, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            sent(
+                self.conn
+                    .send_event(false, self.root, root_mask, switch_msg),
+            );
+            sent(self.conn.flush());
+
+            let deadline = Instant::now() + DELIVER_DESKTOP_TIMEOUT;
+            let mut switched = false;
+            loop {
+                if self.read_u32_property(
+                    self.root,
+                    self.ewmh.current_desktop,
+                    AtomEnum::CARDINAL,
+                ) == Some(target_desk)
+                {
+                    switched = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(DELIVER_FOCUS_POLL);
+            }
+            if !switched {
+                log::warn!(
+                    "X11 timed out switching workspace {cur_desk} -> {target_desk} for window 0x{target_wid:x}; aborting delivery"
+                );
+                return false;
+            }
+        }
+
+        let cur_active = self
+            .read_u32_property(self.root, self.ewmh.active_window, AtomEnum::WINDOW)
+            .unwrap_or(0);
+        let activate_msg = xproto::ClientMessageEvent::new(
+            32,
+            target_wid,
+            self.ewmh.active_window,
+            [2, x11rb::CURRENT_TIME, cur_active, 0, 0],
+        );
+        sent(
+            self.conn
+                .send_event(false, self.root, root_mask, activate_msg),
+        );
+        sent(self.conn.flush());
+
+        let deadline = Instant::now() + DELIVER_FOCUS_TIMEOUT;
+        loop {
+            if self.focused_window_matches(target_wid) {
+                std::thread::sleep(DELIVER_FOCUS_SETTLE);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(DELIVER_FOCUS_POLL);
+        }
+
+        log::warn!(
+            "X11 failed to focus target window 0x{target_wid:x}; aborting delivery to prevent misrouting"
+        );
+        false
+    }
+
     fn handle_deliver(&self, deliver: Deliver) {
         let is_text = deliver.is_text();
+        let payload_kind = if is_text { "text" } else { "png" };
+        let byte_len = deliver.byte_len();
         let submit = deliver.submit();
+        let target_token = deliver.target();
+
+        if let Some(token) = target_token {
+            let native_id = self.targets.lock().lookup(token);
+            let Some(target_wid) = native_id
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&wid| wid != x11rb::NONE)
+            else {
+                log::warn!(
+                    "X11 delivery target token {token} is unknown or evicted; aborting delivery to prevent misrouting"
+                );
+                return;
+            };
+            if !self.activate_target_window(target_wid) {
+                return;
+            }
+        }
+
         let selection = deliver.into_selection();
         let Some(consumed_rx) = self.delivery.arm_delivery(selection) else {
             return;
@@ -535,6 +743,9 @@ impl Injector {
                     std::thread::sleep(DELIVER_SUBMIT_SETTLE);
                     self.emit_submit_enter();
                 }
+                log::info!(
+                    "X11 delivered {payload_kind} payload ({byte_len} bytes, submit={submit}, target={target_token:?})"
+                );
             }
             Some(DeliveryOutcome::Superseded) => {
                 log::warn!(
@@ -603,7 +814,12 @@ impl Inject for Injector {
 }
 
 /// Spawns the X11 input injection thread.
-pub fn spawn(display: &str, keymap: PathBuf, delivery: X11DeliveryBridge) -> Result<Input, String> {
-    let inj = Injector::open(display, keymap, delivery)?;
+pub fn spawn(
+    display: &str,
+    keymap: PathBuf,
+    delivery: X11DeliveryBridge,
+    targets: Arc<Mutex<SurfaceTargetRegistry>>,
+) -> Result<Input, String> {
+    let inj = Injector::open(display, keymap, delivery, targets)?;
     crate::event::spawn(move || inj)
 }

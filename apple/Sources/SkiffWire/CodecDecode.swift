@@ -177,14 +177,15 @@ private func decodeTabletGesture(_ value: Skiff_TabletGesture) -> TabletGesture 
 }
 
 private func decodeDeliver(_ m: Skiff_Deliver) throws(ProtocolError) -> Deliver {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    try checkUnknownFields(m.unknownFields, knownFields: 1...4)
     guard let payload = m.payload else { throw .missingOneof("deliver.payload") }
     guard m.hasSubmit else { throw .missingRequired("deliver.submit") }
+    let target: UInt64? = m.hasTarget ? m.target : nil
     switch payload {
     case .text(let text):
-        return try Deliver(text: text, submit: m.submit)
+        return try Deliver(text: text, submit: m.submit, target: target)
     case .png(let png):
-        return try Deliver(png: png, submit: m.submit)
+        return try Deliver(png: png, submit: m.submit, target: target)
     }
 }
 
@@ -326,12 +327,21 @@ private func decodeURL(_ m: Skiff_Url) throws(ProtocolError) -> SkiffURL {
     return try SkiffURL(m.raw)
 }
 
+private func decodeSurfaceShow(_ m: Skiff_SurfaceShow) throws(ProtocolError) -> SurfaceShow {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    guard m.hasURL else { throw .missingRequired("surface_show.url") }
+    let url = try decodeURL(m.url)
+    let target: UInt64? = m.hasTarget ? m.target : nil
+    let origin: String? = m.hasOrigin ? m.origin : nil
+    return try SurfaceShow(url: url, target: target, origin: origin)
+}
+
 private func decodeSurfaceAction(_ m: Skiff_SurfaceAction) throws(ProtocolError) -> SurfaceAction {
     try checkUnknownFields(m.unknownFields, knownFields: 1...2)
     guard let isCase = m.is else { throw .missingOneof("surface_action.is") }
     switch isCase {
-    case .show(let url):
-        return .show(try decodeURL(url))
+    case .show(let show):
+        return .show(try decodeSurfaceShow(show))
     case .dismiss(let d):
         try checkUnknownFields(d.unknownFields)
         return .dismiss

@@ -4428,6 +4428,182 @@ pub mod surface_action {
     pub use super::__buffa::oneof::surface_action::Is;
 }
 #[derive(Clone, PartialEq, Default)]
+pub struct SurfaceShow {
+    /// Field 1: `url`
+    pub url: ::buffa::MessageField<Url, ::buffa::Inline<Url>>,
+    /// Optional non-zero routing handle:
+    /// - On local Opening.open: caller's native desktop window ID (e.g. X11 WINDOWID).
+    /// - On Down.open_target: opaque daemon-issued reply token echoed back on Deliver.target.
+    ///
+    /// Field 2: `target`
+    pub target: ::core::option::Option<u64>,
+    /// Optional human-readable origin label (e.g. desktop window title, 1..=128 bytes).
+    ///
+    /// Field 3: `origin`
+    pub origin: ::core::option::Option<::buffa::alloc::string::String>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for SurfaceShow {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("SurfaceShow")
+            .field("url", &self.url)
+            .field("target", &self.target)
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+impl SurfaceShow {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceShow";
+}
+impl SurfaceShow {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::target`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_target(mut self, value: u64) -> Self {
+        self.target = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::origin`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_origin(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.origin = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(SurfaceShow);
+impl ::buffa::MessageName for SurfaceShow {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "SurfaceShow";
+    const FULL_NAME: &'static str = "skiff.SurfaceShow";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceShow";
+}
+impl ::buffa::Message for SurfaceShow {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.url.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.url.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if let Some(v) = self.target {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
+        if let Some(ref v) = self.origin {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.url.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.url.write_to(__cache, buf);
+        }
+        if let Some(v) = self.target {
+            ::buffa::types::put_uint64_field(2u32, v, buf);
+        }
+        if let Some(ref v) = self.origin {
+            ::buffa::types::put_string_field(3u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.url.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.target = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.origin.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.url = ::buffa::MessageField::none();
+        self.target = ::core::option::Option::None;
+        self.origin = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for SurfaceShow {
+    const PROTO_FQN: &'static str = "skiff.SurfaceShow";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
 pub struct SurfaceDismiss {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -6169,10 +6345,14 @@ pub mod up {
 /// window consumed the payload, taps Return.
 #[derive(Clone, PartialEq, Default)]
 pub struct Deliver {
-    /// tap Return after the focused window consumes the payload
+    /// tap Return after the target window consumes the payload
     ///
     /// Field 3: `submit`
     pub submit: ::core::option::Option<bool>,
+    /// Optional non-zero reply token from SurfaceShow.target; absent delivers to the focused window.
+    ///
+    /// Field 4: `target`
+    pub target: ::core::option::Option<u64>,
     pub payload: ::core::option::Option<__buffa::oneof::deliver::Payload>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -6181,6 +6361,7 @@ impl ::core::fmt::Debug for Deliver {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("Deliver")
             .field("submit", &self.submit)
+            .field("target", &self.target)
             .field("payload", &self.payload)
             .finish()
     }
@@ -6198,6 +6379,13 @@ impl Deliver {
     ///Sets [`Self::submit`] to `Some(value)`, consuming and returning `self`.
     pub fn with_submit(mut self, value: bool) -> Self {
         self.submit = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::target`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_target(mut self, value: u64) -> Self {
+        self.target = Some(value);
         self
     }
 }
@@ -6234,6 +6422,9 @@ impl ::buffa::Message for Deliver {
         if self.submit.is_some() {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if let Some(v) = self.target {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -6256,6 +6447,9 @@ impl ::buffa::Message for Deliver {
         }
         if let Some(v) = self.submit {
             ::buffa::types::put_bool_field(3u32, v, buf);
+        }
+        if let Some(v) = self.target {
+            ::buffa::types::put_uint64_field(4u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -6301,6 +6495,15 @@ impl ::buffa::Message for Deliver {
                     ::buffa::types::decode_bool(buf)?,
                 );
             }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.target = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -6311,6 +6514,7 @@ impl ::buffa::Message for Deliver {
     fn clear(&mut self) {
         self.payload = ::core::option::Option::None;
         self.submit = ::core::option::Option::None;
+        self.target = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }

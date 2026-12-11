@@ -53,6 +53,7 @@ import type {
 	Scroll,
 	Selection,
 	SurfaceAction,
+	SurfaceShow,
 	TabletButtonChange,
 	TabletFrame,
 	TabletPose,
@@ -88,6 +89,7 @@ import {
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
+	validateSurfaceShow,
 	validateTabletPose,
 	validateTabletProximityIn,
 	validateTabletUpdate,
@@ -102,11 +104,30 @@ function decodeUrlMsg(m: pb.Url): string {
 	return validateUrl(m.raw);
 }
 
+function decodeSurfaceShowMsg(m: pb.SurfaceShow): SurfaceShow {
+	checkUnknown(m);
+	if (m.url === undefined) {
+		throw new ProtocolError('MISSING_REQUIRED', 'surface_show.url');
+	}
+	const url = decodeUrlMsg(m.url);
+	const target = hasField(pb.SurfaceShowSchema, m, 'target')
+		? m.target
+		: undefined;
+	const origin = hasField(pb.SurfaceShowSchema, m, 'origin')
+		? m.origin
+		: undefined;
+	return validateSurfaceShow({
+		url,
+		...(target !== undefined ? { target } : {}),
+		...(origin !== undefined ? { origin } : {}),
+	});
+}
+
 function decodeSurfaceActionMsg(m: pb.SurfaceAction): SurfaceAction {
 	checkUnknown(m);
 	switch (m.is.case) {
 		case 'show':
-			return { is: 'show', url: decodeUrlMsg(m.is.value) };
+			return { is: 'show', show: decodeSurfaceShowMsg(m.is.value) };
 		case 'dismiss':
 			checkUnknown(m.is.value);
 			return { is: 'dismiss' };
@@ -665,7 +686,12 @@ function decodeDeliverMsg(m: pb.Deliver): Deliver {
 			throw new ProtocolError('MISSING_ONEOF', 'deliver.payload');
 	}
 	requireField(pb.DeliverSchema, m, 'submit', 'deliver.submit');
-	return validateDeliver({ payload, submit: m.submit });
+	const target = hasField(pb.DeliverSchema, m, 'target') ? m.target : undefined;
+	return validateDeliver({
+		payload,
+		submit: m.submit,
+		...(target !== undefined ? { target } : {}),
+	});
 }
 
 function decodeRelayEndedMsg(m: pb.RelayEnded): RelayEnded {

@@ -25,6 +25,7 @@ import type {
 	Representation,
 	Scroll,
 	Selection,
+	SurfaceShow,
 	TabletButtonChange,
 	TabletPose,
 	TabletProximityIn,
@@ -36,9 +37,11 @@ import { validateUrl } from './uri.ts';
 
 const AV1_CODEC_RE = /^av01\.[0-2]\.[0-9]{2}[MH]\.(08|10|12)$/;
 const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+const CONTROL_CHAR_RE = /\p{Cc}/u;
 
 const MAX_U32 = 0xffff_ffff;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+const MAX_SURFACE_ORIGIN_BYTES = 128;
 const MAX_DETAIL_BYTES = 1024;
 const MAX_MIME_BYTES = 255;
 const MAX_CURSOR_SIDE = 512;
@@ -103,6 +106,13 @@ export function assertUint64(value: bigint, field: string): bigint {
 	return value;
 }
 
+export function assertNonZeroUint64(value: bigint, field: string): bigint {
+	if (value < 1n || value > MAX_U64) {
+		throw new ProtocolError('OUT_OF_RANGE', field);
+	}
+	return value;
+}
+
 export function validateCapability(
 	bytes: Uint8Array,
 	field: string
@@ -156,6 +166,29 @@ export function validateOpen(open: Open): Open {
 	return open;
 }
 
+export function validateSurfaceOrigin(origin: string): string {
+	const byteLen = utf8ByteLength(origin);
+	if (
+		byteLen === 0 ||
+		byteLen > MAX_SURFACE_ORIGIN_BYTES ||
+		CONTROL_CHAR_RE.test(origin)
+	) {
+		throw new ProtocolError('INVALID_LENGTH', 'surface_show.origin');
+	}
+	return origin;
+}
+
+export function validateSurfaceShow(show: SurfaceShow): SurfaceShow {
+	validateUrl(show.url);
+	if (show.target !== undefined) {
+		assertNonZeroUint64(show.target, 'surface_show.target');
+	}
+	if (show.origin !== undefined) {
+		validateSurfaceOrigin(show.origin);
+	}
+	return show;
+}
+
 export function validateOpenTarget(target: OpenTarget): OpenTarget {
 	switch (target.kind) {
 		case 'external':
@@ -163,7 +196,7 @@ export function validateOpenTarget(target: OpenTarget): OpenTarget {
 			break;
 		case 'surface':
 			if (target.action.is === 'show') {
-				validateUrl(target.action.url);
+				validateSurfaceShow(target.action.show);
 			}
 			break;
 	}
@@ -605,6 +638,9 @@ export function validateDeliver(deliver: Deliver): Deliver {
 			}
 			break;
 		}
+	}
+	if (deliver.target !== undefined) {
+		assertNonZeroUint64(deliver.target, 'deliver.target');
 	}
 	return deliver;
 }

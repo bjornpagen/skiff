@@ -38,6 +38,16 @@ fn wrap_opening_url(raw: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
+fn wrap_down_surface_show(show: pb::SurfaceShow) -> Vec<u8> {
+    wrap_down(oneof::down::Is::from(pb::OpenTarget {
+        kind: Some(oneof::open_target::Kind::from(pb::SurfaceAction {
+            is: Some(oneof::surface_action::Is::from(show)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }))
+}
+
 fn wrap_up_scroll(kind: oneof::scroll::Kind) -> Vec<u8> {
     wrap_up(oneof::up::Is::from(pb::PointerEvent {
         is: Some(oneof::pointer_event::Is::from(pb::Scroll {
@@ -1427,6 +1437,80 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
             ..Default::default()
         })),
         R::REFUSAL_RULE_DELIVER_TEXT_NUL,
+    ));
+
+    // SurfaceShow & targeted Deliver boundary refusals
+    let valid_surface_url = || {
+        MessageField::some(pb::Url {
+            raw: Some("https://example.org/app".to_owned()),
+            ..Default::default()
+        })
+    };
+    v.push(refused_msg_case(
+        "refused/missing_required/surface_show_missing_url",
+        K::MESSAGE_KIND_DOWN,
+        wrap_down_surface_show(pb::SurfaceShow {
+            url: MessageField::default(),
+            target: Some(1),
+            origin: Some("agent-1".to_owned()),
+            ..Default::default()
+        }),
+        R::REFUSAL_RULE_MISSING_REQUIRED,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/surface_show_target_zero",
+        K::MESSAGE_KIND_DOWN,
+        wrap_down_surface_show(pb::SurfaceShow {
+            url: valid_surface_url(),
+            target: Some(0),
+            origin: None,
+            ..Default::default()
+        }),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/surface_show_origin_empty",
+        K::MESSAGE_KIND_DOWN,
+        wrap_down_surface_show(pb::SurfaceShow {
+            url: valid_surface_url(),
+            target: Some(1),
+            origin: Some(String::new()),
+            ..Default::default()
+        }),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/surface_show_origin_control",
+        K::MESSAGE_KIND_DOWN,
+        wrap_down_surface_show(pb::SurfaceShow {
+            url: valid_surface_url(),
+            target: Some(1),
+            origin: Some("term\nbad".to_owned()),
+            ..Default::default()
+        }),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/surface_show_origin_129_bytes",
+        K::MESSAGE_KIND_DOWN,
+        wrap_down_surface_show(pb::SurfaceShow {
+            url: valid_surface_url(),
+            target: Some(1),
+            origin: Some("a".repeat(MAX_SURFACE_ORIGIN_BYTES + 1)),
+            ..Default::default()
+        }),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/up_deliver_target_zero",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: Some(oneof::deliver::Payload::Text("hello".to_owned())),
+            submit: Some(true),
+            target: Some(0),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
     ));
 
     v

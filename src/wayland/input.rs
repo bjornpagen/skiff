@@ -961,6 +961,12 @@ mod linux {
         }
 
         fn handle_deliver(&mut self, deliver: Deliver) {
+            if let Some(token) = deliver.target() {
+                log::warn!(
+                    "Wayland delivery cannot target window token {token} (window targeting unsupported); aborting delivery to prevent misrouting"
+                );
+                return;
+            }
             let is_text = deliver.is_text();
             let submit = deliver.submit();
             let selection = deliver.into_selection();

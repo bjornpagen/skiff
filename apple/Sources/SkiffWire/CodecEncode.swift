@@ -125,6 +125,9 @@ private func encodeDeliver(_ value: Deliver) -> Skiff_Deliver {
         msg.payload = .png(png)
     }
     msg.submit = value.submit
+    if let target = value.target {
+        msg.target = target
+    }
     return msg
 }
 
@@ -220,11 +223,23 @@ private func encodeURL(_ value: SkiffURL) -> Skiff_Url {
     return msg
 }
 
+private func encodeSurfaceShow(_ value: SurfaceShow) -> Skiff_SurfaceShow {
+    var msg = Skiff_SurfaceShow()
+    msg.url = encodeURL(value.url)
+    if let target = value.target {
+        msg.target = target
+    }
+    if let origin = value.origin {
+        msg.origin = origin
+    }
+    return msg
+}
+
 private func encodeSurfaceAction(_ value: SurfaceAction) -> Skiff_SurfaceAction {
     var msg = Skiff_SurfaceAction()
     switch value {
-    case .show(let url):
-        msg.is = .show(encodeURL(url))
+    case .show(let show):
+        msg.is = .show(encodeSurfaceShow(show))
     case .dismiss:
         msg.is = .dismiss(Skiff_SurfaceDismiss())
     }

@@ -528,4 +528,49 @@ fn deliver_domain_type_enforces_bounds_and_converts_to_selection() {
         Deliver::png(vec![0u8; MAX_SELECTION_BYTES + 1], true),
         Err(ProtocolError::InvalidLength("deliver.png"))
     );
+
+    let targeted = Deliver::text("routed", true)
+        .unwrap()
+        .with_target(std::num::NonZeroU64::new(42));
+    assert_eq!(targeted.target(), std::num::NonZeroU64::new(42));
+    assert_eq!(targeted.byte_len(), 6);
+}
+
+#[test]
+fn surface_show_and_origin_enforce_length_and_control_char_invariants() {
+    let url = Url::parse("https://example.org/surface").unwrap();
+    let plain = SurfaceShow::url_only(url.clone());
+    assert_eq!(plain.url(), &url);
+    assert_eq!(plain.target(), None);
+    assert_eq!(plain.origin(), None);
+
+    let full = SurfaceShow::new(
+        url.clone(),
+        std::num::NonZeroU64::new(9),
+        Some("a".repeat(MAX_SURFACE_ORIGIN_BYTES)),
+    )
+    .unwrap();
+    assert_eq!(full.target(), std::num::NonZeroU64::new(9));
+    assert_eq!(full.origin().map(str::len), Some(MAX_SURFACE_ORIGIN_BYTES));
+
+    assert_eq!(
+        SurfaceShow::new(url.clone(), None, Some(String::new())),
+        Err(ProtocolError::InvalidLength("surface_show.origin"))
+    );
+    assert_eq!(
+        SurfaceShow::new(
+            url.clone(),
+            None,
+            Some("a".repeat(MAX_SURFACE_ORIGIN_BYTES + 1))
+        ),
+        Err(ProtocolError::InvalidLength("surface_show.origin"))
+    );
+    assert_eq!(
+        SurfaceShow::new(url.clone(), None, Some("bad\x07title".to_string())),
+        Err(ProtocolError::InvalidLength("surface_show.origin"))
+    );
+    assert_eq!(
+        SurfaceShow::new(url, None, Some("bad\ntitle".to_string())),
+        Err(ProtocolError::InvalidLength("surface_show.origin"))
+    );
 }

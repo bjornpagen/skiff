@@ -442,9 +442,9 @@ export declare type SurfaceAction = Message<"skiff.SurfaceAction"> & {
    */
   is: {
     /**
-     * @generated from field: skiff.Url show = 1;
+     * @generated from field: skiff.SurfaceShow show = 1;
      */
-    value: Url;
+    value: SurfaceShow;
     case: "show";
   } | {
     /**
@@ -460,6 +460,38 @@ export declare type SurfaceAction = Message<"skiff.SurfaceAction"> & {
  * Use `create(SurfaceActionSchema)` to create a new message.
  */
 export declare const SurfaceActionSchema: GenMessage<SurfaceAction>;
+
+/**
+ * @generated from message skiff.SurfaceShow
+ */
+export declare type SurfaceShow = Message<"skiff.SurfaceShow"> & {
+  /**
+   * @generated from field: skiff.Url url = 1;
+   */
+  url?: Url | undefined;
+
+  /**
+   * Optional non-zero routing handle:
+   * - On local Opening.open: caller's native desktop window ID (e.g. X11 WINDOWID).
+   * - On Down.open_target: opaque daemon-issued reply token echoed back on Deliver.target.
+   *
+   * @generated from field: uint64 target = 2;
+   */
+  target: bigint;
+
+  /**
+   * Optional human-readable origin label (e.g. desktop window title, 1..=128 bytes).
+   *
+   * @generated from field: string origin = 3;
+   */
+  origin: string;
+};
+
+/**
+ * Describes the message skiff.SurfaceShow.
+ * Use `create(SurfaceShowSchema)` to create a new message.
+ */
+export declare const SurfaceShowSchema: GenMessage<SurfaceShow>;
 
 /**
  * @generated from message skiff.SurfaceDismiss
@@ -787,11 +819,18 @@ export declare type Deliver = Message<"skiff.Deliver"> & {
   } | { case: undefined; value?: undefined };
 
   /**
-   * tap Return after the focused window consumes the payload
+   * tap Return after the target window consumes the payload
    *
    * @generated from field: bool submit = 3;
    */
   submit: boolean;
+
+  /**
+   * Optional non-zero reply token from SurfaceShow.target; absent delivers to the focused window.
+   *
+   * @generated from field: uint64 target = 4;
+   */
+  target: bigint;
 };
 
 /**

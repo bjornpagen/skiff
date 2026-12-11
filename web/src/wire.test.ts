@@ -56,6 +56,7 @@ import {
 	validateUrl,
 	type OpenTarget,
 	type RefusalRule,
+	type SurfaceShow,
 	type TabletPose,
 	type Up,
 } from './wire/index.ts';
@@ -347,6 +348,44 @@ function expectRule(fn: () => void, want: RefusalRule, label: string): void {
 	throw new Error(`${label}: expected ProtocolError(${want}), did not throw`);
 }
 
+function wrapSurfaceShowDown(show: pb.SurfaceShow): Uint8Array {
+	return toBinary(
+		pb.DownSchema,
+		create(pb.DownSchema, {
+			is: {
+				case: 'openTarget',
+				value: create(pb.OpenTargetSchema, {
+					kind: {
+						case: 'surface',
+						value: create(pb.SurfaceActionSchema, {
+							is: { case: 'show', value: show },
+						}),
+					},
+				}),
+			},
+		})
+	);
+}
+
+function wrapSurfaceShowOpening(show: pb.SurfaceShow): Uint8Array {
+	return toBinary(
+		pb.OpeningSchema,
+		create(pb.OpeningSchema, {
+			is: {
+				case: 'open',
+				value: create(pb.OpenTargetSchema, {
+					kind: {
+						case: 'surface',
+						value: create(pb.SurfaceActionSchema, {
+							is: { case: 'show', value: show },
+						}),
+					},
+				}),
+			},
+		})
+	);
+}
+
 function testUrlValidationAndOpenTarget(): void {
 	const validUrls = [
 		'https://example.com',
@@ -425,22 +464,259 @@ function testUrlValidationAndOpenTarget(): void {
 		{ kind: 'external', url: 'https://example.com/ext' },
 		{
 			kind: 'surface',
-			action: { is: 'show', url: 'https://example.com/surf' },
+			action: { is: 'show', show: { url: 'https://example.com/surf' } },
+		},
+		{
+			kind: 'surface',
+			action: {
+				is: 'show',
+				show: { url: 'https://example.com/surf', target: 1n },
+			},
+		},
+		{
+			kind: 'surface',
+			action: {
+				is: 'show',
+				show: {
+					url: 'https://example.com/surf',
+					target: 0xffff_ffff_ffff_ffffn,
+				},
+			},
+		},
+		{
+			kind: 'surface',
+			action: {
+				is: 'show',
+				show: { url: 'https://example.com/surf', origin: 'Ghostty — zsh' },
+			},
+		},
+		{
+			kind: 'surface',
+			action: {
+				is: 'show',
+				show: { url: 'https://example.com/surf', origin: 'é'.repeat(64) },
+			},
+		},
+		{
+			kind: 'surface',
+			action: {
+				is: 'show',
+				show: {
+					url: 'https://example.com/surf',
+					target: 42n,
+					origin: 'Terminal',
+				},
+			},
 		},
 		{ kind: 'surface', action: { is: 'dismiss' } },
 	];
-	for (const target of targets) {
+	for (let i = 0; i < targets.length; i++) {
+		const target = targets[i];
 		const openBytes = encodeOpening({ kind: 'open', target });
+		const decodedOpen = decodeOpening(openBytes);
 		assert(
-			bytesEqual(openBytes, encodeOpening(decodeOpening(openBytes))),
-			'Opening.open round-trip'
+			bytesEqual(openBytes, encodeOpening(decodedOpen)),
+			`Opening.open[${i}] round-trip`
 		);
 		const downBytes = encodeDown({ kind: 'openTarget', target });
+		const decodedDown = decodeDown(downBytes);
 		assert(
-			bytesEqual(downBytes, encodeDown(decodeDown(downBytes))),
-			'Down.openTarget round-trip'
+			bytesEqual(downBytes, encodeDown(decodedDown)),
+			`Down.openTarget[${i}] round-trip`
+		);
+		if (
+			target.kind === 'surface' &&
+			target.action.is === 'show' &&
+			decodedDown.kind === 'openTarget' &&
+			decodedDown.target.kind === 'surface' &&
+			decodedDown.target.action.is === 'show'
+		) {
+			const want = target.action.show;
+			const got = decodedDown.target.action.show;
+			assert(got.url === want.url, `SurfaceShow[${i}]: url mismatch`);
+			assert(got.target === want.target, `SurfaceShow[${i}]: target mismatch`);
+			assert(got.origin === want.origin, `SurfaceShow[${i}]: origin mismatch`);
+			assert(
+				Object.hasOwn(got, 'target') === (want.target !== undefined),
+				`SurfaceShow[${i}]: unexpected target own property`
+			);
+			assert(
+				Object.hasOwn(got, 'origin') === (want.origin !== undefined),
+				`SurfaceShow[${i}]: unexpected origin own property`
+			);
+		}
+	}
+
+	// SurfaceShow encode-side refusals:
+	const badShows: readonly [string, SurfaceShow, RefusalRule][] = [
+		[
+			'encode SurfaceShow bad url scheme',
+			{ url: 'ftp://example.com/surf' },
+			'URL_SCHEME',
+		],
+		[
+			'encode SurfaceShow target == 0n',
+			{ url: 'https://example.com/surf', target: 0n },
+			'OUT_OF_RANGE',
+		],
+		[
+			'encode SurfaceShow negative target',
+			{ url: 'https://example.com/surf', target: -1n },
+			'OUT_OF_RANGE',
+		],
+		[
+			'encode SurfaceShow target > max u64',
+			{ url: 'https://example.com/surf', target: 0x1_0000_0000_0000_0000n },
+			'OUT_OF_RANGE',
+		],
+		[
+			'encode SurfaceShow empty origin',
+			{ url: 'https://example.com/surf', origin: '' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow >128 ASCII bytes origin',
+			{ url: 'https://example.com/surf', origin: 'a'.repeat(129) },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow >128 UTF-8 bytes origin',
+			{ url: 'https://example.com/surf', origin: 'é'.repeat(65) },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow NUL control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\0bad' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow LF control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\nbad' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow US control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\x1fbad' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow DEL control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\x7fbad' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow C1 NEL control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\u0085bad' },
+			'INVALID_LENGTH',
+		],
+		[
+			'encode SurfaceShow C1 APC control char in origin',
+			{ url: 'https://example.com/surf', origin: 'term\u009fbad' },
+			'INVALID_LENGTH',
+		],
+	];
+	for (const [label, show, wantRule] of badShows) {
+		expectRule(
+			() =>
+				encodeDown({
+					kind: 'openTarget',
+					target: { kind: 'surface', action: { is: 'show', show } },
+				}),
+			wantRule,
+			label
 		);
 	}
+
+	// SurfaceShow decode-side wire refusals:
+	// Build raw Down.openTarget containing unknown field 99 (varint 1) on SurfaceShow:
+	const validShowWire = toBinary(
+		pb.SurfaceShowSchema,
+		create(pb.SurfaceShowSchema, {
+			url: create(pb.UrlSchema, { raw: 'https://example.com/surf' }),
+		})
+	);
+	const showWithUnknown = new Uint8Array(validShowWire.byteLength + 3);
+	showWithUnknown.set(validShowWire, 0);
+	// Field 99, wire type 0 (varint): (99 << 3) | 0 = 792 -> varint [0x98, 0x06], value 0x01
+	showWithUnknown[validShowWire.byteLength] = 0x98;
+	showWithUnknown[validShowWire.byteLength + 1] = 0x06;
+	showWithUnknown[validShowWire.byteLength + 2] = 0x01;
+	// SurfaceAction.show = field 1, wire type 2 (LEN): (1 << 3) | 2 = 0x0a
+	const surfaceActionWire = new Uint8Array(2 + showWithUnknown.byteLength);
+	surfaceActionWire[0] = 0x0a;
+	surfaceActionWire[1] = showWithUnknown.byteLength;
+	surfaceActionWire.set(showWithUnknown, 2);
+	// OpenTarget.surface = field 2, wire type 2 (LEN): (2 << 3) | 2 = 0x12
+	const openTargetWire = new Uint8Array(2 + surfaceActionWire.byteLength);
+	openTargetWire[0] = 0x12;
+	openTargetWire[1] = surfaceActionWire.byteLength;
+	openTargetWire.set(surfaceActionWire, 2);
+	// Down.open_target = field 5, wire type 2 (LEN): (5 << 3) | 2 = 0x2a
+	const downShowUnknown = new Uint8Array(2 + openTargetWire.byteLength);
+	downShowUnknown[0] = 0x2a;
+	downShowUnknown[1] = openTargetWire.byteLength;
+	downShowUnknown.set(openTargetWire, 2);
+
+	const validUrl = create(pb.UrlSchema, { raw: 'https://example.com/surf' });
+	const badShowProtos: readonly [string, pb.SurfaceShow, RefusalRule][] = [
+		[
+			'missing surface_show.url (empty)',
+			create(pb.SurfaceShowSchema),
+			'MISSING_REQUIRED',
+		],
+		[
+			'missing surface_show.url (target + origin set)',
+			create(pb.SurfaceShowSchema, { target: 7n, origin: 'Ghostty' }),
+			'MISSING_REQUIRED',
+		],
+		[
+			'surface_show.target == 0n on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, target: 0n }),
+			'OUT_OF_RANGE',
+		],
+		[
+			'empty surface_show.origin on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, origin: '' }),
+			'INVALID_LENGTH',
+		],
+		[
+			'oversized surface_show.origin on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, origin: 'é'.repeat(65) }),
+			'INVALID_LENGTH',
+		],
+		[
+			'control char LF in surface_show.origin on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, origin: 'term\nbad' }),
+			'INVALID_LENGTH',
+		],
+		[
+			'control char DEL in surface_show.origin on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, origin: 'term\x7fbad' }),
+			'INVALID_LENGTH',
+		],
+		[
+			'control char C1 NEL in surface_show.origin on wire',
+			create(pb.SurfaceShowSchema, { url: validUrl, origin: 'term\u0085bad' }),
+			'INVALID_LENGTH',
+		],
+	];
+	for (const [label, show, wantRule] of badShowProtos) {
+		expectRule(
+			() => decodeDown(wrapSurfaceShowDown(show)),
+			wantRule,
+			`Down ${label}`
+		);
+		expectRule(
+			() => decodeOpening(wrapSurfaceShowOpening(show)),
+			wantRule,
+			`Opening ${label}`
+		);
+	}
+	expectRule(
+		() => decodeDown(downShowUnknown),
+		'UNKNOWN_FIELD',
+		'unknown field on SurfaceShow'
+	);
 }
 
 function testFramerAndEncodeValidation(): void {
@@ -1039,6 +1315,30 @@ function testDeliverWire(): void {
 				submit: true,
 			},
 		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'text', text: 'routed reply' },
+				submit: false,
+				target: 1n,
+			},
+		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'text', text: 'max target reply' },
+				submit: true,
+				target: 0xffff_ffff_ffff_ffffn,
+			},
+		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'png', png: samplePng },
+				submit: true,
+				target: 0xdead_beef_cafe_baben,
+			},
+		},
 	];
 
 	for (let i = 0; i < validUps.length; i++) {
@@ -1053,6 +1353,15 @@ function testDeliverWire(): void {
 			assert(
 				decoded.deliver.submit === up.deliver.submit,
 				`deliver valid[${i}]: submit mismatch`
+			);
+			assert(
+				decoded.deliver.target === up.deliver.target,
+				`deliver valid[${i}]: target mismatch`
+			);
+			assert(
+				Object.hasOwn(decoded.deliver, 'target') ===
+					(up.deliver.target !== undefined),
+				`deliver valid[${i}]: unexpected target own property`
 			);
 			assert(
 				decoded.deliver.payload.kind === up.deliver.payload.kind,
@@ -1148,6 +1457,45 @@ function testDeliverWire(): void {
 			}),
 		'INVALID_LENGTH',
 		'encode >16 MiB Deliver.png'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'text', text: 'ok' },
+					submit: false,
+					target: 0n,
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode Deliver.target == 0n'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'text', text: 'ok' },
+					submit: false,
+					target: -1n,
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode negative Deliver.target'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'text', text: 'ok' },
+					submit: false,
+					target: 0x1_0000_0000_0000_0000n,
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode Deliver.target > max u64'
 	);
 
 	// Build raw Up.deliver containing unknown field 99 (varint 1) on Deliver:
@@ -1304,6 +1652,40 @@ function testDeliverWire(): void {
 				})
 			),
 			'INVALID_LENGTH',
+		],
+		[
+			'deliver.target == 0n on wire (text)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'text', value: 'hello' },
+							submit: false,
+							target: 0n,
+						}),
+					},
+				})
+			),
+			'OUT_OF_RANGE',
+		],
+		[
+			'deliver.target == 0n on wire (png)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'png', value: samplePng },
+							submit: true,
+							target: 0n,
+						}),
+					},
+				})
+			),
+			'OUT_OF_RANGE',
 		],
 		['unknown field on Deliver', upDeliverUnknown, 'UNKNOWN_FIELD'],
 	];

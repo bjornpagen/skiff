@@ -42,18 +42,20 @@
             screen.close()
         }
 
-        /// Atomically delivers UTF-8 text directly into the focused desktop window via
-        /// `Up.deliver`, bypassing the viewer's system clipboard.
+        /// Atomically delivers UTF-8 text directly into the target desktop window via
+        /// `Up.deliver`, bypassing the viewer's system clipboard (`target == nil` delivers to the
+        /// focused window).
         @discardableResult
-        public func deliverText(_ text: String, submit: Bool) -> Bool {
-            screen.deliverText(text, submit: submit)
+        public func deliverText(_ text: String, submit: Bool, target: UInt64? = nil) -> Bool {
+            screen.deliverText(text, submit: submit, target: target)
         }
 
-        /// Atomically delivers PNG bytes directly into the focused desktop window via
-        /// `Up.deliver`, bypassing the viewer's system clipboard.
+        /// Atomically delivers PNG bytes directly into the target desktop window via
+        /// `Up.deliver`, bypassing the viewer's system clipboard (`target == nil` delivers to the
+        /// focused window).
         @discardableResult
-        public func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
-            screen.deliverPNG(pngData, submit: submit)
+        public func deliverPNG(_ pngData: Data, submit: Bool, target: UInt64? = nil) -> Bool {
+            screen.deliverPNG(pngData, submit: submit, target: target)
         }
 
         /// Applies updated desktop audio / microphone preferences from Settings live.
@@ -111,11 +113,11 @@
             controller?.onDetach = { [weak vc] clearPicture in
                 vc?.detach(clearPicture: clearPicture)
             }
-            controller?.onDeliverText = { [weak vc] text, submit in
-                vc?.deliverText(text, submit: submit) ?? false
+            controller?.onDeliverText = { [weak vc] text, submit, target in
+                vc?.deliverText(text, submit: submit, target: target) ?? false
             }
-            controller?.onDeliverPNG = { [weak vc] pngData, submit in
-                vc?.deliverPNG(pngData, submit: submit) ?? false
+            controller?.onDeliverPNG = { [weak vc] pngData, submit, target in
+                vc?.deliverPNG(pngData, submit: submit, target: target) ?? false
             }
             controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
                 vc?.applyAudioPreferences(audioEnabled: audioEnabled, micEnabled: micEnabled)

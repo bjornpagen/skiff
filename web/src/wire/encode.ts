@@ -47,6 +47,7 @@ import type {
 	Scroll,
 	Selection,
 	SurfaceAction,
+	SurfaceShow,
 	TabletButtonChange,
 	TabletFrame,
 	TabletPose,
@@ -79,6 +80,7 @@ import {
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
+	validateSurfaceShow,
 	validateTabletPose,
 	validateTabletProximityIn,
 	validateTabletUpdate,
@@ -104,11 +106,20 @@ function toUrlProto(raw: string): pb.Url {
 	return create(pb.UrlSchema, { raw });
 }
 
+function toSurfaceShowProto(v: SurfaceShow): pb.SurfaceShow {
+	validateSurfaceShow(v);
+	return create(pb.SurfaceShowSchema, {
+		url: toUrlProto(v.url),
+		...(v.target !== undefined ? { target: v.target } : {}),
+		...(v.origin !== undefined ? { origin: v.origin } : {}),
+	});
+}
+
 function toSurfaceActionProto(v: SurfaceAction): pb.SurfaceAction {
 	switch (v.is) {
 		case 'show':
 			return create(pb.SurfaceActionSchema, {
-				is: { case: 'show', value: toUrlProto(v.url) },
+				is: { case: 'show', value: toSurfaceShowProto(v.show) },
 			});
 		case 'dismiss':
 			return create(pb.SurfaceActionSchema, {
@@ -524,16 +535,19 @@ function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
 
 function toDeliverProto(v: Deliver): pb.Deliver {
 	validateDeliver(v);
+	const target = v.target !== undefined ? { target: v.target } : {};
 	switch (v.payload.kind) {
 		case 'text':
 			return create(pb.DeliverSchema, {
 				payload: { case: 'text', value: v.payload.text },
 				submit: v.submit,
+				...target,
 			});
 		case 'png':
 			return create(pb.DeliverSchema, {
 				payload: { case: 'png', value: v.payload.png },
 				submit: v.submit,
+				...target,
 			});
 	}
 }

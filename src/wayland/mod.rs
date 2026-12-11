@@ -68,6 +68,7 @@ pub struct WaylandBackend {
     pub factory: WaylandCaptureFactory,
     pub screen: WaylandScreen,
     pub clipboard: Arc<dyn crate::backend::ClipboardSink>,
+    pub windows: Arc<dyn crate::backend::WindowResolver>,
     pub input: crate::event::Input,
 }
 
@@ -88,6 +89,7 @@ pub fn open(
         factory,
         screen,
         clipboard,
+        windows: Arc::new(crate::backend::NoopWindowResolver),
         input,
     })
 }

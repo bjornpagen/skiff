@@ -113,12 +113,12 @@
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
-        /// Atomically delivers UTF-8 text directly into the focused desktop window via
-        /// `Up.deliver`, bypassing `UIPasteboard`.
+        /// Atomically delivers UTF-8 text directly into the target desktop window via
+        /// `Up.deliver`, bypassing `UIPasteboard` (`target == nil` delivers to the focused window).
         @discardableResult
-        func deliverText(_ text: String, submit: Bool) -> Bool {
+        func deliverText(_ text: String, submit: Bool, target: UInt64? = nil) -> Bool {
             guard case .open = running,
-                let deliver = Deliver.normalizedText(text, submit: submit)
+                let deliver = Deliver.normalizedText(text, submit: submit, target: target)
             else {
                 return false
             }
@@ -127,12 +127,12 @@
             return true
         }
 
-        /// Atomically delivers PNG bytes directly into the focused desktop window via
-        /// `Up.deliver`, bypassing `UIPasteboard`.
+        /// Atomically delivers PNG bytes directly into the target desktop window via
+        /// `Up.deliver`, bypassing `UIPasteboard` (`target == nil` delivers to the focused window).
         @discardableResult
-        func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+        func deliverPNG(_ pngData: Data, submit: Bool, target: UInt64? = nil) -> Bool {
             guard case .open = running,
-                let deliver = try? Deliver(png: pngData, submit: submit)
+                let deliver = try? Deliver(png: pngData, submit: submit, target: target)
             else {
                 return false
             }

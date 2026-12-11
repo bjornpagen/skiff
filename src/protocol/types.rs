@@ -3,9 +3,13 @@
 //! Every invariant enforced at the wire boundary holds by construction on these types.
 
 use super::uri::validate_http_url;
-use super::{ProtocolError, CAPABILITY_LEN, MAX_SELECTION_BYTES, SCHEMA_DIGEST, SCHEMA_DIGEST_LEN};
+use super::{
+    ProtocolError, CAPABILITY_LEN, MAX_SELECTION_BYTES, MAX_SURFACE_ORIGIN_BYTES, SCHEMA_DIGEST,
+    SCHEMA_DIGEST_LEN,
+};
 use crate::keys::KeyUsage;
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 
 // ---------------------------------------------------------------------------
 // Branded & validated primitives.
@@ -158,10 +162,87 @@ impl Url {
     }
 }
 
+/// Validated human-readable surface origin label (`1..=128` UTF-8 bytes, no control characters).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceOrigin(String);
+
+impl SurfaceOrigin {
+    pub const MAX_BYTES: usize = MAX_SURFACE_ORIGIN_BYTES;
+
+    pub fn new(origin: impl Into<String>) -> Result<Self, ProtocolError> {
+        let origin = origin.into();
+        if origin.is_empty()
+            || origin.len() > Self::MAX_BYTES
+            || origin.chars().any(char::is_control)
+        {
+            return Err(ProtocolError::InvalidLength("surface_show.origin"));
+        }
+        Ok(Self(origin))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+/// Request to show a URL in the viewer's native in-app web surface, optionally carrying a
+/// non-zero routing handle (`target`) and a human-readable `origin` label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceShow {
+    url: Url,
+    target: Option<NonZeroU64>,
+    origin: Option<SurfaceOrigin>,
+}
+
+impl SurfaceShow {
+    pub const MAX_ORIGIN_BYTES: usize = MAX_SURFACE_ORIGIN_BYTES;
+
+    pub fn new(
+        url: Url,
+        target: Option<NonZeroU64>,
+        origin: Option<String>,
+    ) -> Result<Self, ProtocolError> {
+        let origin = origin.map(SurfaceOrigin::new).transpose()?;
+        Ok(Self {
+            url,
+            target,
+            origin,
+        })
+    }
+
+    pub fn url_only(url: Url) -> Self {
+        Self {
+            url,
+            target: None,
+            origin: None,
+        }
+    }
+
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    pub fn into_url(self) -> Url {
+        self.url
+    }
+
+    pub const fn target(&self) -> Option<NonZeroU64> {
+        self.target
+    }
+
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_ref().map(SurfaceOrigin::as_str)
+    }
+}
+
 /// Action targeting the viewer's native in-app web surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceAction {
-    Show(Url),
+    Show(SurfaceShow),
     Dismiss,
 }
 
@@ -666,12 +747,15 @@ pub enum DeliverPayload {
     Png(Vec<u8>),
 }
 
-/// Atomic content handoff from the viewer directly into the focused desktop window
-/// (`1..=16 MiB`; text payloads disallow NUL bytes).
+/// Atomic content handoff from the viewer directly into a desktop window
+/// (`1..=16 MiB`; text payloads disallow NUL bytes). When `target` is present, routes to the
+/// daemon-issued window reply token from [`SurfaceShow::target`]; when absent, delivers to
+/// the currently focused window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Deliver {
     payload: DeliverPayload,
     submit: bool,
+    target: Option<NonZeroU64>,
 }
 
 impl Deliver {
@@ -688,6 +772,7 @@ impl Deliver {
         Ok(Self {
             payload: DeliverPayload::Text(text),
             submit,
+            target: None,
         })
     }
 
@@ -698,7 +783,13 @@ impl Deliver {
         Ok(Self {
             payload: DeliverPayload::Png(png),
             submit,
+            target: None,
         })
+    }
+
+    pub const fn with_target(mut self, target: Option<NonZeroU64>) -> Self {
+        self.target = target;
+        self
     }
 
     pub fn payload(&self) -> &DeliverPayload {
@@ -709,8 +800,19 @@ impl Deliver {
         self.submit
     }
 
+    pub const fn target(&self) -> Option<NonZeroU64> {
+        self.target
+    }
+
     pub const fn is_text(&self) -> bool {
         matches!(self.payload, DeliverPayload::Text(_))
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match &self.payload {
+            DeliverPayload::Text(s) => s.len(),
+            DeliverPayload::Png(b) => b.len(),
+        }
     }
 
     /// Converts this delivery payload into a single-representation clipboard [`Selection`]
