@@ -17,8 +17,6 @@ import type { Expecting } from './expecting.ts';
 
 export type Standing = 'unconfirmed' | 'attached';
 
-export type UnkeyedLane = 'asking' | 'connected';
-
 export type LaneState =
 	| { readonly kind: 'opening' }
 	| { readonly kind: 'free'; readonly standing: Standing }
@@ -52,7 +50,7 @@ export type End =
 	| { readonly kind: 'decoderFailed'; readonly detail: string };
 
 export type SessionState =
-	| { readonly kind: 'unkeyed'; readonly lane: UnkeyedLane }
+	| { readonly kind: 'unkeyed' }
 	| {
 			readonly kind: 'keyed';
 			readonly capability: Uint8Array;

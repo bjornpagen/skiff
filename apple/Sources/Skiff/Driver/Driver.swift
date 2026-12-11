@@ -67,7 +67,8 @@ public enum Driver {
             var decoderReady = false
             var displaySync = DisplaySync.waitingForOpen(initialDisplay)
 
-            var (session, actions) = Session.begin(watch: watch, audio: wantsAudio)
+            var session = Session.begin(watch: watch, audio: wantsAudio)
+            var actions: [Action] = []
             var readingControl = false
 
             func startControlRead() {

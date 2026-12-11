@@ -140,7 +140,16 @@ pub fn run(args: impl IntoIterator<Item = OsString>) {
     match command(&args) {
         Some((Command::Attach, rest)) => {
             let rest = utf8_args(rest);
-            session::attach::run(&control(&rest, &[]).0)
+            let (control_path, mut flags) = control(&rest, &["accept"]);
+            let mode = match flags.remove("accept") {
+                None => session::attach::Mode::Stdio,
+                Some(Given::Alone) => session::attach::Mode::Accept,
+                Some(other) => {
+                    eprintln!("skiff attach: --accept {other}: takes no value");
+                    std::process::exit(2)
+                }
+            };
+            session::attach::run(&control_path, mode)
         }
         Some((Command::Stats, rest)) => {
             let rest = utf8_args(rest);

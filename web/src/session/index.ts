@@ -35,7 +35,6 @@ export {
 	type SessionEvent,
 	type SessionState,
 	type Standing,
-	type UnkeyedLane,
 } from './state.ts';
 
 export { stepSession, type StepResult } from './transitions.ts';
@@ -53,18 +52,14 @@ export class Session {
 		this.#ctx = ctx;
 	}
 
-	/** Starts a fresh session: asks for the lane stream immediately and waits for Open. */
-	static begin(init: SessionInit): {
-		readonly session: Session;
-		readonly actions: readonly SessionAction[];
-	} {
-		const session = new Session({
-			state: { kind: 'unkeyed', lane: 'asking' },
+	/** Starts a fresh session waiting for Down.open (no lane is opened before Open). */
+	static begin(init: SessionInit): Session {
+		return new Session({
+			state: { kind: 'unkeyed' },
 			wantsVideo: init.wantsVideo,
 			wantsAudio: init.wantsAudio,
 			expectedSchema: init.expectedSchema ?? SCHEMA_DIGEST,
 		});
-		return { session, actions: [{ kind: 'connectLane' }] };
 	}
 
 	get state(): SessionState {

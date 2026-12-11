@@ -112,13 +112,17 @@ private struct DeskView: View {
             SkiffScreen(session: activeSession, controller: screenController)
                 .ignoresSafeArea()
 
-            switch connection {
-            case .asleep, .on, .resting:
-                EmptyView()
-            case .reaching, .waiting:
-                Reaching()
-            case .stuck(let stuck, _):
-                notice(stuck)
+            if let fault = connection.prolongedTransientFault {
+                transientNotice(fault)
+            } else {
+                switch connection {
+                case .asleep, .on, .resting:
+                    EmptyView()
+                case .reaching, .waiting:
+                    Reaching()
+                case .stuck(let stuck):
+                    notice(stuck)
+                }
             }
         }
         .onChange(of: phase, initial: true) { _, now in
@@ -257,6 +261,26 @@ private struct DeskView: View {
         }
     }
 
+    @ViewBuilder private func transientNotice(_ fault: TransientFault) -> some View {
+        let cause: String =
+            switch fault {
+            case .silent(_, let why): why
+            case .dropped(_, let end): "\(end)"
+            }
+        Notice(
+            title: "Reconnecting to desktop \(fault.mount.name)…",
+            cause: cause,
+            retrying: true
+        ) {
+            HStack(spacing: 12) {
+                Button("Try again") { happen(.asked) }.buttonStyle(.glassProminent)
+                if let mounter {
+                    Button("Open the mounting app") { open(mounter) }.buttonStyle(.glass)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func notice(_ stuck: Stuck) -> some View {
         switch stuck {
         case .nothing:
@@ -266,10 +290,6 @@ private struct DeskView: View {
                 title: "Multiple desktops are mounted.",
                 cause: "Configure the host app that mounts the sockets to mount one desktop."
             ) { mend("Look again") }
-        case .silent(let mount, let why):
-            Notice(title: "Desktop \(mount.name) does not answer.", cause: why) { mend("Try again") }
-        case .dropped(let mount, let end):
-            Notice(title: end.headline(of: mount), cause: "\(end)") { mend("Try again") }
         case .unreadable(let why):
             Notice(title: "The desktops' folder cannot be read.", cause: why) {
                 Button("Look again") { happen(.asked) }.buttonStyle(.glassProminent)
@@ -283,7 +303,10 @@ private struct DeskView: View {
 
     @ViewBuilder private func mend(_ again: String) -> some View {
         if let mounter {
-            Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+            HStack(spacing: 12) {
+                Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+                Button(again) { happen(.asked) }.buttonStyle(.glass)
+            }
         } else {
             Button(again) { happen(.asked) }.buttonStyle(.glassProminent)
         }
@@ -383,6 +406,7 @@ extension End {
 private struct Notice<Controls: View>: View {
     let title: String
     var cause: String?
+    var retrying: Bool = false
     @ViewBuilder var controls: Controls
     @State private var come = false
 
@@ -390,7 +414,10 @@ private struct Notice<Controls: View>: View {
         GlassEffectContainer(spacing: 24) {
             VStack(spacing: 24) {
                 VStack(spacing: 10) {
-                    Text(title).font(.title3.weight(.semibold))
+                    HStack(spacing: 10) {
+                        if retrying { ProgressView() }
+                        Text(title).font(.title3.weight(.semibold))
+                    }
                     if let cause {
                         Text(cause).font(.footnote.monospaced()).foregroundStyle(.secondary)
                     }
@@ -411,7 +438,7 @@ private struct Notice<Controls: View>: View {
 }
 
 extension Notice where Controls == EmptyView {
-    init(title: String, cause: String? = nil) {
-        self.init(title: title, cause: cause) {}
+    init(title: String, cause: String? = nil, retrying: Bool = false) {
+        self.init(title: title, cause: cause, retrying: retrying) {}
     }
 }

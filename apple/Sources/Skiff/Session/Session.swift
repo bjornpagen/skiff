@@ -5,13 +5,10 @@ import SkiffWire
 /// No I/O, no framing, no tasks, and no clocks live here. The same state machine is
 /// exercised directly by `Driver` and shared via `apple/Fixtures/sessions.binpb`.
 public struct Session: Equatable, Sendable {
-    private enum Unkeyed: Equatable, Sendable {
-        case asking
-        case connected
-    }
-
     private enum State: Equatable, Sendable {
-        case unkeyed(Unkeyed)
+        /// Waiting for the daemon's initial `Down.open` with its `Capability`.
+        /// No video lane can exist before `Down.open` arrives.
+        case unkeyed
         case keyed(capability: Capability, expecting: Expecting, lane: SessionLaneState)
         case ended
     }
@@ -21,17 +18,18 @@ public struct Session: Equatable, Sendable {
     private var wantsAudio: Bool
 
     private init(watch: Bool, audio: Bool) {
-        state = .unkeyed(.asking)
+        state = .unkeyed
         watching = watch
         wantsAudio = audio
     }
 
-    /// Starts a new session.
+    /// Starts a new session waiting for `Down.open`.
     ///
-    /// Asks for the lane immediately; nothing is written on the control stream until
-    /// `Down.open` arrives and its `SchemaDigest` is verified.
-    public static func begin(watch: Bool, audio: Bool) -> (Session, [Action]) {
-        (Session(watch: watch, audio: audio), [.connectLane])
+    /// Nothing is written on the control stream and no video lane is opened until `Down.open`
+    /// arrives and its `SchemaDigest` is verified, eliminating any handshake timeout race
+    /// between control startup and lane acceptance.
+    public static func begin(watch: Bool, audio: Bool) -> Session {
+        Session(watch: watch, audio: audio)
     }
 
     public var ended: Bool {
@@ -71,9 +69,9 @@ public struct Session: Equatable, Sendable {
 
         case .laneRefused(let detail):
             switch state {
-            case .unkeyed(.asking), .keyed(_, _, .asking):
+            case .keyed(_, _, .asking):
                 throw .laneRefused(detail)
-            case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding),
+            case .unkeyed, .keyed(_, _, .open), .keyed(_, _, .decoding),
                 .keyed(_, _, .drainingDecoding), .ended:
                 break
             }
@@ -168,17 +166,10 @@ public struct Session: Equatable, Sendable {
         switch (state, message) {
         case (.ended, _):
             break
-        case (.unkeyed(let unkeyed), .open(let open)):
+        case (.unkeyed, .open(let open)):
             guard open.schema.isCurrent else { throw .mismatch }
-            let lane: SessionLaneState
-            switch unkeyed {
-            case .asking:
-                lane = .asking
-            case .connected:
-                lane = .open(standing: .unconfirmed)
-                actions.append(.attachLane(LaneOpening(capability: open.capability, holds: .nothing)))
-            }
-            state = .keyed(capability: open.capability, expecting: .firstKey, lane: lane)
+            state = .keyed(capability: open.capability, expecting: .firstKey, lane: .asking)
+            actions.append(.connectLane)
             if watching {
                 actions.append(.send(.watch(Watch(holds: .nothing))))
             }
@@ -213,15 +204,13 @@ public struct Session: Equatable, Sendable {
 
     private mutating func handleLaneConnected(_ actions: inout [Action]) {
         switch state {
-        case .unkeyed(.asking):
-            state = .unkeyed(.connected)
         case .keyed(let cap, let expecting, .asking):
             state = .keyed(
                 capability: cap,
                 expecting: expecting,
                 lane: .open(standing: .unconfirmed))
             actions.append(.attachLane(LaneOpening(capability: cap, holds: expecting.holds)))
-        case .unkeyed(.connected), .keyed(_, _, .open), .keyed(_, _, .decoding),
+        case .unkeyed, .keyed(_, _, .open), .keyed(_, _, .decoding),
             .keyed(_, _, .drainingDecoding), .ended:
             break
         }

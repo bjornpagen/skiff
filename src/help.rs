@@ -2,7 +2,7 @@
 
 const USAGE: &str = "
 Usage: skiff [--runtime DIR] [--backend auto|wayland|x11]
-       skiff attach [--runtime DIR]
+       skiff attach [--runtime DIR] [--accept]
        skiff stats [--runtime DIR]           pipeline metrics and seated session, as JSON
        skiff screenshot [--runtime DIR]      the screen as a PNG on stdout
        skiff open [--runtime DIR] LINK       open a web link on the seated viewer
@@ -10,8 +10,9 @@ Usage: skiff [--runtime DIR] [--backend auto|wayland|x11]
 
 Runs the single-seat daemon: streams the desktop as 120 fps AV1 video, 48 kHz Opus audio,
 and Apple Pencil Pro stylus input over protobuf Unix sockets (Wayland or X11 on Linux;
-Quartz/ScreenCaptureKit on macOS). `skiff attach` opens a session control stream over ssh;
-a second viewer cleanly displaces the first.
+Quartz/ScreenCaptureKit on macOS). `skiff attach` opens a session control stream over ssh
+(or accepts socket-activated connections persistently with `--accept`); a second viewer
+cleanly displaces the first.
 
 Flags:
 ";

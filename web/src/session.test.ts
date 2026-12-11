@@ -151,14 +151,10 @@ export interface SessionTraceSpec {
 }
 
 export function replaySessionTrace(trace: SessionTraceSpec): void {
-	const { session, actions: initActions } = Session.begin({
+	const session = Session.begin({
 		wantsVideo: trace.initialWatch,
 		wantsAudio: trace.initialAudio,
 	});
-	assert(
-		sameValue(initActions, [{ kind: 'connectLane' }]),
-		`${trace.name}: initial actions mismatch`
-	);
 	for (let i = 0; i < trace.steps.length; i++) {
 		const step = trace.steps[i];
 		const got = session.handle(step.event);
@@ -462,17 +458,22 @@ const WEB_TRACES: readonly SessionTraceSpec[] = [
 		initialWatch: true,
 		initialAudio: 'off',
 		steps: [
-			{ event: { kind: 'laneConnected' }, expectedActions: [] },
 			{
 				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
+				expectedActions: [
+					{ kind: 'connectLane' },
+					{
+						kind: 'send',
+						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+					},
+				],
+			},
+			{
+				event: { kind: 'laneConnected' },
 				expectedActions: [
 					{
 						kind: 'attachLane',
 						opening: { capability: CAP, holds: { kind: 'nothing' } },
-					},
-					{
-						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
 					},
 				],
 			},
@@ -557,8 +558,8 @@ const RUNS = 10_000;
 const STEPS = 90;
 
 const reached = {
-	openBeforeLane: 0,
-	laneBeforeOpen: 0,
+	opened: 0,
+	ignoredPreOpenLane: 0,
 	schemaMismatch: 0,
 	unexpectedOpen: 0,
 	beforeOpen: 0,
@@ -584,11 +585,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 	const draw = random(seed);
 	let wantsVideo = draw(2) === 1;
 	let wantsAudio: AudioWish = draw(2) === 1 ? 'on' : 'off';
-	const { session } = Session.begin({ wantsVideo, wantsAudio });
+	const session = Session.begin({ wantsVideo, wantsAudio });
 
 	// Independent oracle tracking expected protocol state.
 	let phase: 'unkeyed' | 'keyed' | 'ended' = 'unkeyed';
-	let unkeyedLane: 'asking' | 'connected' = 'asking';
 	let expecting: Expecting = { kind: 'firstKey' };
 	let lane: 'opening' | 'free' | 'held' | 'drainingHeld' = 'opening';
 	let standing: 'unconfirmed' | 'attached' = 'unconfirmed';
@@ -599,7 +599,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 		const r = draw(100);
 		let event: SessionEvent;
 		if (phase === 'unkeyed') {
-			if (r < 35) {
+			if (r < 25) {
 				event = { kind: 'laneConnected' };
 			} else if (r < 75) {
 				event = {
@@ -621,15 +621,15 @@ for (let seed = 1; seed <= RUNS; seed++) {
 			} else {
 				event = { kind: 'down', down: { kind: 'laneAttached' } };
 			}
-		} else if (r < 12 && lane === 'opening') {
+		} else if (r < 18 && lane === 'opening') {
 			event = { kind: 'laneConnected' };
 		} else if (
-			r < 24 &&
+			r < 30 &&
 			(lane === 'free' || lane === 'held') &&
 			standing === 'unconfirmed'
 		) {
 			event = { kind: 'down', down: { kind: 'laneAttached' } };
-		} else if (r < 42 && lane === 'free') {
+		} else if (r < 46 && lane === 'free') {
 			const coding: 'key' | 'delta' =
 				expecting.kind === 'firstKey'
 					? draw(12) === 0
@@ -639,19 +639,19 @@ for (let seed = 1; seed <= RUNS; seed++) {
 						? 'key'
 						: 'delta';
 			event = { kind: 'frame', frame: mkFrame(nextVersion++, coding) };
-		} else if (r < 58 && (lane === 'held' || lane === 'drainingHeld')) {
+		} else if (r < 60 && (lane === 'held' || lane === 'drainingHeld')) {
 			event =
 				draw(4) === 0
 					? { kind: 'decoderLost', version: heldVersion }
 					: { kind: 'decoded', version: heldVersion };
-		} else if (r < 70) {
+		} else if (r < 72) {
 			event = { kind: 'laneEnded', detail: 'eof' };
-		} else if (r < 79) {
+		} else if (r < 80) {
 			event = {
 				kind: 'down',
 				down: { kind: 'audio', audio: mkAudio(BigInt(step * 10_000)) },
 			};
-		} else if (r < 84) {
+		} else if (r < 85) {
 			const st: AudioStatus =
 				draw(2) === 0 ? { kind: 'active' } : { kind: 'off' };
 			event = {
@@ -661,7 +661,7 @@ for (let seed = 1; seed <= RUNS; seed++) {
 						? { kind: 'audioStatus', status: st }
 						: { kind: 'micStatus', status: st },
 			};
-		} else if (r < 89) {
+		} else if (r < 90) {
 			event = { kind: 'wantsVideo', on: draw(2) === 1 };
 		} else if (r < 93) {
 			event = { kind: 'wantsAudio', wish: draw(2) === 1 ? 'on' : 'off' };
@@ -699,10 +699,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 
 		switch (event.kind) {
 			case 'laneConnected':
-				if (phase === 'unkeyed' && unkeyedLane === 'asking') {
-					unkeyedLane = 'connected';
-					assert(got.length === 0, 'unkeyed laneConnected emits nothing');
-				} else if (phase === 'keyed' && lane === 'opening') {
+				if (phase === 'unkeyed') {
+					reached.ignoredPreOpenLane++;
+					assert(got.length === 0, 'unkeyed laneConnected ignored');
+				} else if (lane === 'opening') {
 					const h = holdsOf(expecting);
 					if (h.kind === 'nothing') expecting = { kind: 'firstKey' };
 					lane = 'free';
@@ -729,20 +729,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 							);
 						} else {
 							phase = 'keyed';
+							reached.opened++;
 							expecting = { kind: 'firstKey' };
-							const want: SessionAction[] = [];
-							if (unkeyedLane === 'connected') {
-								reached.laneBeforeOpen++;
-								lane = 'free';
-								standing = 'unconfirmed';
-								want.push({
-									kind: 'attachLane',
-									opening: { capability: CAP, holds: { kind: 'nothing' } },
-								});
-							} else {
-								reached.openBeforeLane++;
-								lane = 'opening';
-							}
+							lane = 'opening';
+							const want: SessionAction[] = [{ kind: 'connectLane' }];
 							if (wantsVideo) {
 								want.push({
 									kind: 'send',

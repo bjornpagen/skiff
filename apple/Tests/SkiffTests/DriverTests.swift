@@ -233,16 +233,16 @@ private actor FakeViewer: Viewer {
                 inputs: inputStream)
         }
 
-        let lane = await transport.opened.next()
         let cap = try Capability(bytes: [UInt8](repeating: 0x33, count: capabilityLength))
         let open = Open(capability: cap, codec: try Codec("av01.0.08M.08"), schema: .current)
         await transport.far.feed(.data(try Down.open(open).encodeFramed()))
-        await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
+        let lane = await transport.opened.next()
 
         // Control receives DisplayWish BEFORE Watch(nothing) and Audio(on) so the very first
-        // keyframe matches the viewer's resolution & scale; lane receives LaneOpening.
+        // keyframe matches the viewer's resolution & scale; lane opens AFTER Open and writes LaneOpening.
         let laneOpening = try LaneOpening.decode(await lane.takeFramedMessage())
         #expect(laneOpening == LaneOpening(capability: cap, holds: .nothing))
+        await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(wish))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(Watch(holds: .nothing)))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .audio(.on))
@@ -308,14 +308,14 @@ private actor FakeViewer: Viewer {
                 inputs: inputStream)
         }
 
-        let lane = await transport.opened.next()
         let cap = try Capability(bytes: [UInt8](repeating: 0x55, count: capabilityLength))
         let open = Open(capability: cap, codec: try Codec("av01.0.08M.08"), schema: .current)
         await transport.far.feed(.data(try Down.open(open).encodeFramed()))
-        await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
+        let lane = await transport.opened.next()
 
         // Even while configure() is gated, DisplayWish (first!) and user input flow freely.
         _ = await lane.takeFramedMessage()
+        await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(wish))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(Watch(holds: .nothing)))
         #expect(await decoder.configuring.next() == open.codec)
@@ -351,21 +351,21 @@ private actor FakeViewer: Viewer {
                     wantsAudio: false,
                     inputs: stream)
             }
-            let lane = await transport.opened.next()
             let open = Open(
                 capability: try Capability(bytes: [UInt8](repeating: 1, count: 32)),
                 codec: try Codec("av01.0.04M.08"),
                 schema: .current)
             await transport.far.feed(.data(try Down.open(open).encodeFramed()))
+            let lane = await transport.opened.next()
             await transport.far.feed(.data(try Down.ended(.displaced).encodeFramed()))
             #expect(await task.value == .displaced)
             #expect(await transport.far.closed)
             #expect(await lane.closed)
         }
 
-        // 2. Malformed control bytes end with .controlMalformed.
+        // 2. Malformed control bytes before Open end with .controlMalformed without ever opening a lane.
         do {
-            let transport = FarTransport()
+            let transport = FarTransport(lanes: .refused("lane must not open before Down.open"))
             let (stream, _) = AsyncStream.makeStream(of: SessionInput.self)
             let task = Task {
                 await Driver.run(
@@ -378,7 +378,6 @@ private actor FakeViewer: Viewer {
                     wantsAudio: false,
                     inputs: stream)
             }
-            _ = await transport.opened.next()
             await transport.far.feed(.data(Data([UInt8](repeating: 0x80, count: 10))))
             guard case .controlMalformed(.overlongVarint) = await task.value else {
                 Issue.record("expected .controlMalformed(.overlongVarint)")
@@ -402,6 +401,11 @@ private actor FakeViewer: Viewer {
                     wantsAudio: false,
                     inputs: stream)
             }
+            let open = Open(
+                capability: try Capability(bytes: [UInt8](repeating: 2, count: 32)),
+                codec: try Codec("av01.0.04M.08"),
+                schema: .current)
+            await transport.far.feed(.data(try Down.open(open).encodeFramed()))
             let lane = await transport.opened.next()
             inputs.finish()
             await transport.far.whenClosed()

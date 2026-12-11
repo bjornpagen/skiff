@@ -38,8 +38,7 @@ private func recordTrace(
     initialAudio: Bool,
     events: [Event]
 ) -> SessionTracesEncoder.Trace {
-    var (session, initial) = Session.begin(watch: initialWatch, audio: initialAudio)
-    #expect(initial == [.connectLane])
+    var session = Session.begin(watch: initialWatch, audio: initialAudio)
     var steps: [(event: Event, actions: [Action])] = []
     for event in events {
         let actions = session.handle(event)
@@ -78,14 +77,14 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
     let refused = try Failure("key already held")
 
     return [
-        // 1. Lane connects before Open, watch=true, audio=false, normal frames + close.
+        // 1. Open arrives -> connectLane -> laneConnected -> attachLane, watch=true, audio=false.
         recordTrace(
-            name: "connect_before_open_basic",
+            name: "open_then_connect_basic",
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .say(.display(display)),
                 .frame(key1),
@@ -95,7 +94,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                 .close,
             ]),
 
-        // 2. Open arrives before lane connects, watch=true, audio=true, cursor/selection/link.
+        // 2. Open arrives with control events (cursor/selection/link) before lane connects.
         recordTrace(
             name: "open_before_connect_with_control_events",
             initialWatch: true,
@@ -119,8 +118,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
                 .decoded(1),
@@ -143,8 +142,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
                 .decoded(1),
@@ -164,8 +163,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
                 .decoded(1),
@@ -185,8 +184,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
                 .decoded(1),
@@ -230,7 +229,6 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: true,
             events: [
-                .laneConnected,
                 .down(.open(mismatched)),
                 .down(.laneAttached),
                 .frame(key1),
@@ -242,8 +240,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .down(.ended(.displaced)),
                 .say(.leave),
@@ -255,8 +253,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.ended(.refused(refused))),
             ]),
 
@@ -266,8 +264,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(delta2),
             ]),
@@ -297,8 +295,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .down(.laneAttached),
             ]),
@@ -309,17 +307,18 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .laneEnded("refused by daemon"),
             ]),
 
         recordTrace(
-            name: "lane_refused_before_open",
+            name: "lane_refused_after_open",
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneRefused("ECONNREFUSED")
+                .down(.open(open)),
+                .laneRefused("ECONNREFUSED"),
             ]),
 
         recordTrace(
@@ -327,8 +326,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .laneUnattached("broken pipe"),
             ]),
 
@@ -337,8 +336,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
                 .decoderFailed("hardware decoder unavailable"),
@@ -349,24 +348,26 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             initialWatch: true,
             initialAudio: false,
             events: [
-                .laneConnected,
                 .down(.open(open)),
+                .laneConnected,
                 .controlEnded("eof"),
             ]),
 
-        // 16. Pre-Open say suppressed; pre-Open watch/audio toggles settled into Open's initial sends.
+        // 16. Pre-Open say and stray lane events suppressed; pre-Open watch/audio toggles settled into Open's initial sends.
         recordTrace(
             name: "pre_open_wishes_coalesced_and_say_suppressed",
             initialWatch: true,
             initialAudio: false,
             events: [
                 .say(.leave),
-                .wantsVideo(false),
-                .wantsVideo(false),
-                .wantsAudio(true),
-                .wantsAudio(true),
                 .laneConnected,
+                .laneRefused("ignored before open"),
+                .wantsVideo(false),
+                .wantsVideo(false),
+                .wantsAudio(true),
+                .wantsAudio(true),
                 .down(.open(open)),
+                .laneConnected,
                 .wantsVideo(true),
                 .wantsVideo(true),
                 .close,
@@ -414,14 +415,16 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
 
     @Test func decoderLostResyncDrainsStaleDeltasWithTookUntilKeyframe() throws {
         let open = try testOpen()
-        var (session, start) = Session.begin(watch: true, audio: false)
-        #expect(start == [.connectLane])
-        #expect(session.handle(.laneConnected) == [])
+        var session = Session.begin(watch: true, audio: false)
         #expect(
             session.handle(.down(.open(open))) == [
-                .attachLane(LaneOpening(capability: open.capability, holds: .nothing)),
+                .connectLane,
                 .send(.watch(Watch(holds: .nothing))),
                 .opened(open),
+            ])
+        #expect(
+            session.handle(.laneConnected) == [
+                .attachLane(LaneOpening(capability: open.capability, holds: .nothing))
             ])
         #expect(session.expecting == .firstKey)
         #expect(session.handle(.down(.laneAttached)) == [])
@@ -467,21 +470,15 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             let open = try testOpen(capabilityByte: UInt8(run % 251 + 1))
             var watching = rng.once(in: 2)
             var wantsAudio = rng.once(in: 2)
-            var (session, initActions) = Session.begin(watch: watching, audio: wantsAudio)
-            #expect(initActions == [.connectLane])
+            var session = Session.begin(watch: watching, audio: wantsAudio)
 
-            // Start in either order (connect first or Open first).
-            if rng.once(in: 2) {
-                #expect(session.handle(.laneConnected) == [])
-                let opened = session.handle(.down(.open(open)))
-                #expect(opened.first == .attachLane(LaneOpening(capability: open.capability, holds: .nothing)))
-            } else {
-                let opened = session.handle(.down(.open(open)))
-                #expect(!opened.contains { if case .attachLane = $0 { true } else { false } })
-                #expect(
-                    session.handle(.laneConnected)
-                        == [.attachLane(LaneOpening(capability: open.capability, holds: .nothing))])
-            }
+            // Lane connects only after Down.open delivers its Capability.
+            let opened = session.handle(.down(.open(open)))
+            #expect(opened.first == .connectLane)
+            #expect(!opened.contains { if case .attachLane = $0 { true } else { false } })
+            #expect(
+                session.handle(.laneConnected)
+                    == [.attachLane(LaneOpening(capability: open.capability, holds: .nothing))])
 
             var laneConfirmed = false
             var decodingVersion: UInt32?
@@ -565,9 +562,9 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
         let open = try testOpen()
         // 1. Confirmed lane ends during decode -> drains, sends Took(v), then reconnects with Holds.through(v).
         do {
-            var (session, _) = Session.begin(watch: true, audio: false)
-            _ = session.handle(.laneConnected)
+            var session = Session.begin(watch: true, audio: false)
             _ = session.handle(.down(.open(open)))
+            _ = session.handle(.laneConnected)
             _ = session.handle(.down(.laneAttached))
             let f1 = try testFrame(1, .key)
             #expect(session.handle(.frame(f1)) == [.decode(f1)])
@@ -585,9 +582,9 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
 
         // 2. Confirmed lane ends during decode and decoder reports lost -> reconnects with Holds.nothing.
         do {
-            var (session, _) = Session.begin(watch: true, audio: false)
-            _ = session.handle(.laneConnected)
+            var session = Session.begin(watch: true, audio: false)
             _ = session.handle(.down(.open(open)))
+            _ = session.handle(.laneConnected)
             _ = session.handle(.down(.laneAttached))
             let f1 = try testFrame(1, .key)
             _ = session.handle(.frame(f1))
@@ -606,9 +603,9 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
 
         // 3. Unconfirmed lane ending while decoding terminates immediately with .laneEnded.
         do {
-            var (session, _) = Session.begin(watch: true, audio: false)
-            _ = session.handle(.laneConnected)
+            var session = Session.begin(watch: true, audio: false)
             _ = session.handle(.down(.open(open)))
+            _ = session.handle(.laneConnected)
             let f1 = try testFrame(1, .key)
             _ = session.handle(.frame(f1))
             #expect(session.handle(.laneEnded("unconfirmed reset")) == [.end(.laneEnded("unconfirmed reset"))])

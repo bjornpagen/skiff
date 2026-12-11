@@ -45,30 +45,13 @@ function keep(
 	return { next: ctx, actions };
 }
 
-function handleDownUnkeyed(
-	ctx: SessionContext,
-	lane: 'asking' | 'connected',
-	down: Down
-): StepResult {
+function handleDownUnkeyed(ctx: SessionContext, down: Down): StepResult {
 	switch (down.kind) {
 		case 'open': {
 			if (!bytesEqual(down.open.schema, ctx.expectedSchema)) {
 				return endWith(ctx, { kind: 'mismatch' });
 			}
-			const actions: SessionAction[] = [];
-			let nextLane: LaneState;
-			if (lane === 'connected') {
-				nextLane = { kind: 'free', standing: 'unconfirmed' };
-				actions.push({
-					kind: 'attachLane',
-					opening: {
-						capability: down.open.capability,
-						holds: { kind: 'nothing' },
-					},
-				});
-			} else {
-				nextLane = { kind: 'opening' };
-			}
+			const actions: SessionAction[] = [{ kind: 'connectLane' }];
 			if (ctx.wantsVideo) {
 				actions.push({
 					kind: 'send',
@@ -86,7 +69,7 @@ function handleDownUnkeyed(
 						capability: down.open.capability,
 						codec: down.open.codec,
 						expecting: FIRST_KEY,
-						lane: nextLane,
+						lane: { kind: 'opening' },
 					},
 				},
 				actions,
@@ -211,9 +194,8 @@ function handleFrame(
 function handleLaneConnected(ctx: SessionContext): StepResult {
 	switch (ctx.state.kind) {
 		case 'unkeyed':
-			return ctx.state.lane === 'asking'
-				? keep({ ...ctx, state: { kind: 'unkeyed', lane: 'connected' } })
-				: keep(ctx);
+		case 'ended':
+			return keep(ctx);
 		case 'keyed': {
 			if (ctx.state.lane.kind !== 'opening') return keep(ctx);
 			const holds = holdsOf(ctx.state.expecting);
@@ -235,8 +217,6 @@ function handleLaneConnected(ctx: SessionContext): StepResult {
 				],
 			};
 		}
-		case 'ended':
-			return keep(ctx);
 	}
 }
 
@@ -379,7 +359,7 @@ export function stepSession(
 	switch (event.kind) {
 		case 'down':
 			return ctx.state.kind === 'unkeyed'
-				? handleDownUnkeyed(ctx, ctx.state.lane, event.down)
+				? handleDownUnkeyed(ctx, event.down)
 				: handleDownKeyed(ctx, ctx.state, event.down);
 		case 'relayEnded':
 			return endWith(ctx, { kind: 'relay', ended: event.ended });
@@ -394,10 +374,7 @@ export function stepSession(
 		case 'laneConnected':
 			return handleLaneConnected(ctx);
 		case 'laneRefused':
-			if (
-				(ctx.state.kind === 'unkeyed' && ctx.state.lane === 'asking') ||
-				(ctx.state.kind === 'keyed' && ctx.state.lane.kind === 'opening')
-			) {
+			if (ctx.state.kind === 'keyed' && ctx.state.lane.kind === 'opening') {
 				return endWith(ctx, { kind: 'laneRefused', detail: event.detail });
 			}
 			return keep(ctx);

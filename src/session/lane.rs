@@ -66,13 +66,24 @@ async fn lane_with_permit(
 ) {
     let opening =
         match tokio::time::timeout(LANE_HANDSHAKE_TIMEOUT, read_lane_opening(&mut stream)).await {
-            Ok(Some(o)) => o,
-            Ok(None) | Err(_) => return,
+            Ok(Ok(o)) => o,
+            Ok(Err(why)) => {
+                log::warn!("lane handshake failed before attachment: {why}");
+                return;
+            }
+            Err(_) => {
+                log::warn!(
+                    "lane handshake timed out after {}s waiting for LaneOpening",
+                    LANE_HANDSHAKE_TIMEOUT.as_secs()
+                );
+                return;
+            }
         };
     // Release the handshake slot before entering long-lived streaming.
     drop(permit);
 
     let Some((token, writer)) = desk.attach(&opening) else {
+        log::warn!("lane capability rejected (no matching seated session)");
         return;
     };
     let (read, write) = stream.into_split();
@@ -84,31 +95,35 @@ async fn lane_with_permit(
     }
 }
 
-async fn read_lane_opening(stream: &mut UnixStream) -> Option<LaneOpening> {
+async fn read_lane_opening(stream: &mut UnixStream) -> Result<LaneOpening, String> {
     let mut framer = ScrubbingFramer(Framer::with_max_message(MAX_LANE_OPENING));
     let mut buf = [0u8; MAX_LANE_OPENING];
     let mut total = 0usize;
     loop {
         match framer.0.next_frame_max(MAX_LANE_OPENING) {
             Ok(Some(payload)) => {
-                let res = LaneOpening::decode(payload);
+                let res = LaneOpening::decode(payload).map_err(|e| e.to_string());
                 Capability::scrub(&mut buf);
-                return res.ok();
+                return res;
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(e) => {
                 Capability::scrub(&mut buf);
-                return None;
+                return Err(e.to_string());
             }
         }
         if total >= MAX_LANE_OPENING {
             Capability::scrub(&mut buf);
-            return None;
+            return Err("LaneOpening exceeded maximum frame size".into());
         }
         let n = match stream.read(&mut buf[..MAX_LANE_OPENING - total]).await {
-            Ok(0) | Err(_) => {
+            Ok(0) => {
                 Capability::scrub(&mut buf);
-                return None;
+                return Err("EOF before LaneOpening".into());
+            }
+            Err(e) => {
+                Capability::scrub(&mut buf);
+                return Err(e.to_string());
             }
             Ok(n) => n,
         };

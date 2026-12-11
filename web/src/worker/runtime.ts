@@ -153,7 +153,7 @@ export class WorkerRuntime {
 		if (this.#active !== undefined && !this.#active.session.ended) return;
 		this.#post({ t: 'status', status: { s: 'connecting' } }, []);
 
-		const { session, actions } = Session.begin({
+		const session = Session.begin({
 			wantsVideo: this.#wantsVideo,
 			wantsAudio: this.#wantsAudio,
 		});
@@ -178,7 +178,6 @@ export class WorkerRuntime {
 
 		const id = ++this.#nextSessionId;
 		this.#active = { id, socket, session, open: false, sentDisplay: undefined };
-		this.#runActions(this.#active, actions);
 	}
 
 	handlePage(msg: ToWorker): void {
