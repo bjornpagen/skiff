@@ -32,6 +32,8 @@ import type {
 	ContinuousScroll,
 	Cursor,
 	CursorImage,
+	Deliver,
+	DeliverPayload,
 	DisplayWish,
 	Down,
 	Ended,
@@ -70,6 +72,7 @@ import {
 	validateCodec,
 	validateContinuousScroll,
 	validateCursorImage,
+	validateDeliver,
 	validateDetail,
 	validateDisplayWish,
 	validateFrame,
@@ -648,6 +651,23 @@ function decodeTabletFrameMsg(m: pb.TabletFrame): TabletFrame {
 	}
 }
 
+function decodeDeliverMsg(m: pb.Deliver): Deliver {
+	checkUnknown(m);
+	let payload: DeliverPayload;
+	switch (m.payload.case) {
+		case 'text':
+			payload = { kind: 'text', text: m.payload.value };
+			break;
+		case 'png':
+			payload = { kind: 'png', png: m.payload.value };
+			break;
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'deliver.payload');
+	}
+	requireField(pb.DeliverSchema, m, 'submit', 'deliver.submit');
+	return validateDeliver({ payload, submit: m.submit });
+}
+
 function decodeRelayEndedMsg(m: pb.RelayEnded): RelayEnded {
 	checkUnknown(m);
 	switch (m.why.case) {
@@ -775,6 +795,11 @@ function decodeUpMsg(m: pb.Up): Up {
 			return {
 				kind: 'tablet',
 				tablet: decodeTabletFrameMsg(m.is.value),
+			};
+		case 'deliver':
+			return {
+				kind: 'deliver',
+				deliver: decodeDeliverMsg(m.is.value),
 			};
 		case undefined:
 			throw new ProtocolError('MISSING_ONEOF', 'up.is');

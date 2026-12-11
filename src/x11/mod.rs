@@ -57,8 +57,8 @@ pub fn open(
 ) -> Result<X11Backend, String> {
     let screen = Screen::open(&display)?;
     let max_shape = screen.max();
-    let clipboard = desktop::spawn(display.clone(), desk)?;
-    let input = input::spawn(&display, keymap)?;
+    let (clipboard, delivery) = desktop::spawn(display.clone(), desk)?;
+    let input = input::spawn(&display, keymap, delivery)?;
     let factory = X11CaptureFactory::new(display);
     Ok(X11Backend {
         max_shape,

@@ -40,6 +40,7 @@ private func refusalRule(for error: ProtocolError) -> Skiff_Fixtures_RefusalRule
     case .textCommitNul: return .textCommitNul
     case .audioSamples: return .audioSamples
     case .tabletButtonsUnique: return .tabletButtonsUnique
+    case .deliverTextNul: return .deliverTextNul
     }
 }
 
@@ -638,5 +639,156 @@ private func roundTripMessage(
         #expect(throws: ProtocolError.unknownField) {
             _ = try Up.decode(unknownGestureWire)
         }
+    }
+
+    @Test func deliverRoundTripValidationAndNormalization() throws {
+        // Text and PNG round-trips (both submit: false and submit: true), directly and via FromPage.
+        let samplePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let validDelivers: [Deliver] = [
+            try Deliver(text: "hello world", submit: false),
+            try Deliver(text: "line 1\nline 2\n🎉", submit: true),
+            try Deliver(png: samplePNG, submit: false),
+            try Deliver(png: samplePNG, submit: true),
+            try Deliver(payload: .text("via payload"), submit: false),
+            try Deliver(payload: .png(samplePNG), submit: true),
+        ]
+        for deliver in validDelivers {
+            let up = Up.deliver(deliver)
+            let encoded = up.encode()
+            #expect(try Up.decode(encoded) == up)
+            let fromPage = FromPage.up(up)
+            #expect(try FromPage.decode(fromPage.encode()) == fromPage)
+        }
+
+        // Exact maxBytes (16 MiB) boundary succeeds; +1 byte fails.
+        let maxText = String(repeating: "a", count: Deliver.maxBytes)
+        let maxDeliverText = try Deliver(text: maxText, submit: false)
+        #expect(maxDeliverText.byteLength == Deliver.maxBytes)
+        let maxPNG = Data(count: Deliver.maxBytes)
+        let maxDeliverPNG = try Deliver(png: maxPNG, submit: true)
+        #expect(maxDeliverPNG.byteLength == Deliver.maxBytes)
+
+        // Domain constructor refusals.
+        #expect(throws: ProtocolError.invalidLength("deliver.text")) {
+            _ = try Deliver(text: "", submit: false)
+        }
+        #expect(throws: ProtocolError.invalidLength("deliver.text")) {
+            _ = try Deliver(text: String(repeating: "a", count: Deliver.maxBytes + 1), submit: false)
+        }
+        #expect(throws: ProtocolError.deliverTextNul) {
+            _ = try Deliver(text: "ok\u{0000}bad", submit: true)
+        }
+        #expect(throws: ProtocolError.deliverTextNul) {
+            _ = try Deliver(text: "\u{0000}", submit: false)
+        }
+        #expect(throws: ProtocolError.invalidLength("deliver.png")) {
+            _ = try Deliver(png: Data(), submit: true)
+        }
+        #expect(throws: ProtocolError.invalidLength("deliver.png")) {
+            _ = try Deliver(png: Data(count: Deliver.maxBytes + 1), submit: false)
+        }
+
+        // Wire-level strict decoding refusals.
+        var missingPayloadUp = Skiff_Up()
+        missingPayloadUp.deliver = Skiff_Deliver.with { $0.submit = true }
+        #expect(throws: ProtocolError.missingOneof("deliver.payload")) {
+            _ = try Up.decode(try missingPayloadUp.serializedData())
+        }
+
+        var emptyDeliverUp = Skiff_Up()
+        emptyDeliverUp.deliver = Skiff_Deliver()
+        #expect(throws: ProtocolError.missingOneof("deliver.payload")) {
+            _ = try Up.decode(try emptyDeliverUp.serializedData())
+        }
+
+        var missingSubmitTextUp = Skiff_Up()
+        missingSubmitTextUp.deliver = Skiff_Deliver.with { $0.text = "hi" }
+        #expect(throws: ProtocolError.missingRequired("deliver.submit")) {
+            _ = try Up.decode(try missingSubmitTextUp.serializedData())
+        }
+
+        var missingSubmitPNGUp = Skiff_Up()
+        missingSubmitPNGUp.deliver = Skiff_Deliver.with { $0.png = samplePNG }
+        #expect(throws: ProtocolError.missingRequired("deliver.submit")) {
+            _ = try Up.decode(try missingSubmitPNGUp.serializedData())
+        }
+
+        var emptyTextWire = Skiff_Up()
+        emptyTextWire.deliver = Skiff_Deliver.with {
+            $0.text = ""
+            $0.submit = true
+        }
+        #expect(throws: ProtocolError.invalidLength("deliver.text")) {
+            _ = try Up.decode(try emptyTextWire.serializedData())
+        }
+
+        var emptyPNGWire = Skiff_Up()
+        emptyPNGWire.deliver = Skiff_Deliver.with {
+            $0.png = Data()
+            $0.submit = false
+        }
+        #expect(throws: ProtocolError.invalidLength("deliver.png")) {
+            _ = try Up.decode(try emptyPNGWire.serializedData())
+        }
+
+        var nulTextWire = Skiff_Up()
+        nulTextWire.deliver = Skiff_Deliver.with {
+            $0.text = "a\u{0000}b"
+            $0.submit = false
+        }
+        #expect(throws: ProtocolError.deliverTextNul) {
+            _ = try Up.decode(try nulTextWire.serializedData())
+        }
+
+        // Unknown field inside Deliver (field 99 varint = 1):
+        // Up.deliver (field 15, wire 2 = 0x7A), length 7:
+        // text="a" (0x0A, 0x01, 0x61), submit=true (0x18, 0x01), field 99 varint 1 (0x98, 0x06, 0x01) -> len 8.
+        let unknownInsideDeliver = Data([0x7A, 0x08, 0x0A, 0x01, 0x61, 0x18, 0x01, 0x98, 0x06, 0x01])
+        #expect(throws: ProtocolError.unknownField) {
+            _ = try Up.decode(unknownInsideDeliver)
+        }
+
+        // Wire-type mismatch on Up.deliver (field 15, wire type 0 varint: (15 << 3) | 0 = 0x78) -> wireDecode.
+        do {
+            _ = try Up.decode(Data([0x78, 0x01]))
+            Issue.record("expected wireDecode for Up.deliver wire type mismatch")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Wire-type mismatch on Deliver.submit (field 3, wire type 2 length-delimited: 0x1A) -> wireDecode.
+        do {
+            let badSubmitWireType = Data([0x7A, 0x06, 0x0A, 0x01, 0x61, 0x1A, 0x01, 0x01])
+            _ = try Up.decode(badSubmitWireType)
+            Issue.record("expected wireDecode for Deliver.submit wire type mismatch")
+        } catch {
+            #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Deliver.normalizedText behavior.
+        #expect(Deliver.normalizedText("", submit: true) == nil)
+        #expect(Deliver.normalizedText("   \t\r\n  \n ", submit: true) == nil)
+        #expect(Deliver.normalizedText("\0\0", submit: false) == nil)
+        #expect(Deliver.normalizedText("\0 \t\r\n\0", submit: true) == nil)
+
+        #expect(
+            Deliver.normalizedText("claude --fix  \n\t ", submit: true)
+                == (try Deliver(text: "claude --fix", submit: true)))
+        #expect(
+            Deliver.normalizedText("line 1\nline 2\nline 3", submit: false)
+                == (try Deliver(text: "line 1\nline 2\nline 3", submit: false)))
+        #expect(
+            Deliver.normalizedText("  indented\n    nested  \n\n", submit: true)
+                == (try Deliver(text: "  indented\n    nested", submit: true)))
+        #expect(
+            Deliver.normalizedText("alpha\r\n\r\nbeta\rgam\0ma\r\n  ", submit: true)
+                == (try Deliver(text: "alpha\n\nbeta\ngamma", submit: true)))
+
+        // Over maxBytes returns nil; trailing whitespace trimmed down to exact maxBytes succeeds.
+        #expect(
+            Deliver.normalizedText(String(repeating: "a", count: Deliver.maxBytes + 1), submit: true)
+                == nil)
+        #expect(
+            Deliver.normalizedText(maxText + "  \r\n", submit: false)?.byteLength == Deliver.maxBytes)
     }
 }

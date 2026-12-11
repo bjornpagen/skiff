@@ -101,6 +101,8 @@ pub enum ProtocolError {
     AudioSamples(u32),
     /// `TabletPoses.buttons` or `TabletButtons.buttons` listed the same tablet button more than once.
     TabletButtonsUnique,
+    /// `Deliver.text` contained a NUL (`\0`) byte.
+    DeliverTextNul,
 }
 
 impl std::fmt::Display for ProtocolError {
@@ -147,6 +149,7 @@ impl std::fmt::Display for ProtocolError {
             ProtocolError::TabletButtonsUnique => {
                 write!(f, "duplicate button in tablet update")
             }
+            ProtocolError::DeliverTextNul => write!(f, "delivered text contains NUL"),
         }
     }
 }

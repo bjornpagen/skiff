@@ -80,8 +80,8 @@ pub fn open(
     let shared_size = Arc::new(AtomicU64::new(pack_size(1920, 1080)));
     let screen = WaylandScreen::open(&display, shared_size.clone())?;
     let max_shape = screen.max();
-    let clipboard = clipboard::spawn(display.clone(), desk.clone())?;
-    let input = input::spawn(shared_size.clone())?;
+    let (clipboard, delivery) = clipboard::spawn(display.clone(), desk.clone())?;
+    let input = input::spawn(shared_size.clone(), delivery)?;
     let factory = WaylandCaptureFactory::new(display, desk, shared_size);
     Ok(WaylandBackend {
         max_shape,

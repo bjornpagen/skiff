@@ -352,6 +352,7 @@ pub mod up {
         Mic(super::super::super::StreamWish),
         MicPacket(::buffa::alloc::boxed::Box<super::super::super::AudioPacket>),
         Tablet(::buffa::alloc::boxed::Box<super::super::super::TabletFrame>),
+        Deliver(::buffa::alloc::boxed::Box<super::super::super::Deliver>),
     }
     impl ::buffa::Oneof for Is {}
     impl From<super::super::super::PointerEvent> for Is {
@@ -474,6 +475,26 @@ pub mod up {
             Self::Some(Is::from(v))
         }
     }
+    impl From<super::super::super::Deliver> for Is {
+        fn from(v: super::super::super::Deliver) -> Self {
+            Self::Deliver(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Deliver> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::Deliver) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+}
+pub mod deliver {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Payload {
+        Text(::buffa::alloc::string::String),
+        Png(::buffa::alloc::vec::Vec<u8>),
+    }
+    impl ::buffa::Oneof for Payload {}
 }
 pub mod tablet_pose {
     #[allow(unused_imports)]

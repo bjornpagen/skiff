@@ -142,14 +142,18 @@ pub fn scale_point_for_ei(
 mod linux {
     use super::*;
     use crate::backend::{
-        FallbackPointerOp, ScrollAccumulator, TabletPointerFallback, NON_SHIFT_MODIFIERS,
+        plan_paste_chord, plan_submit_enter, ChordStep, DeliveryOutcome, FallbackPointerOp,
+        PasteChord, ScrollAccumulator, TabletPointerFallback, DELIVER_CONSUME_TIMEOUT,
+        DELIVER_FALLBACK_REMAINING, DELIVER_FALLBACK_WAIT, DELIVER_SUBMIT_SETTLE,
+        NON_SHIFT_MODIFIERS,
     };
     use crate::event::{DesktopInput, Inject, Input};
     use crate::protocol::{
-        Button, ButtonState, ContinuousScroll, Key, KeyState, KeyboardEnter, PointerEvent, Scroll,
-        ScrollStop, TabletFrame, TextCommit, TextDelete,
+        Button, ButtonState, ContinuousScroll, Deliver, Key, KeyState, KeyboardEnter, PointerEvent,
+        Scroll, ScrollStop, TabletFrame, TextCommit, TextDelete,
     };
     use crate::uinput::{pointer_button_code, VirtualKeyboard, VirtualPointer, VirtualTablet};
+    use crate::wayland::clipboard::WaylandDeliveryBridge;
     use crate::wayland::unpack_size;
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use reis::ei;
@@ -159,7 +163,7 @@ mod linux {
     use std::collections::HashSet;
     use std::os::fd::AsFd;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn now_micros() -> u64 {
@@ -706,10 +710,14 @@ mod linux {
         backend: PreparedBackend,
         tablet: TabletBackend,
         shared_size: Arc<AtomicU64>,
+        delivery: WaylandDeliveryBridge,
     }
 
     impl PreparedInjector {
-        fn open(shared_size: Arc<AtomicU64>) -> Result<Self, String> {
+        fn open(
+            shared_size: Arc<AtomicU64>,
+            delivery: WaylandDeliveryBridge,
+        ) -> Result<Self, String> {
             let backend = match EiPending::connect() {
                 Ok(Some(ei)) => {
                     log::info!("Wayland pointer/keyboard injection via libei (LIBEI_SOCKET)");
@@ -739,6 +747,7 @@ mod linux {
                 backend,
                 tablet,
                 shared_size,
+                delivery,
             })
         }
 
@@ -766,6 +775,7 @@ mod linux {
                 backend,
                 tablet: self.tablet,
                 shared_size: self.shared_size,
+                delivery: self.delivery,
             }
         }
     }
@@ -774,6 +784,7 @@ mod linux {
         backend: PointerKeyboardBackend,
         tablet: TabletBackend,
         shared_size: Arc<AtomicU64>,
+        delivery: WaylandDeliveryBridge,
     }
 
     impl WaylandInjector {
@@ -915,6 +926,98 @@ mod linux {
             }
         }
 
+        fn held_keys(&self) -> &HashSet<KeyUsage> {
+            match &self.backend {
+                PointerKeyboardBackend::Ei(ei) => &ei.held_keys,
+                PointerKeyboardBackend::Uinput { keyboard, .. } => keyboard.held(),
+            }
+        }
+
+        fn emit_chord_steps(&mut self, steps: &[ChordStep]) {
+            match &mut self.backend {
+                PointerKeyboardBackend::Ei(ei) => {
+                    ei.drain_events();
+                    for &step in steps {
+                        ei.raw_key(step.usage, step.pressed);
+                    }
+                    ei.flush();
+                }
+                PointerKeyboardBackend::Uinput { keyboard, .. } => {
+                    for &step in steps {
+                        keyboard.raw_key(step.usage, step.pressed);
+                    }
+                }
+            }
+        }
+
+        fn emit_paste_chord(&mut self, chord: PasteChord) {
+            let steps = plan_paste_chord(chord, self.held_keys());
+            self.emit_chord_steps(&steps);
+        }
+
+        fn emit_submit_enter(&mut self) {
+            let steps = plan_submit_enter(self.held_keys());
+            self.emit_chord_steps(&steps);
+        }
+
+        fn handle_deliver(&mut self, deliver: Deliver) {
+            let is_text = deliver.is_text();
+            let submit = deliver.submit();
+            let selection = deliver.into_selection();
+            let Some(consumed_rx) = self.delivery.arm_delivery(selection) else {
+                log::warn!("Wayland delivery unavailable: clipboard arm failed");
+                return;
+            };
+
+            let outcome = if is_text {
+                self.emit_paste_chord(PasteChord::CtrlShiftV);
+                match consumed_rx.recv_timeout(DELIVER_FALLBACK_WAIT) {
+                    Ok(o) => Some(o),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        log::debug!(
+                            "Wayland delivery Ctrl+Shift+V unconsumed after {DELIVER_FALLBACK_WAIT:?}; retrying Ctrl+V"
+                        );
+                        self.emit_paste_chord(PasteChord::CtrlV);
+                        match consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING) {
+                            Ok(o) => Some(o),
+                            Err(
+                                mpsc::RecvTimeoutError::Timeout
+                                | mpsc::RecvTimeoutError::Disconnected,
+                            ) => None,
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            } else {
+                self.emit_paste_chord(PasteChord::CtrlV);
+                match consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT) {
+                    Ok(o) => Some(o),
+                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                        None
+                    }
+                }
+            };
+
+            match outcome {
+                Some(DeliveryOutcome::Consumed) => {
+                    if submit {
+                        std::thread::sleep(DELIVER_SUBMIT_SETTLE);
+                        self.emit_submit_enter();
+                    }
+                }
+                Some(DeliveryOutcome::Superseded) => {
+                    log::warn!(
+                        "Wayland delivery superseded before focused window consumed payload; skipping Return"
+                    );
+                }
+                None => {
+                    log::warn!(
+                        "Wayland delivery timed out waiting for focused window to consume payload; skipping Return"
+                    );
+                }
+            }
+        }
+
         fn release_all(&mut self) {
             match &mut self.backend {
                 PointerKeyboardBackend::Ei(ei) => ei.release_all(),
@@ -944,6 +1047,7 @@ mod linux {
                 DesktopInput::Key(key) => self.handle_key(key),
                 DesktopInput::TextCommit(commit) => self.handle_text_commit(commit),
                 DesktopInput::TextDelete(delete) => self.handle_text_delete(delete),
+                DesktopInput::Deliver(deliver) => self.handle_deliver(deliver),
                 DesktopInput::ReleaseAll => self.release_all(),
             }
         }
@@ -963,8 +1067,11 @@ mod linux {
     }
 
     /// Spawns the Wayland input thread.
-    pub fn spawn(shared_size: Arc<AtomicU64>) -> Result<Input, String> {
-        let prepared = PreparedInjector::open(shared_size)?;
+    pub fn spawn(
+        shared_size: Arc<AtomicU64>,
+        delivery: WaylandDeliveryBridge,
+    ) -> Result<Input, String> {
+        let prepared = PreparedInjector::open(shared_size, delivery)?;
         crate::event::spawn(move || prepared.start())
     }
 }

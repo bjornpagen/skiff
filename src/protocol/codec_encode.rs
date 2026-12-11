@@ -2,7 +2,8 @@
 
 use super::{
     Answer, AudioChannels, AudioPacket, AudioStatus, Button, ButtonChange, ButtonState, Capability,
-    Coding, ContactPose, ContinuousScroll, Cursor, CursorImage, DiscreteScroll, DisplayWish, Down,
+    Coding, ContactPose, ContinuousScroll, Cursor, CursorImage, Deliver, DeliverPayload,
+    DiscreteScroll, DisplayWish, Down,
     Ended, Failure, Frame, FromPage, Holds, HoverPose, Key, KeyState, KeyUsage, KeyboardEnter,
     LaneOpening, Lock, Open, OpenTarget, Opening, Point, PointerButtons, PointerEvent, PointerMove,
     ProtocolError, RelayEnded, Representation, RepresentationPayload, Scroll, ScrollMove,
@@ -477,6 +478,17 @@ fn encode_text_delete(v: TextDelete) -> pb::TextDelete {
     }
 }
 
+fn encode_deliver(v: &Deliver) -> pb::Deliver {
+    pb::Deliver {
+        payload: Some(match v.payload() {
+            DeliverPayload::Text(s) => oneof::deliver::Payload::Text(s.clone()),
+            DeliverPayload::Png(b) => oneof::deliver::Payload::Png(b.clone()),
+        }),
+        submit: Some(v.submit()),
+        ..Default::default()
+    }
+}
+
 fn encode_display_wish(v: DisplayWish) -> pb::DisplayWish {
     pb::DisplayWish {
         width: Some(v.width()),
@@ -590,6 +602,7 @@ pub(crate) fn to_proto_up(v: &Up) -> pb::Up {
             Up::Mic(w) => oneof::up::Is::Mic(encode_stream_wish(*w)),
             Up::MicPacket(p) => oneof::up::Is::from(encode_audio_packet(p)),
             Up::Tablet(t) => oneof::up::Is::from(encode_tablet_frame(t)),
+            Up::Deliver(d) => oneof::up::Is::from(encode_deliver(d)),
         }),
         ..Default::default()
     }

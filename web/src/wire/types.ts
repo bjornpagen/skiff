@@ -278,6 +278,15 @@ export type TabletFrame =
 	| { readonly kind: 'proximityOut' }
 	| { readonly kind: 'gesture'; readonly gesture: TabletGesture };
 
+export type DeliverPayload =
+	| { readonly kind: 'text'; readonly text: string }
+	| { readonly kind: 'png'; readonly png: Uint8Array };
+
+export interface Deliver {
+	readonly payload: DeliverPayload;
+	readonly submit: boolean;
+}
+
 export type Up =
 	| { readonly kind: 'pointer'; readonly pointer: PointerEvent }
 	| { readonly kind: 'keyboardEnter'; readonly keyboardEnter: KeyboardEnter }
@@ -292,7 +301,8 @@ export type Up =
 	| { readonly kind: 'audio'; readonly audio: StreamWish }
 	| { readonly kind: 'mic'; readonly mic: StreamWish }
 	| { readonly kind: 'micPacket'; readonly micPacket: AudioPacket }
-	| { readonly kind: 'tablet'; readonly tablet: TabletFrame };
+	| { readonly kind: 'tablet'; readonly tablet: TabletFrame }
+	| { readonly kind: 'deliver'; readonly deliver: Deliver };
 
 // ---------------------------------------------------------------------------
 // Lane & Page WebSocket messages.

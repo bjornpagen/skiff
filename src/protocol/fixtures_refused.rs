@@ -1,4 +1,4 @@
-//! Deterministic refused conformance vectors covering all 25 `RefusalRule`s.
+//! Deterministic refused conformance vectors covering all 26 `RefusalRule`s.
 //! Every vector violates exactly one rule so refusal classification is order-independent.
 
 use super::{append_bytes_field, append_varint_field, refused_framed_case, refused_msg_case};
@@ -1373,6 +1373,60 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
             ..Default::default()
         })),
         R::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
+    ));
+
+    // Deliver refusal cases + 26. DELIVER_TEXT_NUL
+    v.push(refused_msg_case(
+        "refused/missing_oneof/up_deliver_missing_payload",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: None,
+            submit: Some(false),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_required/up_deliver_missing_submit",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: Some(oneof::deliver::Payload::Text("hello".to_owned())),
+            submit: None,
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_MISSING_REQUIRED,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/up_deliver_empty_text",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: Some(oneof::deliver::Payload::Text(String::new())),
+            submit: Some(false),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/up_deliver_empty_png",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: Some(oneof::deliver::Payload::Png(vec![])),
+            submit: Some(true),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+
+    // 26. DELIVER_TEXT_NUL
+    v.push(refused_msg_case(
+        "refused/deliver_text_nul/up_deliver_text_nul",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::Deliver {
+            payload: Some(oneof::deliver::Payload::Text("a\0b".to_owned())),
+            submit: Some(true),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_DELIVER_TEXT_NUL,
     ));
 
     v

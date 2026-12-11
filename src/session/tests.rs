@@ -7,11 +7,11 @@ use crate::event::DesktopInput;
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Answer, AudioChannels, AudioPacket, AudioSamples, ButtonState, Capability, Coding, ContactPose,
-    DisplayWish, Down, Ended, Frame, Framer, Holds, HoverPose, Key, KeyState, KeyboardEnter,
-    LaneOpening, MimeType, OpenTarget, Opening, Point, Representation, Selection, StreamWish,
-    SurfaceAction, TabletButton, TabletButtonChange, TabletButtons, TabletFrame, TabletGesture,
-    TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Up, Url,
-    WatchState, WireMessage as _,
+    Deliver, DisplayWish, Down, Ended, Frame, Framer, Holds, HoverPose, Key, KeyState,
+    KeyboardEnter, LaneOpening, MimeType, OpenTarget, Opening, Point, Representation, Selection,
+    StreamWish, SurfaceAction, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
+    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Up,
+    Url, WatchState, WireMessage as _,
 };
 use crate::seat::{Desk, Viewer};
 use parking_lot::Mutex;
@@ -546,6 +546,26 @@ async fn selection_synchronizes_before_following_paste_input() {
         &["selection_owned", "paste_key"],
         "clipboard ownership must complete before a back-to-back paste key reaches the input thread"
     );
+}
+
+#[tokio::test]
+async fn deliver_forwards_without_keyboard_enter() {
+    let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
+    let (in_tx, in_rx) = mpsc::channel();
+    desk.set_input(Some(in_tx));
+
+    let mut peer = Peer::open(&desk).await;
+    let _cap = peer.open_greeted().await;
+
+    let d_text = Deliver::text("atomic handoff", true).unwrap();
+    let d_png = Deliver::png(vec![0x89, 0x50, 0x4e, 0x47], false).unwrap();
+    peer.send_up(Up::Deliver(d_text.clone())).await;
+    peer.send_up(Up::Deliver(d_png.clone())).await;
+    settle().await;
+
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_text));
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_png));
+    assert!(!desk.is_empty());
 }
 
 #[tokio::test]

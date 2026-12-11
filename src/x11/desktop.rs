@@ -7,11 +7,11 @@
 use super::clipboard::x11_owner::{answer_request, AnswerOutcome, Atoms};
 use super::clipboard::{
     build_selection, filter_targets, InboundIncrState, OutboundIncrTransfer, OwnedSelections,
-    MAX_CONCURRENT_OUTBOUND_INCR,
+    SelectionSlot, MAX_CONCURRENT_OUTBOUND_INCR,
 };
 use super::connection::{said, AtomCache};
 use super::cursor::publish_cursor;
-use crate::backend::{ClipboardSink, DesktopSink};
+use crate::backend::{ClipboardSink, DeliveryOutcome, DesktopSink};
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
 use crate::seat::Wake;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -34,9 +34,16 @@ use x11rb::wrapper::ConnectionExt as _;
 /// cannot race ahead on the separate `input` X11 connection and paste the previous selection.
 const CLIPBOARD_OWN_TIMEOUT: Duration = Duration::from_millis(250);
 
-struct ClipboardCommand {
-    selection: Selection,
-    ack: mpsc::SyncSender<()>,
+enum ClipboardCommand {
+    SetSelection {
+        selection: Selection,
+        ack: mpsc::SyncSender<()>,
+    },
+    ArmDelivery {
+        selection: Selection,
+        armed_ack: mpsc::SyncSender<()>,
+        consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
+    },
 }
 
 /// [`ClipboardSink`] forwarding viewer selections to the dedicated X11 desktop thread and
@@ -51,7 +58,7 @@ impl ClipboardSink for X11ClipboardSink {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(ClipboardCommand {
+            .send(ClipboardCommand::SetSelection {
                 selection,
                 ack: ack_tx,
             })
@@ -67,11 +74,53 @@ impl ClipboardSink for X11ClipboardSink {
     }
 }
 
+/// Handle allowing the X11 input injector to arm a `CLIPBOARD`-only selection on the desktop
+/// thread and observe when the focused window finishes consuming the payload.
+#[derive(Clone)]
+pub(crate) struct X11DeliveryBridge {
+    tx: mpsc::Sender<ClipboardCommand>,
+    wake: Arc<Wake>,
+}
+
+impl X11DeliveryBridge {
+    pub(crate) fn arm_delivery(
+        &self,
+        selection: Selection,
+    ) -> Option<mpsc::Receiver<DeliveryOutcome>> {
+        let (armed_tx, armed_rx) = mpsc::sync_channel(1);
+        let (consumed_tx, consumed_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(ClipboardCommand::ArmDelivery {
+                selection,
+                armed_ack: armed_tx,
+                consumed_tx,
+            })
+            .is_err()
+        {
+            log::error!("X11 desktop thread ended: delivery arm dropped");
+            return None;
+        }
+        self.wake.signal();
+        match armed_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT) {
+            Ok(()) => Some(consumed_rx),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("X11 delivery clipboard arm timed out after {CLIPBOARD_OWN_TIMEOUT:?}");
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                log::error!("X11 desktop thread ended while arming delivery");
+                None
+            }
+        }
+    }
+}
+
 /// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync).
 pub fn spawn(
     display: String,
     desk: Arc<dyn DesktopSink>,
-) -> Result<Arc<dyn ClipboardSink>, String> {
+) -> Result<(Arc<dyn ClipboardSink>, X11DeliveryBridge), String> {
     let (conn, n) = RustConnection::connect(Some(&display)).map_err(|e| e.to_string())?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)
@@ -118,6 +167,7 @@ pub fn spawn(
         fetch: ClipFetch::Idle,
         outbound_incrs: HashMap::new(),
         last_published: None,
+        pending_delivery: None,
     };
 
     std::thread::Builder::new()
@@ -130,7 +180,11 @@ pub fn spawn(
         })
         .map_err(|e| format!("no desktop thread: {e}"))?;
 
-    Ok(Arc::new(X11ClipboardSink { tx, wake }))
+    let delivery = X11DeliveryBridge {
+        tx: tx.clone(),
+        wake: wake.clone(),
+    };
+    Ok((Arc::new(X11ClipboardSink { tx, wake }), delivery))
 }
 
 enum TransferMode {
@@ -160,9 +214,16 @@ struct Desktop {
     fetch: ClipFetch,
     outbound_incrs: HashMap<(u32, u32), OutboundIncrTransfer>,
     last_published: Option<Selection>,
+    pending_delivery: Option<mpsc::SyncSender<DeliveryOutcome>>,
 }
 
 impl Desktop {
+    fn supersede_pending_delivery(&mut self) {
+        if let Some(tx) = self.pending_delivery.take() {
+            let _ = tx.try_send(DeliveryOutcome::Superseded);
+        }
+    }
+
     fn run(
         mut self,
         rx: &mpsc::Receiver<ClipboardCommand>,
@@ -172,14 +233,36 @@ impl Desktop {
         loop {
             wake.drain();
             // Coalesce bursts of viewer clipboard pushes so only the latest takes ownership,
-            // acknowledging every sender once Xvfb/Xorg confirms ownership via round-trip.
-            let mut latest = None;
-            let mut acks = Vec::new();
+            // while preserving strict FIFO order with `ArmDelivery` commands.
+            let mut pending_set: Option<(Selection, Vec<mpsc::SyncSender<()>>)> = None;
             while let Ok(cmd) = rx.try_recv() {
-                latest = Some(cmd.selection);
-                acks.push(cmd.ack);
+                match cmd {
+                    ClipboardCommand::SetSelection { selection, ack } => match &mut pending_set {
+                        Some((latest, acks)) => {
+                            *latest = selection;
+                            acks.push(ack);
+                        }
+                        None => {
+                            pending_set = Some((selection, vec![ack]));
+                        }
+                    },
+                    ClipboardCommand::ArmDelivery {
+                        selection,
+                        armed_ack,
+                        consumed_tx,
+                    } => {
+                        if let Some((sel, acks)) = pending_set.take() {
+                            self.own(sel)?;
+                            for ack in acks {
+                                let _ = ack.try_send(());
+                            }
+                        }
+                        self.own_for_deliver(selection, consumed_tx)?;
+                        let _ = armed_ack.try_send(());
+                    }
+                }
             }
-            if let Some(selection) = latest {
+            if let Some((selection, acks)) = pending_set {
                 self.own(selection)?;
                 for ack in acks {
                     let _ = ack.try_send(());
@@ -214,6 +297,7 @@ impl Desktop {
             selection.representations().len(),
             selection.total_bytes()
         );
+        self.supersede_pending_delivery();
         self.last_published = Some(selection.clone());
         self.owned.set_both(selection);
         self.fetch = ClipFetch::Idle;
@@ -224,6 +308,29 @@ impl Desktop {
         // Complete an X11 round-trip so the server is guaranteed to have processed both
         // SetSelectionOwner requests before any subsequent input event on the separate
         // `input` X11 connection can inject Ctrl+V / middle-click.
+        let _ = said(self.conn.get_input_focus()?.reply());
+        Ok(())
+    }
+
+    fn own_for_deliver(
+        &mut self,
+        selection: Selection,
+        consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
+    ) -> Result<(), ConnectionError> {
+        log::debug!(
+            "X11 delivery arm: {} item(s), {} bytes",
+            selection.representations().len(),
+            selection.total_bytes()
+        );
+        self.supersede_pending_delivery();
+        self.pending_delivery = Some(consumed_tx);
+        self.last_published = Some(selection.clone());
+        self.owned.set_clipboard_only(selection);
+        self.fetch = ClipFetch::Idle;
+        self.conn
+            .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME)?;
+        // Complete an X11 round-trip so the server is guaranteed to have processed
+        // SetSelectionOwner before the `input` X11 connection injects the paste chord.
         let _ = said(self.conn.get_input_focus()?.reply());
         Ok(())
     }
@@ -260,7 +367,15 @@ impl Desktop {
             self.on_selection_request(e)?;
         } else if let Event::SelectionClear(e) = ev {
             if let Some(slot) = self.atoms.slot_for(e.selection) {
-                self.owned.clear(slot);
+                // Ignore stale SelectionClear events queued before our most recent SetSelectionOwner.
+                let still_ours = said(self.conn.get_selection_owner(e.selection)?.reply())
+                    .is_some_and(|r| r.owner == self.win);
+                if !still_ours {
+                    self.owned.clear(slot);
+                    if slot == SelectionSlot::Clipboard {
+                        self.supersede_pending_delivery();
+                    }
+                }
             }
         }
         Ok(())
@@ -434,7 +549,7 @@ impl Desktop {
             return Ok(());
         };
         let target = transfer.target;
-        match transfer.next_chunk() {
+        let completed = match transfer.next_chunk() {
             Some(chunk) => {
                 if let Err(e) =
                     self.conn
@@ -443,16 +558,26 @@ impl Desktop {
                     self.outbound_incrs.remove(&key);
                     return Err(e);
                 }
+                None
             }
             None => {
                 // Send zero-length terminator completing the ICCCM INCR transfer.
-                let _ = self
+                let wrote_term = self
                     .conn
-                    .change_property8(PropMode::REPLACE, requestor, prop, target, &[]);
-                self.outbound_incrs.remove(&key);
+                    .change_property8(PropMode::REPLACE, requestor, prop, target, &[])
+                    .is_ok();
+                let removed = self.outbound_incrs.remove(&key);
+                if wrote_term {
+                    removed.and_then(|tr| tr.on_complete)
+                } else {
+                    None
+                }
             }
-        }
+        };
         self.conn.flush()?;
+        if let Some(tx) = completed {
+            let _ = tx.try_send(DeliveryOutcome::Consumed);
+        }
         Ok(())
     }
 
@@ -514,10 +639,15 @@ impl Desktop {
             )?,
             None => AnswerOutcome::Refused,
         };
-        let given = match outcome {
-            AnswerOutcome::Refused => false,
-            AnswerOutcome::Direct => true,
-            AnswerOutcome::Incr(transfer) => {
+        let is_clipboard_payload =
+            e.selection == self.atoms.clipboard && e.target != self.atoms.targets;
+        let (given, direct_consumed) = match outcome {
+            AnswerOutcome::Refused => (false, false),
+            AnswerOutcome::Direct => (true, is_clipboard_payload),
+            AnswerOutcome::Incr(mut transfer) => {
+                if is_clipboard_payload {
+                    transfer.on_complete = self.pending_delivery.take();
+                }
                 if self.outbound_incrs.len() >= MAX_CONCURRENT_OUTBOUND_INCR {
                     // Drop the oldest transfer to keep memory strictly bounded.
                     if let Some(&oldest_key) = self
@@ -530,7 +660,7 @@ impl Desktop {
                     }
                 }
                 self.outbound_incrs.insert((e.requestor, prop), transfer);
-                true
+                (true, false)
             }
         };
         let notify = xproto::SelectionNotifyEvent {
@@ -545,6 +675,11 @@ impl Desktop {
         self.conn
             .send_event(false, e.requestor, EventMask::NO_EVENT, notify)?;
         self.conn.flush()?;
+        if direct_consumed {
+            if let Some(tx) = self.pending_delivery.take() {
+                let _ = tx.try_send(DeliveryOutcome::Consumed);
+            }
+        }
         Ok(())
     }
 }

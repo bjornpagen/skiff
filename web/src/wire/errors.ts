@@ -15,7 +15,7 @@ export const CAPABILITY_LEN = 32;
 /** SHA-256 schema digest byte length. */
 export const SCHEMA_DIGEST_LEN = 32;
 
-/** All 25 wire refusal rules, 1-to-1 with skiff.fixtures.RefusalRule. */
+/** All 26 wire refusal rules, 1-to-1 with skiff.fixtures.RefusalRule. */
 export const REFUSAL_RULES = [
 	'TRUNCATED',
 	'OVERLONG_VARINT',
@@ -42,6 +42,7 @@ export const REFUSAL_RULES = [
 	'TEXT_COMMIT_NUL',
 	'AUDIO_SAMPLES',
 	'TABLET_BUTTONS_UNIQUE',
+	'DELIVER_TEXT_NUL',
 ] as const;
 
 export type RefusalRule = (typeof REFUSAL_RULES)[number];

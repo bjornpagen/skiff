@@ -104,7 +104,13 @@
         private var lastScribbleFinish: ContinuousClock.Instant?
         private var pendingFlushTask: Task<Void, Never>?
 
-        private let onSend: (String) -> Void
+        private enum FlushOutcome {
+            case empty
+            case delivered
+            case deferred
+        }
+
+        private let onSend: (String) -> Bool
         private let onDismiss: () -> Void
         private let onDragDelta: (CGFloat) -> Void
 
@@ -117,7 +123,7 @@
         }
 
         init(
-            onSend: @escaping (String) -> Void,
+            onSend: @escaping (String) -> Bool,
             onDismiss: @escaping () -> Void,
             onDragDelta: @escaping (CGFloat) -> Void = { _ in }
         ) {
@@ -177,8 +183,11 @@
                 textView.resignFirstResponder()
             }
 
-            if flushAndDeliverIfNonEmpty() {
+            switch flushAndDeliverIfNonEmpty() {
+            case .delivered, .deferred:
                 return
+            case .empty:
+                break
             }
 
             if mayHavePendingScribble {
@@ -188,7 +197,7 @@
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled, let self else { return }
                     self.pendingFlushTask = nil
-                    if !self.flushAndDeliverIfNonEmpty() {
+                    if case .empty = self.flushAndDeliverIfNonEmpty() {
                         self.dismissTapped()
                     }
                 }
@@ -407,18 +416,21 @@
         }
 
         @discardableResult
-        private func flushAndDeliverIfNonEmpty() -> Bool {
+        private func flushAndDeliverIfNonEmpty() -> FlushOutcome {
             let raw = textView.text ?? ""
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 updateHeightAndHints()
-                return false
+                return .empty
+            }
+            guard onSend(raw) else {
+                updateHeightAndHints()
+                return .deferred
             }
             textView.text = ""
             isScribbleWriting = false
             lastScribbleFinish = nil
             updateHeightAndHints()
-            onSend(raw)
-            return true
+            return .delivered
         }
 
         private func dismissTapped() {

@@ -48,6 +48,8 @@ export {
 	type ContinuousScroll,
 	type Cursor,
 	type CursorImage,
+	type Deliver,
+	type DeliverPayload,
 	type DisplayWish,
 	type Down,
 	type Ended,

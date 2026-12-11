@@ -212,15 +212,17 @@
             }
         }
 
-        func sendWriteBarText(_ raw: String) {
-            boostPace()
-            if case .open = running {
-                let ups = keyboard.submitTerminalText(raw)
-                if !ups.isEmpty {
-                    say(ups, .event(.typed, Stopwatch.began()))
-                }
+        @discardableResult
+        func sendWriteBarText(_ raw: String) -> Bool {
+            guard case .open = running,
+                let deliver = Deliver.normalizedText(raw, submit: true)
+            else {
+                return false
             }
+            boostPace()
+            say([.deliver(deliver)], .event(.typed, Stopwatch.began()))
             showWriteBar(false)
+            return true
         }
 
         @objc private func toggleKeyBar() {

@@ -10,8 +10,9 @@
 //!   instead of publishing truncated/corrupted bytes.
 
 pub use crate::backend::build_selection;
-use crate::backend::filter_clipboard_offers;
+use crate::backend::{filter_clipboard_offers, DeliveryOutcome};
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Upper bound on one outbound `INCR` property chunk (256 KiB, well below typical X11
@@ -31,13 +32,15 @@ pub fn outbound_incr_chunk_size(max_request_bytes: usize) -> usize {
 }
 
 /// Pure state machine for one outbound ICCCM `INCR` transfer to a single `(requestor, prop)`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct OutboundIncrTransfer {
     pub target: u32,
     data: Vec<u8>,
     offset: usize,
     chunk_size: usize,
     pub started: Instant,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub on_complete: Option<mpsc::SyncSender<DeliveryOutcome>>,
 }
 
 impl OutboundIncrTransfer {
@@ -48,6 +51,7 @@ impl OutboundIncrTransfer {
             offset: 0,
             chunk_size: chunk_size.max(1),
             started: now,
+            on_complete: None,
         }
     }
 
@@ -167,6 +171,11 @@ impl OwnedSelections {
     /// Records ownership of both `CLIPBOARD` and `PRIMARY` for a viewer-provided `Selection`.
     pub fn set_both(&mut self, selection: Selection) {
         self.primary = Some(selection.clone());
+        self.clipboard = Some(selection);
+    }
+
+    /// Records ownership of `CLIPBOARD` only, leaving `PRIMARY` untouched (used by `Up::Deliver`).
+    pub fn set_clipboard_only(&mut self, selection: Selection) {
         self.clipboard = Some(selection);
     }
 

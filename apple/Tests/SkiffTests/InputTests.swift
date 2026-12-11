@@ -137,7 +137,7 @@ private struct ReferenceDaemonInputState {
                     tabletGestureCount += 1
                 }
 
-            case .selection, .display, .watch, .took, .audio, .mic, .micPacket:
+            case .selection, .display, .watch, .took, .audio, .mic, .micPacket, .deliver:
                 break
             }
         }
@@ -273,87 +273,36 @@ private struct ReferenceDaemonInputState {
         #expect(keyboard.systemSaidDown(usage: .keyA).isEmpty)
     }
 
-    @Test func submitTerminalTextHandlesSingleLineMultiLineCRLFEmptyAndLongChunking() throws {
-        var keyboard = Keyboard()
+    @Test func deliverNormalizedTextHandlesSingleLineMultiLineCRLFEmptyAndLargeText() throws {
         var daemon = ReferenceDaemonInputState()
 
-        // 1. Empty / whitespace-only inputs are clean no-ops.
-        #expect(keyboard.submitTerminalText("").isEmpty)
-        #expect(keyboard.submitTerminalText("   \t\r\n  \n ").isEmpty)
-        #expect(!daemon.focused && daemon.commits.isEmpty)
+        // 1. Empty / whitespace-only / NUL-only inputs return nil.
+        #expect(Deliver.normalizedText("", submit: true) == nil)
+        #expect(Deliver.normalizedText("   \t\r\n  \n ", submit: true) == nil)
+        #expect(Deliver.normalizedText("\0 \r\n\0", submit: false) == nil)
 
-        // 2. Single-line trims trailing whitespace/newlines and appends Return tap.
-        let single = keyboard.submitTerminalText("claude --fix  \n\t ")
-        try daemon.apply(single)
-        #expect(
-            single == [
-                .textCommit(try TextCommit("claude --fix")),
-                .keyboardEnter(try KeyboardEnter(pressed: [], locked: [])),
-                .key(Key(usage: .enter, state: .pressed)),
-                .key(Key(usage: .enter, state: .released)),
-            ])
-        #expect(daemon.heldKeys.isEmpty)
+        // 2. Single-line trims trailing whitespace/newlines and carries submit flag cleanly.
+        let single = try #require(Deliver.normalizedText("claude --fix  \n\t ", submit: true))
+        #expect(single == (try Deliver(text: "claude --fix", submit: true)))
+        try daemon.apply([.deliver(single)])
 
-        // 3. Multi-line emits Shift+Return between lines and plain Return at end.
-        let multi = keyboard.submitTerminalText("line 1\nline 2\nline 3")
-        try daemon.apply(multi)
-        let shiftReturn: [Up] = [
-            .key(Key(usage: .shiftLeft, state: .pressed)),
-            .key(Key(usage: .enter, state: .pressed)),
-            .key(Key(usage: .enter, state: .released)),
-            .key(Key(usage: .shiftLeft, state: .released)),
-        ]
-        let enterTap: [Up] = [
-            .key(Key(usage: .enter, state: .pressed)),
-            .key(Key(usage: .enter, state: .released)),
-        ]
-        #expect(
-            multi
-                == [.textCommit(try TextCommit("line 1"))]
-                    + shiftReturn
-                    + [.textCommit(try TextCommit("line 2"))]
-                    + shiftReturn
-                    + [.textCommit(try TextCommit("line 3"))]
-                    + enterTap)
-        #expect(daemon.heldKeys.isEmpty)
+        // 3. Multi-line preserves internal newlines verbatim (no Shift+Return synthesis).
+        let multi = try #require(Deliver.normalizedText("line 1\nline 2\nline 3", submit: true))
+        #expect(multi == (try Deliver(text: "line 1\nline 2\nline 3", submit: true)))
+        try daemon.apply([.deliver(multi)])
 
-        // 4. CRLF, lone CR, internal blank line, and NUL stripping normalize cleanly.
-        let crlf = keyboard.submitTerminalText("alpha\r\n\r\nbeta\rgam\0ma\r\n  ")
-        try daemon.apply(crlf)
-        #expect(
-            crlf
-                == [.textCommit(try TextCommit("alpha"))]
-                    + shiftReturn
-                    + shiftReturn
-                    + [.textCommit(try TextCommit("beta"))]
-                    + shiftReturn
-                    + [.textCommit(try TextCommit("gamma"))]
-                    + enterTap)
-        #expect(daemon.heldKeys.isEmpty)
+        // 4. CRLF, lone CR, internal blank lines, and NUL stripping normalize cleanly.
+        let crlf = try #require(
+            Deliver.normalizedText("alpha\r\n\r\nbeta\rgam\0ma\r\n  ", submit: false))
+        #expect(crlf == (try Deliver(text: "alpha\n\nbeta\ngamma", submit: false)))
+        try daemon.apply([.deliver(crlf)])
 
-        // 5. Long >4096-byte UTF-8 line splits cleanly into <=4096-byte chunks before Shift+Return.
+        // 5. Large multi-kilobyte UTF-8 prompts stay a single atomic Up.deliver (up to 16 MiB).
         let longLine = String(repeating: "é", count: 2500)  // 5000 UTF-8 bytes
-        let longUps = keyboard.submitTerminalText("\(longLine)\ntail")
-        try daemon.apply(longUps)
-        let chunkedStrings: [String] = longUps.compactMap { up in
-            if case .textCommit(let tc) = up {
-                #expect(tc.text.utf8.count <= TextCommit.maxBytes)
-                return tc.text
-            }
-            return nil
-        }
-        #expect(chunkedStrings.count == 3)
-        #expect(chunkedStrings[0] + chunkedStrings[1] == longLine)
-        #expect(chunkedStrings[2] == "tail")
-        #expect(Array(longUps.suffix(2)) == enterTap)
-        #expect(daemon.heldKeys.isEmpty)
-
-        // 6. Active KeyBar control latch does NOT hijack literal Write Bar prompts (e.g. "y").
-        keyboard.controlLatch = .next
-        let yesUps = keyboard.submitTerminalText("y")
-        try daemon.apply(yesUps)
-        #expect(yesUps == [.textCommit(try TextCommit("y"))] + enterTap)
-        #expect(daemon.heldKeys.isEmpty)
+        let longDeliver = try #require(Deliver.normalizedText("\(longLine)\ntail\n", submit: true))
+        #expect(longDeliver == (try Deliver(text: "\(longLine)\ntail", submit: true)))
+        try daemon.apply([.deliver(longDeliver)])
+        #expect(!daemon.focused && daemon.heldKeys.isEmpty)
     }
 }
 

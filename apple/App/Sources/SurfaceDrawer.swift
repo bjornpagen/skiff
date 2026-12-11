@@ -3,8 +3,9 @@
 // Keeps a small bounded history (up to 8 deduplicated URLs) and an LRU cache of up to 4 live
 // WKWebView instances so collapsing to the floating Liquid-Glass pill or switching between
 // recent briefs preserves scroll offset, DOM state, and unsent <textarea> notes without
-// reloading. Injects a lightweight WKUserScript bridge for zero-prompt clipboard handoff,
-// Pencil highlight-to-Quote/Cut pill, and native PencilKit Red-Pen markup over snapshots.
+// reloading. Injects a clean WKUserScript bridge exposing `window.skiffSurface.commit(...)`
+// on loopback origins, an Apple Pencil scroll-guard preventing accidental Scribble ink while
+// scrolling, a Pencil highlight-to-Quote/Cut pill, and native PencilKit Red-Pen markup.
 import SwiftUI
 import UIKit
 import WebKit
@@ -143,40 +144,67 @@ enum SurfaceURLPolicy {
     }
 }
 
-/// Zero-prompt clipboard & Pencil highlight bridge injected at `.atDocumentStart` into every
-/// `SurfaceWebSlot`.
+/// Unix-generic surface bridge injected at `.atDocumentStart` into every `SurfaceWebSlot`.
 ///
-/// 1. Intercepts `navigator.clipboard.writeText(...)` and `copy` events (covering
-///    `document.execCommand("copy")`, `clipboardData.setData`, and user selection copies) and
-///    forwards plain text directly to Swift via `window.webkit.messageHandlers.skiffCopy`.
-/// 2. Presents a closed Shadow DOM floating `Quote` | `Cut` pill whenever non-editable page
-///    text (2..2000 chars) is highlighted, appending formatted markdown quotes straight into
-///    the nearest `textarea[data-note]` (or desktop clipboard when none exists) with toast
-///    confirmation via `window.webkit.messageHandlers.skiffToast`.
-enum SurfaceClipboardBridge {
-    static let messageHandlerName = "skiffCopy"
+/// 1. Exposes `window.skiffSurface.commit(...)` ONLY on local loopback / `*.localhost` origins,
+///    forwarding directly to Swift via `WKScriptMessageHandlerWithReply` (`skiffCommit`).
+/// 2. Guards unfocused editable `<textarea>` / text `<input>` elements with `readOnly = true`
+///    so iPadOS `UIIndirectScribbleInteraction` never hijacks Apple Pencil scroll drags into
+///    accidental handwriting ink; unlocks on deliberate tap (`click`) or hardware `Tab` and
+///    re-locks on `blur` / `focusout`.
+/// 3. Presents a closed Shadow DOM floating `Quote` | `Cut` pill when non-editable page text
+///    (2..2000 chars) is highlighted on pages that contain an enabled `textarea[data-note]`,
+///    appending formatted markdown straight into the nearest note without popping the keyboard.
+enum SurfaceBridge {
+    static let commitHandlerName = "skiffCommit"
     static let toastHandlerName = "skiffToast"
 
     static let userScriptSource: String = #"""
     (() => {
-      if (window.__skiffClipboardBridgeInstalled) return;
-      window.__skiffClipboardBridgeInstalled = true;
+      if (window.__skiffSurfaceBridgeInstalled) return;
+      window.__skiffSurfaceBridgeInstalled = true;
 
-      let lastText = null;
-      let lastAt = 0;
+      function isLocalSurfaceHost(hostname) {
+        const host = String(hostname || "").toLowerCase();
+        if (!host) return false;
+        if (
+          host === "localhost" ||
+          host === "127.0.0.1" ||
+          host === "::1" ||
+          host === "[::1]"
+        ) {
+          return true;
+        }
+        return host.endsWith(".localhost");
+      }
 
-      function postCopy(text) {
-        if (typeof text !== "string" || text.length === 0) return;
-        const now = Date.now();
-        if (text === lastText && now - lastAt < 300) return;
-        lastText = text;
-        lastAt = now;
+      if (isLocalSurfaceHost(window.location && window.location.hostname)) {
         try {
-          const handler =
-            window.webkit &&
-            window.webkit.messageHandlers &&
-            window.webkit.messageHandlers.skiffCopy;
-          if (handler) handler.postMessage(text);
+          const surfaceAPI = Object.freeze({
+            commit(opts) {
+              const payload =
+                typeof opts === "string"
+                  ? { text: opts, submit: true }
+                  : {
+                      text: opts && typeof opts.text === "string" ? opts.text : "",
+                      submit: opts && typeof opts.submit === "boolean" ? opts.submit : true
+                    };
+              const handler =
+                window.webkit &&
+                window.webkit.messageHandlers &&
+                window.webkit.messageHandlers.skiffCommit;
+              if (!handler || typeof handler.postMessage !== "function") {
+                return Promise.resolve({ ok: false, reason: "unavailable" });
+              }
+              return handler.postMessage(payload);
+            }
+          });
+          Object.defineProperty(window, "skiffSurface", {
+            value: surfaceAPI,
+            configurable: false,
+            enumerable: true,
+            writable: false
+          });
         } catch (_) {}
       }
 
@@ -191,137 +219,210 @@ enum SurfaceClipboardBridge {
         } catch (_) {}
       }
 
-      function wrapWriteText(orig) {
-        if (typeof orig !== "function" || orig.__skiffWrapped) return orig;
-        const wrapped = function writeText(text) {
-          const value = text == null ? "" : String(text);
-          postCopy(value);
+      function asElement(node) {
+        if (!node) return null;
+        return node.nodeType === 1 ? node : node.parentElement || null;
+      }
+
+      // MARK: iPadOS Apple Pencil Scroll-Guard (UIIndirectScribbleInteraction)
+
+      const GUARDED_INPUT_TYPES = new Set([
+        "",
+        "text",
+        "search",
+        "url",
+        "email",
+        "tel",
+        "number"
+      ]);
+
+      let scrollGuardObserver = null;
+      let unlockingField = null;
+      let lastTabKeydownAt = 0;
+
+      function isGuardableField(el) {
+        if (!el || el.nodeType !== 1) return false;
+        const tag = el.tagName ? String(el.tagName).toUpperCase() : "";
+        if (tag !== "TEXTAREA") {
+          if (tag !== "INPUT") return false;
+          const rawType = typeof el.getAttribute === "function" ? el.getAttribute("type") : "";
+          const normalized = String(rawType || "").trim().toLowerCase();
+          if (!GUARDED_INPUT_TYPES.has(normalized)) return false;
+        }
+        if (el.disabled) return false;
+        if (el.dataset && el.dataset.skiffScrollGuard === "1") return true;
+        if (el.readOnly || (typeof el.hasAttribute === "function" && el.hasAttribute("readonly"))) {
+          return false;
+        }
+        return true;
+      }
+
+      function guardField(el) {
+        if (!isGuardableField(el)) return;
+        try {
+          el.dataset.skiffScrollGuard = "1";
+          if (document.activeElement !== el) {
+            el.readOnly = true;
+          }
+        } catch (_) {}
+      }
+
+      function guardSubtree(root) {
+        if (!root) return;
+        if (root.nodeType === 1 && isGuardableField(root)) {
+          guardField(root);
+        }
+        if (typeof root.querySelectorAll === "function") {
+          const fields = root.querySelectorAll("textarea, input");
+          for (let i = 0; i < fields.length; i++) {
+            guardField(fields[i]);
+          }
+        }
+      }
+
+      function unlockField(el) {
+        if (!el || !el.dataset || el.dataset.skiffScrollGuard !== "1") return false;
+        const wasReadOnly = !!el.readOnly;
+        try {
+          el.readOnly = false;
+        } catch (_) {}
+        return wasReadOnly;
+      }
+
+      function unlockAndFocusField(el) {
+        if (!el || !el.dataset || el.dataset.skiffScrollGuard !== "1") return;
+        const wasReadOnly = unlockField(el);
+        if (!wasReadOnly) return;
+        unlockingField = el;
+        try {
+          if (document.activeElement === el && typeof el.blur === "function") {
+            el.blur();
+          }
+          if (typeof el.focus === "function") {
+            el.focus();
+          }
+        } catch (_) {
+        } finally {
+          unlockingField = null;
+        }
+      }
+
+      function relockField(el) {
+        if (!el || el === unlockingField) return;
+        if (el.dataset && el.dataset.skiffScrollGuard === "1" && document.activeElement !== el) {
           try {
-            const res = orig.call(this, value);
-            if (res && typeof res.then === "function") {
-              return res.catch(() => undefined);
-            }
-            return Promise.resolve();
-          } catch (_) {
-            return Promise.resolve();
-          }
-        };
-        wrapped.__skiffWrapped = true;
-        return wrapped;
+            el.readOnly = true;
+          } catch (_) {}
+        }
       }
 
-      try {
-        if (
-          window.Clipboard &&
-          window.Clipboard.prototype &&
-          typeof window.Clipboard.prototype.writeText === "function"
-        ) {
-          window.Clipboard.prototype.writeText = wrapWriteText(
-            window.Clipboard.prototype.writeText
-          );
-        } else if (
-          navigator.clipboard &&
-          typeof navigator.clipboard.writeText === "function"
-        ) {
-          navigator.clipboard.writeText = wrapWriteText(navigator.clipboard.writeText);
-        } else if (!navigator.clipboard) {
-          const polyfill = {
-            writeText(text) {
-              postCopy(text == null ? "" : String(text));
-              return Promise.resolve();
-            }
-          };
-          Object.defineProperty(navigator, "clipboard", {
-            configurable: true,
-            enumerable: true,
-            get() {
-              return polyfill;
-            }
-          });
+      function findLabelTarget(label) {
+        if (!label) return null;
+        if (label.control) return label.control;
+        const htmlFor = typeof label.getAttribute === "function" ? label.getAttribute("for") : "";
+        if (htmlFor) {
+          return document.getElementById(htmlFor);
         }
-      } catch (_) {}
-
-      let pendingClipboardText = null;
-      let inCopyEvent = false;
-      let copyHandled = false;
-
-      try {
-        const dtProto = window.DataTransfer && window.DataTransfer.prototype;
-        if (
-          dtProto &&
-          typeof dtProto.setData === "function" &&
-          !dtProto.setData.__skiffWrapped
-        ) {
-          const origSetData = dtProto.setData;
-          const wrappedSetData = function setData(format, data) {
-            if (inCopyEvent) {
-              try {
-                const f = String(format || "").toLowerCase();
-                if (f === "text/plain" || f === "text") {
-                  pendingClipboardText = data == null ? "" : String(data);
-                }
-              } catch (_) {}
-            }
-            return origSetData.apply(this, arguments);
-          };
-          wrappedSetData.__skiffWrapped = true;
-          dtProto.setData = wrappedSetData;
+        if (typeof label.querySelector === "function") {
+          return label.querySelector("textarea, input");
         }
-      } catch (_) {}
-
-      function readSelectedText() {
-        try {
-          const el = document.activeElement;
-          if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT")) {
-            const start = el.selectionStart;
-            const end = el.selectionEnd;
-            if (typeof start === "number" && typeof end === "number" && end > start) {
-              return String(el.value || "").slice(start, end);
-            }
-          }
-        } catch (_) {}
-        try {
-          const sel = window.getSelection();
-          if (sel) return sel.toString();
-        } catch (_) {}
-        return "";
+        return null;
       }
 
-      window.addEventListener(
-        "copy",
-        () => {
-          inCopyEvent = true;
-          copyHandled = false;
-          pendingClipboardText = null;
-          queueMicrotask(() => {
-            if (!copyHandled) {
-              const text =
-                pendingClipboardText && pendingClipboardText.length > 0
-                  ? pendingClipboardText
-                  : readSelectedText();
-              postCopy(text);
+      function startScrollGuard() {
+        guardSubtree(document);
+        if (scrollGuardObserver) return;
+        const root = document.documentElement || document;
+        if (!root || typeof MutationObserver !== "function") return;
+        scrollGuardObserver = new MutationObserver((mutations) => {
+          for (let i = 0; i < mutations.length; i++) {
+            const added = mutations[i].addedNodes;
+            for (let j = 0; j < added.length; j++) {
+              const node = added[j];
+              if (node && node.nodeType === 1) {
+                guardSubtree(node);
+              }
             }
-            pendingClipboardText = null;
-            inCopyEvent = false;
-          });
+          }
+        });
+        scrollGuardObserver.observe(root, { childList: true, subtree: true });
+      }
+
+      if (document.readyState !== "loading") {
+        startScrollGuard();
+      } else {
+        document.addEventListener("DOMContentLoaded", startScrollGuard, { once: true });
+      }
+
+      document.addEventListener(
+        "click",
+        (e) => {
+          const target = asElement(e && e.target);
+          if (!target) return;
+
+          if (target.dataset && target.dataset.skiffScrollGuard === "1") {
+            unlockAndFocusField(target);
+            return;
+          }
+
+          const label = typeof target.closest === "function" ? target.closest("label") : null;
+          if (label) {
+            const control = findLabelTarget(label);
+            if (control && control.dataset && control.dataset.skiffScrollGuard === "1") {
+              unlockAndFocusField(control);
+              return;
+            }
+          }
+
+          const paraToggle =
+            typeof target.closest === "function" ? target.closest("[data-para-toggle]") : null;
+          if (paraToggle) {
+            const para =
+              typeof paraToggle.closest === "function" ? paraToggle.closest(".draft-para") : null;
+            if (para && typeof para.querySelector === "function") {
+              const pad = para.querySelector(".dp-pad");
+              const ta = para.querySelector("textarea");
+              if (ta && (!pad || pad.hidden)) {
+                unlockField(ta);
+              }
+            }
+          }
         },
         true
       );
 
-      window.addEventListener(
-        "copy",
-        () => {
-          copyHandled = true;
-          const text =
-            pendingClipboardText && pendingClipboardText.length > 0
-              ? pendingClipboardText
-              : readSelectedText();
-          pendingClipboardText = null;
-          inCopyEvent = false;
-          postCopy(text);
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (e && e.key === "Tab") {
+            lastTabKeydownAt = Date.now();
+          }
         },
-        false
+        true
       );
+
+      document.addEventListener(
+        "focusin",
+        (e) => {
+          const el = asElement(e && e.target);
+          if (!el || !el.dataset || el.dataset.skiffScrollGuard !== "1") return;
+          if (Date.now() - lastTabKeydownAt < 150) {
+            unlockField(el);
+          }
+        },
+        true
+      );
+
+      function handleFieldBlur(e) {
+        const el = asElement(e && e.target);
+        if (!el || el === unlockingField) return;
+        if (!el.dataset || el.dataset.skiffScrollGuard !== "1") return;
+        relockField(el);
+        queueMicrotask(() => relockField(el));
+      }
+
+      document.addEventListener("blur", handleFieldBlur, true);
+      document.addEventListener("focusout", handleFieldBlur, true);
 
       // MARK: Pencil Highlight-to-Quote & Cut Floating Pill (Closed Shadow DOM)
 
@@ -329,7 +430,16 @@ enum SurfaceClipboardBridge {
       const MAX_QUOTE_LEN = 2000;
       const DEBOUNCE_MS = 140;
       const NOTE_SELECTOR = "textarea[data-note]";
-      const SCOPE_SELECTORS = [".dec", "li.adopted", "section", "[data-collect]"];
+      const SCOPE_SELECTORS = [
+        ".draft-para",
+        ".dec",
+        ".draft-card",
+        ".vc-block",
+        "li.adopted",
+        "figure",
+        "section",
+        "[data-collect]"
+      ];
 
       let pillHost = null;
       let pillEl = null;
@@ -338,9 +448,13 @@ enum SurfaceClipboardBridge {
       let pillInteracting = false;
       let activeSelection = null;
 
-      function asElement(node) {
-        if (!node) return null;
-        return node.nodeType === 1 ? node : node.parentElement || null;
+      function hasEnabledNoteTextarea() {
+        if (!document || typeof document.querySelectorAll !== "function") return false;
+        const all = document.querySelectorAll(NOTE_SELECTOR);
+        for (let i = 0; i < all.length; i++) {
+          if (all[i] && !all[i].disabled) return true;
+        }
+        return false;
       }
 
       function isEditableNode(node) {
@@ -407,11 +521,20 @@ enum SurfaceClipboardBridge {
         return best;
       }
 
-      function revealDetailsAncestors(el) {
+      function revealNoteContainer(el) {
         let cur = el ? el.parentElement : null;
         while (cur) {
           if (cur.tagName && String(cur.tagName).toUpperCase() === "DETAILS" && !cur.open) {
             cur.open = true;
+          }
+          if (cur.classList && cur.classList.contains("dp-pad") && cur.hidden) {
+            cur.hidden = false;
+            const para = typeof cur.closest === "function" ? cur.closest(".draft-para") : null;
+            const toggle =
+              para && typeof para.querySelector === "function"
+                ? para.querySelector("[data-para-toggle]")
+                : null;
+            if (toggle) toggle.setAttribute("aria-expanded", "true");
           }
           cur = cur.parentElement;
         }
@@ -448,12 +571,9 @@ enum SurfaceClipboardBridge {
         } catch (_) {}
 
         const ta = findNearestNoteTextarea(snapshot.anchorNode, snapshot.rect);
-        if (!ta) {
-          postCopy(block);
-          return;
-        }
+        if (!ta) return;
 
-        revealDetailsAncestors(ta);
+        revealNoteContainer(ta);
         const existing = typeof ta.value === "string" ? ta.value : "";
         if (existing.trim().length === 0) {
           ta.value = block;
@@ -463,27 +583,6 @@ enum SurfaceClipboardBridge {
 
         try {
           ta.dispatchEvent(new Event("input", { bubbles: true }));
-        } catch (_) {}
-
-        try {
-          if (typeof ta.scrollIntoView === "function") {
-            ta.scrollIntoView({ behavior: "smooth", block: "center" });
-          }
-        } catch (_) {}
-
-        try {
-          ta.focus({ preventScroll: true });
-        } catch (_) {
-          try {
-            if (typeof ta.focus === "function") ta.focus();
-          } catch (_) {}
-        }
-
-        try {
-          const end = ta.value.length;
-          if (typeof ta.setSelectionRange === "function") {
-            ta.setSelectionRange(end, end);
-          }
         } catch (_) {}
 
         postToast(isCut ? "Marked cut in notes" : "Quoted into note");
@@ -654,6 +753,10 @@ enum SurfaceClipboardBridge {
         if (pillInteracting) return;
 
         try {
+          if (!hasEnabledNoteTextarea()) {
+            hidePill();
+            return;
+          }
           if (isActiveInputSelecting()) {
             hidePill();
             return;
@@ -742,12 +845,20 @@ enum SurfaceClipboardBridge {
       function scheduleSelectionUpdate(e) {
         if (pillInteracting) return;
         if (e && pillHost && e.target === pillHost) return;
+        if (!hasEnabledNoteTextarea()) {
+          hidePill();
+          return;
+        }
         if (selectionTimer !== null) clearTimeout(selectionTimer);
         selectionTimer = setTimeout(updateSelectionPill, DEBOUNCE_MS);
       }
 
       document.addEventListener("selectionchange", () => {
         if (pillInteracting) return;
+        if (!hasEnabledNoteTextarea()) {
+          hidePill();
+          return;
+        }
         try {
           const sel = window.getSelection();
           if (!sel || sel.isCollapsed || sel.toString().trim().length < MIN_QUOTE_LEN) {
@@ -784,6 +895,32 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Weak reply trampoline preventing `WKUserContentController` from creating a retain cycle with
+/// `SurfaceWebSlot` for `WKScriptMessageHandlerWithReply` channels.
+@MainActor
+private final class WeakScriptMessageHandlerWithReply: NSObject, WKScriptMessageHandlerWithReply {
+    private weak var target: (any WKScriptMessageHandlerWithReply)?
+
+    init(target: any WKScriptMessageHandlerWithReply) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        guard let target else {
+            replyHandler(["ok": false, "reason": "closed"], nil)
+            return
+        }
+        target.userContentController(
+            userContentController,
+            didReceive: message,
+            replyHandler: replyHandler)
     }
 }
 
@@ -829,14 +966,14 @@ final class SurfacePage: Identifiable {
     }
 }
 
-/// One live, cached `WKWebView` paired with its delegates, KVO observers, and clipboard bridge.
+/// One live, cached `WKWebView` paired with its delegates, KVO observers, and surface bridge.
 @MainActor
 private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate,
-    WKScriptMessageHandler
+    WKScriptMessageHandler, WKScriptMessageHandlerWithReply
 {
     let page: SurfacePage
     let webView: WKWebView
-    private let onCopy: @MainActor (String) -> Void
+    private let onCommit: @MainActor (String, Bool) -> (ok: Bool, reason: String?)
     private let onToast: @MainActor (String) -> Void
     private let onOpenExternal: @MainActor (URL) -> Void
     private var observations: [NSKeyValueObservation] = []
@@ -844,12 +981,12 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
 
     init(
         page: SurfacePage,
-        onCopy: @escaping @MainActor (String) -> Void,
+        onCommit: @escaping @MainActor (String, Bool) -> (ok: Bool, reason: String?),
         onToast: @escaping @MainActor (String) -> Void,
         onOpenExternal: @escaping @MainActor (URL) -> Void
     ) {
         self.page = page
-        self.onCopy = onCopy
+        self.onCommit = onCommit
         self.onToast = onToast
         self.onOpenExternal = onOpenExternal
 
@@ -859,7 +996,7 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let script = WKUserScript(
-            source: SurfaceClipboardBridge.userScriptSource,
+            source: SurfaceBridge.userScriptSource,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false)
         configuration.userContentController.addUserScript(script)
@@ -876,11 +1013,14 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
 
         super.init()
 
+        let weakReplyHandler = WeakScriptMessageHandlerWithReply(target: self)
+        configuration.userContentController.addScriptMessageHandler(
+            weakReplyHandler,
+            contentWorld: .page,
+            name: SurfaceBridge.commitHandlerName)
         let weakHandler = WeakScriptMessageHandler(target: self)
         configuration.userContentController.add(
-            weakHandler, name: SurfaceClipboardBridge.messageHandlerName)
-        configuration.userContentController.add(
-            weakHandler, name: SurfaceClipboardBridge.toastHandlerName)
+            weakHandler, name: SurfaceBridge.toastHandlerName)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         installObservers()
@@ -956,6 +1096,51 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         }
     }
 
+    // MARK: WKScriptMessageHandlerWithReply
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        guard !tornDown else {
+            replyHandler(["ok": false, "reason": "closed"], nil)
+            return
+        }
+        guard message.name == SurfaceBridge.commitHandlerName else {
+            replyHandler(["ok": false, "reason": "unsupported"], nil)
+            return
+        }
+        guard SurfaceURLPolicy.isLocalSurfaceHost(message.frameInfo.securityOrigin.host) else {
+            replyHandler(["ok": false, "reason": "origin"], nil)
+            return
+        }
+        let text: String
+        let submit: Bool
+        if let raw = message.body as? String {
+            text = raw
+            submit = true
+        } else if let payload = message.body as? [String: Any] {
+            text = (payload["text"] as? String) ?? ""
+            if let explicitSubmit = payload["submit"] as? Bool {
+                submit = explicitSubmit
+            } else if let numberSubmit = payload["submit"] as? NSNumber {
+                submit = numberSubmit.boolValue
+            } else {
+                submit = true
+            }
+        } else {
+            replyHandler(["ok": false, "reason": "invalid"], nil)
+            return
+        }
+        let result = onCommit(text, submit)
+        var reply: [String: Any] = ["ok": result.ok]
+        if let reason = result.reason {
+            reply["reason"] = reason
+        }
+        replyHandler(reply, nil)
+    }
+
     // MARK: WKScriptMessageHandler
 
     func userContentController(
@@ -963,31 +1148,13 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         didReceive message: WKScriptMessage
     ) {
         guard !tornDown else { return }
-        switch message.name {
-        case SurfaceClipboardBridge.messageHandlerName:
-            if let text = message.body as? String, !text.isEmpty {
-                onCopy(text)
-            } else if let payload = message.body as? [String: Any],
-                let text = payload["text"] as? String,
-                !text.isEmpty
-            {
-                let kind = (payload["type"] as? String) ?? (payload["kind"] as? String) ?? "copy"
-                if kind == "toast" {
-                    deliverToast(text)
-                } else {
-                    onCopy(text)
-                }
-            }
-        case SurfaceClipboardBridge.toastHandlerName:
-            if let text = message.body as? String {
-                deliverToast(text)
-            } else if let payload = message.body as? [String: Any],
-                let text = payload["text"] as? String
-            {
-                deliverToast(text)
-            }
-        default:
-            break
+        guard message.name == SurfaceBridge.toastHandlerName else { return }
+        if let text = message.body as? String {
+            deliverToast(text)
+        } else if let payload = message.body as? [String: Any],
+            let text = payload["text"] as? String
+        {
+            deliverToast(text)
         }
     }
 
@@ -1091,7 +1258,7 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
 }
 
 /// Representation-first state owner for the in-app web surface, page history, live `WKWebView`
-/// LRU cache, and zero-prompt clipboard handoff.
+/// LRU cache, direct commit delivery, and native Red-Pen markup.
 @MainActor
 @Observable
 final class SurfaceState {
@@ -1099,16 +1266,16 @@ final class SurfaceState {
     static let maxPages = 8
     /// Maximum live `WKWebView` instances kept warm in memory (LRU eviction beyond this).
     static let maxLiveWebViews = 4
-    /// Visibility duration of the `"Synced to desktop"` glass toast.
+    /// Visibility duration of standard floating glass toasts (`"Sent to desktop"`, etc.).
     static let toastDuration: Duration = .milliseconds(1200)
-    /// Deduplication window preventing `UIPasteboard.changedNotification` from re-reading
-    /// `UIPasteboard.general` immediately after the JS bridge already pushed the copied text.
-    static let pasteboardDedupeWindow: Duration = .milliseconds(500)
+    /// Extended visibility duration for error toasts (`"Desktop disconnected — not sent"`).
+    static let errorToastDuration: Duration = .milliseconds(2200)
 
     private(set) var presentation: SurfacePresentation = .hidden
     private(set) var pages: [SurfacePage] = []
     private(set) var activePageID: SurfacePage.ID?
     private(set) var toastMessage: String?
+    private(set) var toastIsError: Bool = false
     private(set) var markupSession: SurfaceMarkupSession?
     private(set) var isCapturingMarkup: Bool = false
 
@@ -1117,28 +1284,27 @@ final class SurfaceState {
     @ObservationIgnored private var lastSplitFraction: CGFloat = SurfaceLayout.defaultSplitFraction
     @ObservationIgnored private var slots: [SurfacePage.ID: SurfaceWebSlot] = [:]
     @ObservationIgnored private var slotLRU: [SurfacePage.ID] = []
-    @ObservationIgnored private let onPushClipboard: @MainActor (String?) -> Void
-    @ObservationIgnored private let onPushClipboardPNG: @MainActor (Data) -> Void
+    @ObservationIgnored private let onDeliverText: @MainActor (String, Bool) -> Bool
+    @ObservationIgnored private let onDeliverPNG: @MainActor (Data, Bool) -> Bool
     @ObservationIgnored private let onOpenExternal: @MainActor (URL) -> Void
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var markupCaptureTask: Task<Void, Never>?
-    @ObservationIgnored private var markupSyncTask: Task<Void, Never>?
-    @ObservationIgnored private var lastBridgeCopyInstant: ContinuousClock.Instant?
+    @ObservationIgnored private var markupSendTask: Task<Void, Never>?
 
     init(
-        onPushClipboard: @escaping @MainActor (String?) -> Void,
-        onPushClipboardPNG: @escaping @MainActor (Data) -> Void = { _ in },
+        onDeliverText: @escaping @MainActor (String, Bool) -> Bool,
+        onDeliverPNG: @escaping @MainActor (Data, Bool) -> Bool = { _, _ in false },
         onOpenExternal: @escaping @MainActor (URL) -> Void
     ) {
-        self.onPushClipboard = onPushClipboard
-        self.onPushClipboardPNG = onPushClipboardPNG
+        self.onDeliverText = onDeliverText
+        self.onDeliverPNG = onDeliverPNG
         self.onOpenExternal = onOpenExternal
     }
 
     isolated deinit {
         toastTask?.cancel()
         markupCaptureTask?.cancel()
-        markupSyncTask?.cancel()
+        markupSendTask?.cancel()
         for slot in slots.values {
             slot.teardown()
         }
@@ -1394,11 +1560,35 @@ final class SurfaceState {
         return true
     }
 
+    /// Atomically delivers `text` to the desktop and closes the active surface on success.
+    /// When disconnected, leaves the page and all unsent notes untouched.
+    func commitActivePage(text: String, submit: Bool) -> (ok: Bool, reason: String?) {
+        guard !text.isEmpty else {
+            return (false, "empty")
+        }
+        let delivered = onDeliverText(text, submit)
+        guard delivered else {
+            showToast("Desktop disconnected — not sent", isError: true)
+            return (false, "disconnected")
+        }
+
+        cancelMarkup()
+        recordExpandedPreference()
+        if let current = activePage {
+            evictSlot(current.id)
+            pages.removeAll(where: { $0.id == current.id })
+        }
+        activePageID = pages.first?.id
+        presentation = pages.isEmpty ? .hidden : .collapsed
+        showToast("Sent to desktop")
+        return (true, nil)
+    }
+
     func cancelMarkup() {
         markupCaptureTask?.cancel()
         markupCaptureTask = nil
-        markupSyncTask?.cancel()
-        markupSyncTask = nil
+        markupSendTask?.cancel()
+        markupSendTask = nil
         isCapturingMarkup = false
         if markupSession != nil {
             withAnimation(.easeIn(duration: 0.14)) {
@@ -1413,48 +1603,39 @@ final class SurfaceState {
         showToast(next.toastLabel)
     }
 
-    func syncMarkupImage() {
+    func sendMarkupImage() {
         guard let session = markupSession, !session.isExporting else { return }
-        markupSyncTask?.cancel()
-        markupSyncTask = Task { [weak self, weak session] in
+        markupSendTask?.cancel()
+        markupSendTask = Task { [weak self, weak session] in
             guard let self, let session else { return }
-            guard let pngData = await session.exportPNG(), !Task.isCancelled else { return }
-            guard self.markupSession === session else { return }
-            self.lastBridgeCopyInstant = ContinuousClock.now
-            self.onPushClipboardPNG(pngData)
-            self.cancelMarkup()
-            self.showToast("Image synced to desktop")
+            let pngData = await session.exportPNG()
+            guard !Task.isCancelled, self.markupSession === session else { return }
+            self.markupSendTask = nil
+            guard let pngData else {
+                self.showToast("Could not export image", isError: true)
+                return
+            }
+            let delivered = self.onDeliverPNG(pngData, false)
+            guard delivered else {
+                self.showToast("Desktop disconnected — not sent", isError: true)
+                return
+            }
+            self.collapse()
+            self.showToast("Image sent to desktop")
         }
-    }
-
-    /// Backup observer for `UIPasteboard.changedNotification` while the surface is visible,
-    /// catching native iOS long-press Copy actions that bypass JS `copy` events.
-    func handlePasteboardChanged() {
-        guard isExpanded else { return }
-        if let last = lastBridgeCopyInstant,
-            ContinuousClock.now - last < Self.pasteboardDedupeWindow
-        {
-            return
-        }
-        onPushClipboard(nil)
     }
 
     // MARK: Private cache & toast management
 
-    private func handleBridgedCopy(_ text: String) {
-        guard !text.isEmpty else { return }
-        lastBridgeCopyInstant = ContinuousClock.now
-        onPushClipboard(text)
-        showToast("Synced to desktop")
-    }
-
-    func showToast(_ message: String) {
+    func showToast(_ message: String, isError: Bool = false) {
         toastTask?.cancel()
+        let duration = isError ? Self.errorToastDuration : Self.toastDuration
         withAnimation(.easeOut(duration: 0.16)) {
+            toastIsError = isError
             toastMessage = message
         }
         toastTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.toastDuration)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.clearToast()
         }
@@ -1463,6 +1644,7 @@ final class SurfaceState {
     private func clearToast() {
         withAnimation(.easeIn(duration: 0.2)) {
             toastMessage = nil
+            toastIsError = false
         }
     }
 
@@ -1493,10 +1675,14 @@ final class SurfaceState {
             touchSlot(page.id)
             return existing
         }
+        let pageID = page.id
         let slot = SurfaceWebSlot(
             page: page,
-            onCopy: { [weak self] text in
-                self?.handleBridgedCopy(text)
+            onCommit: { [weak self] text, submit in
+                guard let self, self.isExpanded, self.activePage?.id == pageID else {
+                    return (false, "inactive")
+                }
+                return self.commitActivePage(text: text, submit: submit)
             },
             onToast: { [weak self] message in
                 self?.showToast(message)
@@ -1737,6 +1923,30 @@ struct SurfaceOverlayLayer: View {
                     alignment: .center)
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
+
+            if let toast = surface.toastMessage {
+                HStack(spacing: 6) {
+                    Image(
+                        systemName: surface.toastIsError
+                            ? "exclamationmark.triangle.fill"
+                            : "checkmark.circle.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(surface.toastIsError ? .orange : .green)
+                    Text(toast)
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: .capsule)
+                .padding(.top, max(insets.top, 12) + 8)
+                .frame(
+                    width: containerSize.width,
+                    height: containerSize.height,
+                    alignment: .top)
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
         }
         .onChange(of: surface.presentation) { _, _ in
             activeDragFraction = nil
@@ -1860,7 +2070,7 @@ private struct SurfaceDrawerPanel: View {
                         bottomInset: bottomInset,
                         onToggleTool: { surface.toggleMarkupTool() },
                         onCancel: { surface.cancelMarkup() },
-                        onSyncImage: { surface.syncMarkupImage() })
+                        onSendImage: { surface.sendMarkupImage() })
                 }
 
                 if let error = surface.activePage?.lastLoadError {
@@ -1869,22 +2079,6 @@ private struct SurfaceDrawerPanel: View {
                         onReload: { surface.reload() },
                         onOpenInSafari: { surface.openActiveInSafari() },
                         onClose: { surface.closeActivePage() })
-                }
-
-                if let toast = surface.toastMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-                        Text(toast)
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .padding(.top, 10)
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

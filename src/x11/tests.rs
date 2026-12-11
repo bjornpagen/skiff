@@ -432,6 +432,12 @@ fn owned_selections_tracks_clipboard_and_primary_independently() {
     owned.clear(SelectionSlot::Clipboard);
     assert!(!owned.holds_clipboard(&sel_b));
     assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_b));
+
+    // set_clipboard_only updates CLIPBOARD while preserving PRIMARY.
+    owned.set_clipboard_only(sel_a.clone());
+    assert!(owned.holds_clipboard(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Clipboard), Some(&sel_a));
+    assert_eq!(owned.get(SelectionSlot::Primary), Some(&sel_b));
 }
 
 fn build_us_qwerty_table(scratch_slots: usize) -> (u8, usize, Vec<u32>, HashMap<u8, [u32; 2]>) {

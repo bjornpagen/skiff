@@ -283,7 +283,7 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         )),
     ));
 
-    // --- Up (all 14 oneof arms + all inner variants & edges) ---
+    // --- Up (all 15 oneof arms + all inner variants & edges) ---
     v.push(valid_roundtrip(
         "valid/up/pointer_move_point_min",
         K::MESSAGE_KIND_UP,
@@ -678,6 +678,16 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         "valid/up/tablet_gesture_double_tap",
         K::MESSAGE_KIND_UP,
         &Up::Tablet(TabletFrame::Gesture(TabletGesture::DoubleTap)),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/up_deliver_text_submit",
+        K::MESSAGE_KIND_UP,
+        &Up::Deliver(Deliver::text("hello\nworld — 日本語 🎉", true).unwrap()),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/up_deliver_png_no_submit",
+        K::MESSAGE_KIND_UP,
+        &Up::Deliver(Deliver::png(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], false).unwrap()),
     ));
 
     // --- LaneOpening & Frame ---

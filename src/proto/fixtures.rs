@@ -144,6 +144,7 @@ pub enum RefusalRule {
     REFUSAL_RULE_TEXT_COMMIT_NUL = 23i32,
     REFUSAL_RULE_AUDIO_SAMPLES = 24i32,
     REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 25i32,
+    REFUSAL_RULE_DELIVER_TEXT_NUL = 26i32,
 }
 impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TRUNCATED`]; `Debug` prints the variant name.
@@ -221,6 +222,9 @@ impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const TabletButtonsUnique: Self = Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE;
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_DELIVER_TEXT_NUL`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const DeliverTextNul: Self = Self::REFUSAL_RULE_DELIVER_TEXT_NUL;
 }
 impl ::core::default::Default for RefusalRule {
     fn default() -> Self {
@@ -261,6 +265,7 @@ impl ::buffa::Enumeration for RefusalRule {
             25i32 => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
             }
+            26i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_DELIVER_TEXT_NUL),
             _ => ::core::option::Option::None,
         }
     }
@@ -300,6 +305,7 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE => {
                 "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE"
             }
+            Self::REFUSAL_RULE_DELIVER_TEXT_NUL => "REFUSAL_RULE_DELIVER_TEXT_NUL",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -379,6 +385,9 @@ impl ::buffa::Enumeration for RefusalRule {
             "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
             }
+            "REFUSAL_RULE_DELIVER_TEXT_NUL" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_DELIVER_TEXT_NUL)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -409,6 +418,7 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_TEXT_COMMIT_NUL,
             Self::REFUSAL_RULE_AUDIO_SAMPLES,
             Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
+            Self::REFUSAL_RULE_DELIVER_TEXT_NUL,
         ]
     }
 }

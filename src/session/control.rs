@@ -310,6 +310,12 @@ fn dispatch_up(
                 .map_err(|e| e.detail().to_string())?;
             desk.send_input(token, DesktopInput::Tablet(frame));
         }
+        Up::Deliver(deliver) => {
+            input
+                .on_deliver(&deliver)
+                .map_err(|e| e.detail().to_string())?;
+            desk.send_input(token, DesktopInput::Deliver(deliver));
+        }
     }
     Ok(())
 }

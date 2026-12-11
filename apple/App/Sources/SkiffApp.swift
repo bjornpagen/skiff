@@ -107,11 +107,11 @@ private struct DeskView: View {
         self.mounter = mounter
         let controller = SkiffScreenController()
         let surfaceState = SurfaceState(
-            onPushClipboard: { text in
-                controller.pushClipboardText(text)
+            onDeliverText: { text, submit in
+                controller.deliverText(text, submit: submit)
             },
-            onPushClipboardPNG: { pngData in
-                controller.pushClipboardPNG(pngData)
+            onDeliverPNG: { pngData, submit in
+                controller.deliverPNG(pngData, submit: submit)
             },
             onOpenExternal: { url in
                 UIApplication.shared.open(url)
@@ -201,12 +201,6 @@ private struct DeskView: View {
             screenController.applyAudioPreferences(
                 audioEnabled: Self.audioEnabled,
                 micEnabled: Self.micEnabled)
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)
-        ) { _ in
-            guard phase == .active else { return }
-            surface.handlePasteboardChanged()
         }
         .task(id: phase == .active && connection.needsSignals) {
             guard phase == .active, connection.needsSignals else { return }

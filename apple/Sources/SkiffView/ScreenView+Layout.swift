@@ -4,7 +4,6 @@
     import SkiffVideoToolbox
     import SkiffWire
     import UIKit
-    import UniformTypeIdentifiers
 
     extension ScreenView {
         func handleFrameNotice(_ notice: SampleBufferPresenter.FrameNotice) {
@@ -114,41 +113,32 @@
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
         }
 
-        /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
-        /// on the active session — used by Skiff's in-app `WKWebView` surface on "Copy notes"
-        /// for instant, zero-prompt clipboard handoff to the desktop.
-        func pushClipboardText(_ text: String?) {
-            if let text {
-                guard !text.isEmpty else { return }
-                UIPasteboard.general.string = text
-                guard let selection = ClipboardMIME.buildSelection(
-                    from: [("text/plain", .text(text))])
-                else { return }
-                if case .open(let active) = running {
-                    let newCount = UIPasteboard.general.changeCount
-                    _ = Self.clipboardRegister.recordLocal(
-                        selection, changeCount: newCount, sessionID: active.id)
-                    say([.selection(selection)])
-                }
-                return
+        /// Atomically delivers UTF-8 text directly into the focused desktop window via
+        /// `Up.deliver`, bypassing `UIPasteboard`.
+        @discardableResult
+        func deliverText(_ text: String, submit: Bool) -> Bool {
+            guard case .open = running,
+                let deliver = Deliver.normalizedText(text, submit: submit)
+            else {
+                return false
             }
-            offerClipboard(trigger: .explicitPaste, allowAsyncImage: false)
+            boostPace()
+            say([.deliver(deliver)])
+            return true
         }
 
-        /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
-        /// session (and records the local pasteboard write so automatic sync won't prompt).
-        func pushClipboardPNG(_ pngData: Data) {
-            guard !pngData.isEmpty else { return }
-            UIPasteboard.general.setData(pngData, forPasteboardType: UTType.png.identifier)
-            guard let selection = ClipboardMIME.buildSelection(
-                from: [("image/png", .bytes(pngData))])
-            else { return }
-            if case .open(let active) = running {
-                let newCount = UIPasteboard.general.changeCount
-                _ = Self.clipboardRegister.recordLocal(
-                    selection, changeCount: newCount, sessionID: active.id)
-                say([.selection(selection)])
+        /// Atomically delivers PNG bytes directly into the focused desktop window via
+        /// `Up.deliver`, bypassing `UIPasteboard`.
+        @discardableResult
+        func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+            guard case .open = running,
+                let deliver = try? Deliver(png: pngData, submit: submit)
+            else {
+                return false
             }
+            boostPace()
+            say([.deliver(deliver)])
+            return true
         }
 
         /// Syncs `UIPasteboard.general` to the remote desktop before invoking `afterSync`.

@@ -18,6 +18,7 @@ use crate::protocol::{
 use crate::seat::Waitable;
 use crate::video::{ActiveMap, Band, Pending};
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// Narrow sink for desktop-to-seat events (cursor image and desktop clipboard changes),
 /// mirroring [`crate::audio::AudioSink`].
@@ -114,6 +115,259 @@ pub const NON_SHIFT_MODIFIERS: [KeyUsage; 6] = [
     KeyUsage::MetaLeft,
     KeyUsage::MetaRight,
 ];
+
+/// All 8 physical modifier keys (Ctrl, Shift, Alt, Meta — left and right).
+pub const ALL_MODIFIERS: [KeyUsage; 8] = [
+    KeyUsage::ControlLeft,
+    KeyUsage::ControlRight,
+    KeyUsage::ShiftLeft,
+    KeyUsage::ShiftRight,
+    KeyUsage::AltLeft,
+    KeyUsage::AltRight,
+    KeyUsage::MetaLeft,
+    KeyUsage::MetaRight,
+];
+
+// ---------------------------------------------------------------------------
+// Platform-neutral atomic content delivery (`Up::Deliver`) primitives.
+
+/// Settle delay after the focused window consumes a delivered payload before tapping Return,
+/// giving terminal emulators (VTE/GTK) and rich text editors time to ingest bracketed paste.
+pub const DELIVER_SUBMIT_SETTLE: Duration = Duration::from_millis(80);
+
+/// Initial consumption wait before emitting a fallback paste chord (e.g. `Ctrl+Shift+V` after
+/// `Ctrl+V` on an unrecognized Linux terminal, or `Ctrl+V` after `Ctrl+Shift+V` on Wayland).
+pub const DELIVER_FALLBACK_WAIT: Duration = Duration::from_millis(150);
+
+/// Remaining consumption wait after emitting the fallback paste chord.
+pub const DELIVER_FALLBACK_REMAINING: Duration = Duration::from_millis(350);
+
+/// Total consumption wait when no fallback paste chord applies.
+pub const DELIVER_CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Outcome of an armed clipboard delivery handshake with the focused desktop window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// The focused window requested and finished reading our delivered payload.
+    Consumed,
+    /// Clipboard ownership was superseded before the payload was consumed.
+    Superseded,
+}
+
+/// Broad paste-shortcut family of the focused desktop window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusKind {
+    Terminal,
+    Gui,
+}
+
+/// Platform-native paste key chord used for atomic [`crate::protocol::Deliver`] handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteChord {
+    CtrlV,
+    CtrlShiftV,
+    CmdV,
+}
+
+const TERMINAL_WM_CLASSES: &[&str] = &[
+    "xfce4-terminal",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "xterm",
+    "uxterm",
+    "rxvt",
+    "urxvt",
+    "st",
+    "st-256color",
+    "konsole",
+    "tilix",
+    "terminator",
+    "ghostty",
+    "sakura",
+    "lxterminal",
+    "mate-terminal",
+    "qterminal",
+    "rio",
+    "contour",
+];
+
+/// Parses an ICCCM NUL-separated `WM_CLASS` property (`instance\0class\0`), lowercasing
+/// tokens and classifying standard Linux terminal emulators as [`FocusKind::Terminal`],
+/// else [`FocusKind::Gui`].
+pub fn classify_wm_class(raw: &[u8]) -> FocusKind {
+    for part in raw.split(|&b| b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let Ok(token) = std::str::from_utf8(part) else {
+            continue;
+        };
+        let lower = token.to_ascii_lowercase();
+        if TERMINAL_WM_CLASSES.contains(&lower.as_str()) {
+            return FocusKind::Terminal;
+        }
+    }
+    FocusKind::Gui
+}
+
+/// Selects the primary X11 paste chord for a [`crate::protocol::Deliver`] payload given
+/// whether the payload is UTF-8 text (`true`) or PNG (`false`) and the focused window class.
+pub const fn x11_paste_chord(is_text: bool, focus: FocusKind) -> PasteChord {
+    match (is_text, focus) {
+        (true, FocusKind::Terminal) => PasteChord::CtrlShiftV,
+        (true, FocusKind::Gui) => PasteChord::CtrlV,
+        (false, FocusKind::Terminal | FocusKind::Gui) => PasteChord::CtrlV,
+    }
+}
+
+/// One planned key transition `(usage, pressed)` emitted for synthetic delivery chords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChordStep {
+    pub usage: KeyUsage,
+    pub pressed: bool,
+}
+
+fn push_tap(usage: KeyUsage, held: &HashSet<KeyUsage>, out: &mut Vec<ChordStep>) {
+    if held.contains(&usage) {
+        out.push(ChordStep {
+            usage,
+            pressed: false,
+        });
+        out.push(ChordStep {
+            usage,
+            pressed: true,
+        });
+    } else {
+        out.push(ChordStep {
+            usage,
+            pressed: true,
+        });
+        out.push(ChordStep {
+            usage,
+            pressed: false,
+        });
+    }
+}
+
+/// Plans synthetic press/release transitions to emit `chord` cleanly regardless of what keys
+/// are currently physically held, temporarily releasing conflicting modifiers and restoring
+/// exact physical key state afterward.
+pub fn plan_paste_chord(chord: PasteChord, held: &HashSet<KeyUsage>) -> Vec<ChordStep> {
+    let conflicting: &[KeyUsage] = match chord {
+        PasteChord::CtrlV => &[
+            KeyUsage::ShiftLeft,
+            KeyUsage::ShiftRight,
+            KeyUsage::AltLeft,
+            KeyUsage::AltRight,
+            KeyUsage::MetaLeft,
+            KeyUsage::MetaRight,
+        ],
+        PasteChord::CtrlShiftV => &[
+            KeyUsage::AltLeft,
+            KeyUsage::AltRight,
+            KeyUsage::MetaLeft,
+            KeyUsage::MetaRight,
+        ],
+        PasteChord::CmdV => &[
+            KeyUsage::ControlLeft,
+            KeyUsage::ControlRight,
+            KeyUsage::ShiftLeft,
+            KeyUsage::ShiftRight,
+            KeyUsage::AltLeft,
+            KeyUsage::AltRight,
+        ],
+    };
+
+    let mut steps = Vec::with_capacity(12);
+    let mut released = Vec::new();
+    for &m in conflicting {
+        if held.contains(&m) {
+            steps.push(ChordStep {
+                usage: m,
+                pressed: false,
+            });
+            released.push(m);
+        }
+    }
+
+    let mut synthetic = Vec::new();
+    let need_ctrl = matches!(chord, PasteChord::CtrlV | PasteChord::CtrlShiftV);
+    let need_shift = matches!(chord, PasteChord::CtrlShiftV);
+    let need_meta = matches!(chord, PasteChord::CmdV);
+
+    if need_ctrl
+        && !held.contains(&KeyUsage::ControlLeft)
+        && !held.contains(&KeyUsage::ControlRight)
+    {
+        steps.push(ChordStep {
+            usage: KeyUsage::ControlLeft,
+            pressed: true,
+        });
+        synthetic.push(KeyUsage::ControlLeft);
+    }
+    if need_shift
+        && !held.contains(&KeyUsage::ShiftLeft)
+        && !held.contains(&KeyUsage::ShiftRight)
+    {
+        steps.push(ChordStep {
+            usage: KeyUsage::ShiftLeft,
+            pressed: true,
+        });
+        synthetic.push(KeyUsage::ShiftLeft);
+    }
+    if need_meta && !held.contains(&KeyUsage::MetaLeft) && !held.contains(&KeyUsage::MetaRight) {
+        steps.push(ChordStep {
+            usage: KeyUsage::MetaLeft,
+            pressed: true,
+        });
+        synthetic.push(KeyUsage::MetaLeft);
+    }
+
+    push_tap(KeyUsage::KeyV, held, &mut steps);
+
+    for &m in synthetic.iter().rev() {
+        steps.push(ChordStep {
+            usage: m,
+            pressed: false,
+        });
+    }
+    for &m in released.iter().rev() {
+        steps.push(ChordStep {
+            usage: m,
+            pressed: true,
+        });
+    }
+
+    steps
+}
+
+/// Plans synthetic press/release transitions to tap unmodified `Enter` regardless of held
+/// modifiers or held `Enter`, restoring exact physical key state afterward.
+pub fn plan_submit_enter(held: &HashSet<KeyUsage>) -> Vec<ChordStep> {
+    let mut steps = Vec::with_capacity(10);
+    let mut released = Vec::new();
+    for m in ALL_MODIFIERS {
+        if held.contains(&m) {
+            steps.push(ChordStep {
+                usage: m,
+                pressed: false,
+            });
+            released.push(m);
+        }
+    }
+    push_tap(KeyUsage::Enter, held, &mut steps);
+    for &m in released.iter().rev() {
+        steps.push(ChordStep {
+            usage: m,
+            pressed: true,
+        });
+    }
+    steps
+}
 
 /// Overflow-free `i64` fractional remainder accumulator converting continuous 1/256th-px
 /// scroll deltas into v120 scroll increments, passing discrete v120 deltas straight through
@@ -838,5 +1092,163 @@ mod tests {
         assert_eq!(scale_fixed_to_u16(0, 1920), 0);
         assert_eq!(scale_fixed_to_u16(960 * 256, 1920), 32_768);
         assert_eq!(scale_fixed_to_u16(1920 * 256, 1920), 65_535);
+    }
+
+    #[test]
+    fn classify_wm_class_recognizes_standard_terminals_and_gui_apps() {
+        for term in [
+            b"xfce4-terminal\0Xfce4-terminal\0".as_slice(),
+            b"Alacritty\0Alacritty\0".as_slice(),
+            b"kitty\0kitty\0".as_slice(),
+            b"foot\0foot\0".as_slice(),
+            b"wezterm\0WezTerm\0".as_slice(),
+            b"gnome-terminal-server\0Gnome-terminal\0".as_slice(),
+            b"xterm\0XTerm\0".as_slice(),
+            b"uxterm\0UXTerm\0".as_slice(),
+            b"urxvt\0URxvt\0".as_slice(),
+            b"st-256color\0st-256color\0".as_slice(),
+            b"konsole\0konsole\0".as_slice(),
+            b"tilix\0Tilix\0".as_slice(),
+            b"terminator\0Terminator\0".as_slice(),
+            b"ghostty\0Ghostty\0".as_slice(),
+            b"sakura\0Sakura\0".as_slice(),
+            b"lxterminal\0Lxterminal\0".as_slice(),
+            b"mate-terminal\0Mate-terminal\0".as_slice(),
+            b"qterminal\0qterminal\0".as_slice(),
+            b"rio\0Rio\0".as_slice(),
+            b"contour\0Contour\0".as_slice(),
+            // Missing trailing NUL, mixed case, or terminal in second slot only
+            b"custom-instance\0GNOME-TERMINAL".as_slice(),
+            b"\xff\xfe\0rxvt\0".as_slice(),
+        ] {
+            assert_eq!(
+                classify_wm_class(term),
+                FocusKind::Terminal,
+                "expected Terminal for {term:?}"
+            );
+        }
+
+        for gui in [
+            b"".as_slice(),
+            b"\0\0".as_slice(),
+            b"firefox\0Firefox\0".as_slice(),
+            b"chromium\0Chromium\0".as_slice(),
+            b"code\0Code\0".as_slice(),
+            b"gimp-2.10\0Gimp-2.10\0".as_slice(),
+            b"mousepad\0Mousepad\0".as_slice(),
+            b"fast-st\0Fast-st\0".as_slice(),
+            b"\xff\xfe".as_slice(),
+        ] {
+            assert_eq!(
+                classify_wm_class(gui),
+                FocusKind::Gui,
+                "expected Gui for {gui:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_paste_chord_routes_text_by_focus_and_png_always_ctrl_v() {
+        assert_eq!(
+            x11_paste_chord(true, FocusKind::Terminal),
+            PasteChord::CtrlShiftV
+        );
+        assert_eq!(x11_paste_chord(true, FocusKind::Gui), PasteChord::CtrlV);
+        assert_eq!(
+            x11_paste_chord(false, FocusKind::Terminal),
+            PasteChord::CtrlV
+        );
+        assert_eq!(x11_paste_chord(false, FocusKind::Gui), PasteChord::CtrlV);
+    }
+
+    #[test]
+    fn plan_paste_chord_and_submit_enter_preserve_held_keys_and_apply_exact_modifiers() {
+        let held_combos: Vec<HashSet<KeyUsage>> = vec![
+            HashSet::new(),
+            [KeyUsage::ShiftLeft].into_iter().collect(),
+            [KeyUsage::ControlRight].into_iter().collect(),
+            [KeyUsage::ControlLeft, KeyUsage::ShiftRight]
+                .into_iter()
+                .collect(),
+            [KeyUsage::AltLeft, KeyUsage::MetaRight, KeyUsage::KeyV]
+                .into_iter()
+                .collect(),
+            [KeyUsage::MetaLeft, KeyUsage::ShiftLeft, KeyUsage::Enter]
+                .into_iter()
+                .collect(),
+            ALL_MODIFIERS.into_iter().collect(),
+        ];
+
+        for initial in &held_combos {
+            for chord in [PasteChord::CtrlV, PasteChord::CtrlShiftV, PasteChord::CmdV] {
+                let steps = plan_paste_chord(chord, initial);
+                let mut state = initial.clone();
+                let mut saw_v_press = false;
+                for step in steps {
+                    if step.pressed {
+                        assert!(
+                            state.insert(step.usage),
+                            "double-pressed {:?} for {chord:?} with initial {initial:?}",
+                            step.usage
+                        );
+                        if step.usage == KeyUsage::KeyV {
+                            saw_v_press = true;
+                            let has_ctrl = state.contains(&KeyUsage::ControlLeft)
+                                || state.contains(&KeyUsage::ControlRight);
+                            let has_shift = state.contains(&KeyUsage::ShiftLeft)
+                                || state.contains(&KeyUsage::ShiftRight);
+                            let has_alt = state.contains(&KeyUsage::AltLeft)
+                                || state.contains(&KeyUsage::AltRight);
+                            let has_meta = state.contains(&KeyUsage::MetaLeft)
+                                || state.contains(&KeyUsage::MetaRight);
+                            match chord {
+                                PasteChord::CtrlV => {
+                                    assert!(has_ctrl && !has_shift && !has_alt && !has_meta);
+                                }
+                                PasteChord::CtrlShiftV => {
+                                    assert!(has_ctrl && has_shift && !has_alt && !has_meta);
+                                }
+                                PasteChord::CmdV => {
+                                    assert!(!has_ctrl && !has_shift && !has_alt && has_meta);
+                                }
+                            }
+                        }
+                    } else {
+                        assert!(
+                            state.remove(&step.usage),
+                            "released unheld {:?} for {chord:?} with initial {initial:?}",
+                            step.usage
+                        );
+                    }
+                }
+                assert!(saw_v_press, "expected KeyV press for {chord:?}");
+                assert_eq!(
+                    &state, initial,
+                    "held state not restored for {chord:?} with initial {initial:?}"
+                );
+            }
+
+            let enter_steps = plan_submit_enter(initial);
+            let mut state = initial.clone();
+            let mut saw_enter_press = false;
+            for step in enter_steps {
+                if step.pressed {
+                    assert!(state.insert(step.usage));
+                    if step.usage == KeyUsage::Enter {
+                        saw_enter_press = true;
+                        for m in ALL_MODIFIERS {
+                            assert!(
+                                !state.contains(&m),
+                                "modifier {m:?} held during Enter press"
+                            );
+                        }
+                    }
+                } else {
+                    assert!(state.remove(&step.usage));
+                }
+            }
+            assert!(saw_enter_press);
+            assert_eq!(&state, initial);
+        }
     }
 }

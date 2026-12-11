@@ -116,6 +116,18 @@ private func encodeTabletGesture(_ value: TabletGesture) -> Skiff_TabletGesture 
     }
 }
 
+private func encodeDeliver(_ value: Deliver) -> Skiff_Deliver {
+    var msg = Skiff_Deliver()
+    switch value.payload {
+    case .text(let text):
+        msg.payload = .text(text)
+    case .png(let png):
+        msg.payload = .png(png)
+    }
+    msg.submit = value.submit
+    return msg
+}
+
 private func encodeTabletButtonChange(_ value: TabletButtonChange) -> Skiff_TabletButtonChange {
     var msg = Skiff_TabletButtonChange()
     msg.button = encodeTabletButton(value.button)
@@ -578,6 +590,8 @@ private func toProtoUp(_ value: Up) -> Skiff_Up {
         msg.is = .micPacket(encodeAudioPacket(p))
     case .tablet(let tf):
         msg.is = .tablet(encodeTabletFrame(tf))
+    case .deliver(let d):
+        msg.is = .deliver(encodeDeliver(d))
     }
     return msg
 }

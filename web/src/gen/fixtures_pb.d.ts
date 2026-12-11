@@ -684,6 +684,11 @@ export enum RefusalRule {
    * @generated from enum value: REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 25;
    */
   TABLET_BUTTONS_UNIQUE = 25,
+
+  /**
+   * @generated from enum value: REFUSAL_RULE_DELIVER_TEXT_NUL = 26;
+   */
+  DELIVER_TEXT_NUL = 26,
 }
 
 /**

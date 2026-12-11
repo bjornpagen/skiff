@@ -4,7 +4,8 @@
 use super::{
     Answer, AudioChannels, AudioPacket, AudioSamples, AudioStatus, Button, ButtonChange,
     ButtonState, Capability, Codec, Coding, ContactPose, ContinuousScroll, Cursor, CursorImage,
-    DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose, Key,
+    Deliver, DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose,
+    Key,
     KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MimeType, Open, OpenTarget, Opening, Png,
     Point, PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded, Representation,
     RepresentationPayload, SchemaDigest, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
@@ -692,6 +693,20 @@ fn decode_text_delete(m: pb::TextDelete) -> Result<TextDelete, ProtocolError> {
     }
 }
 
+fn decode_deliver(m: pb::Deliver) -> Result<Deliver, ProtocolError> {
+    check_unknown(&m)?;
+    let payload = m
+        .payload
+        .ok_or(ProtocolError::MissingOneof("deliver.payload"))?;
+    let submit = m
+        .submit
+        .ok_or(ProtocolError::MissingRequired("deliver.submit"))?;
+    match payload {
+        oneof::deliver::Payload::Text(s) => Deliver::text(s, submit),
+        oneof::deliver::Payload::Png(b) => Deliver::png(b, submit),
+    }
+}
+
 fn decode_display_wish(m: pb::DisplayWish) -> Result<DisplayWish, ProtocolError> {
     check_unknown(&m)?;
     let width = m
@@ -838,6 +853,7 @@ impl TryFrom<pb::Up> for Up {
             oneof::up::Is::Mic(w) => Ok(Up::Mic(decode_stream_wish(w))),
             oneof::up::Is::MicPacket(p) => Ok(Up::MicPacket(decode_audio_packet(*p)?)),
             oneof::up::Is::Tablet(t) => Ok(Up::Tablet(decode_tablet_frame(*t)?)),
+            oneof::up::Is::Deliver(d) => Ok(Up::Deliver(decode_deliver(*d)?)),
         }
     }
 }

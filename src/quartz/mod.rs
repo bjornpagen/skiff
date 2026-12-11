@@ -156,7 +156,7 @@ pub fn open(desk: Arc<Desk>) -> Result<QuartzBackend, String> {
     let max_shape = screen.max_shape();
     let factory = QuartzCaptureFactory::new(display, desk.clone(), geometry.clone());
     let clipboard = desktop::spawn(desk, geometry.clone())?;
-    let input = input::spawn(geometry)?;
+    let input = input::spawn(geometry, clipboard.clone())?;
 
     Ok(QuartzBackend {
         max_shape,

@@ -27,6 +27,7 @@ import type {
 	ContinuousScroll,
 	Cursor,
 	CursorImage,
+	Deliver,
 	DisplayWish,
 	Down,
 	Ended,
@@ -63,6 +64,7 @@ import {
 	validateAudioPacket,
 	validateContinuousScroll,
 	validateCursorImage,
+	validateDeliver,
 	validateDetail,
 	validateDisplayWish,
 	validateFrame,
@@ -520,6 +522,22 @@ function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
 	}
 }
 
+function toDeliverProto(v: Deliver): pb.Deliver {
+	validateDeliver(v);
+	switch (v.payload.kind) {
+		case 'text':
+			return create(pb.DeliverSchema, {
+				payload: { case: 'text', value: v.payload.text },
+				submit: v.submit,
+			});
+		case 'png':
+			return create(pb.DeliverSchema, {
+				payload: { case: 'png', value: v.payload.png },
+				submit: v.submit,
+			});
+	}
+}
+
 function toRelayEndedProto(v: RelayEnded): pb.RelayEnded {
 	switch (v.kind) {
 		case 'noDoor':
@@ -646,6 +664,10 @@ function toUpProto(v: Up): pb.Up {
 		case 'tablet':
 			return create(pb.UpSchema, {
 				is: { case: 'tablet', value: toTabletFrameProto(v.tablet) },
+			});
+		case 'deliver':
+			return create(pb.UpSchema, {
+				is: { case: 'deliver', value: toDeliverProto(v.deliver) },
 			});
 	}
 }

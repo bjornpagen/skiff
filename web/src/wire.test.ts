@@ -1,7 +1,7 @@
 // Conformance suite for web/src/wire/ against canonical Rust-generated fixtures:
 //   - apple/Fixtures/keys.binpb (144 KeyRow bijection)
 //   - apple/Fixtures/av1.binpb (6 recorded AV1 streams)
-//   - apple/Fixtures/wire.binpb (WireCase vectors covering all 25 RefusalRules)
+//   - apple/Fixtures/wire.binpb (WireCase vectors covering all 26 RefusalRules)
 // Run: node web/src/wire.test.ts
 
 import { readFileSync } from 'node:fs';
@@ -25,6 +25,7 @@ import {
 	Framer,
 	KEY_USAGES,
 	MAX_MESSAGE,
+	MAX_SELECTION_BYTES,
 	ProtocolError,
 	REFUSAL_RULES,
 	SCHEMA_DIGEST,
@@ -176,6 +177,8 @@ function fixtureRuleToRule(rule: fpb.RefusalRule): RefusalRule {
 			return 'AUDIO_SAMPLES';
 		case fpb.RefusalRule.TABLET_BUTTONS_UNIQUE:
 			return 'TABLET_BUTTONS_UNIQUE';
+		case fpb.RefusalRule.DELIVER_TEXT_NUL:
+			return 'DELIVER_TEXT_NUL';
 	}
 }
 
@@ -1001,7 +1004,317 @@ function testTabletWire(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: apple/Fixtures/wire.binpb conformance vectors (all 25 RefusalRules)
+// Test 5: Up.deliver (Deliver) round-trips & wire refusals
+
+function testDeliverWire(): void {
+	const samplePng = new Uint8Array([
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	]);
+	const validUps: readonly Up[] = [
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'text', text: 'hello world' },
+				submit: false,
+			},
+		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'text', text: 'line 1\nline 2 — café 🚀' },
+				submit: true,
+			},
+		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'png', png: samplePng },
+				submit: false,
+			},
+		},
+		{
+			kind: 'deliver',
+			deliver: {
+				payload: { kind: 'png', png: samplePng },
+				submit: true,
+			},
+		},
+	];
+
+	for (let i = 0; i < validUps.length; i++) {
+		const up = validUps[i];
+		const bytes = encodeUp(up);
+		const decoded = decodeUp(bytes);
+		assert(
+			decoded.kind === 'deliver' && up.kind === 'deliver',
+			`deliver valid[${i}]: expected Up.deliver`
+		);
+		if (decoded.kind === 'deliver' && up.kind === 'deliver') {
+			assert(
+				decoded.deliver.submit === up.deliver.submit,
+				`deliver valid[${i}]: submit mismatch`
+			);
+			assert(
+				decoded.deliver.payload.kind === up.deliver.payload.kind,
+				`deliver valid[${i}]: payload kind mismatch`
+			);
+			if (
+				decoded.deliver.payload.kind === 'text' &&
+				up.deliver.payload.kind === 'text'
+			) {
+				assert(
+					decoded.deliver.payload.text === up.deliver.payload.text,
+					`deliver valid[${i}]: text mismatch`
+				);
+			} else if (
+				decoded.deliver.payload.kind === 'png' &&
+				up.deliver.payload.kind === 'png'
+			) {
+				assert(
+					bytesEqual(decoded.deliver.payload.png, up.deliver.payload.png),
+					`deliver valid[${i}]: png mismatch`
+				);
+			}
+		}
+		assert(
+			bytesEqual(bytes, encodeUp(decoded)),
+			`deliver valid[${i}]: round-trip mismatch`
+		);
+
+		const pageBytes = encodeFromPage({ kind: 'up', up });
+		assert(
+			bytesEqual(pageBytes, encodeFromPage(decodeFromPage(pageBytes))),
+			`deliver valid[${i}]: FromPage round-trip mismatch`
+		);
+	}
+
+	// Encode-side refusal checks:
+	const oversizedUtf8Text = 'é'.repeat(MAX_SELECTION_BYTES / 2 + 1);
+	const oversizedPng = new Uint8Array(MAX_SELECTION_BYTES + 1);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: { payload: { kind: 'text', text: '' }, submit: false },
+			}),
+		'INVALID_LENGTH',
+		'encode empty Deliver.text'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'text', text: oversizedUtf8Text },
+					submit: false,
+				},
+			}),
+		'INVALID_LENGTH',
+		'encode >16 MiB UTF-8 Deliver.text'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'text', text: 'bad\0nul' },
+					submit: true,
+				},
+			}),
+		'DELIVER_TEXT_NUL',
+		'encode NUL Deliver.text'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'png', png: new Uint8Array(0) },
+					submit: true,
+				},
+			}),
+		'INVALID_LENGTH',
+		'encode empty Deliver.png'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'deliver',
+				deliver: {
+					payload: { kind: 'png', png: oversizedPng },
+					submit: false,
+				},
+			}),
+		'INVALID_LENGTH',
+		'encode >16 MiB Deliver.png'
+	);
+
+	// Build raw Up.deliver containing unknown field 99 (varint 1) on Deliver:
+	const validDeliverWire = toBinary(
+		pb.DeliverSchema,
+		create(pb.DeliverSchema, {
+			payload: { case: 'text', value: 'ok' },
+			submit: false,
+		})
+	);
+	const deliverWithUnknown = new Uint8Array(validDeliverWire.byteLength + 3);
+	deliverWithUnknown.set(validDeliverWire, 0);
+	// Field 99, wire type 0 (varint): (99 << 3) | 0 = 792 -> varint [0x98, 0x06], value 0x01
+	deliverWithUnknown[validDeliverWire.byteLength] = 0x98;
+	deliverWithUnknown[validDeliverWire.byteLength + 1] = 0x06;
+	deliverWithUnknown[validDeliverWire.byteLength + 2] = 0x01;
+	// Up.deliver = field 15, wire type 2 (LEN): (15 << 3) | 2 = 0x7a
+	const upDeliverUnknown = new Uint8Array(2 + deliverWithUnknown.byteLength);
+	upDeliverUnknown[0] = 0x7a;
+	upDeliverUnknown[1] = deliverWithUnknown.byteLength;
+	upDeliverUnknown.set(deliverWithUnknown, 2);
+
+	// Decode-side wire refusal checks:
+	const badWireCases: readonly [string, Uint8Array, RefusalRule][] = [
+		[
+			'missing deliver.payload (empty Deliver)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: { case: 'deliver', value: create(pb.DeliverSchema) },
+				})
+			),
+			'MISSING_ONEOF',
+		],
+		[
+			'missing deliver.payload (submit set)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, { submit: true }),
+					},
+				})
+			),
+			'MISSING_ONEOF',
+		],
+		[
+			'missing deliver.submit (text set)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'text', value: 'hello' },
+						}),
+					},
+				})
+			),
+			'MISSING_REQUIRED',
+		],
+		[
+			'missing deliver.submit (png set)',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'png', value: samplePng },
+						}),
+					},
+				})
+			),
+			'MISSING_REQUIRED',
+		],
+		[
+			'empty deliver.text on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'text', value: '' },
+							submit: false,
+						}),
+					},
+				})
+			),
+			'INVALID_LENGTH',
+		],
+		[
+			'oversized deliver.text on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'text', value: oversizedUtf8Text },
+							submit: false,
+						}),
+					},
+				})
+			),
+			'INVALID_LENGTH',
+		],
+		[
+			'NUL in deliver.text on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'text', value: 'hello\0world' },
+							submit: true,
+						}),
+					},
+				})
+			),
+			'DELIVER_TEXT_NUL',
+		],
+		[
+			'empty deliver.png on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'png', value: new Uint8Array(0) },
+							submit: true,
+						}),
+					},
+				})
+			),
+			'INVALID_LENGTH',
+		],
+		[
+			'oversized deliver.png on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'deliver',
+						value: create(pb.DeliverSchema, {
+							payload: { case: 'png', value: oversizedPng },
+							submit: false,
+						}),
+					},
+				})
+			),
+			'INVALID_LENGTH',
+		],
+		['unknown field on Deliver', upDeliverUnknown, 'UNKNOWN_FIELD'],
+	];
+
+	for (const [label, payload, wantRule] of badWireCases) {
+		expectRule(() => decodeUp(payload), wantRule, label);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: apple/Fixtures/wire.binpb conformance vectors (all 26 RefusalRules)
 
 interface WireCounts {
 	total: number;
@@ -1114,6 +1427,7 @@ const av1Count = testAv1Fixture();
 testUrlValidationAndOpenTarget();
 testFramerAndEncodeValidation();
 testTabletWire();
+testDeliverWire();
 const wireStats = testWireFixture();
 
 console.log(

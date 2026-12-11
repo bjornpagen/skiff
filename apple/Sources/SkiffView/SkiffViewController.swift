@@ -42,16 +42,18 @@
             screen.close()
         }
 
-        /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
-        /// on the active session.
-        public func pushClipboardText(_ text: String? = nil) {
-            screen.pushClipboardText(text)
+        /// Atomically delivers UTF-8 text directly into the focused desktop window via
+        /// `Up.deliver`, bypassing the viewer's system clipboard.
+        @discardableResult
+        public func deliverText(_ text: String, submit: Bool) -> Bool {
+            screen.deliverText(text, submit: submit)
         }
 
-        /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
-        /// session.
-        public func pushClipboardPNG(_ pngData: Data) {
-            screen.pushClipboardPNG(pngData)
+        /// Atomically delivers PNG bytes directly into the focused desktop window via
+        /// `Up.deliver`, bypassing the viewer's system clipboard.
+        @discardableResult
+        public func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+            screen.deliverPNG(pngData, submit: submit)
         }
 
         /// Applies updated desktop audio / microphone preferences from Settings live.
@@ -68,7 +70,7 @@
     /// Pass `session: SessionAttachment?`: when non-nil, attaches that session to the single
     /// `ScreenView`; when nil (reconnecting or stuck), detaches and keeps the last displayed
     /// frame dimmed natively on `AVSampleBufferDisplayLayer`. Pass `controller:` to support
-    /// synchronous background teardown before `endBackgroundTask` and instant clipboard handoff.
+    /// synchronous background teardown before `endBackgroundTask` and atomic content delivery.
     public struct SkiffScreen: UIViewControllerRepresentable {
         private let session: SessionAttachment?
         private let controller: SkiffScreenController?
@@ -109,11 +111,11 @@
             controller?.onDetach = { [weak vc] clearPicture in
                 vc?.detach(clearPicture: clearPicture)
             }
-            controller?.onSyncClipboard = { [weak vc] text in
-                vc?.pushClipboardText(text)
+            controller?.onDeliverText = { [weak vc] text, submit in
+                vc?.deliverText(text, submit: submit) ?? false
             }
-            controller?.onSyncClipboardPNG = { [weak vc] pngData in
-                vc?.pushClipboardPNG(pngData)
+            controller?.onDeliverPNG = { [weak vc] pngData, submit in
+                vc?.deliverPNG(pngData, submit: submit) ?? false
             }
             controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
                 vc?.applyAudioPreferences(audioEnabled: audioEnabled, micEnabled: micEnabled)

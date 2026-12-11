@@ -259,6 +259,92 @@ public enum Up: Equatable, Hashable, Sendable {
     case mic(StreamWish)
     case micPacket(AudioPacket)
     case tablet(TabletFrame)
+    case deliver(Deliver)
+}
+
+// ---------------------------------------------------------------------------
+// Atomic content delivery (`Up.deliver`).
+
+/// Payload carried by `Deliver`: UTF-8 text or raw PNG bytes.
+public enum DeliverPayload: Equatable, Hashable, Sendable {
+    case text(String)
+    case png(Data)
+}
+
+/// Atomic content handoff from the viewer directly into the focused desktop window
+/// (`1...16 MiB`), bypassing the viewer's system clipboard.
+public struct Deliver: Equatable, Hashable, Sendable {
+    public static let maxBytes: Int = maxSelectionBytes
+
+    public let payload: DeliverPayload
+    public let submit: Bool
+
+    public var byteLength: Int {
+        switch payload {
+        case .text(let s): s.utf8.count
+        case .png(let d): d.count
+        }
+    }
+
+    public init(payload: DeliverPayload, submit: Bool) throws(ProtocolError) {
+        switch payload {
+        case .text(let text):
+            try self.init(text: text, submit: submit)
+        case .png(let png):
+            try self.init(png: png, submit: submit)
+        }
+    }
+
+    public init(text: String, submit: Bool) throws(ProtocolError) {
+        if text.isEmpty || text.utf8.count > Self.maxBytes {
+            throw .invalidLength("deliver.text")
+        }
+        if text.utf8.contains(0) {
+            throw .deliverTextNul
+        }
+        self.payload = .text(text)
+        self.submit = submit
+    }
+
+    public init(png: Data, submit: Bool) throws(ProtocolError) {
+        if png.isEmpty || png.count > Self.maxBytes {
+            throw .invalidLength("deliver.png")
+        }
+        self.payload = .png(png)
+        self.submit = submit
+    }
+
+    /// Normalizes viewer-authored text for atomic delivery: converts `\r\n` and `\r` to `\n`,
+    /// strips NUL (`\0`) scalars, and trims trailing whitespace/newlines while preserving internal
+    /// newlines. Returns `nil` if the result is empty or exceeds `maxBytes`.
+    public static func normalizedText(_ raw: String, submit: Bool) -> Deliver? {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(raw.unicodeScalars.count)
+        var previousWasCR = false
+        for scalar in raw.unicodeScalars {
+            if scalar.value == 0 {
+                previousWasCR = false
+                continue
+            }
+            if scalar == "\r" {
+                out.append("\n")
+                previousWasCR = true
+            } else if scalar == "\n" {
+                if !previousWasCR {
+                    out.append("\n")
+                }
+                previousWasCR = false
+            } else {
+                out.append(scalar)
+                previousWasCR = false
+            }
+        }
+        while let last = out.last, last.properties.isWhitespace {
+            out.removeLast()
+        }
+        let normalized = String(out)
+        return try? Deliver(text: normalized, submit: submit)
+    }
 }
 
 // ---------------------------------------------------------------------------

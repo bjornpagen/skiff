@@ -542,38 +542,26 @@
             Self.clipboardRegister.take(selection, into: MacPasteboard())
         }
 
-        func pushClipboardText(_ text: String?) {
-            if let text {
-                guard !text.isEmpty else { return }
-                let board = NSPasteboard.general
-                board.clearContents()
-                board.setString(text, forType: .string)
-                guard let selection = ClipboardMIME.buildSelection(
-                    from: [("text/plain", .text(text))])
-                else { return }
-                if case .open(let active) = running {
-                    _ = Self.clipboardRegister.recordLocal(
-                        selection, changeCount: board.changeCount, sessionID: active.id)
-                    say([.selection(selection)])
-                }
-                return
+        @discardableResult
+        func deliverText(_ text: String, submit: Bool) -> Bool {
+            guard case .open = running,
+                let deliver = Deliver.normalizedText(text, submit: submit)
+            else {
+                return false
             }
-            offerClipboard(trigger: .explicitPaste)
+            say([.deliver(deliver)])
+            return true
         }
 
-        func pushClipboardPNG(_ pngData: Data) {
-            guard !pngData.isEmpty else { return }
-            let board = NSPasteboard.general
-            board.clearContents()
-            board.setData(pngData, forType: .png)
-            guard let selection = ClipboardMIME.buildSelection(
-                from: [("image/png", .bytes(pngData))])
-            else { return }
-            if case .open(let active) = running {
-                _ = Self.clipboardRegister.recordLocal(
-                    selection, changeCount: board.changeCount, sessionID: active.id)
-                say([.selection(selection)])
+        @discardableResult
+        func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+            guard case .open = running,
+                let deliver = try? Deliver(png: pngData, submit: submit)
+            else {
+                return false
             }
+            say([.deliver(deliver)])
+            return true
         }
 
         private func offerClipboard(trigger: ClipboardTrigger) {

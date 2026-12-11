@@ -136,6 +136,7 @@ fn error_rule(err: &ProtocolError) -> fpb::RefusalRule {
         ProtocolError::TextCommitNul => fpb::RefusalRule::REFUSAL_RULE_TEXT_COMMIT_NUL,
         ProtocolError::AudioSamples(_) => fpb::RefusalRule::REFUSAL_RULE_AUDIO_SAMPLES,
         ProtocolError::TabletButtonsUnique => fpb::RefusalRule::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
+        ProtocolError::DeliverTextNul => fpb::RefusalRule::REFUSAL_RULE_DELIVER_TEXT_NUL,
     }
 }
 
@@ -261,8 +262,8 @@ fn assert_wire_suite_conformance(suite: &fpb::WireCases) {
         "expected rich refused suite, got {refused_count}"
     );
 
-    // Assert every single RefusalRule (1..=25) is exercised.
-    for raw in 1..=25 {
+    // Assert every single RefusalRule (1..=26) is exercised.
+    for raw in 1..=26 {
         let rule = buffa::Enumeration::from_i32(raw).expect("valid RefusalRule");
         assert!(
             rules_seen.contains(&rule),
@@ -475,4 +476,56 @@ fn capability_debug_is_redacted_and_schema_digest_matches_proto_file() {
     );
     assert!(SchemaDigest::CURRENT.is_current());
     assert_ne!(SchemaDigest::new([0u8; 32]), SchemaDigest::CURRENT);
+}
+
+#[test]
+fn deliver_domain_type_enforces_bounds_and_converts_to_selection() {
+    let text_deliver = Deliver::text("hello\nworld", true).unwrap();
+    assert!(text_deliver.is_text());
+    assert!(text_deliver.submit());
+    assert_eq!(
+        text_deliver.payload(),
+        &DeliverPayload::Text("hello\nworld".to_string())
+    );
+    let text_sel = text_deliver.to_selection();
+    assert_eq!(text_sel.representations().len(), 1);
+    assert_eq!(text_sel.representations()[0].mime().as_str(), "text/plain");
+    assert_eq!(
+        text_sel.representations()[0].payload(),
+        &RepresentationPayload::Text("hello\nworld".to_string())
+    );
+    assert_eq!(text_deliver.into_selection(), text_sel);
+
+    let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    let png_deliver = Deliver::png(png_bytes.clone(), false).unwrap();
+    assert!(!png_deliver.is_text());
+    assert!(!png_deliver.submit());
+    let png_sel = png_deliver.to_selection();
+    assert_eq!(png_sel.representations().len(), 1);
+    assert_eq!(png_sel.representations()[0].mime().as_str(), "image/png");
+    assert_eq!(
+        png_sel.representations()[0].payload(),
+        &RepresentationPayload::Bytes(png_bytes)
+    );
+
+    assert_eq!(
+        Deliver::text("", false),
+        Err(ProtocolError::InvalidLength("deliver.text"))
+    );
+    assert_eq!(
+        Deliver::text("a".repeat(MAX_SELECTION_BYTES + 1), false),
+        Err(ProtocolError::InvalidLength("deliver.text"))
+    );
+    assert_eq!(
+        Deliver::text("before\0after", true),
+        Err(ProtocolError::DeliverTextNul)
+    );
+    assert_eq!(
+        Deliver::png(vec![], false),
+        Err(ProtocolError::InvalidLength("deliver.png"))
+    );
+    assert_eq!(
+        Deliver::png(vec![0u8; MAX_SELECTION_BYTES + 1], true),
+        Err(ProtocolError::InvalidLength("deliver.png"))
+    );
 }

@@ -3,6 +3,7 @@
 //! Pencil Pro tablet support (with core-pointer fallback when `/dev/uinput` is unavailable).
 
 use super::connection::sent;
+use super::desktop::X11DeliveryBridge;
 use super::keys::{
     caps_lock_active, plan_key, repeat_off, set_caps_lock, set_repeat, sync_locks, x_keycode,
     KeyStroke,
@@ -10,19 +11,25 @@ use super::keys::{
 use super::pointer::{point_to_x11, x11_button, DiscreteWheelAccumulator, SmoothScroll};
 use super::text::{tap_strokes, ScratchKeymap};
 use crate::backend::{
-    FallbackPointerOp, ScrollAccumulator, TabletPointerFallback, NON_SHIFT_MODIFIERS,
+    classify_wm_class, plan_paste_chord, plan_submit_enter, x11_paste_chord, ChordStep,
+    DeliveryOutcome, FallbackPointerOp, FocusKind, PasteChord, ScrollAccumulator,
+    TabletPointerFallback, DELIVER_CONSUME_TIMEOUT, DELIVER_FALLBACK_REMAINING,
+    DELIVER_FALLBACK_WAIT, DELIVER_SUBMIT_SETTLE, NON_SHIFT_MODIFIERS,
 };
 use crate::event::{DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Button, ButtonState, Key, KeyState, KeyboardEnter, PointerEvent, TabletFrame, TextCommit,
-    TextDelete,
+    Button, ButtonState, Deliver, Key, KeyState, KeyboardEnter, PointerEvent, TabletFrame,
+    TextCommit, TextDelete,
 };
 use crate::uinput::{VirtualPointer, VirtualTablet};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{self, ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -55,10 +62,11 @@ struct Injector {
     tablet: TabletInjector,
     scratch: ScratchKeymap,
     keymap_dirty: bool,
+    delivery: X11DeliveryBridge,
 }
 
 impl Injector {
-    fn open(display: &str, keymap: PathBuf) -> Result<Self, String> {
+    fn open(display: &str, keymap: PathBuf, delivery: X11DeliveryBridge) -> Result<Self, String> {
         let (conn, n) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
         let (root, screen_w, screen_h) = {
             let s = &conn.setup().roots[n];
@@ -133,6 +141,7 @@ impl Injector {
             tablet,
             scratch,
             keymap_dirty: false,
+            delivery,
         })
     }
 
@@ -404,6 +413,151 @@ impl Injector {
         }
     }
 
+    /// Reads ICCCM `WM_CLASS` from the focused X11 window, walking up at most 8 ancestors
+    /// (stopping at root) until a non-empty `WM_CLASS` property is found.
+    fn focused_wm_class(&self) -> Vec<u8> {
+        let Ok(cookie) = self.conn.get_input_focus() else {
+            return Vec::new();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return Vec::new();
+        };
+        let mut win = reply.focus;
+        for _ in 0..8 {
+            if win == x11rb::NONE
+                || win == u32::from(xproto::InputFocus::POINTER_ROOT)
+                || win == self.root
+            {
+                break;
+            }
+            if let Ok(prop_cookie) = self.conn.get_property(
+                false,
+                win,
+                AtomEnum::WM_CLASS,
+                AtomEnum::ANY,
+                0,
+                1024,
+            ) {
+                if let Ok(prop) = prop_cookie.reply() {
+                    if !prop.value.is_empty() {
+                        return prop.value;
+                    }
+                }
+            }
+            let Ok(tree_cookie) = self.conn.query_tree(win) else {
+                break;
+            };
+            let Ok(tree) = tree_cookie.reply() else {
+                break;
+            };
+            if tree.parent == x11rb::NONE || tree.parent == win {
+                break;
+            }
+            win = tree.parent;
+        }
+        Vec::new()
+    }
+
+    fn apply_chord_steps(&self, steps: &[ChordStep]) {
+        for &step in steps {
+            let kc = x_keycode(step.usage);
+            self.stroke(if step.pressed {
+                KeyStroke::Press(kc)
+            } else {
+                KeyStroke::Release(kc)
+            });
+        }
+    }
+
+    fn emit_paste_chord(&self, chord: PasteChord) {
+        let restore_caps = match caps_lock_active(&self.conn) {
+            Ok(true) => match set_caps_lock(&self.conn, false) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("clearing CapsLock before Deliver paste chord failed: {e}");
+                    false
+                }
+            },
+            Ok(false) => false,
+            Err(e) => {
+                log::warn!("querying XKB CapsLock state before Deliver failed: {e}");
+                false
+            }
+        };
+        let steps = plan_paste_chord(chord, &self.held_keys);
+        self.apply_chord_steps(&steps);
+        if restore_caps {
+            if let Err(e) = set_caps_lock(&self.conn, true) {
+                log::warn!("restoring CapsLock after Deliver paste chord failed: {e}");
+            }
+        }
+        sent(self.conn.flush());
+    }
+
+    fn emit_submit_enter(&self) {
+        let steps = plan_submit_enter(&self.held_keys);
+        self.apply_chord_steps(&steps);
+        sent(self.conn.flush());
+    }
+
+    fn handle_deliver(&self, deliver: Deliver) {
+        let is_text = deliver.is_text();
+        let submit = deliver.submit();
+        let selection = deliver.into_selection();
+        let Some(consumed_rx) = self.delivery.arm_delivery(selection) else {
+            return;
+        };
+
+        let wm_class = self.focused_wm_class();
+        let focus = classify_wm_class(&wm_class);
+        let chord = x11_paste_chord(is_text, focus);
+        self.emit_paste_chord(chord);
+
+        let outcome = if is_text && focus == FocusKind::Gui {
+            match consumed_rx.recv_timeout(DELIVER_FALLBACK_WAIT) {
+                Ok(o) => Some(o),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    log::debug!(
+                        "X11 delivery Ctrl+V unconsumed after {DELIVER_FALLBACK_WAIT:?}; retrying Ctrl+Shift+V"
+                    );
+                    self.emit_paste_chord(PasteChord::CtrlShiftV);
+                    match consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING) {
+                        Ok(o) => Some(o),
+                        Err(
+                            mpsc::RecvTimeoutError::Timeout
+                            | mpsc::RecvTimeoutError::Disconnected,
+                        ) => None,
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            match consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT) {
+                Ok(o) => Some(o),
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        };
+
+        match outcome {
+            Some(DeliveryOutcome::Consumed) => {
+                if submit {
+                    std::thread::sleep(DELIVER_SUBMIT_SETTLE);
+                    self.emit_submit_enter();
+                }
+            }
+            Some(DeliveryOutcome::Superseded) => {
+                log::warn!(
+                    "X11 delivery superseded before focused window consumed payload; skipping Return"
+                );
+            }
+            None => {
+                log::warn!(
+                    "X11 delivery timed out waiting for focused window to consume payload; skipping Return"
+                );
+            }
+        }
+    }
+
     fn release_all(&mut self) {
         for usage in std::mem::take(&mut self.held_keys) {
             self.stroke(KeyStroke::Release(x_keycode(usage)));
@@ -436,6 +590,7 @@ impl Inject for Injector {
             DesktopInput::Key(key) => self.handle_key(key),
             DesktopInput::TextCommit(commit) => self.handle_text_commit(commit),
             DesktopInput::TextDelete(delete) => self.handle_text_delete(delete),
+            DesktopInput::Deliver(deliver) => self.handle_deliver(deliver),
             DesktopInput::ReleaseAll => self.release_all(),
         }
     }
@@ -457,7 +612,7 @@ impl Inject for Injector {
 }
 
 /// Spawns the X11 input injection thread.
-pub fn spawn(display: &str, keymap: PathBuf) -> Result<Input, String> {
-    let inj = Injector::open(display, keymap)?;
+pub fn spawn(display: &str, keymap: PathBuf, delivery: X11DeliveryBridge) -> Result<Input, String> {
+    let inj = Injector::open(display, keymap, delivery)?;
     crate::event::spawn(move || inj)
 }

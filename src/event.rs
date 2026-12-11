@@ -4,7 +4,9 @@
 //! are Quartz/Wayland-native domain types from [`crate::protocol`]; X11 quirks stay
 //! strictly behind `src/x11/`.
 
-use crate::protocol::{Key, KeyboardEnter, PointerEvent, TabletFrame, TextCommit, TextDelete};
+use crate::protocol::{
+    Deliver, Key, KeyboardEnter, PointerEvent, TabletFrame, TextCommit, TextDelete,
+};
 use std::sync::mpsc;
 
 /// On or off switch used by the single-seat link when no lane is attached yet.
@@ -25,6 +27,7 @@ pub enum DesktopInput {
     Key(Key),
     TextCommit(TextCommit),
     TextDelete(TextDelete),
+    Deliver(Deliver),
     ReleaseAll,
 }
 
@@ -42,6 +45,7 @@ impl DesktopInput {
             | DesktopInput::Key(_)
             | DesktopInput::TextCommit(_)
             | DesktopInput::TextDelete(_)
+            | DesktopInput::Deliver(_)
             | DesktopInput::ReleaseAll => false,
         }
     }
@@ -159,6 +163,15 @@ mod tests {
     #[test]
     fn tablet_frames_are_never_coalesced() {
         let batch: Vec<DesktopInput> = (0..10).map(|i| tablet_motion(i * 256, i * 128)).collect();
+        let out: Vec<DesktopInput> = coalesce(batch.iter().cloned()).collect();
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn deliver_events_are_never_coalesced() {
+        let d1 = DesktopInput::Deliver(Deliver::text("first", true).unwrap());
+        let d2 = DesktopInput::Deliver(Deliver::text("second", false).unwrap());
+        let batch = vec![motion(10, 10), d1.clone(), motion(20, 20), d2.clone()];
         let out: Vec<DesktopInput> = coalesce(batch.iter().cloned()).collect();
         assert_eq!(out, batch);
     }

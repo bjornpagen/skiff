@@ -62,8 +62,8 @@ public struct SessionAttachment: Sendable {
 @MainActor
 public final class SkiffScreenController {
     var onDetach: (@MainActor (_ clearPicture: Bool) -> Void)?
-    var onSyncClipboard: (@MainActor (_ text: String?) -> Void)?
-    var onSyncClipboardPNG: (@MainActor (_ pngData: Data) -> Void)?
+    var onDeliverText: (@MainActor (_ text: String, _ submit: Bool) -> Bool)?
+    var onDeliverPNG: (@MainActor (_ pngData: Data, _ submit: Bool) -> Bool)?
     var onAudioPreferences: (@MainActor (_ audioEnabled: Bool, _ micEnabled: Bool) -> Void)?
 
     public init() {}
@@ -74,17 +74,18 @@ public final class SkiffScreenController {
         onDetach?(clearPicture)
     }
 
-    /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
-    /// on the active session — used by Skiff's in-app `WKWebView` surface on "Copy notes"
-    /// for instant, zero-prompt clipboard handoff to the desktop.
-    public func pushClipboardText(_ text: String? = nil) {
-        onSyncClipboard?(text)
+    /// Atomically delivers UTF-8 text directly into the focused desktop window via `Up.deliver`,
+    /// bypassing the viewer's system clipboard. Returns `true` when queued on an open session.
+    @discardableResult
+    public func deliverText(_ text: String, submit: Bool) -> Bool {
+        onDeliverText?(text, submit) ?? false
     }
 
-    /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
-    /// session (and records the local pasteboard write so automatic sync won't prompt).
-    public func pushClipboardPNG(_ pngData: Data) {
-        onSyncClipboardPNG?(pngData)
+    /// Atomically delivers PNG bytes directly into the focused desktop window via `Up.deliver`,
+    /// bypassing the viewer's system clipboard. Returns `true` when queued on an open session.
+    @discardableResult
+    public func deliverPNG(_ pngData: Data, submit: Bool) -> Bool {
+        onDeliverPNG?(pngData, submit) ?? false
     }
 
     /// Applies updated desktop audio / microphone preferences from Settings live.

@@ -226,7 +226,7 @@
             arrangedSubviews: [keyBarControl, keyboardControl])
         lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
         lazy var writeBar = WriteBar(
-            onSend: { [weak self] text in self?.sendWriteBarText(text) },
+            onSend: { [weak self] text in self?.sendWriteBarText(text) ?? false },
             onDismiss: { [weak self] in self?.showWriteBar(false) },
             onDragDelta: { [weak self] dy in self?.dragWriteBar(by: dy) })
         var writeBarBottomConstraint: NSLayoutConstraint?

@@ -13,6 +13,7 @@ import type {
 	ButtonChange,
 	ContinuousScroll,
 	CursorImage,
+	Deliver,
 	DisplayWish,
 	Frame,
 	KeyboardEnter,
@@ -583,4 +584,27 @@ export function validateTabletUpdate(update: TabletUpdate): TabletUpdate {
 			break;
 	}
 	return update;
+}
+
+export function validateDeliver(deliver: Deliver): Deliver {
+	switch (deliver.payload.kind) {
+		case 'text': {
+			const byteLen = utf8ByteLength(deliver.payload.text);
+			if (byteLen === 0 || byteLen > MAX_SELECTION_BYTES) {
+				throw new ProtocolError('INVALID_LENGTH', 'deliver.text');
+			}
+			if (deliver.payload.text.includes('\0')) {
+				throw new ProtocolError('DELIVER_TEXT_NUL', 'deliver.text');
+			}
+			break;
+		}
+		case 'png': {
+			const byteLen = deliver.payload.png.byteLength;
+			if (byteLen === 0 || byteLen > MAX_SELECTION_BYTES) {
+				throw new ProtocolError('INVALID_LENGTH', 'deliver.png');
+			}
+			break;
+		}
+	}
+	return deliver;
 }

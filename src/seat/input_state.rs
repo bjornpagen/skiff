@@ -5,9 +5,9 @@
 
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Button, ButtonState, ContinuousScroll, Key, KeyState, KeyboardEnter, Lock, PointerEvent,
-    Scroll, ScrollMovePhase, ScrollStop, TabletButton, TabletFrame, TabletGesture, TabletPose,
-    TabletTool, TabletUpdate, TextCommit, TextDelete,
+    Button, ButtonState, ContinuousScroll, Deliver, Key, KeyState, KeyboardEnter, Lock,
+    PointerEvent, Scroll, ScrollMovePhase, ScrollStop, TabletButton, TabletFrame, TabletGesture,
+    TabletPose, TabletTool, TabletUpdate, TextCommit, TextDelete,
 };
 use std::collections::HashSet;
 
@@ -297,6 +297,11 @@ impl InputState {
 
     /// Editing deletions are valid in any focus state (bounds verified at wire boundary).
     pub fn on_text_delete(&mut self, _delete: &TextDelete) -> Result<(), InputRefused> {
+        Ok(())
+    }
+
+    /// Atomic content delivery is valid in any focus state (bounds verified at wire boundary).
+    pub fn on_deliver(&mut self, _deliver: &Deliver) -> Result<(), InputRefused> {
         Ok(())
     }
 

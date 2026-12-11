@@ -54,6 +54,8 @@ public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringCon
     case audioSamples(UInt32)
     /// `TabletPoses.buttons` or `TabletButtons.buttons` listed the same button more than once.
     case tabletButtonsUnique
+    /// `Deliver.text` contained a NUL (`\0`) byte.
+    case deliverTextNul
 
     public var description: String {
         switch self {
@@ -107,6 +109,8 @@ public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringCon
             return "unsupported 48 kHz Opus samples: \(samples)"
         case .tabletButtonsUnique:
             return "duplicate button in tablet update"
+        case .deliverTextNul:
+            return "delivered text contains NUL"
         }
     }
 }

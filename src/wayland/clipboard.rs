@@ -68,7 +68,7 @@ pub fn lookup_selection_bytes<'a>(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::backend::{ClipboardSink, DesktopSink};
+    use crate::backend::{ClipboardSink, DeliveryOutcome, DesktopSink};
     use crate::seat::wake::{wake_pipe, Wake};
     use crate::wayland::connect_wayland;
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
@@ -94,14 +94,73 @@ mod linux {
     const MAX_CONCURRENT_WRITES: usize = 16;
     const CLIPBOARD_OWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-    struct ClipboardCommand {
-        selection: Selection,
-        ack: mpsc::SyncSender<()>,
+    enum ClipboardCommand {
+        SetSelection {
+            selection: Selection,
+            ack: mpsc::SyncSender<()>,
+        },
+        ArmDelivery {
+            selection: Selection,
+            armed_ack: mpsc::SyncSender<()>,
+            consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
+        },
     }
 
     struct NoopClipboardSink;
     impl ClipboardSink for NoopClipboardSink {
         fn set_selection(&self, _selection: Selection) {}
+    }
+
+    #[derive(Clone)]
+    enum DeliveryBridgeInner {
+        Active {
+            tx: mpsc::Sender<ClipboardCommand>,
+            wake: Arc<Wake>,
+        },
+        Noop,
+    }
+
+    /// Handle allowing the Wayland input injector to arm a `CLIPBOARD`-only selection on the
+    /// clipboard thread and observe when the focused client finishes reading its `send` pipe.
+    #[derive(Clone)]
+    pub struct WaylandDeliveryBridge(DeliveryBridgeInner);
+
+    impl WaylandDeliveryBridge {
+        pub fn arm_delivery(
+            &self,
+            selection: Selection,
+        ) -> Option<mpsc::Receiver<DeliveryOutcome>> {
+            let DeliveryBridgeInner::Active { tx, wake } = &self.0 else {
+                return None;
+            };
+            let (armed_tx, armed_rx) = mpsc::sync_channel(1);
+            let (consumed_tx, consumed_rx) = mpsc::sync_channel(1);
+            if tx
+                .send(ClipboardCommand::ArmDelivery {
+                    selection,
+                    armed_ack: armed_tx,
+                    consumed_tx,
+                })
+                .is_err()
+            {
+                log::error!("Wayland clipboard thread ended: delivery arm dropped");
+                return None;
+            }
+            wake.signal();
+            match armed_rx.recv_timeout(CLIPBOARD_OWN_TIMEOUT) {
+                Ok(()) => Some(consumed_rx),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!(
+                        "Wayland delivery clipboard arm timed out after {CLIPBOARD_OWN_TIMEOUT:?}"
+                    );
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    log::error!("Wayland clipboard thread ended while arming delivery");
+                    None
+                }
+            }
+        }
     }
 
     struct WaylandClipboardSink {
@@ -114,7 +173,7 @@ mod linux {
             let (ack_tx, ack_rx) = mpsc::sync_channel(1);
             if self
                 .tx
-                .send(ClipboardCommand {
+                .send(ClipboardCommand::SetSelection {
                     selection,
                     ack: ack_tx,
                 })
@@ -166,6 +225,13 @@ mod linux {
     }
 
     impl SourceHandle {
+        fn id(&self) -> ObjectId {
+            match self {
+                SourceHandle::Ext(s) => s.id(),
+                SourceHandle::Wlr(s) => s.id(),
+            }
+        }
+
         fn destroy(self) {
             match self {
                 SourceHandle::Ext(s) => s.destroy(),
@@ -202,14 +268,14 @@ mod linux {
         fd: OwnedFd,
         data: Arc<[u8]>,
         offset: usize,
+        on_complete: Option<mpsc::SyncSender<DeliveryOutcome>>,
     }
 
     struct ClipState {
         pending_offers: HashMap<ObjectId, Vec<String>>,
         new_selection_offer: Option<Option<OfferHandle>>,
-        send_requests: Vec<(SourceRole, String, OwnedFd)>,
-        cancelled_clipboard: bool,
-        cancelled_primary: bool,
+        send_requests: Vec<(SourceRole, ObjectId, String, OwnedFd)>,
+        cancelled_sources: Vec<(SourceRole, ObjectId)>,
         finished: bool,
     }
 
@@ -219,8 +285,7 @@ mod linux {
                 pending_offers: HashMap::new(),
                 new_selection_offer: None,
                 send_requests: Vec::new(),
-                cancelled_clipboard: false,
-                cancelled_primary: false,
+                cancelled_sources: Vec::new(),
                 finished: false,
             }
         }
@@ -335,7 +400,7 @@ mod linux {
     impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, SourceRole> for ClipState {
         fn event(
             state: &mut Self,
-            _: &ext_data_control_source_v1::ExtDataControlSourceV1,
+            proxy: &ext_data_control_source_v1::ExtDataControlSourceV1,
             event: ext_data_control_source_v1::Event,
             role: &SourceRole,
             _: &Connection,
@@ -343,12 +408,11 @@ mod linux {
         ) {
             match event {
                 ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                    state.send_requests.push((*role, mime_type, fd));
+                    state.send_requests.push((*role, proxy.id(), mime_type, fd));
                 }
-                ext_data_control_source_v1::Event::Cancelled => match role {
-                    SourceRole::Clipboard => state.cancelled_clipboard = true,
-                    SourceRole::Primary => state.cancelled_primary = true,
-                },
+                ext_data_control_source_v1::Event::Cancelled => {
+                    state.cancelled_sources.push((*role, proxy.id()));
+                }
                 _ => {}
             }
         }
@@ -419,7 +483,7 @@ mod linux {
     impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, SourceRole> for ClipState {
         fn event(
             state: &mut Self,
-            _: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+            proxy: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
             event: zwlr_data_control_source_v1::Event,
             role: &SourceRole,
             _: &Connection,
@@ -427,12 +491,11 @@ mod linux {
         ) {
             match event {
                 zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                    state.send_requests.push((*role, mime_type, fd));
+                    state.send_requests.push((*role, proxy.id(), mime_type, fd));
                 }
-                zwlr_data_control_source_v1::Event::Cancelled => match role {
-                    SourceRole::Clipboard => state.cancelled_clipboard = true,
-                    SourceRole::Primary => state.cancelled_primary = true,
-                },
+                zwlr_data_control_source_v1::Event::Cancelled => {
+                    state.cancelled_sources.push((*role, proxy.id()));
+                }
                 _ => {}
             }
         }
@@ -450,9 +513,16 @@ mod linux {
         active_fetch: Option<ActiveFetch>,
         pending_writes: Vec<PendingWrite>,
         last_published: Option<Selection>,
+        pending_delivery: Option<mpsc::SyncSender<DeliveryOutcome>>,
     }
 
     impl ClipboardWorker {
+        fn supersede_pending_delivery(&mut self) {
+            if let Some(tx) = self.pending_delivery.take() {
+                let _ = tx.try_send(DeliveryOutcome::Superseded);
+            }
+        }
+
         fn run(
             mut self,
             rx: mpsc::Receiver<ClipboardCommand>,
@@ -460,13 +530,36 @@ mod linux {
         ) -> Result<(), String> {
             loop {
                 wake.drain();
-                let mut latest = None;
-                let mut acks = Vec::new();
+                let mut pending_set: Option<(Selection, Vec<mpsc::SyncSender<()>>)> = None;
                 while let Ok(cmd) = rx.try_recv() {
-                    latest = Some(cmd.selection);
-                    acks.push(cmd.ack);
+                    match cmd {
+                        ClipboardCommand::SetSelection { selection, ack } => match &mut pending_set
+                        {
+                            Some((latest, acks)) => {
+                                *latest = selection;
+                                acks.push(ack);
+                            }
+                            None => {
+                                pending_set = Some((selection, vec![ack]));
+                            }
+                        },
+                        ClipboardCommand::ArmDelivery {
+                            selection,
+                            armed_ack,
+                            consumed_tx,
+                        } => {
+                            if let Some((sel, acks)) = pending_set.take() {
+                                self.own(sel)?;
+                                for ack in acks {
+                                    let _ = ack.try_send(());
+                                }
+                            }
+                            self.own_for_deliver(selection, consumed_tx)?;
+                            let _ = armed_ack.try_send(());
+                        }
+                    }
                 }
-                if let Some(sel) = latest {
+                if let Some((sel, acks)) = pending_set {
                     self.own(sel)?;
                     for ack in acks {
                         let _ = ack.try_send(());
@@ -557,6 +650,7 @@ mod linux {
             {
                 return Ok(());
             }
+            self.supersede_pending_delivery();
             self.last_published = Some(selection.clone());
             self.active_fetch = None;
             let qh = self.queue.handle();
@@ -622,26 +716,92 @@ mod linux {
             self.queue
                 .roundtrip(&mut self.state)
                 .map_err(|e| format!("Wayland clipboard own roundtrip: {e}"))?;
+            self.process_state()?;
+            Ok(())
+        }
+
+        fn own_for_deliver(
+            &mut self,
+            selection: Selection,
+            consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
+        ) -> Result<(), String> {
+            self.supersede_pending_delivery();
+            self.pending_delivery = Some(consumed_tx);
+            self.last_published = Some(selection.clone());
+            self.active_fetch = None;
+            let qh = self.queue.handle();
+            let mimes = wire_mimes_for_selection(&selection);
+
+            match &self.device {
+                DeviceHandle::Ext { mgr, dev } => {
+                    let clip_src = mgr.create_data_source(&qh, SourceRole::Clipboard);
+                    for m in &mimes {
+                        clip_src.offer(m.clone());
+                    }
+                    dev.set_selection(Some(&clip_src));
+                    if let Some((_, old)) = self
+                        .owned_clipboard
+                        .replace((selection, SourceHandle::Ext(clip_src)))
+                    {
+                        old.destroy();
+                    }
+                }
+                DeviceHandle::Wlr { mgr, dev } => {
+                    let clip_src = mgr.create_data_source(&qh, SourceRole::Clipboard);
+                    for m in &mimes {
+                        clip_src.offer(m.clone());
+                    }
+                    dev.set_selection(Some(&clip_src));
+                    if let Some((_, old)) = self
+                        .owned_clipboard
+                        .replace((selection, SourceHandle::Wlr(clip_src)))
+                    {
+                        old.destroy();
+                    }
+                }
+            }
+            self.pending_self_selections = self.pending_self_selections.saturating_add(1);
+            // Complete a Wayland roundtrip so the compositor registers the new clipboard source
+            // before the input thread injects the paste chord.
+            self.queue
+                .roundtrip(&mut self.state)
+                .map_err(|e| format!("Wayland delivery own roundtrip: {e}"))?;
+            self.process_state()?;
             Ok(())
         }
 
         fn process_state(&mut self) -> Result<(), String> {
-            if self.state.cancelled_clipboard {
-                self.state.cancelled_clipboard = false;
-                self.pending_self_selections = 0;
-                if let Some((_, old)) = self.owned_clipboard.take() {
-                    old.destroy();
-                }
-            }
-            if self.state.cancelled_primary {
-                self.state.cancelled_primary = false;
-                if let Some((_, old)) = self.owned_primary.take() {
-                    old.destroy();
+            for (role, id) in std::mem::take(&mut self.state.cancelled_sources) {
+                match role {
+                    SourceRole::Clipboard => {
+                        let is_current = self
+                            .owned_clipboard
+                            .as_ref()
+                            .is_some_and(|(_, src)| src.id() == id);
+                        if is_current {
+                            self.pending_self_selections = 0;
+                            if let Some((_, old)) = self.owned_clipboard.take() {
+                                old.destroy();
+                            }
+                            self.supersede_pending_delivery();
+                        }
+                    }
+                    SourceRole::Primary => {
+                        let is_current = self
+                            .owned_primary
+                            .as_ref()
+                            .is_some_and(|(_, src)| src.id() == id);
+                        if is_current {
+                            if let Some((_, old)) = self.owned_primary.take() {
+                                old.destroy();
+                            }
+                        }
+                    }
                 }
             }
 
-            for (role, mime_type, fd) in std::mem::take(&mut self.state.send_requests) {
-                self.start_outbound_write(role, &mime_type, fd);
+            for (role, source_id, mime_type, fd) in std::mem::take(&mut self.state.send_requests) {
+                self.start_outbound_write(role, source_id, &mime_type, fd);
             }
 
             if let Some(maybe_offer) = self.state.new_selection_offer.take() {
@@ -701,10 +861,28 @@ mod linux {
             Ok(())
         }
 
-        fn start_outbound_write(&mut self, role: SourceRole, mime_type: &str, fd: OwnedFd) {
-            let owned = match role {
-                SourceRole::Clipboard => self.owned_clipboard.as_ref().map(|(s, _)| s),
-                SourceRole::Primary => self.owned_primary.as_ref().map(|(s, _)| s),
+        fn start_outbound_write(
+            &mut self,
+            role: SourceRole,
+            source_id: ObjectId,
+            mime_type: &str,
+            fd: OwnedFd,
+        ) {
+            let (owned, is_current_clipboard) = match role {
+                SourceRole::Clipboard => (
+                    self.owned_clipboard
+                        .as_ref()
+                        .filter(|(_, src)| src.id() == source_id)
+                        .map(|(s, _)| s),
+                    true,
+                ),
+                SourceRole::Primary => (
+                    self.owned_primary
+                        .as_ref()
+                        .filter(|(_, src)| src.id() == source_id)
+                        .map(|(s, _)| s),
+                    false,
+                ),
             };
             let Some(sel) = owned else {
                 return;
@@ -712,10 +890,21 @@ mod linux {
             let Some(bytes) = lookup_selection_bytes(sel, mime_type) else {
                 return;
             };
+            let on_complete = if is_current_clipboard {
+                self.pending_delivery.take()
+            } else {
+                None
+            };
             let _ = fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK));
             // Fast path: most text clipboards write completely in a single non-blocking syscall.
             let offset = match nix::unistd::write(&fd, bytes) {
-                Ok(n) if n >= bytes.len() => return,
+                Ok(n) if n >= bytes.len() => {
+                    drop(fd);
+                    if let Some(tx) = on_complete {
+                        let _ = tx.try_send(DeliveryOutcome::Consumed);
+                    }
+                    return;
+                }
                 Ok(n) => n,
                 Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => 0,
                 Err(_) => return,
@@ -727,6 +916,7 @@ mod linux {
                 fd,
                 data: Arc::from(bytes),
                 offset,
+                on_complete,
             });
         }
 
@@ -811,18 +1001,28 @@ mod linux {
                     continue;
                 }
                 let mut done = false;
+                let mut succeeded = false;
                 let w = &mut self.pending_writes[i];
                 loop {
                     if w.offset >= w.data.len() {
                         done = true;
+                        succeeded = true;
                         break;
                     }
                     match nix::unistd::write(&w.fd, &w.data[w.offset..]) {
                         Ok(0) => {
                             done = true;
+                            succeeded = w.offset >= w.data.len();
                             break;
                         }
-                        Ok(n) => w.offset += n,
+                        Ok(n) => {
+                            w.offset += n;
+                            if w.offset >= w.data.len() {
+                                done = true;
+                                succeeded = true;
+                                break;
+                            }
+                        }
                         Err(nix::errno::Errno::EAGAIN) => break,
                         Err(nix::errno::Errno::EINTR) => continue,
                         Err(_) => {
@@ -832,7 +1032,13 @@ mod linux {
                     }
                 }
                 if done {
-                    self.pending_writes.swap_remove(i);
+                    let finished = self.pending_writes.swap_remove(i);
+                    drop(finished.fd);
+                    if succeeded {
+                        if let Some(tx) = finished.on_complete {
+                            let _ = tx.try_send(DeliveryOutcome::Consumed);
+                        }
+                    }
                 } else {
                     i += 1;
                 }
@@ -845,7 +1051,7 @@ mod linux {
     pub fn spawn(
         display: String,
         desk: Arc<dyn DesktopSink>,
-    ) -> Result<Arc<dyn ClipboardSink>, String> {
+    ) -> Result<(Arc<dyn ClipboardSink>, WaylandDeliveryBridge), String> {
         let conn = connect_wayland(&display)?;
         let (globals, mut queue) = registry_queue_init::<ClipState>(&conn)
             .map_err(|e| format!("Wayland clipboard registry: {e}"))?;
@@ -854,7 +1060,10 @@ mod linux {
 
         let Ok(seat) = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=9, ()) else {
             log::warn!("Wayland compositor has no wl_seat; clipboard sync disabled");
-            return Ok(Arc::new(NoopClipboardSink));
+            return Ok((
+                Arc::new(NoopClipboardSink),
+                WaylandDeliveryBridge(DeliveryBridgeInner::Noop),
+            ));
         };
 
         let device = if let Ok(mgr) = globals
@@ -873,7 +1082,10 @@ mod linux {
             log::warn!(
                 "Wayland compositor supports neither ext_data_control_v1 nor zwlr_data_control_v1; clipboard sync disabled"
             );
-            return Ok(Arc::new(NoopClipboardSink));
+            return Ok((
+                Arc::new(NoopClipboardSink),
+                WaylandDeliveryBridge(DeliveryBridgeInner::Noop),
+            ));
         };
 
         queue
@@ -896,6 +1108,7 @@ mod linux {
             active_fetch: None,
             pending_writes: Vec::new(),
             last_published: None,
+            pending_delivery: None,
         };
 
         std::thread::Builder::new()
@@ -907,9 +1120,13 @@ mod linux {
             })
             .map_err(|e| format!("no Wayland clipboard thread: {e}"))?;
 
-        Ok(Arc::new(WaylandClipboardSink { tx, wake }))
+        let delivery = WaylandDeliveryBridge(DeliveryBridgeInner::Active {
+            tx: tx.clone(),
+            wake: wake.clone(),
+        });
+        Ok((Arc::new(WaylandClipboardSink { tx, wake }), delivery))
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::spawn;
+pub use linux::{spawn, WaylandDeliveryBridge};

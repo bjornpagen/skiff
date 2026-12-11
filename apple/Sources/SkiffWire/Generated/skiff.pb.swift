@@ -1212,6 +1212,14 @@ nonisolated struct Skiff_Up: Sendable {
     set {`is` = .tablet(newValue)}
   }
 
+  var deliver: Skiff_Deliver {
+    get {
+      if case .deliver(let v)? = `is` {return v}
+      return Skiff_Deliver()
+    }
+    set {`is` = .deliver(newValue)}
+  }
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   nonisolated enum OneOf_Is: Equatable, Sendable {
@@ -1229,10 +1237,65 @@ nonisolated struct Skiff_Up: Sendable {
     case mic(Skiff_StreamWish)
     case micPacket(Skiff_AudioPacket)
     case tablet(Skiff_TabletFrame)
+    case deliver(Skiff_Deliver)
 
   }
 
   init() {}
+}
+
+/// Atomic content handoff from the viewer directly into the focused desktop window
+/// (bypassing the viewer's system clipboard). The daemon delivers the payload via the
+/// display server's native bulk-paste mechanism and, when `submit` is true and the focused
+/// window consumed the payload, taps Return.
+nonisolated struct Skiff_Deliver: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  var payload: Skiff_Deliver.OneOf_Payload? = nil
+
+  /// non-empty UTF-8 text (1..=16 MiB, no NUL bytes)
+  var text: String {
+    get {
+      if case .text(let v)? = payload {return v}
+      return String()
+    }
+    set {payload = .text(newValue)}
+  }
+
+  /// non-empty PNG bytes (1..=16 MiB)
+  var png: Data {
+    get {
+      if case .png(let v)? = payload {return v}
+      return Data()
+    }
+    set {payload = .png(newValue)}
+  }
+
+  /// tap Return after the focused window consumes the payload
+  var submit: Bool {
+    get {_submit ?? false}
+    set {_submit = newValue}
+  }
+  /// Returns true if `submit` has been explicitly set.
+  var hasSubmit: Bool {self._submit != nil}
+  /// Clears the value of `submit`. Subsequent reads from it will return its default value.
+  mutating func clearSubmit() {self._submit = nil}
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  nonisolated enum OneOf_Payload: Equatable, Sendable {
+    /// non-empty UTF-8 text (1..=16 MiB, no NUL bytes)
+    case text(String)
+    /// non-empty PNG bytes (1..=16 MiB)
+    case png(Data)
+
+  }
+
+  init() {}
+
+  fileprivate var _submit: Bool? = nil
 }
 
 nonisolated struct Skiff_TabletButtonChange: Sendable {
@@ -3759,7 +3822,7 @@ nonisolated extension Skiff_AudioActive: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Skiff_Up: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".Up"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}pointer\0\u{3}keyboard_enter\0\u{1}key\0\u{1}leave\0\u{3}text_commit\0\u{3}text_delete\0\u{1}selection\0\u{1}display\0\u{1}watch\0\u{1}took\0\u{1}audio\0\u{1}mic\0\u{3}mic_packet\0\u{1}tablet\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}pointer\0\u{3}keyboard_enter\0\u{1}key\0\u{1}leave\0\u{3}text_commit\0\u{3}text_delete\0\u{1}selection\0\u{1}display\0\u{1}watch\0\u{1}took\0\u{1}audio\0\u{1}mic\0\u{3}mic_packet\0\u{1}tablet\0\u{1}deliver\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3939,6 +4002,19 @@ nonisolated extension Skiff_Up: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
           self.`is` = .tablet(v)
         }
       }()
+      case 15: try {
+        var v: Skiff_Deliver?
+        var hadOneofValue = false
+        if let current = self.`is` {
+          hadOneofValue = true
+          if case .deliver(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.`is` = .deliver(v)
+        }
+      }()
       default: break
       }
     }
@@ -4006,6 +4082,10 @@ nonisolated extension Skiff_Up: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
       guard case .tablet(let v)? = self.`is` else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
     }()
+    case .deliver?: try {
+      guard case .deliver(let v)? = self.`is` else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
+    }()
     case nil: break
     }
     try unknownFields.traverse(visitor: &visitor)
@@ -4013,6 +4093,68 @@ nonisolated extension Skiff_Up: SwiftProtobuf.Message, SwiftProtobuf._MessageImp
 
   static func ==(lhs: Skiff_Up, rhs: Skiff_Up) -> Bool {
     if lhs.`is` != rhs.`is` {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skiff_Deliver: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".Deliver"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}text\0\u{1}png\0\u{1}submit\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.payload != nil {try decoder.handleConflictingOneOf()}
+          self.payload = .text(v)
+        }
+      }()
+      case 2: try {
+        var v: Data?
+        try decoder.decodeSingularBytesField(value: &v)
+        if let v = v {
+          if self.payload != nil {try decoder.handleConflictingOneOf()}
+          self.payload = .png(v)
+        }
+      }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self._submit) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    switch self.payload {
+    case .text?: try {
+      guard case .text(let v)? = self.payload else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 1)
+    }()
+    case .png?: try {
+      guard case .png(let v)? = self.payload else { preconditionFailure() }
+      try visitor.visitSingularBytesField(value: v, fieldNumber: 2)
+    }()
+    case nil: break
+    }
+    try { if let v = self._submit {
+      try visitor.visitSingularBoolField(value: v, fieldNumber: 3)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Skiff_Deliver, rhs: Skiff_Deliver) -> Bool {
+    if lhs.payload != rhs.payload {return false}
+    if lhs._submit != rhs._submit {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

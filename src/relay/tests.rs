@@ -4,10 +4,10 @@ use super::{access, envelope, headers, http, lane, session, ssh, ws, Flags, FLAG
 use crate::protocol::{
     decode_from_page, decode_to_page, encode_down, encode_frame, encode_from_page,
     encode_lane_opening, encode_to_page, encode_up, encode_varint, read_frame, write_frame,
-    AudioChannels, AudioPacket, AudioSamples, AudioStatus, Capability, Codec, Coding, Cursor, Down,
-    Ended, Failure, Frame, FromPage, Holds, LaneOpening, MimeType, Open, OpenTarget, ProtocolError,
-    RelayEnded, Representation, SchemaDigest, Selection, StreamWish, SurfaceAction, TabletFrame,
-    ToPage, Up, Url, WatchState, WireMessage, MAX_MESSAGE,
+    AudioChannels, AudioPacket, AudioSamples, AudioStatus, Capability, Codec, Coding, Cursor,
+    Deliver, Down, Ended, Failure, Frame, FromPage, Holds, LaneOpening, MimeType, Open, OpenTarget,
+    ProtocolError, RelayEnded, Representation, SchemaDigest, Selection, StreamWish, SurfaceAction,
+    TabletFrame, ToPage, Up, Url, WatchState, WireMessage, MAX_MESSAGE,
 };
 use crate::xorshift::Xorshift;
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -1502,6 +1502,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
             AudioChannels::Mono,
         ))),
         FromPage::Up(Up::Tablet(TabletFrame::ProximityOut)),
+        FromPage::Up(Up::Deliver(Deliver::text("relay handoff", true).unwrap())),
         FromPage::OpenLane(LaneOpening {
             capability: cap,
             holds: Holds::Through(77),
@@ -1527,7 +1528,8 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
                     | Up::Audio(_)
                     | Up::Mic(_)
                     | Up::MicPacket(_)
-                    | Up::Tablet(_) => assert_eq!(took, None),
+                    | Up::Tablet(_)
+                    | Up::Deliver(_) => assert_eq!(took, None),
                 }
             }
             (envelope::PageFrame::OpenLane { raw }, FromPage::OpenLane(lo)) => {

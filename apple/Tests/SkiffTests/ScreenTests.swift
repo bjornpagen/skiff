@@ -414,13 +414,39 @@ import Testing
         #expect(state == .muted)
     }
 
+    @MainActor
+    @Test func screenControllerDeliverReturnsFalseWhenUnboundAndForwardsWhenBound() {
+        let controller = SkiffScreenController()
+        #expect(!controller.deliverText("hello", submit: true))
+        #expect(!controller.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false))
+
+        var recordedText: (String, Bool)?
+        var recordedPNG: (Data, Bool)?
+        controller.onDeliverText = { text, submit in
+            recordedText = (text, submit)
+            return true
+        }
+        controller.onDeliverPNG = { data, submit in
+            recordedPNG = (data, submit)
+            return true
+        }
+
+        let png = Data([0x89, 0x50, 0x4E, 0x47])
+        #expect(controller.deliverText("ship it", submit: true))
+        #expect(recordedText?.0 == "ship it" && recordedText?.1 == true)
+        #expect(controller.deliverPNG(png, submit: false))
+        #expect(recordedPNG?.0 == png && recordedPNG?.1 == false)
+    }
+
     #if canImport(AppKit) && !canImport(UIKit)
         @MainActor
-        @Test func macAppKitSkiffViewControllerLoadsFlippedScreenView() {
+        @Test func macAppKitSkiffViewControllerLoadsFlippedScreenViewAndDeliverRequiresOpenSession() {
             let vc = SkiffViewController()
             let view = vc.view
             #expect(view.isFlipped)
             #expect(view.wantsLayer)
+            #expect(!vc.deliverText("hello", submit: true))
+            #expect(!vc.deliverPNG(Data([0x89, 0x50, 0x4E, 0x47]), submit: false))
             vc.detach(clearPicture: true)
             vc.close()
         }

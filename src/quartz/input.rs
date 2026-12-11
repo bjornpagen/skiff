@@ -10,12 +10,15 @@
 use super::ffi::*;
 use super::tablet::QuartzTablet;
 use super::DisplayGeometry;
-use crate::backend::DetentAccumulator;
+use crate::backend::{
+    plan_paste_chord, plan_submit_enter, ChordStep, ClipboardSink, DetentAccumulator, PasteChord,
+    DELIVER_SUBMIT_SETTLE,
+};
 use crate::event::{self, DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Button, ButtonState, ContinuousScroll, DiscreteScroll, Key, KeyState, KeyboardEnter, Lock,
-    PointerEvent, Scroll, ScrollMovePhase, ScrollStop, TextCommit, TextDelete,
+    Button, ButtonState, ContinuousScroll, Deliver, DiscreteScroll, Key, KeyState, KeyboardEnter,
+    Lock, PointerEvent, Scroll, ScrollMovePhase, ScrollStop, TextCommit, TextDelete,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -123,6 +126,7 @@ pub const fn mouse_button_spec(button: Button) -> (u32, u32, u32, usize) {
 
 struct QuartzInjector {
     geometry: Arc<Mutex<DisplayGeometry>>,
+    clipboard: Arc<dyn ClipboardSink>,
     // Declared BEFORE `src` so `tablet` drops while `src` is still retained.
     tablet: QuartzTablet,
     src: CGEventSourceRef,
@@ -141,7 +145,10 @@ struct QuartzInjector {
 unsafe impl Send for QuartzInjector {}
 
 impl QuartzInjector {
-    fn open(geometry: Arc<Mutex<DisplayGeometry>>) -> Result<Self, String> {
+    fn open(
+        geometry: Arc<Mutex<DisplayGeometry>>,
+        clipboard: Arc<dyn ClipboardSink>,
+    ) -> Result<Self, String> {
         // SAFETY: creates a HID-state CoreGraphics event source owned until `Drop`.
         let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
         if src.is_null() {
@@ -155,6 +162,7 @@ impl QuartzInjector {
         let tablet = QuartzTablet::open(src);
         Ok(Self {
             geometry,
+            clipboard,
             tablet,
             src,
             pos: initial_pos,
@@ -480,6 +488,41 @@ impl QuartzInjector {
         }
     }
 
+    fn all_held_usages(&self) -> HashSet<KeyUsage> {
+        let mut held = self.held_keys.clone();
+        held.extend(self.held_modifiers.keys().copied());
+        held
+    }
+
+    fn apply_chord_steps(&mut self, steps: &[ChordStep]) {
+        for &step in steps {
+            if let Some((vk, mask)) = modifier_spec(step.usage) {
+                if step.pressed {
+                    self.held_modifiers.insert(step.usage, (vk, mask));
+                } else {
+                    self.held_modifiers.remove(&step.usage);
+                }
+                self.post_flags_changed(vk);
+            } else if let Some(vk) = step.usage.mac_virtual_key() {
+                let flags = (self.modifier_flags() & !kCGEventFlagMaskAlphaShift)
+                    | extra_key_flags(step.usage);
+                self.post_key(vk, step.pressed, flags, false);
+            }
+        }
+    }
+
+    fn handle_deliver(&mut self, deliver: Deliver) {
+        let submit = deliver.submit();
+        self.clipboard.set_selection(deliver.into_selection());
+        let paste_steps = plan_paste_chord(PasteChord::CmdV, &self.all_held_usages());
+        self.apply_chord_steps(&paste_steps);
+        if submit {
+            std::thread::sleep(DELIVER_SUBMIT_SETTLE);
+            let enter_steps = plan_submit_enter(&self.all_held_usages());
+            self.apply_chord_steps(&enter_steps);
+        }
+    }
+
     fn release_all(&mut self) {
         let geom = self.geom();
         self.tablet.release_all(geom, 0);
@@ -537,6 +580,7 @@ impl Inject for QuartzInjector {
             DesktopInput::Key(key) => self.handle_key(key),
             DesktopInput::TextCommit(commit) => self.handle_text_commit(commit),
             DesktopInput::TextDelete(delete) => self.handle_text_delete(delete),
+            DesktopInput::Deliver(deliver) => self.handle_deliver(deliver),
             DesktopInput::ReleaseAll => self.release_all(),
         }
     }
@@ -558,7 +602,10 @@ impl Drop for QuartzInjector {
 }
 
 /// Spawns the macOS Quartz input injection thread.
-pub fn spawn(geometry: Arc<Mutex<DisplayGeometry>>) -> Result<Input, String> {
-    let inj = QuartzInjector::open(geometry)?;
+pub fn spawn(
+    geometry: Arc<Mutex<DisplayGeometry>>,
+    clipboard: Arc<dyn ClipboardSink>,
+) -> Result<Input, String> {
+    let inj = QuartzInjector::open(geometry, clipboard)?;
     event::spawn(move || inj)
 }

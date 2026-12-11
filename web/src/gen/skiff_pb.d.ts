@@ -741,6 +741,12 @@ export declare type Up = Message<"skiff.Up"> & {
      */
     value: TabletFrame;
     case: "tablet";
+  } | {
+    /**
+     * @generated from field: skiff.Deliver deliver = 15;
+     */
+    value: Deliver;
+    case: "deliver";
   } | { case: undefined; value?: undefined };
 };
 
@@ -749,6 +755,50 @@ export declare type Up = Message<"skiff.Up"> & {
  * Use `create(UpSchema)` to create a new message.
  */
 export declare const UpSchema: GenMessage<Up>;
+
+/**
+ * Atomic content handoff from the viewer directly into the focused desktop window
+ * (bypassing the viewer's system clipboard). The daemon delivers the payload via the
+ * display server's native bulk-paste mechanism and, when `submit` is true and the focused
+ * window consumed the payload, taps Return.
+ *
+ * @generated from message skiff.Deliver
+ */
+export declare type Deliver = Message<"skiff.Deliver"> & {
+  /**
+   * @generated from oneof skiff.Deliver.payload
+   */
+  payload: {
+    /**
+     * non-empty UTF-8 text (1..=16 MiB, no NUL bytes)
+     *
+     * @generated from field: string text = 1;
+     */
+    value: string;
+    case: "text";
+  } | {
+    /**
+     * non-empty PNG bytes (1..=16 MiB)
+     *
+     * @generated from field: bytes png = 2;
+     */
+    value: Uint8Array;
+    case: "png";
+  } | { case: undefined; value?: undefined };
+
+  /**
+   * tap Return after the focused window consumes the payload
+   *
+   * @generated from field: bool submit = 3;
+   */
+  submit: boolean;
+};
+
+/**
+ * Describes the message skiff.Deliver.
+ * Use `create(DeliverSchema)` to create a new message.
+ */
+export declare const DeliverSchema: GenMessage<Deliver>;
 
 /**
  * @generated from message skiff.TabletButtonChange

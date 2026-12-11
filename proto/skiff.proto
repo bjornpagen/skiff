@@ -182,7 +182,20 @@ message Up {
     StreamWish mic = 12;
     AudioPacket mic_packet = 13;
     TabletFrame tablet = 14;
+    Deliver deliver = 15;
   }
+}
+
+// Atomic content handoff from the viewer directly into the focused desktop window
+// (bypassing the viewer's system clipboard). The daemon delivers the payload via the
+// display server's native bulk-paste mechanism and, when `submit` is true and the focused
+// window consumed the payload, taps Return.
+message Deliver {
+  oneof payload {
+    string text = 1;                // non-empty UTF-8 text (1..=16 MiB, no NUL bytes)
+    bytes png = 2;                  // non-empty PNG bytes (1..=16 MiB)
+  }
+  bool submit = 3;                  // tap Return after the focused window consumes the payload
 }
 
 // ---------------------------------------------------------------------------

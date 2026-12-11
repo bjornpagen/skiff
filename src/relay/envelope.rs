@@ -60,7 +60,7 @@ pub fn parse_from_page(bytes: &[u8]) -> Result<PageFrame<'_>, ProtocolError> {
 /// Validates the outer `Up` oneof envelope without copying inner payloads, returning
 /// `Some(version)` when the message is `Up::Took`.
 fn inspect_up_envelope(bytes: &[u8]) -> Result<Option<u32>, ProtocolError> {
-    const UP_FIELDS: RangeInclusive<u32> = 1..=14;
+    const UP_FIELDS: RangeInclusive<u32> = 1..=15;
     if bytes.len() > MAX_MESSAGE {
         return Err(ProtocolError::OverMaxMessage {
             len: bytes.len() as u64,
@@ -88,12 +88,12 @@ fn inspect_up_envelope(bytes: &[u8]) -> Result<Option<u32>, ProtocolError> {
             let (payload, trailing) = read_len_bytes(rest)?;
             (Some(inspect_took(payload)?), trailing)
         }
-        1..=9 | 13..=14 => {
+        1..=9 | 13..=15 => {
             require_wire_type(wire_type, 2)?;
             let (_payload, trailing) = read_len_bytes(rest)?;
             (None, trailing)
         }
-        0 | 15.. => return Err(ProtocolError::UnknownField),
+        0 | 16.. => return Err(ProtocolError::UnknownField),
     };
     if !trailing.is_empty() {
         let (next_field, _, _) = read_tag(trailing)?;

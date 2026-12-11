@@ -2,8 +2,8 @@
 //
 // Freezes the active WKWebView viewport into a Retina snapshot underneath a transparent
 // pencil-only PKCanvasView (0 ms 120 Hz ProMotion ink), provides a one-tap Red Pen / Vector
-// Eraser toggle in the action pill, and composites a crisp lossless PNG (< 16 MiB) directly
-// to the desktop clipboard with zero iOS paste prompt.
+// Eraser toggle in the action pill, and composites a crisp lossless PNG (< 16 MiB) delivered
+// directly to the active desktop window.
 import PencilKit
 import SwiftUI
 import UIKit
@@ -328,22 +328,60 @@ private struct SurfaceMarkupCanvasRepresentable: UIViewRepresentable {
 
 // MARK: - SwiftUI Overlay & Floating Action Pill
 
-/// Full-viewport Red-Pen Markup canvas paired with an ultra-minimal floating Liquid-Glass pill.
+/// Full-viewport Red-Pen Markup canvas paired with a top mode banner and minimal bottom pill.
 struct SurfaceMarkupOverlay: View {
     let session: SurfaceMarkupSession
     let bottomInset: CGFloat
     var onToggleTool: (() -> Void)? = nil
     let onCancel: () -> Void
-    let onSyncImage: () -> Void
+    let onSendImage: () -> Void
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            SurfaceMarkupCanvasRepresentable(session: session)
+        SurfaceMarkupCanvasRepresentable(session: session)
+            .overlay(alignment: .top) {
+                modeBanner
+                    .padding(.top, 12)
+            }
+            .overlay(alignment: .bottom) {
+                actionPill
+                    .padding(.bottom, max(bottomInset, 14) + 6)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
-            actionPill
-                .padding(.bottom, max(bottomInset, 14) + 6)
+    private var modeBanner: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 8, height: 8)
+                Text("Red-Pen Markup")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("· Scroll locked")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.2))
+                .frame(width: 0.5, height: 14)
+
+            Button("Cancel", action: onCancel)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+                .buttonStyle(.plain)
+                .disabled(session.isExporting)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.regular.tint(Color.red.opacity(0.24)), in: .capsule)
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.red.opacity(0.45), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     private var actionPill: some View {
@@ -377,16 +415,16 @@ struct SurfaceMarkupOverlay: View {
                     .buttonStyle(.plain)
                     .disabled(session.isExporting)
 
-                Button(action: onSyncImage) {
+                Button(action: onSendImage) {
                     HStack(spacing: 5) {
                         if session.isExporting {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Image(systemName: "arrow.up.doc")
+                            Image(systemName: "arrow.up.circle.fill")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        Text("Sync Image")
+                        Text("Send Image")
                             .font(.subheadline.weight(.semibold))
                     }
                     .padding(.horizontal, 13)

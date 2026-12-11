@@ -656,6 +656,84 @@ pub enum Up {
     Mic(StreamWish),
     MicPacket(AudioPacket),
     Tablet(TabletFrame),
+    Deliver(Deliver),
+}
+
+/// Payload carried by a [`Deliver`] handoff: UTF-8 text or raw PNG bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliverPayload {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+/// Atomic content handoff from the viewer directly into the focused desktop window
+/// (`1..=16 MiB`; text payloads disallow NUL bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deliver {
+    payload: DeliverPayload,
+    submit: bool,
+}
+
+impl Deliver {
+    pub const MAX_BYTES: usize = MAX_SELECTION_BYTES;
+
+    pub fn text(text: impl Into<String>, submit: bool) -> Result<Self, ProtocolError> {
+        let text = text.into();
+        if text.is_empty() || text.len() > Self::MAX_BYTES {
+            return Err(ProtocolError::InvalidLength("deliver.text"));
+        }
+        if text.contains('\0') {
+            return Err(ProtocolError::DeliverTextNul);
+        }
+        Ok(Self {
+            payload: DeliverPayload::Text(text),
+            submit,
+        })
+    }
+
+    pub fn png(png: Vec<u8>, submit: bool) -> Result<Self, ProtocolError> {
+        if png.is_empty() || png.len() > Self::MAX_BYTES {
+            return Err(ProtocolError::InvalidLength("deliver.png"));
+        }
+        Ok(Self {
+            payload: DeliverPayload::Png(png),
+            submit,
+        })
+    }
+
+    pub fn payload(&self) -> &DeliverPayload {
+        &self.payload
+    }
+
+    pub const fn submit(&self) -> bool {
+        self.submit
+    }
+
+    pub const fn is_text(&self) -> bool {
+        matches!(self.payload, DeliverPayload::Text(_))
+    }
+
+    /// Converts this delivery payload into a single-representation clipboard [`Selection`]
+    /// (`"text/plain"` or `"image/png"`).
+    pub fn into_selection(self) -> Selection {
+        let rep = match self.payload {
+            DeliverPayload::Text(s) => {
+                Representation::text(MimeType::parse("text/plain").expect("valid static MIME"), s)
+                    .expect("validated Deliver text fits Selection")
+            }
+            DeliverPayload::Png(b) => {
+                Representation::bytes(MimeType::parse("image/png").expect("valid static MIME"), b)
+                    .expect("validated Deliver png fits Selection")
+            }
+        };
+        Selection::new(vec![rep]).expect("single validated representation forms Selection")
+    }
+
+    /// Clones this delivery payload into a single-representation clipboard [`Selection`]
+    /// (`"text/plain"` or `"image/png"`).
+    pub fn to_selection(&self) -> Selection {
+        self.clone().into_selection()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -176,6 +176,18 @@ private func decodeTabletGesture(_ value: Skiff_TabletGesture) -> TabletGesture 
     }
 }
 
+private func decodeDeliver(_ m: Skiff_Deliver) throws(ProtocolError) -> Deliver {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    guard let payload = m.payload else { throw .missingOneof("deliver.payload") }
+    guard m.hasSubmit else { throw .missingRequired("deliver.submit") }
+    switch payload {
+    case .text(let text):
+        return try Deliver(text: text, submit: m.submit)
+    case .png(let png):
+        return try Deliver(png: png, submit: m.submit)
+    }
+}
+
 private func decodeTabletButtonChange(_ m: Skiff_TabletButtonChange) throws(ProtocolError)
     -> TabletButtonChange
 {
@@ -726,7 +738,7 @@ private func decodeDownMessage(_ m: Skiff_Down) throws(ProtocolError) -> Down {
 }
 
 private func decodeUpMessage(_ m: Skiff_Up) throws(ProtocolError) -> Up {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...14, enumFields: [11, 12])
+    try checkUnknownFields(m.unknownFields, knownFields: 1...15, enumFields: [11, 12])
     guard let isCase = m.is else { throw .missingOneof("up.is") }
     switch isCase {
     case .pointer(let p):
@@ -758,6 +770,8 @@ private func decodeUpMessage(_ m: Skiff_Up) throws(ProtocolError) -> Up {
         return .micPacket(try decodeAudioPacket(p))
     case .tablet(let tf):
         return .tablet(try decodeTabletFrame(tf))
+    case .deliver(let d):
+        return .deliver(try decodeDeliver(d))
     }
 }
 
