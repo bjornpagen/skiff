@@ -521,21 +521,12 @@ impl Injector {
                         "X11 delivery Ctrl+V unconsumed after {DELIVER_FALLBACK_WAIT:?}; retrying Ctrl+Shift+V"
                     );
                     self.emit_paste_chord(PasteChord::CtrlShiftV);
-                    match consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING) {
-                        Ok(o) => Some(o),
-                        Err(
-                            mpsc::RecvTimeoutError::Timeout
-                            | mpsc::RecvTimeoutError::Disconnected,
-                        ) => None,
-                    }
+                    consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING).ok()
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
         } else {
-            match consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT) {
-                Ok(o) => Some(o),
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => None,
-            }
+            consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT).ok()
         };
 
         match outcome {

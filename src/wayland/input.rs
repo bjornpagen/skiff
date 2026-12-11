@@ -978,24 +978,13 @@ mod linux {
                             "Wayland delivery Ctrl+Shift+V unconsumed after {DELIVER_FALLBACK_WAIT:?}; retrying Ctrl+V"
                         );
                         self.emit_paste_chord(PasteChord::CtrlV);
-                        match consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING) {
-                            Ok(o) => Some(o),
-                            Err(
-                                mpsc::RecvTimeoutError::Timeout
-                                | mpsc::RecvTimeoutError::Disconnected,
-                            ) => None,
-                        }
+                        consumed_rx.recv_timeout(DELIVER_FALLBACK_REMAINING).ok()
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
                 }
             } else {
                 self.emit_paste_chord(PasteChord::CtrlV);
-                match consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT) {
-                    Ok(o) => Some(o),
-                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                        None
-                    }
-                }
+                consumed_rx.recv_timeout(DELIVER_CONSUME_TIMEOUT).ok()
             };
 
             match outcome {
