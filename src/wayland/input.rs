@@ -3,7 +3,7 @@
 //! - **Apple Pencil Pro / Stylus**: uses shared [`crate::uinput::VirtualTablet`] so
 //!   `libinput` delivers native `wp_tablet_tool_v2` pressure, tilt X/Y, barrel roll (`ABS_Z`),
 //!   hover (`ABS_DISTANCE`), pen/eraser switching, and all 3 barrel buttons (falling back to
-//!   pointer motion, buttons, and F14/F15 shortcut key taps if `/dev/uinput` is inaccessible).
+//!   pointer motion + primary/secondary buttons if `/dev/uinput` is inaccessible).
 //! - **Pointer / Keyboard / Scroll**: uses `reis::ei` when `LIBEI_SOCKET` is available, or
 //!   shared [`crate::uinput::VirtualPointer`] (`REL_WHEEL_HI_RES` / `REL_HWHEEL_HI_RES`) +
 //!   [`crate::uinput::VirtualKeyboard`] (`KeyUsage::evdev()`) so headless Sway, Labwc,
@@ -829,7 +829,6 @@ mod linux {
                 match op {
                     FallbackPointerOp::Move(pt) => self.emit_fallback_motion(pt, w, h),
                     FallbackPointerOp::Button(btn, down) => self.emit_fallback_button(btn, down),
-                    FallbackPointerOp::KeyTap(usage) => self.emit_fallback_key_tap(usage),
                 }
             }
         }
@@ -856,16 +855,6 @@ mod linux {
                     ei.pointer_frame();
                 }
                 PointerKeyboardBackend::Uinput { pointer, .. } => pointer.button(button, state),
-            }
-        }
-
-        fn emit_fallback_key_tap(&mut self, usage: KeyUsage) {
-            match &mut self.backend {
-                PointerKeyboardBackend::Ei(ei) => {
-                    ei.drain_events();
-                    ei.tap(usage);
-                }
-                PointerKeyboardBackend::Uinput { keyboard, .. } => keyboard.tap(usage),
             }
         }
 

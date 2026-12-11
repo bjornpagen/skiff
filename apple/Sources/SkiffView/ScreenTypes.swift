@@ -36,7 +36,7 @@ public struct SessionAttachment: Sendable {
         transport: any Transport,
         diagnostics: Diagnostics = .off,
         pace: Pace = .full,
-        audioEnabled: Bool = true,
+        audioEnabled: Bool = false,
         micEnabled: Bool = false,
         decoder: @escaping DecoderFactory = { show in VideoToolboxAV1Decoder(show: show) },
         onLive: @escaping @MainActor @Sendable () -> Void = {},
@@ -65,11 +65,6 @@ public final class SkiffScreenController {
     var onSyncClipboard: (@MainActor (_ text: String?) -> Void)?
     var onSyncClipboardPNG: (@MainActor (_ pngData: Data) -> Void)?
     var onAudioPreferences: (@MainActor (_ audioEnabled: Bool, _ micEnabled: Bool) -> Void)?
-
-    /// Optional local interceptor for Apple Pencil Double-Tap over the desktop screen.
-    /// Return `true` if handled locally (e.g. toggling an open in-app web surface), or
-    /// `false` to forward raw `Up.tablet(.gesture(.doubleTap))` to the remote desktop.
-    public var onPencilDoubleTap: (@MainActor () -> Bool)?
 
     public init() {}
 
@@ -126,6 +121,50 @@ enum AudioPlaybackState: Equatable {
 
     var isEnabledForForeground: Bool {
         self == .enabled
+    }
+
+    /// Applies the authoritative Settings preference. Disabling audio unconditionally transitions
+    /// to `.muted` (overriding `.backgroundSilenced` and `.unavailable`), so returning to the
+    /// foreground can never revive audio after it was turned off in Settings.
+    mutating func applyPreference(enabled: Bool, inBackground: Bool) {
+        if enabled {
+            switch self {
+            case .unavailable:
+                self = .unavailable(restoreOnReconnect: true)
+            case .muted, .enabled, .backgroundSilenced:
+                self = inBackground ? .backgroundSilenced : .enabled
+            }
+        } else {
+            self = .muted
+        }
+    }
+
+    /// Silences desktop audio while backgrounded, returning `true` when `.wantsAudio(false)` should
+    /// be sent to the daemon.
+    mutating func silenceForBackground() -> Bool {
+        switch self {
+        case .enabled:
+            self = .backgroundSilenced
+            return true
+        case .unavailable(restoreOnReconnect: true):
+            return true
+        case .muted, .backgroundSilenced, .unavailable(restoreOnReconnect: false):
+            return false
+        }
+    }
+
+    /// Resumes desktop audio on foreground activation if still enabled, returning `true` when
+    /// `.wantsAudio(true)` should be sent to the daemon.
+    mutating func resumeForForeground() -> Bool {
+        switch self {
+        case .backgroundSilenced:
+            self = .enabled
+            return true
+        case .enabled, .unavailable(restoreOnReconnect: true):
+            return true
+        case .muted, .unavailable(restoreOnReconnect: false):
+            return false
+        }
     }
 
     /// Resets transient session unavailability and background suspension before starting a

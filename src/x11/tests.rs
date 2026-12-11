@@ -242,10 +242,6 @@ fn pointer_coordinates_buttons_scroll_discrete_fallback_and_xi2_packet() {
 #[test]
 fn x11_key_planning_and_lock_masks() {
     assert_eq!(x_keycode(KeyUsage::KeyA), 30 + 8);
-    assert_eq!(x_keycode(KeyUsage::F14), 192);
-    assert_eq!(x_keycode(KeyUsage::F15), 193);
-    assert!(!SAFE_SCRATCH.contains(&x_keycode(KeyUsage::F14)));
-    assert!(!SAFE_SCRATCH.contains(&x_keycode(KeyUsage::F15)));
     assert_eq!(x_keycode(KeyUsage::F24), 194 + 8);
     assert!(is_modifier(KeyUsage::ShiftLeft));
     assert!(!is_modifier(KeyUsage::KeyA));

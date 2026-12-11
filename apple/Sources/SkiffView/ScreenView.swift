@@ -93,6 +93,7 @@
         /// Self-heals if UIKit ends or cancels a `UITouch` without delivering `touchesEnded`,
         /// and checks the live `UIHoverGestureRecognizer` state so stuck palm isolation is
         /// unrepresentable.
+        @MainActor
         struct PencilTrackingState {
             final class WeakTouch {
                 weak var touch: UITouch?
@@ -224,14 +225,19 @@
         lazy var controlStack = UIStackView(
             arrangedSubviews: [keyBarControl, keyboardControl])
         lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
+        lazy var writeBar = WriteBar(
+            onSend: { [weak self] text in self?.sendWriteBarText(text) },
+            onDismiss: { [weak self] in self?.showWriteBar(false) })
+        var writeBarBottomConstraints: [NSLayoutConstraint] = []
+        var writeBarAboveControlsConstraint: NSLayoutConstraint?
         let room = UILayoutGuide()
 
         var pointer = Pointer()
         var tablet = Tablet()
         var pencilTracking = PencilTrackingState()
+        var pencilScrollClutch = PencilScrollClutch.off
+        var lastPencilHoverLocation: CGPoint?
         lazy var pencilInteraction = UIPencilInteraction(delegate: self)
-        lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
-        var onPencilDoubleTap: (@MainActor () -> Bool)?
         var presses: [UIGestureRecognizer: (FingerGesture.Press, Button)] = [:]
         var slides: [UIPanGestureRecognizer: FingerGesture.Slide] = [:]
         var longPressRecognizers: [UILongPressGestureRecognizer] = []
@@ -239,7 +245,7 @@
 
         let audioPlayer = AudioPlayer()
         let micCapture = MicCapture()
-        var audioState = AudioPlaybackState.enabled
+        var audioState = AudioPlaybackState.muted
         var micState = MicrophoneState.off
 
         enum ClipboardReadState {
@@ -339,6 +345,8 @@
             mousePasteGate = .idle
             indirectMouse.releasePress()
             pencilTracking.reset()
+            _ = pencilScrollClutch.cancel()
+            lastPencilHoverLocation = nil
             fingerPanAnchor = nil
             _ = keyboard.leave()
             _ = pointer.leave()
@@ -350,6 +358,9 @@
         /// and `Driver.run` completion so audio, mic, clipboard, input, presenter, cursor, and
         /// pace cleanup can never diverge.
         private func teardownSession(notifyEnd: End?, clearPicture: Bool) {
+            if let cancelScroll = pencilScrollClutch.cancel() {
+                emitPencilClutchScroll(cancelScroll)
+            }
             let previous = running
             running = .detached
 
@@ -378,6 +389,9 @@
             }
 
             if clearPicture {
+                if !writeBar.isHidden {
+                    showWriteBar(false)
+                }
                 presenter.clearLastSample()
                 showing = .nothing(.open)
                 pictureLayer.isHidden = true

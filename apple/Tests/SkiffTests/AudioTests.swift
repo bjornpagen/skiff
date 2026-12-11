@@ -372,4 +372,169 @@ import Testing
         player.endSession(id: 1)
         #expect(coord.mode == .inactive)
     }
+
+    @Test func audioPlayerSilenceGateKeepsSessionInactiveOnSilenceWakesOnSoundAndSleepsAfterTwoSeconds()
+        throws
+    {
+        final class FakeAudioBackend: AudioPlayerBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var running = false
+            private var starts = 0
+            private var stops = 0
+
+            var isRunning: Bool {
+                lock.withLock { running }
+            }
+
+            var startCount: Int {
+                lock.withLock { starts }
+            }
+
+            var stopCount: Int {
+                lock.withLock { stops }
+            }
+
+            var configurationChangeObject: AnyObject? { nil }
+
+            func start(
+                render: @escaping @Sendable (
+                    UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int
+                ) -> Void
+            ) throws {
+                _ = render
+                lock.withLock {
+                    running = true
+                    starts += 1
+                }
+            }
+
+            func stop() {
+                lock.withLock {
+                    if running {
+                        running = false
+                        stops += 1
+                    }
+                }
+            }
+
+            func simulateEngineDrop() {
+                lock.withLock {
+                    running = false
+                }
+            }
+        }
+
+        final class ModeLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [AudioSessionMode] = []
+            func append(_ mode: AudioSessionMode) { lock.withLock { items.append(mode) } }
+            var snapshot: [AudioSessionMode] { lock.withLock { items } }
+        }
+
+        let log = ModeLog()
+        let coord = AudioSessionCoordinator { mode in log.append(mode) }
+        let backend = FakeAudioBackend()
+        let player = AudioPlayer(session: coord, backend: backend)
+        player.beginSession(id: 7)
+
+        let encoder = try OpusEncoder(channels: .stereo, samples: .ms10)
+        let frameLen = Int(AudioSamples.ms10.count)  // 480 frames = 10 ms at 48 kHz
+        let zeroPCM = [Float](repeating: 0, count: frameLen * 2)
+        let subThresholdPCM = [Float](repeating: 4e-5, count: frameLen * 2)
+        var ptsIndex: UInt64 = 0
+
+        func makePacket(pcm: [Float]) throws -> AudioPacket {
+            let opus = try encoder.encode(interleavedPCM: pcm)
+            let packet = try AudioPacket(
+                ptsUs: ptsIndex * 10_000,
+                samples: .ms10,
+                channels: .stereo,
+                opus: opus)
+            ptsIndex += 1
+            return packet
+        }
+
+        // 1. Continuous PipeWire silence (zeros & sub-threshold noise) must NEVER activate
+        //    AVAudioEngine or AVAudioSession (leaving Wispr Flow completely undisturbed).
+        for i in 0..<50 {
+            let pcm = i % 2 == 0 ? zeroPCM : subThresholdPCM
+            player.processSync(try makePacket(pcm: pcm), sessionID: 7)
+        }
+        #expect(coord.mode == .inactive)
+        #expect(!backend.isRunning)
+        #expect(backend.startCount == 0)
+
+        // 2. Route / configuration-change recovery while silence-gated MUST NOT wake Core Audio.
+        player.scheduleRecovery()
+        player.drainDecodeQueue()
+        #expect(coord.mode == .inactive)
+        #expect(!backend.isRunning)
+        #expect(backend.startCount == 0)
+
+        // 3. First audible packet wakes AVAudioEngine + AVAudioSession (.playback) immediately.
+        for f in 0..<5 {
+            let pcm = Self.sineWave(channels: .stereo, startFrame: f * frameLen, frameCount: frameLen)
+            player.processSync(try makePacket(pcm: pcm), sessionID: 7)
+        }
+        #expect(coord.mode == .playback)
+        #expect(backend.isRunning)
+        #expect(backend.startCount == 1)
+
+        // 4. Route/config drop while actively playing DOES recover cleanly.
+        backend.simulateEngineDrop()
+        player.scheduleRecovery()
+        player.drainDecodeQueue()
+        #expect(coord.mode == .playback)
+        #expect(backend.isRunning)
+        #expect(backend.startCount == 2)
+
+        // 5. Less than 2.0 s of silence (1.5 s = 150 packets) keeps playback active;
+        //    a fresh audible burst resets the silence window.
+        for _ in 0..<150 {
+            player.processSync(try makePacket(pcm: zeroPCM), sessionID: 7)
+        }
+        #expect(coord.mode == .playback)
+        #expect(backend.isRunning)
+
+        for f in 0..<3 {
+            let pcm = Self.sineWave(channels: .stereo, startFrame: f * frameLen, frameCount: frameLen)
+            player.processSync(try makePacket(pcm: pcm), sessionID: 7)
+        }
+        #expect(coord.mode == .playback)
+
+        // 6. >= 2.0 s (96,000 frames = 200 × 10 ms packets, plus a tiny margin for Opus LPC
+        //    ring-down after the sine burst) automatically sleeps Core Audio & returns
+        //    AudioSessionCoordinator to .inactive.
+        for _ in 0..<180 {
+            player.processSync(try makePacket(pcm: zeroPCM), sessionID: 7)
+        }
+        #expect(coord.mode == .playback)
+
+        for _ in 0..<35 {
+            player.processSync(try makePacket(pcm: zeroPCM), sessionID: 7)
+        }
+        #expect(coord.mode == .inactive)
+        #expect(!backend.isRunning)
+
+        // 7. Recovery after returning to silence-gated MUST NOT wake Core Audio.
+        player.scheduleRecovery()
+        player.drainDecodeQueue()
+        #expect(coord.mode == .inactive)
+        #expect(!backend.isRunning)
+        #expect(backend.startCount == 2)
+
+        // 8. A new audible packet wakes playback again cleanly, and muting deactivates immediately.
+        for f in 0..<3 {
+            let pcm = Self.sineWave(channels: .stereo, startFrame: f * frameLen, frameCount: frameLen)
+            player.processSync(try makePacket(pcm: pcm), sessionID: 7)
+        }
+        #expect(coord.mode == .playback)
+        #expect(backend.isRunning)
+        #expect(backend.startCount == 3)
+
+        player.setMuted(true)
+        #expect(coord.mode == .inactive)
+        #expect(!backend.isRunning)
+        #expect(log.snapshot == [.playback, .inactive, .playback, .inactive])
+    }
 }

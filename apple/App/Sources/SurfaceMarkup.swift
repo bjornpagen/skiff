@@ -1,9 +1,9 @@
 // Native PencilKit Red-Pen markup overlay for Skiff's in-app WKWebView surface.
 //
 // Freezes the active WKWebView viewport into a Retina snapshot underneath a transparent
-// pencil-only PKCanvasView (0 ms 120 Hz ProMotion ink), supports Apple Pencil Pro Double-Tap
-// toggling between Red Pen and Vector Eraser, and composites a crisp lossless PNG (< 16 MiB)
-// directly to the desktop clipboard with zero iOS paste prompt.
+// pencil-only PKCanvasView (0 ms 120 Hz ProMotion ink), provides a one-tap Red Pen / Vector
+// Eraser toggle in the action pill, and composites a crisp lossless PNG (< 16 MiB) directly
+// to the desktop clipboard with zero iOS paste prompt.
 import PencilKit
 import SwiftUI
 import UIKit
@@ -205,15 +205,11 @@ final class SurfaceMarkupSession {
 // MARK: - PencilKit UIKit Canvas Host
 
 /// Hosts the frozen `WKWebView` snapshot beneath a transparent `PKCanvasView` locked to the
-/// snapshot's exact aspect ratio, plus a `UIPencilInteraction` for Red Pen ↔ Vector Eraser.
+/// snapshot's exact aspect ratio.
 @MainActor
-private final class SurfaceMarkupCanvasView: UIView, PKCanvasViewDelegate,
-    UIPencilInteractionDelegate
-{
+private final class SurfaceMarkupCanvasView: UIView, PKCanvasViewDelegate {
     private let imageView = UIImageView()
     private let canvasView = PKCanvasView()
-    private lazy var pencilInteraction = UIPencilInteraction(delegate: self)
-    private lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
 
     private var appliedTool: SurfaceMarkupTool?
     private var appliedRevision: UInt64 = 0
@@ -221,7 +217,6 @@ private final class SurfaceMarkupCanvasView: UIView, PKCanvasViewDelegate,
 
     var onDrawingChanged: (@MainActor (PKDrawing) -> Void)?
     var onCanvasSizeChanged: (@MainActor (CGSize) -> Void)?
-    var onPencilDoubleTap: (@MainActor (_ timestamp: TimeInterval, _ isHovering: Bool) -> Bool)?
 
     init(snapshot: UIImage) {
         super.init(frame: .zero)
@@ -244,8 +239,6 @@ private final class SurfaceMarkupCanvasView: UIView, PKCanvasViewDelegate,
         canvasView.showsVerticalScrollIndicator = false
         canvasView.delegate = self
         addSubview(canvasView)
-
-        addInteraction(pencilInteraction)
     }
 
     @available(*, unavailable)
@@ -305,25 +298,10 @@ private final class SurfaceMarkupCanvasView: UIView, PKCanvasViewDelegate,
         guard !isApplyingProgrammaticDrawing else { return }
         onDrawingChanged?(canvasView.drawing)
     }
-
-    // MARK: UIPencilInteractionDelegate
-
-    func pencilInteraction(
-        _ interaction: UIPencilInteraction,
-        didReceiveTap tap: UIPencilInteraction.Tap
-    ) {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
-        let isHovering = tap.hoverPose.map { bounds.contains($0.location) } ?? false
-        if onPencilDoubleTap?(tap.timestamp, isHovering) == true {
-            let location = tap.hoverPose?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
-            canvasFeedback.alignmentOccurred(at: location)
-        }
-    }
 }
 
 private struct SurfaceMarkupCanvasRepresentable: UIViewRepresentable {
     let session: SurfaceMarkupSession
-    let onPencilDoubleTap: @MainActor (_ timestamp: TimeInterval, _ isHovering: Bool) -> Bool
 
     func makeUIView(context: Context) -> SurfaceMarkupCanvasView {
         let view = SurfaceMarkupCanvasView(snapshot: session.snapshot)
@@ -333,7 +311,6 @@ private struct SurfaceMarkupCanvasRepresentable: UIViewRepresentable {
         view.onCanvasSizeChanged = { [weak session] size in
             session?.canvasPointSize = size
         }
-        view.onPencilDoubleTap = onPencilDoubleTap
         view.apply(
             tool: session.tool,
             drawing: session.drawing,
@@ -342,7 +319,6 @@ private struct SurfaceMarkupCanvasRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ view: SurfaceMarkupCanvasView, context: Context) {
-        view.onPencilDoubleTap = onPencilDoubleTap
         view.apply(
             tool: session.tool,
             drawing: session.drawing,
@@ -356,15 +332,13 @@ private struct SurfaceMarkupCanvasRepresentable: UIViewRepresentable {
 struct SurfaceMarkupOverlay: View {
     let session: SurfaceMarkupSession
     let bottomInset: CGFloat
-    let onPencilDoubleTap: @MainActor (_ timestamp: TimeInterval, _ isHovering: Bool) -> Bool
+    var onToggleTool: (() -> Void)? = nil
     let onCancel: () -> Void
     let onSyncImage: () -> Void
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            SurfaceMarkupCanvasRepresentable(
-                session: session,
-                onPencilDoubleTap: onPencilDoubleTap)
+            SurfaceMarkupCanvasRepresentable(session: session)
 
             actionPill
                 .padding(.bottom, max(bottomInset, 14) + 6)
@@ -375,6 +349,8 @@ struct SurfaceMarkupOverlay: View {
     private var actionPill: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 6) {
+                toolToggleButton
+
                 iconButton(
                     systemName: "arrow.uturn.backward",
                     label: "Undo",
@@ -425,6 +401,34 @@ struct SurfaceMarkupOverlay: View {
             .glassEffect(.regular, in: .capsule)
         }
         .transition(.opacity.combined(with: .move(edge: .bottom)))
+    }
+
+    private var toolToggleButton: some View {
+        let isEraser = session.tool == .vectorEraser
+        let disabled = session.isExporting
+        return Button {
+            if let onToggleTool {
+                onToggleTool()
+            } else {
+                _ = session.toggleTool()
+            }
+        } label: {
+            Image(systemName: isEraser ? "eraser" : "pencil.tip")
+                .font(.subheadline.weight(isEraser ? .semibold : .medium))
+                .frame(width: 32, height: 32)
+                .background(
+                    isEraser ? Color.white.opacity(0.22) : Color.clear,
+                    in: .circle)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(
+            disabled
+                ? AnyShapeStyle(.tertiary)
+                : (isEraser ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.red)))
+        .disabled(disabled)
+        .accessibilityLabel(isEraser ? "Vector Eraser" : "Red Pen")
+        .accessibilityHint(isEraser ? "Switch to Red Pen" : "Switch to Vector Eraser")
     }
 
     @ViewBuilder

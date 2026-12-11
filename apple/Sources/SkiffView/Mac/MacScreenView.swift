@@ -287,21 +287,21 @@
         }
 
         func setAudioEnabled(_ enabled: Bool) {
-            switch (audioState, enabled) {
-            case (.muted, true), (.backgroundSilenced, true):
-                audioState = .enabled
-                audioPlayer.setMuted(false)
-                tell([.wantsAudio(true)])
-            case (.enabled, false):
-                audioState = .muted
+            let previous = audioState
+            audioState.applyPreference(enabled: enabled, inBackground: false)
+            switch audioState {
+            case .enabled:
+                if previous != .enabled {
+                    audioPlayer.setMuted(false)
+                    tell([.wantsAudio(true)])
+                }
+            case .muted:
                 audioPlayer.setMuted(true)
                 audioPlayer.stop()
-                tell([.wantsAudio(false)])
-            case (.backgroundSilenced, false):
-                audioState = .muted
-                audioPlayer.setMuted(true)
-                audioPlayer.stop()
-            case (.muted, false), (.enabled, true), (.unavailable, _):
+                if previous != .muted {
+                    tell([.wantsAudio(false)])
+                }
+            case .backgroundSilenced, .unavailable:
                 break
             }
         }

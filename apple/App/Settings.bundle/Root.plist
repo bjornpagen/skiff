@@ -10,7 +10,7 @@
 			<key>Title</key>
 			<string>Audio</string>
 			<key>FooterText</key>
-			<string>Desktop audio plays automatically while connected. Microphone forwarding stays off unless enabled here.</string>
+			<string>Desktop audio and microphone stay off by default so iPad dictation (such as Wispr Flow) runs uninterrupted. Enable desktop audio here only when needed.</string>
 		</dict>
 		<dict>
 			<key>Type</key>
@@ -20,7 +20,7 @@
 			<key>Key</key>
 			<string>SkiffAudioEnabled</string>
 			<key>DefaultValue</key>
-			<true/>
+			<false/>
 		</dict>
 		<dict>
 			<key>Type</key>

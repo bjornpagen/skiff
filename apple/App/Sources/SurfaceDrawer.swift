@@ -1104,9 +1104,6 @@ final class SurfaceState {
     /// Deduplication window preventing `UIPasteboard.changedNotification` from re-reading
     /// `UIPasteboard.general` immediately after the JS bridge already pushed the copied text.
     static let pasteboardDedupeWindow: Duration = .milliseconds(500)
-    /// Deduplication window coordinating `ScreenView` and `SurfaceDrawerPanel`
-    /// `UIPencilInteraction` delegates firing for the same Apple Pencil Pro Double-Tap event.
-    static let pencilTapDedupeWindow: Duration = .milliseconds(150)
 
     private(set) var presentation: SurfacePresentation = .hidden
     private(set) var pages: [SurfacePage] = []
@@ -1127,9 +1124,6 @@ final class SurfaceState {
     @ObservationIgnored private var markupCaptureTask: Task<Void, Never>?
     @ObservationIgnored private var markupSyncTask: Task<Void, Never>?
     @ObservationIgnored private var lastBridgeCopyInstant: ContinuousClock.Instant?
-    @ObservationIgnored private var lastDrawerPencilTapInstant: ContinuousClock.Instant?
-    @ObservationIgnored private var lastDrawerPencilTapTimestamp: TimeInterval?
-    @ObservationIgnored private var pendingDesktopCollapseToken: UInt64 = 0
 
     init(
         onPushClipboard: @escaping @MainActor (String?) -> Void,
@@ -1229,7 +1223,6 @@ final class SurfaceState {
 
     /// Collapses the drawer to the floating pill without destroying any cached `WKWebView`.
     func collapse() {
-        cancelPendingDesktopCollapse()
         cancelMarkup()
         recordExpandedPreference()
         presentation = pages.isEmpty ? .hidden : .collapsed
@@ -1237,7 +1230,6 @@ final class SurfaceState {
 
     /// Restores the drawer from the floating pill to the user's preferred expanded presentation.
     func restore() {
-        cancelPendingDesktopCollapse()
         guard let page = activePage else {
             presentation = .hidden
             return
@@ -1268,7 +1260,6 @@ final class SurfaceState {
 
     /// Closes the currently active page and tears down its `WKWebView`.
     func closeActivePage() {
-        cancelPendingDesktopCollapse()
         cancelMarkup()
         guard let current = activePage else {
             presentation = .hidden
@@ -1292,7 +1283,6 @@ final class SurfaceState {
 
     /// Closes all pages and releases every cached `WKWebView`.
     func closeAll() {
-        cancelPendingDesktopCollapse()
         cancelMarkup()
         for id in Array(slots.keys) {
             evictSlot(id)
@@ -1356,67 +1346,7 @@ final class SurfaceState {
         onOpenExternal(url)
     }
 
-    // MARK: Apple Pencil Pro Double-Tap & Red-Pen Markup
-
-    /// Handles Apple Pencil Pro Double-Tap reported by `SkiffScreen` over the desktop.
-    ///
-    /// Returns `true` when the active web surface consumes the gesture (toggling open/collapsed
-    /// or yielding to active Red-Pen markup), or `false` when no page is open so raw
-    /// `TabletGesture.doubleTap` forwards untouched to `metis-box`.
-    func handleDesktopPencilDoubleTap() -> Bool {
-        guard activePage != nil else { return false }
-        if isMarkingUp {
-            return true
-        }
-        if !isExpanded {
-            restore()
-            return true
-        }
-        if let lastDrawerTap = lastDrawerPencilTapInstant,
-            ContinuousClock.now - lastDrawerTap < Self.pencilTapDedupeWindow
-        {
-            return true
-        }
-        // Defer collapse by one main-runloop turn so if UIKit delivers the same tap to
-        // SurfaceDrawerPanel's UIPencilInteraction next (because Pencil is hovering over the
-        // web surface), the drawer cancels this collapse and enters Red-Pen Markup instead.
-        pendingDesktopCollapseToken &+= 1
-        let token = pendingDesktopCollapseToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.pendingDesktopCollapseToken == token else { return }
-            guard self.isExpanded, !self.isMarkingUp else { return }
-            self.collapse()
-        }
-        return true
-    }
-
-    /// Handles Apple Pencil Pro Double-Tap received by `SurfaceWebHostView` or
-    /// `SurfaceMarkupCanvasView`.
-    ///
-    /// - While in Red-Pen Markup: toggles Red Pen ↔ Vector Eraser.
-    /// - While hovering over the open web surface: enters Red-Pen Markup.
-    @discardableResult
-    func handleDrawerPencilDoubleTap(timestamp: TimeInterval, isHoveringOverDrawer: Bool) -> Bool {
-        guard isExpanded else { return false }
-        if let lastTimestamp = lastDrawerPencilTapTimestamp,
-            abs(timestamp - lastTimestamp) < 0.05
-        {
-            return false
-        }
-        if isMarkingUp {
-            cancelPendingDesktopCollapse()
-            lastDrawerPencilTapTimestamp = timestamp
-            lastDrawerPencilTapInstant = ContinuousClock.now
-            toggleMarkupTool()
-            return true
-        }
-        guard isHoveringOverDrawer else { return false }
-        guard beginMarkup() else { return false }
-        cancelPendingDesktopCollapse()
-        lastDrawerPencilTapTimestamp = timestamp
-        lastDrawerPencilTapInstant = ContinuousClock.now
-        return true
-    }
+    // MARK: Red-Pen Markup
 
     func toggleMarkupMode() {
         if isMarkingUp {
@@ -1434,7 +1364,6 @@ final class SurfaceState {
         else {
             return false
         }
-        cancelPendingDesktopCollapse()
         isCapturingMarkup = true
         let capturedPageID = page.id
 
@@ -1496,10 +1425,6 @@ final class SurfaceState {
             self.cancelMarkup()
             self.showToast("Image synced to desktop")
         }
-    }
-
-    private func cancelPendingDesktopCollapse() {
-        pendingDesktopCollapseToken &+= 1
     }
 
     /// Backup observer for `UIPasteboard.changedNotification` while the surface is visible,
@@ -1607,36 +1532,19 @@ final class SurfaceState {
 
 /// Lightweight container view that attaches/swaps cached `WKWebView` instances without
 /// installing any custom gesture recognizers (preserving native Apple Pencil Scribble,
-/// text selection, and smooth scrolling), plus a `UIPencilInteraction` so Double-Tap while
-/// hovering over the web surface enters Red-Pen Markup mode.
+/// text selection, and smooth scrolling).
 @MainActor
-private final class SurfaceWebHostView: UIView, UIPencilInteractionDelegate {
+private final class SurfaceWebHostView: UIView {
     private weak var hostedWebView: WKWebView?
-    private lazy var pencilInteraction = UIPencilInteraction(delegate: self)
-    private lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
-    var onPencilDoubleTap: (@MainActor (_ timestamp: TimeInterval, _ isHovering: Bool) -> Bool)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = UIColor(white: 0.08, alpha: 1)
-        addInteraction(pencilInteraction)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("SurfaceWebHostView is constructed programmatically")
-    }
-
-    func pencilInteraction(
-        _ interaction: UIPencilInteraction,
-        didReceiveTap tap: UIPencilInteraction.Tap
-    ) {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
-        let isHovering = tap.hoverPose.map { bounds.contains($0.location) } ?? false
-        if onPencilDoubleTap?(tap.timestamp, isHovering) == true {
-            let location = tap.hoverPose?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
-            canvasFeedback.alignmentOccurred(at: location)
-        }
     }
 
     func display(_ webView: WKWebView?) {
@@ -1676,22 +1584,18 @@ private final class SurfaceWebHostView: UIView, UIPencilInteractionDelegate {
 
 private struct SurfaceWebContainer: UIViewRepresentable {
     let webView: WKWebView?
-    let onPencilDoubleTap: @MainActor (_ timestamp: TimeInterval, _ isHovering: Bool) -> Bool
 
     func makeUIView(context: Context) -> SurfaceWebHostView {
         let host = SurfaceWebHostView()
-        host.onPencilDoubleTap = onPencilDoubleTap
         host.display(webView)
         return host
     }
 
     func updateUIView(_ host: SurfaceWebHostView, context: Context) {
-        host.onPencilDoubleTap = onPencilDoubleTap
         host.display(webView)
     }
 
     static func dismantleUIView(_ host: SurfaceWebHostView, coordinator: Void) {
-        host.onPencilDoubleTap = nil
         host.detachIfOwned()
     }
 }
@@ -1948,23 +1852,13 @@ private struct SurfaceDrawerPanel: View {
             }
 
             ZStack(alignment: .top) {
-                SurfaceWebContainer(
-                    webView: surface.activeWebView,
-                    onPencilDoubleTap: { timestamp, isHovering in
-                        surface.handleDrawerPencilDoubleTap(
-                            timestamp: timestamp,
-                            isHoveringOverDrawer: isHovering)
-                    })
+                SurfaceWebContainer(webView: surface.activeWebView)
 
                 if let markupSession = surface.markupSession {
                     SurfaceMarkupOverlay(
                         session: markupSession,
                         bottomInset: bottomInset,
-                        onPencilDoubleTap: { timestamp, isHovering in
-                            surface.handleDrawerPencilDoubleTap(
-                                timestamp: timestamp,
-                                isHoveringOverDrawer: isHovering)
-                        },
+                        onToggleTool: { surface.toggleMarkupTool() },
                         onCancel: { surface.cancelMarkup() },
                         onSyncImage: { surface.syncMarkupImage() })
                 }

@@ -19,7 +19,7 @@ struct SkiffApp: App {
 
     init() {
         UserDefaults.standard.register(defaults: [
-            "SkiffAudioEnabled": true,
+            "SkiffAudioEnabled": false,
             "SkiffMicEnabled": false,
         ])
     }
@@ -116,10 +116,6 @@ private struct DeskView: View {
             onOpenExternal: { url in
                 UIApplication.shared.open(url)
             })
-        controller.onPencilDoubleTap = { [weak surfaceState] in
-            guard let surfaceState else { return false }
-            return surfaceState.handleDesktopPencilDoubleTap()
-        }
         _screenController = State(initialValue: controller)
         _surface = State(initialValue: surfaceState)
     }
@@ -172,6 +168,9 @@ private struct DeskView: View {
             case .active:
                 cancelBackgroundGrace()
                 happen(.front)
+                screenController.applyAudioPreferences(
+                    audioEnabled: Self.audioEnabled,
+                    micEnabled: Self.micEnabled)
             case .background:
                 beginBackgroundGrace()
             case .inactive:
@@ -186,6 +185,15 @@ private struct DeskView: View {
         ) { _ in
             // Screen locked: tear down sockets & IOSurface immediately for zero overnight power.
             sleepNow()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+        ) { _ in
+            // Sync Settings toggles before UIScene.didActivateNotification so resumeAudioForForeground
+            // can never transiently revive audio after the user disabled it in Settings.app.
+            screenController.applyAudioPreferences(
+                audioEnabled: Self.audioEnabled,
+                micEnabled: Self.micEnabled)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)

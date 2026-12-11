@@ -272,6 +272,89 @@ private struct ReferenceDaemonInputState {
         #expect(keyboard.repeatable.isEmpty)
         #expect(keyboard.systemSaidDown(usage: .keyA).isEmpty)
     }
+
+    @Test func submitTerminalTextHandlesSingleLineMultiLineCRLFEmptyAndLongChunking() throws {
+        var keyboard = Keyboard()
+        var daemon = ReferenceDaemonInputState()
+
+        // 1. Empty / whitespace-only inputs are clean no-ops.
+        #expect(keyboard.submitTerminalText("").isEmpty)
+        #expect(keyboard.submitTerminalText("   \t\r\n  \n ").isEmpty)
+        #expect(!daemon.focused && daemon.commits.isEmpty)
+
+        // 2. Single-line trims trailing whitespace/newlines and appends Return tap.
+        let single = keyboard.submitTerminalText("claude --fix  \n\t ")
+        try daemon.apply(single)
+        #expect(
+            single == [
+                .textCommit(try TextCommit("claude --fix")),
+                .keyboardEnter(try KeyboardEnter(pressed: [], locked: [])),
+                .key(Key(usage: .enter, state: .pressed)),
+                .key(Key(usage: .enter, state: .released)),
+            ])
+        #expect(daemon.heldKeys.isEmpty)
+
+        // 3. Multi-line emits Shift+Return between lines and plain Return at end.
+        let multi = keyboard.submitTerminalText("line 1\nline 2\nline 3")
+        try daemon.apply(multi)
+        let shiftReturn: [Up] = [
+            .key(Key(usage: .shiftLeft, state: .pressed)),
+            .key(Key(usage: .enter, state: .pressed)),
+            .key(Key(usage: .enter, state: .released)),
+            .key(Key(usage: .shiftLeft, state: .released)),
+        ]
+        let enterTap: [Up] = [
+            .key(Key(usage: .enter, state: .pressed)),
+            .key(Key(usage: .enter, state: .released)),
+        ]
+        #expect(
+            multi
+                == [.textCommit(try TextCommit("line 1"))]
+                    + shiftReturn
+                    + [.textCommit(try TextCommit("line 2"))]
+                    + shiftReturn
+                    + [.textCommit(try TextCommit("line 3"))]
+                    + enterTap)
+        #expect(daemon.heldKeys.isEmpty)
+
+        // 4. CRLF, lone CR, internal blank line, and NUL stripping normalize cleanly.
+        let crlf = keyboard.submitTerminalText("alpha\r\n\r\nbeta\rgam\0ma\r\n  ")
+        try daemon.apply(crlf)
+        #expect(
+            crlf
+                == [.textCommit(try TextCommit("alpha"))]
+                    + shiftReturn
+                    + shiftReturn
+                    + [.textCommit(try TextCommit("beta"))]
+                    + shiftReturn
+                    + [.textCommit(try TextCommit("gamma"))]
+                    + enterTap)
+        #expect(daemon.heldKeys.isEmpty)
+
+        // 5. Long >4096-byte UTF-8 line splits cleanly into <=4096-byte chunks before Shift+Return.
+        let longLine = String(repeating: "é", count: 2500)  // 5000 UTF-8 bytes
+        let longUps = keyboard.submitTerminalText("\(longLine)\ntail")
+        try daemon.apply(longUps)
+        let chunkedStrings: [String] = longUps.compactMap { up in
+            if case .textCommit(let tc) = up {
+                #expect(tc.text.utf8.count <= TextCommit.maxBytes)
+                return tc.text
+            }
+            return nil
+        }
+        #expect(chunkedStrings.count == 3)
+        #expect(chunkedStrings[0] + chunkedStrings[1] == longLine)
+        #expect(chunkedStrings[2] == "tail")
+        #expect(Array(longUps.suffix(2)) == enterTap)
+        #expect(daemon.heldKeys.isEmpty)
+
+        // 6. Active KeyBar control latch does NOT hijack literal Write Bar prompts (e.g. "y").
+        keyboard.controlLatch = .next
+        let yesUps = keyboard.submitTerminalText("y")
+        try daemon.apply(yesUps)
+        #expect(yesUps == [.textCommit(try TextCommit("y"))] + enterTap)
+        #expect(daemon.heldKeys.isEmpty)
+    }
 }
 
 @Suite struct UnifiedPointerTests {
@@ -1049,5 +1132,140 @@ private struct ReferenceDaemonInputState {
             try daemon.apply(tablet.leave())
             #expect(!daemon.tabletInProximity && !daemon.tabletTipDown && daemon.tabletHeldButtons.isEmpty)
         }
+    }
+
+    @Test func pencilScrollClutchHoverTouchDeadzoneDrainCancelAndFocusLoss() throws {
+        let desk = try Desk(width: 2388, height: 1668)
+        let fit = try Fit(desk, in: WindowSize(width: 1194, height: 834), pixelsPerPoint: 2)
+        var pointer = Pointer()
+        var daemon = ReferenceDaemonInputState()
+
+        func emit(_ output: PencilScrollClutch.ScrollOutput) throws -> [Up] {
+            let ups = pointer.continuousScroll(
+                dx: output.dx,
+                dy: output.dy,
+                phase: output.phase,
+                at: output.anchor,
+                on: fit.surface,
+                of: desk)
+            try daemon.apply(ups)
+            return ups
+        }
+
+        // 1. Hover scroll: deadzone (<= 2.0 pt stays .armed), deduplication, natural direction * 1.8, clean .ended.
+        var clutch = PencilScrollClutch.off
+        let anchor = try Place(x: 500, y: 400)
+        clutch.squeezeBegan(at: anchor, hasLiveContact: false)
+        #expect(clutch == .armed(anchor: anchor))
+        #expect(clutch.isEngaged && clutch.isSuppressingTabletInput)
+
+        // Duplicate anchor and moves within 2.0 pt deadzone emit nothing.
+        let dupAnchor = clutch.moved(to: anchor)
+        let deadEdge = clutch.moved(to: try Place(x: 500, y: 398.0))
+        let deadDiag = clutch.moved(to: try Place(x: 501.4, y: 398.6))
+        #expect(dupAnchor == nil && deadEdge == nil && deadDiag == nil)
+        #expect(clutch == .armed(anchor: anchor))
+
+        // Crossing 2.0 pt deadzone transitions .armed -> .scrolling with natural scroll (-dy * 1.8).
+        let p1 = try Place(x: 500, y: 390)
+        let rawOut1 = clutch.moved(to: p1)
+        let out1 = try #require(rawOut1)
+        #expect(out1 == PencilScrollClutch.ScrollOutput(dx: 0, dy: 18.0, phase: .began, anchor: anchor))
+        #expect(clutch == .scrolling(anchor: anchor, last: p1))
+        let ups1 = try emit(out1)
+        #expect(ups1.count == 1)
+        #expect(daemon.heldButtons.isEmpty)
+
+        // Duplicate point from squeeze.changed + pencilHovered is deduplicated cleanly.
+        let dupP1 = clutch.moved(to: p1)
+        #expect(dupP1 == nil)
+
+        // Subsequent move emits .changed anchored at the original squeeze anchor.
+        let p2 = try Place(x: 505, y: 370)
+        let rawOut2 = clutch.moved(to: p2)
+        let out2 = try #require(rawOut2)
+        #expect(
+            out2
+                == PencilScrollClutch.ScrollOutput(
+                    dx: -9.0, dy: 36.0, phase: .changed, anchor: anchor))
+        _ = try emit(out2)
+
+        // Releasing squeeze while hovering emits .ended and returns directly to .off.
+        let rawEndOut = clutch.squeezeEnded(cancelled: false, hasLiveContact: false)
+        let endOut = try #require(rawEndOut)
+        #expect(endOut == PencilScrollClutch.ScrollOutput(dx: 0, dy: 0, phase: .ended, anchor: anchor))
+        let endUps = try emit(endOut)
+        #expect(endUps == [.pointer(.scroll(.continuous(.stop(.ended))))])
+        #expect(clutch == .off)
+        #expect(!clutch.isEngaged && !clutch.isSuppressingTabletInput)
+
+        // 2. Delayed anchor (hoverPose == nil on Squeeze began) establishes anchor on first move.
+        clutch.squeezeBegan(at: nil, hasLiveContact: false)
+        #expect(clutch == .armed(anchor: nil))
+        let setAnchor = clutch.moved(to: anchor)
+        #expect(setAnchor == nil)
+        #expect(clutch == .armed(anchor: anchor))
+        let rawDelayedOut = clutch.moved(to: try Place(x: 500, y: 410))
+        let delayedOut = try #require(rawDelayedOut)
+        #expect(delayedOut.phase == .began && delayedOut.dy == -18.0 && delayedOut.anchor == anchor)
+        _ = try emit(delayedOut)
+        let rawCancelSqueeze = clutch.squeezeEnded(cancelled: true, hasLiveContact: false)
+        let cancelSqueeze = try #require(rawCancelSqueeze)
+        #expect(cancelSqueeze.phase == .cancelled)
+        _ = try emit(cancelSqueeze)
+        #expect(clutch == .off)
+
+        // 3. Touch-on-glass scroll + release-while-touching transitions to .drainingTouchUntilLift
+        //    so lifting or sliding never causes a stray click or text selection!
+        clutch.squeezeBegan(at: anchor, hasLiveContact: false)
+        let touchDown = clutch.touchBegan(at: anchor)
+        #expect(touchDown.suppressed && touchDown.scroll == nil)
+        let touchDrag = clutch.touchMoved(at: try Place(x: 500, y: 420))
+        #expect(touchDrag.suppressed)
+        let dragScroll = try #require(touchDrag.scroll)
+        #expect(dragScroll.phase == .began && dragScroll.dy == -36.0)
+        _ = try emit(dragScroll)
+
+        // Release Squeeze while tip is STILL on glass -> emits .ended & enters .drainingTouchUntilLift.
+        let rawReleaseOnGlass = clutch.squeezeEnded(cancelled: false, hasLiveContact: true)
+        let releaseOnGlass = try #require(rawReleaseOnGlass)
+        #expect(releaseOnGlass.phase == .ended)
+        _ = try emit(releaseOnGlass)
+        #expect(clutch == .drainingTouchUntilLift)
+        #expect(!clutch.isEngaged && clutch.isSuppressingTabletInput)
+
+        // Sliding tip while draining emits NO scroll and stays suppressed!
+        let drainedMove = clutch.touchMoved(at: try Place(x: 500, y: 440))
+        #expect(drainedMove.suppressed && drainedMove.scroll == nil)
+        #expect(clutch == .drainingTouchUntilLift)
+
+        // Lifting tip ends drain and suppresses tablet.touchEnded; next tap works normally!
+        let suppressedLift = clutch.touchEnded()
+        #expect(suppressedLift)
+        #expect(clutch == .off)
+        let normalTap = clutch.touchBegan(at: anchor)
+        #expect(!normalTap.suppressed && normalTap.scroll == nil)
+
+        // 4. Mid-desktop-drag guard: squeezing while ALREADY touching desktop in .off does NOT hijack.
+        clutch.squeezeBegan(at: anchor, hasLiveContact: true)
+        #expect(clutch == .off)
+
+        // 5. Focus loss / teardown cancels active scroll with .cancelled and resets to .off.
+        clutch.squeezeBegan(at: anchor, hasLiveContact: false)
+        let rawBeginForCancel = clutch.moved(to: try Place(x: 500, y: 380))
+        let beginForCancel = try #require(rawBeginForCancel)
+        _ = try emit(beginForCancel)
+        let rawFocusCancel = clutch.cancel()
+        let focusCancel = try #require(rawFocusCancel)
+        #expect(focusCancel == PencilScrollClutch.ScrollOutput(dx: 0, dy: 0, phase: .cancelled, anchor: anchor))
+        let cancelUps = try emit(focusCancel)
+        #expect(cancelUps == [.pointer(.scroll(.continuous(.stop(.cancelled))))])
+        #expect(clutch == .off)
+
+        // Cancelling while .armed (before scrolling began) emits nil and resets cleanly to .off.
+        clutch.squeezeBegan(at: anchor, hasLiveContact: false)
+        let armedCancel = clutch.cancel()
+        #expect(armedCancel == nil)
+        #expect(clutch == .off)
     }
 }

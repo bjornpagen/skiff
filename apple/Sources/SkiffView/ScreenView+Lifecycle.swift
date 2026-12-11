@@ -179,6 +179,7 @@
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            updateWriteBarDocking()
             see()
             lay()
         }

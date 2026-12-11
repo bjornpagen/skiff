@@ -373,6 +373,47 @@ import Testing
         #expect(framedTransport.control is any FramedByteStream)
     }
 
+    @Test func audioPlaybackStateSettingsSyncOverridesBackgroundSilenceCleanly() {
+        var state = AudioPlaybackState.muted
+
+        // Enable in foreground -> background -> disable in Settings while backgrounded:
+        // returning to foreground must stay .muted and never revive audio!
+        state.applyPreference(enabled: true, inBackground: false)
+        #expect(state == .enabled)
+        let silenced1 = state.silenceForBackground()
+        #expect(silenced1)
+        #expect(state == .backgroundSilenced)
+
+        state.applyPreference(enabled: false, inBackground: true)
+        #expect(state == .muted)
+        let resumedWhileMuted = state.resumeForForeground()
+        #expect(!resumedWhileMuted)
+        #expect(state == .muted)
+
+        // Even if foreground resume runs before Settings sync arrives, disabling audio
+        // unconditionally overrides .enabled -> .muted.
+        state.applyPreference(enabled: true, inBackground: false)
+        let silenced2 = state.silenceForBackground()
+        #expect(silenced2)
+        let resumed2 = state.resumeForForeground()
+        #expect(resumed2)
+        #expect(state == .enabled)
+        state.applyPreference(enabled: false, inBackground: false)
+        #expect(state == .muted)
+
+        // Enabling audio while backgrounded arms .backgroundSilenced and resumes on foreground.
+        state.applyPreference(enabled: true, inBackground: true)
+        #expect(state == .backgroundSilenced)
+        let resumed3 = state.resumeForForeground()
+        #expect(resumed3)
+        #expect(state == .enabled)
+
+        // Disabling audio while .unavailable unconditionally clears restoreOnReconnect to .muted.
+        state = .unavailable(restoreOnReconnect: true)
+        state.applyPreference(enabled: false, inBackground: false)
+        #expect(state == .muted)
+    }
+
     #if canImport(AppKit) && !canImport(UIKit)
         @MainActor
         @Test func macAppKitSkiffViewControllerLoadsFlippedScreenView() {

@@ -54,12 +54,6 @@
             screen.pushClipboardPNG(pngData)
         }
 
-        /// Optional local interceptor for Apple Pencil Double-Tap over the desktop screen.
-        public var onPencilDoubleTap: (@MainActor () -> Bool)? {
-            get { screen.onPencilDoubleTap }
-            set { screen.onPencilDoubleTap = newValue }
-        }
-
         /// Applies updated desktop audio / microphone preferences from Settings live.
         public func applyAudioPreferences(audioEnabled: Bool, micEnabled: Bool) {
             screen.configureAudioPreferences(
@@ -123,9 +117,6 @@
             }
             controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
                 vc?.applyAudioPreferences(audioEnabled: audioEnabled, micEnabled: micEnabled)
-            }
-            vc.onPencilDoubleTap = { [weak controller] in
-                controller?.onPencilDoubleTap?() ?? false
             }
         }
     }

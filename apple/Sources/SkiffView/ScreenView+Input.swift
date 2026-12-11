@@ -9,6 +9,8 @@
             symbol: "keyboard.chevron.compact.down", says: "Hide keyboard", lit: false)
         static let keyboardDown = Control.Face(
             symbol: "keyboard", says: "Show keyboard", lit: false)
+        static let writeBarOpen = Control.Face(
+            symbol: "keyboard", says: "Hide write bar", lit: true)
         static let keyBarShown = Control.Face(
             symbol: "arrowkeys", says: "Hide keys", lit: true)
         static let keyBarHidden = Control.Face(
@@ -36,6 +38,10 @@
                 mousePasteGate = .awaitingClipboard(
                     button: button, at: at, stamp: stamp, released: true)
             }
+            if let cancelScroll = pencilScrollClutch.cancel() {
+                emitPencilClutchScroll(cancelScroll)
+            }
+            lastPencilHoverLocation = nil
             let hadPointer = !pointer.heldButtons.isEmpty
             let tabletUps = tablet.leave()
             indirectMouse.releasePress()
@@ -55,7 +61,9 @@
         }
 
         func takeKeys() {
-            if !entry.isFirstResponder { becomeFirstResponder() }
+            if !entry.isFirstResponder, !writeBar.isEditing {
+                becomeFirstResponder()
+            }
         }
 
         @objc func keyboardsChanged() {
@@ -66,6 +74,7 @@
                 showKeyBar(false)
                 if entry.isFirstResponder { becomeFirstResponder() }
             }
+            updateWriteBarDocking()
         }
 
         // MARK: Floating controls layout
@@ -81,7 +90,12 @@
             addSubview(waiting)
 
             keyboardControl.addTarget(
-                self, action: #selector(toggleKeyboard), for: .primaryActionTriggered)
+                self, action: #selector(toggleKeyboard(_:forEvent:)), for: .touchUpInside)
+            let keyboardLongPress = UILongPressGestureRecognizer(
+                target: self, action: #selector(keyboardControlLongPressed(_:)))
+            keyboardLongPress.minimumPressDuration = 0.4
+            keyboardControl.addGestureRecognizer(keyboardLongPress)
+
             keyBarControl.addTarget(
                 self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
 
@@ -93,11 +107,32 @@
             keyBar.translatesAutoresizingMaskIntoConstraints = false
             addSubview(keyBar)
             showKeyBar(false)
-            keyboardsChanged()
+
+            writeBar.translatesAutoresizingMaskIntoConstraints = false
+            writeBar.isHidden = true
+            addSubview(writeBar)
 
             let resting = controlStack.bottomAnchor.constraint(
                 equalTo: layoutMarginsGuide.bottomAnchor)
             resting.priority = .defaultHigh
+
+            let writeBarPreferredWidth = writeBar.widthAnchor.constraint(
+                equalToConstant: WriteBar.maxWidth)
+            writeBarPreferredWidth.priority = .defaultHigh
+
+            let writeBarRestingBottom = writeBar.bottomAnchor.constraint(
+                equalTo: layoutMarginsGuide.bottomAnchor)
+            writeBarRestingBottom.priority = .defaultHigh
+            let writeBarMaxBottom = writeBar.bottomAnchor.constraint(
+                lessThanOrEqualTo: layoutMarginsGuide.bottomAnchor)
+            let writeBarAboveKeyboard = keyboardLayoutGuide.topAnchor.constraint(
+                greaterThanOrEqualToSystemSpacingBelow: writeBar.bottomAnchor,
+                multiplier: 1)
+            writeBarBottomConstraints = [
+                writeBarRestingBottom, writeBarMaxBottom, writeBarAboveKeyboard,
+            ]
+            writeBarAboveControlsConstraint = controlStack.topAnchor.constraint(
+                equalToSystemSpacingBelow: writeBar.bottomAnchor, multiplier: 1)
 
             NSLayoutConstraint.activate([
                 waiting.centerXAnchor.constraint(equalTo: room.centerXAnchor),
@@ -118,10 +153,46 @@
                 keyBar.trailingAnchor.constraint(equalTo: controlStack.trailingAnchor),
                 keyBar.leadingAnchor.constraint(
                     greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
+                writeBar.centerXAnchor.constraint(equalTo: centerXAnchor),
+                writeBar.leadingAnchor.constraint(
+                    greaterThanOrEqualTo: layoutMarginsGuide.leadingAnchor),
+                writeBar.trailingAnchor.constraint(
+                    lessThanOrEqualTo: layoutMarginsGuide.trailingAnchor),
+                writeBar.widthAnchor.constraint(lessThanOrEqualToConstant: WriteBar.maxWidth),
+                writeBarPreferredWidth,
             ])
+
+            keyboardsChanged()
         }
 
-        @objc private func toggleKeyboard() {
+        func updateWriteBarDocking() {
+            let controlsVisible = !keyboardControl.isHidden || !keyBarControl.isHidden
+            let clearancePerSide = Control.side * 2 + 44
+            let fitsBesideControls = bounds.width >= WriteBar.maxWidth + 2 * clearancePerSide
+            let dockAboveControls = controlsVisible && !fitsBesideControls
+
+            if dockAboveControls {
+                if writeBarAboveControlsConstraint?.isActive != true {
+                    NSLayoutConstraint.deactivate(writeBarBottomConstraints)
+                    writeBarAboveControlsConstraint?.isActive = true
+                }
+            } else if writeBarBottomConstraints.first?.isActive != true
+                || writeBarAboveControlsConstraint?.isActive == true
+            {
+                writeBarAboveControlsConstraint?.isActive = false
+                NSLayoutConstraint.activate(writeBarBottomConstraints)
+            }
+        }
+
+        @objc private func toggleKeyboard(_ sender: UIControl, forEvent event: UIEvent?) {
+            let isPencilTap = event?.allTouches?.contains(where: { $0.type == .pencil }) == true
+            if isPencilTap {
+                toggleWriteBar()
+                return
+            }
+            if !writeBar.isHidden {
+                showWriteBar(false)
+            }
             if !hasHardwareKeyboard, !entry.isFirstResponder {
                 entry.becomeFirstResponder()
             } else {
@@ -129,11 +200,56 @@
             }
         }
 
+        @objc private func keyboardControlLongPressed(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began else { return }
+            toggleWriteBar()
+        }
+
+        private func toggleWriteBar() {
+            showWriteBar(writeBar.isHidden)
+        }
+
+        func showWriteBar(_ shown: Bool) {
+            if shown {
+                if entry.isFirstResponder {
+                    becomeFirstResponder()
+                }
+                if !keyBar.isHidden {
+                    showKeyBar(false)
+                }
+                writeBar.isHidden = false
+                updateWriteBarDocking()
+                keyboardControl.face = Self.writeBarOpen
+            } else {
+                let wasEditing = writeBar.isEditing
+                writeBar.finishEditing()
+                writeBar.isHidden = true
+                keyboardControl.face = entry.isFirstResponder ? Self.keyboardUp : Self.keyboardDown
+                if wasEditing, !entry.isFirstResponder {
+                    becomeFirstResponder()
+                }
+            }
+        }
+
+        func sendWriteBarText(_ raw: String) {
+            boostPace()
+            if case .open = running {
+                let ups = keyboard.submitTerminalText(raw)
+                if !ups.isEmpty {
+                    say(ups, .event(.typed, Stopwatch.began()))
+                }
+            }
+            showWriteBar(false)
+        }
+
         @objc private func toggleKeyBar() {
             showKeyBar(keyBar.isHidden)
         }
 
         func showKeyBar(_ shown: Bool) {
+            if shown, !writeBar.isHidden {
+                showWriteBar(false)
+            }
             keyBar.isHidden = !shown
             if !shown {
                 keyboard.controlLatch = .off
@@ -180,7 +296,11 @@
         }
 
         func entryFocused(_ active: Bool) {
-            keyboardControl.face = active ? Self.keyboardUp : Self.keyboardDown
+            if active, !writeBar.isHidden {
+                showWriteBar(false)
+            }
+            keyboardControl.face =
+                active ? Self.keyboardUp : (writeBar.isHidden ? Self.keyboardDown : Self.writeBarOpen)
             if !active { releaseFocus() }
         }
 

@@ -13,6 +13,9 @@
             if !keyBar.isHidden, keyBar.frame.contains(point) {
                 return true
             }
+            if !writeBar.isHidden, writeBar.frame.contains(point) {
+                return true
+            }
             return false
         }
 
@@ -21,6 +24,7 @@
             if view is UIControl { return true }
             if view.isDescendant(of: controlStack) { return true }
             if !keyBar.isHidden, view.isDescendant(of: keyBar) { return true }
+            if !writeBar.isHidden, view.isDescendant(of: writeBar) { return true }
             return false
         }
 
@@ -40,8 +44,10 @@
                 return false
             }
             // Palm isolation: reject direct finger touches ONLY while Apple Pencil is
-            // genuinely touching or actively hovering right now.
-            if touch.type == .direct, pencilTracking.shouldRejectPalm() {
+            // genuinely touching, hovering, or actively engaged in Scroll Clutch right now.
+            if touch.type == .direct,
+                pencilTracking.shouldRejectPalm() || pencilScrollClutch != .off
+            {
                 return false
             }
             return true
@@ -160,19 +166,49 @@
             drawCursor()
         }
 
-        // MARK: Apple Pencil Pro Hover (zOffset + Spherical Tilt + Barrel Roll)
+        // MARK: Apple Pencil Pro Hover & Scroll Clutch (zOffset + Spherical Tilt + Barrel Roll)
+
+        func emitPencilClutchScroll(_ output: PencilScrollClutch.ScrollOutput) {
+            withLiveDesktop(.event(.scroll, Stopwatch.began())) { surface, desk in
+                pointer.continuousScroll(
+                    dx: output.dx,
+                    dy: output.dy,
+                    phase: output.phase,
+                    at: output.anchor,
+                    on: surface,
+                    of: desk)
+            }
+        }
+
+        private func handlePencilClutchMove(at point: CGPoint) {
+            guard let place = try? Place(x: point.x, y: point.y),
+                let output = pencilScrollClutch.moved(to: place)
+            else { return }
+            emitPencilClutchScroll(output)
+        }
 
         @objc private func pencilHovered(_ hover: UIHoverGestureRecognizer) {
             switch hover.state {
             case .began, .changed:
                 let at = hover.location(in: self)
-                if isOverChrome(at) {
+                if !pencilScrollClutch.isEngaged, isOverChrome(at) {
+                    lastPencilHoverLocation = nil
                     pencilTracking.hoverChanged(active: false)
-                    withLiveDesktop { _, _ in tablet.hoverExited() }
+                    if !pencilScrollClutch.isSuppressingTabletInput {
+                        withLiveDesktop { _, _ in tablet.hoverExited() }
+                    }
                     return
                 }
+                lastPencilHoverLocation = at
                 let isBegin = hover.state == .began
                 pencilTracking.hoverChanged(active: true)
+                if pencilScrollClutch.isEngaged {
+                    handlePencilClutchMove(at: at)
+                    return
+                }
+                if pencilScrollClutch.isSuppressingTabletInput {
+                    return
+                }
                 let az = hover.azimuthUnitVector(in: self)
                 let zOffset = Double(hover.zOffset)
                 let altitude = Double(hover.altitudeAngle)
@@ -198,8 +234,11 @@
                     return tablet.hoverMoved(poses: [pose])
                 }
             case .ended, .cancelled, .failed:
+                lastPencilHoverLocation = nil
                 pencilTracking.hoverChanged(active: false)
-                withLiveDesktop { _, _ in tablet.hoverExited() }
+                if !pencilScrollClutch.isSuppressingTabletInput {
+                    withLiveDesktop { _, _ in tablet.hoverExited() }
+                }
             case .possible:
                 break
             @unknown default:
@@ -207,47 +246,43 @@
             }
         }
 
-        // MARK: Apple Pencil Pro Squeeze & Double-Tap (UIPencilInteractionDelegate)
+        // MARK: Apple Pencil Pro Squeeze Scroll Clutch (UIPencilInteractionDelegate)
 
         func pencilInteraction(
             _ interaction: UIPencilInteraction,
             didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze
         ) {
             guard UIPencilInteraction.preferredSqueezeAction != .ignore else { return }
-            let hoverPose = squeeze.hoverPose
-            // Never fire UICanvasFeedbackGenerator on Squeeze: Apple Pencil Pro already fires
-            // its native hardware squeeze haptic automatically.
             switch squeeze.phase {
             case .began:
-                withLiveDesktop { surface, desk in
-                    let pose = hoverPose.flatMap { Self.pose(from: $0, on: surface, of: desk) }
-                    return tablet.squeezeBegan(hoverPose: pose)
+                let rawLocation = squeeze.hoverPose?.location ?? lastPencilHoverLocation
+                if let rawLocation, !pencilScrollClutch.isEngaged, isOverChrome(rawLocation) {
+                    return
                 }
+                if let rawLocation {
+                    lastPencilHoverLocation = rawLocation
+                }
+                let anchor = rawLocation.flatMap { try? Place(x: $0.x, y: $0.y) }
+                pencilScrollClutch.squeezeBegan(
+                    at: anchor, hasLiveContact: pencilTracking.isTouching())
             case .changed:
-                guard !pencilTracking.hasLiveContact, let hoverPose else { return }
-                withLiveDesktop { surface, desk in
-                    guard let pose = Self.pose(from: hoverPose, on: surface, of: desk) else {
-                        return []
-                    }
-                    return tablet.hoverMoved(poses: [pose])
-                }
+                guard pencilScrollClutch.isEngaged,
+                    let rawLocation = squeeze.hoverPose?.location
+                else { return }
+                lastPencilHoverLocation = rawLocation
+                handlePencilClutchMove(at: rawLocation)
             case .ended, .cancelled:
-                withLiveDesktop { surface, desk in
-                    let pose = hoverPose.flatMap { Self.pose(from: $0, on: surface, of: desk) }
-                    var ups = tablet.squeezeEnded(hoverPose: pose)
-                    if !pencilTracking.shouldRejectPalm() {
-                        ups += tablet.leave()
-                    }
-                    return ups
+                let cancelled = squeeze.phase == .cancelled
+                if let output = pencilScrollClutch.squeezeEnded(
+                    cancelled: cancelled, hasLiveContact: pencilTracking.isTouching())
+                {
+                    emitPencilClutchScroll(output)
                 }
             @unknown default:
-                withLiveDesktop { surface, desk in
-                    let pose = hoverPose.flatMap { Self.pose(from: $0, on: surface, of: desk) }
-                    var ups = tablet.squeezeEnded(hoverPose: pose)
-                    if !pencilTracking.shouldRejectPalm() {
-                        ups += tablet.leave()
-                    }
-                    return ups
+                if let output = pencilScrollClutch.squeezeEnded(
+                    cancelled: true, hasLiveContact: pencilTracking.isTouching())
+                {
+                    emitPencilClutchScroll(output)
                 }
             }
         }
@@ -255,40 +290,7 @@
         func pencilInteraction(
             _ interaction: UIPencilInteraction,
             didReceiveTap tap: UIPencilInteraction.Tap
-        ) {
-            guard UIPencilInteraction.preferredTapAction != .ignore else { return }
-            let feedbackLocation = tap.hoverPose?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
-            // Subtle tactile confirmation on Double-Tap (either local hook or remote TabletGesture.doubleTap).
-            canvasFeedback.alignmentOccurred(at: feedbackLocation)
-            if onPencilDoubleTap?() == true {
-                return
-            }
-            withLiveDesktop { _, _ in
-                tablet.doubleTap()
-            }
-        }
-
-        private static func pose(
-            from pose: UIPencilHoverPose,
-            on surface: Surface,
-            of desk: Desk
-        ) -> TabletPose? {
-            guard let place = try? Place(x: pose.location.x, y: pose.location.y) else { return nil }
-            let az = pose.azimuthUnitVector
-            return Tablet.poseFromPencil(
-                at: place,
-                force: 0,
-                maximumPossibleForce: 0,
-                zOffset: Double(pose.zOffset),
-                altitudeAngle: Double(pose.altitudeAngle),
-                azimuthX: Double(az.dx),
-                azimuthY: Double(az.dy),
-                rollAngle: Double(pose.rollAngle),
-                dtUs: 0,
-                tipDown: false,
-                on: surface,
-                of: desk)
-        }
+        ) {}
 
         // MARK: 240 Hz Coalesced Pencil & Indirect Mouse Touches
 
@@ -401,6 +403,11 @@
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if writeBar.isEditing,
+                touches.allSatisfy({ !isChromeView($0.view) && !isOverChrome($0.location(in: self)) })
+            {
+                writeBar.finishEditing()
+            }
             takeKeys()
             boostPace()
             let stamp: Stamp = event.map { .event(.pointer, $0.timestamp) } ?? .untimed
@@ -411,6 +418,18 @@
             }
             if let pencil = pencilTouch(in: touches), !isOverChrome(pencil.location(in: self)) {
                 pencilTracking.contactBegan(pencil)
+                let loc = pencil.preciseLocation(in: self)
+                if let place = try? Place(x: loc.x, y: loc.y) {
+                    let handling = pencilScrollClutch.touchBegan(at: place)
+                    if handling.suppressed {
+                        if let output = handling.scroll {
+                            emitPencilClutchScroll(output)
+                        }
+                        return
+                    }
+                } else if pencilScrollClutch.isSuppressingTabletInput {
+                    return
+                }
                 withLiveDesktop(stamp) { surface, desk in
                     let poses = buildPencilPoses(
                         for: pencil, event: event, on: surface, of: desk)
@@ -425,6 +444,18 @@
             }
             if let pencil = pencilTouch(in: touches) {
                 pencilTracking.contactBegan(pencil)
+                let loc = pencil.preciseLocation(in: self)
+                if let place = try? Place(x: loc.x, y: loc.y) {
+                    let handling = pencilScrollClutch.touchMoved(at: place)
+                    if handling.suppressed {
+                        if let output = handling.scroll {
+                            emitPencilClutchScroll(output)
+                        }
+                        return
+                    }
+                } else if pencilScrollClutch.isSuppressingTabletInput {
+                    return
+                }
                 withLiveDesktop { surface, desk in
                     let poses = buildPencilPoses(
                         for: pencil, event: event, on: surface, of: desk)
@@ -434,7 +465,9 @@
         }
 
         override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
-            guard let pencil = pencilTouch(in: touches), pencilTracking.isActiveContact(pencil)
+            guard !pencilScrollClutch.isSuppressingTabletInput,
+                let pencil = pencilTouch(in: touches),
+                pencilTracking.isActiveContact(pencil)
             else { return }
             let loc = pencil.preciseLocation(in: self)
             let az = pencil.azimuthUnitVector(in: self)
@@ -483,6 +516,9 @@
             }
             if let pencil = pencilTouch(in: touches) {
                 pencilTracking.contactEnded()
+                if pencilScrollClutch.touchEnded() {
+                    return
+                }
                 withLiveDesktop { surface, desk in
                     let poses = buildPencilPoses(
                         for: pencil, event: event, on: surface, of: desk)
@@ -499,6 +535,7 @@
             guard case .open = running else {
                 indirectMouse.releasePress()
                 pencilTracking.contactEnded()
+                _ = pencilScrollClutch.cancel()
                 tablet.reset()
                 drawCursor()
                 return
@@ -514,6 +551,9 @@
             }
             if pencilTouch(in: touches) != nil {
                 pencilTracking.contactEnded()
+                if pencilScrollClutch.touchEnded() {
+                    return
+                }
                 var ups = tablet.touchCancelled()
                 if !pencilTracking.isHovering {
                     ups += tablet.leave()

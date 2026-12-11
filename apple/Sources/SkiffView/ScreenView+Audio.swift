@@ -5,7 +5,7 @@
     import UIKit
 
     extension ScreenView {
-        /// Applies the session's Settings preferences for desktop audio (ON by default) and
+        /// Applies the session's Settings preferences for desktop audio (OFF by default) and
         /// microphone forwarding (OFF by default). Audio & mic controls live in Settings rather
         /// than floating side buttons over the desktop.
         func configureAudioPreferences(
@@ -13,18 +13,29 @@
             micEnabled: Bool,
             liveSync: Bool = false
         ) {
-            if audioEnabled {
-                if case .unavailable = audioState {
-                    audioState = .unavailable(restoreOnReconnect: true)
-                } else {
-                    audioState = sceneActivity == .background ? .backgroundSilenced : .enabled
-                }
-                if liveSync, audioState == .enabled {
+            audioState.applyPreference(
+                enabled: audioEnabled,
+                inBackground: sceneActivity == .background)
+            switch audioState {
+            case .enabled:
+                if liveSync {
                     audioPlayer.setMuted(false)
                     tell([.wantsAudio(true)])
                 }
-            } else {
-                audioState = .muted
+            case .muted:
+                audioPlayer.setMuted(true)
+                audioPlayer.stop()
+                if liveSync {
+                    tell([.wantsAudio(false)])
+                }
+            case .backgroundSilenced:
+                audioPlayer.setMuted(true)
+                audioPlayer.stop()
+            case .unavailable(restoreOnReconnect: true):
+                if liveSync, sceneActivity != .background {
+                    tell([.wantsAudio(true)])
+                }
+            case .unavailable(restoreOnReconnect: false):
                 audioPlayer.setMuted(true)
                 audioPlayer.stop()
                 if liveSync {
@@ -67,34 +78,20 @@
                 say([.mic(.off)])
             }
 
+            audioPlayer.setMuted(true)
             audioPlayer.stop()
-            switch audioState {
-            case .enabled:
-                audioState = .backgroundSilenced
+            if audioState.silenceForBackground() {
                 tell([.wantsAudio(false)])
-            case .unavailable(restoreOnReconnect: true):
-                tell([.wantsAudio(false)])
-            case .muted, .backgroundSilenced, .unavailable(restoreOnReconnect: false):
-                break
             }
         }
 
-        /// Resumes desktop audio when returning to foreground if it was enabled before
-        /// backgrounding.
+        /// Resumes desktop audio when returning to foreground if it is still enabled.
         func resumeAudioForForeground() {
-            switch audioState {
-            case .backgroundSilenced:
-                audioState = .enabled
+            guard audioState.resumeForForeground() else { return }
+            if audioState == .enabled {
                 audioPlayer.setMuted(false)
-                tell([.wantsAudio(true)])
-            case .enabled:
-                audioPlayer.setMuted(false)
-                tell([.wantsAudio(true)])
-            case .unavailable(restoreOnReconnect: true):
-                tell([.wantsAudio(true)])
-            case .muted, .unavailable(restoreOnReconnect: false):
-                break
             }
+            tell([.wantsAudio(true)])
         }
 
         func updateAudioStatus(_ status: AudioStatus, sessionID: UInt64) {
@@ -102,6 +99,7 @@
             switch status {
             case .unavailable:
                 audioState = .unavailable(restoreOnReconnect: audioState.isControlLit)
+                audioPlayer.setMuted(true)
                 audioPlayer.stop()
             case .off, .active:
                 if case .unavailable(let restore) = audioState {
