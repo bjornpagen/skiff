@@ -231,6 +231,7 @@
         var pencilTracking = PencilTrackingState()
         lazy var pencilInteraction = UIPencilInteraction(delegate: self)
         lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
+        var onPencilDoubleTap: (@MainActor () -> Bool)?
         var presses: [UIGestureRecognizer: (FingerGesture.Press, Button)] = [:]
         var slides: [UIPanGestureRecognizer: FingerGesture.Slide] = [:]
         var longPressRecognizers: [UILongPressGestureRecognizer] = []

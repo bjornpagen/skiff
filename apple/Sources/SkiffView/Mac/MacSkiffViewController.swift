@@ -1,5 +1,6 @@
 #if canImport(AppKit) && !canImport(UIKit)
     import AppKit
+    import Foundation
     import Skiff
     import SkiffVideoToolbox
     import SkiffWire
@@ -55,6 +56,12 @@
         public func pushClipboardText(_ text: String? = nil) {
             screen.pushClipboardText(text)
         }
+
+        /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
+        /// session.
+        public func pushClipboardPNG(_ pngData: Data) {
+            screen.pushClipboardPNG(pngData)
+        }
     }
 
     /// SwiftUI wrapper for the single-lifetime macOS `SkiffViewController`.
@@ -100,6 +107,9 @@
             }
             controller?.onSyncClipboard = { [weak vc] text in
                 vc?.pushClipboardText(text)
+            }
+            controller?.onSyncClipboardPNG = { [weak vc] pngData in
+                vc?.pushClipboardPNG(pngData)
             }
             controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
                 vc?.setAudioEnabled(audioEnabled)

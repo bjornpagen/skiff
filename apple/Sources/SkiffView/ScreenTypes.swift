@@ -63,7 +63,13 @@ public struct SessionAttachment: Sendable {
 public final class SkiffScreenController {
     var onDetach: (@MainActor (_ clearPicture: Bool) -> Void)?
     var onSyncClipboard: (@MainActor (_ text: String?) -> Void)?
+    var onSyncClipboardPNG: (@MainActor (_ pngData: Data) -> Void)?
     var onAudioPreferences: (@MainActor (_ audioEnabled: Bool, _ micEnabled: Bool) -> Void)?
+
+    /// Optional local interceptor for Apple Pencil Double-Tap over the desktop screen.
+    /// Return `true` if handled locally (e.g. toggling an open in-app web surface), or
+    /// `false` to forward raw `Up.tablet(.gesture(.doubleTap))` to the remote desktop.
+    public var onPencilDoubleTap: (@MainActor () -> Bool)?
 
     public init() {}
 
@@ -78,6 +84,12 @@ public final class SkiffScreenController {
     /// for instant, zero-prompt clipboard handoff to the desktop.
     public func pushClipboardText(_ text: String? = nil) {
         onSyncClipboard?(text)
+    }
+
+    /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
+    /// session (and records the local pasteboard write so automatic sync won't prompt).
+    public func pushClipboardPNG(_ pngData: Data) {
+        onSyncClipboardPNG?(pngData)
     }
 
     /// Applies updated desktop audio / microphone preferences from Settings live.

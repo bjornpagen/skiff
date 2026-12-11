@@ -37,7 +37,7 @@ enum ScrollMethod {
 }
 
 /// Algebraic X11 stylus injection strategy: native kernel `/dev/uinput` tablet when
-/// accessible, or clean core-pointer motion + primary/secondary button mapping otherwise.
+/// accessible, or clean core-pointer motion, button, and shortcut-key fallback otherwise.
 enum TabletInjector {
     Uinput(VirtualTablet),
     CorePointer(TabletPointerFallback),
@@ -262,6 +262,9 @@ impl Injector {
                 }
                 FallbackPointerOp::Button(btn, down) => {
                     self.set_core_button(btn, down);
+                }
+                FallbackPointerOp::KeyTap(usage) => {
+                    self.tap_usage(usage);
                 }
             }
         }

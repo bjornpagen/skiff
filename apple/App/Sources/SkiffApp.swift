@@ -106,15 +106,22 @@ private struct DeskView: View {
         self.folder = folder
         self.mounter = mounter
         let controller = SkiffScreenController()
+        let surfaceState = SurfaceState(
+            onPushClipboard: { text in
+                controller.pushClipboardText(text)
+            },
+            onPushClipboardPNG: { pngData in
+                controller.pushClipboardPNG(pngData)
+            },
+            onOpenExternal: { url in
+                UIApplication.shared.open(url)
+            })
+        controller.onPencilDoubleTap = { [weak surfaceState] in
+            guard let surfaceState else { return false }
+            return surfaceState.handleDesktopPencilDoubleTap()
+        }
         _screenController = State(initialValue: controller)
-        _surface = State(
-            initialValue: SurfaceState(
-                onPushClipboard: { text in
-                    controller.pushClipboardText(text)
-                },
-                onOpenExternal: { url in
-                    UIApplication.shared.open(url)
-                }))
+        _surface = State(initialValue: surfaceState)
     }
 
     private var activeSession: SessionAttachment? {

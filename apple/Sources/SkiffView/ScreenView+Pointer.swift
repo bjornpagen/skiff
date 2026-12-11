@@ -258,11 +258,14 @@
         ) {
             guard UIPencilInteraction.preferredTapAction != .ignore else { return }
             let feedbackLocation = tap.hoverPose?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+            // Subtle tactile confirmation on Double-Tap (either local hook or remote TabletGesture.doubleTap).
+            canvasFeedback.alignmentOccurred(at: feedbackLocation)
+            if onPencilDoubleTap?() == true {
+                return
+            }
             withLiveDesktop { _, _ in
                 tablet.doubleTap()
             }
-            // Subtle tactile confirmation on Double-Tap (forwarded raw as TabletGesture.doubleTap).
-            canvasFeedback.alignmentOccurred(at: feedbackLocation)
         }
 
         private static func pose(

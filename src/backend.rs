@@ -344,20 +344,41 @@ pub fn build_selection(items: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
     Selection::new(chosen).ok()
 }
 
-/// One core-pointer action produced by [`TabletPointerFallback`] when native tablet
-/// injection (`/dev/uinput`) is unavailable.
+/// Tap-slop radius in `wl_fixed_t` 1/256th picture-pixel units (10 picture pixels,
+/// ~5 pt on a 2x Retina iPad Pro). Sub-pixel contact wobble within this circle around the
+/// initial touchdown anchor suppresses pointer motion until lift (producing a clean zero-drag
+/// click) or exit (entering continuous drag).
+pub const TAP_SLOP_FIXED: u32 = 10 * 256;
+
+const TAP_SLOP_SQ: u64 = (TAP_SLOP_FIXED as u64) * (TAP_SLOP_FIXED as u64);
+
+/// One core-pointer or shortcut-key action produced by [`TabletPointerFallback`] when native
+/// tablet injection (`/dev/uinput`) is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FallbackPointerOp {
     Move(Point),
     Button(Button, bool),
+    KeyTap(KeyUsage),
 }
 
-/// Pure fallback state machine mapping [`TabletFrame`]s to core pointer moves and buttons
-/// (`Primary` for tip contact, `Secondary` for `Stylus`, `Tertiary` for `Stylus2`), shared
-/// identically between X11 and Wayland when `/dev/uinput` is unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TipState {
+    #[default]
+    Up,
+    TapPending {
+        anchor: Point,
+    },
+    Dragging,
+}
+
+/// Pure fallback state machine mapping [`TabletFrame`]s to core pointer moves, buttons, and
+/// shortcut key taps (`Primary` for tip contact with a [`TAP_SLOP_FIXED`] tap deadzone,
+/// `KeyTap(KeyUsage::F14)` on `Stylus` press, `Tertiary` for `Stylus2`, and
+/// `KeyTap(KeyUsage::F15)` on `DoubleTap`), shared identically between X11 and Wayland when
+/// `/dev/uinput` is unavailable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TabletPointerFallback {
-    tip_down: bool,
+    tip: TipState,
     stylus_down: [bool; 3],
 }
 
@@ -367,16 +388,43 @@ impl TabletPointerFallback {
     }
 
     pub fn reset(&mut self) {
-        self.tip_down = false;
+        self.tip = TipState::Up;
         self.stylus_down = [false; 3];
     }
 
     fn apply_pose(&mut self, pose: &TabletPose, out: &mut Vec<FallbackPointerOp>) {
-        out.push(FallbackPointerOp::Move(pose.at()));
-        let want_down = pose.is_contact();
-        if self.tip_down != want_down {
-            self.tip_down = want_down;
-            out.push(FallbackPointerOp::Button(Button::Primary, want_down));
+        match (self.tip, pose) {
+            (TipState::Up, TabletPose::Hover(h)) => {
+                out.push(FallbackPointerOp::Move(h.at()));
+            }
+            (TipState::Up, TabletPose::Contact(c)) => {
+                let anchor = c.at();
+                out.push(FallbackPointerOp::Move(anchor));
+                out.push(FallbackPointerOp::Button(Button::Primary, true));
+                self.tip = TipState::TapPending { anchor };
+            }
+            (TipState::TapPending { anchor }, TabletPose::Contact(c)) => {
+                let at = c.at();
+                let dx = u64::from(at.x().abs_diff(anchor.x()));
+                let dy = u64::from(at.y().abs_diff(anchor.y()));
+                if dx * dx + dy * dy > TAP_SLOP_SQ {
+                    self.tip = TipState::Dragging;
+                    out.push(FallbackPointerOp::Move(at));
+                }
+            }
+            (TipState::TapPending { anchor: _ }, TabletPose::Hover(h)) => {
+                out.push(FallbackPointerOp::Button(Button::Primary, false));
+                self.tip = TipState::Up;
+                out.push(FallbackPointerOp::Move(h.at()));
+            }
+            (TipState::Dragging, TabletPose::Contact(c)) => {
+                out.push(FallbackPointerOp::Move(c.at()));
+            }
+            (TipState::Dragging, TabletPose::Hover(h)) => {
+                out.push(FallbackPointerOp::Move(h.at()));
+                out.push(FallbackPointerOp::Button(Button::Primary, false));
+                self.tip = TipState::Up;
+            }
         }
     }
 
@@ -386,21 +434,30 @@ impl TabletPointerFallback {
                 ButtonState::Pressed => true,
                 ButtonState::Released => false,
             };
-            let (idx, mapped) = match ch.button {
-                TabletButton::Stylus => (0, Some(Button::Secondary)),
-                TabletButton::Stylus2 => (1, Some(Button::Tertiary)),
-                TabletButton::Stylus3 => (2, None),
-            };
-            if self.stylus_down[idx] != down {
-                self.stylus_down[idx] = down;
-                if let Some(btn) = mapped {
-                    out.push(FallbackPointerOp::Button(btn, down));
+            match ch.button {
+                TabletButton::Stylus => {
+                    if self.stylus_down[0] != down {
+                        self.stylus_down[0] = down;
+                        if down {
+                            out.push(FallbackPointerOp::KeyTap(KeyUsage::F14));
+                        }
+                    }
+                }
+                TabletButton::Stylus2 => {
+                    if self.stylus_down[1] != down {
+                        self.stylus_down[1] = down;
+                        out.push(FallbackPointerOp::Button(Button::Tertiary, down));
+                    }
+                }
+                TabletButton::Stylus3 => {
+                    self.stylus_down[2] = down;
                 }
             }
         }
     }
 
-    /// Translates `frame` into ordered core-pointer operations while tracking tip/button state.
+    /// Translates `frame` into ordered core-pointer and shortcut-key operations while tracking
+    /// tip/button state.
     pub fn apply(&mut self, frame: &TabletFrame) -> Vec<FallbackPointerOp> {
         let mut out = Vec::new();
         match frame {
@@ -419,12 +476,13 @@ impl TabletPointerFallback {
                 }
             },
             TabletFrame::ProximityOut => {
-                if std::mem::take(&mut self.tip_down) {
-                    out.push(FallbackPointerOp::Button(Button::Primary, false));
+                match std::mem::take(&mut self.tip) {
+                    TipState::Up => {}
+                    TipState::TapPending { anchor: _ } | TipState::Dragging => {
+                        out.push(FallbackPointerOp::Button(Button::Primary, false));
+                    }
                 }
-                if std::mem::take(&mut self.stylus_down[0]) {
-                    out.push(FallbackPointerOp::Button(Button::Secondary, false));
-                }
+                self.stylus_down[0] = false;
                 if std::mem::take(&mut self.stylus_down[1]) {
                     out.push(FallbackPointerOp::Button(Button::Tertiary, false));
                 }
@@ -432,7 +490,7 @@ impl TabletPointerFallback {
             }
             TabletFrame::Gesture(gesture) => match gesture {
                 TabletGesture::DoubleTap => {
-                    log::trace!("ignoring tablet double-tap gesture in pointer fallback mode");
+                    out.push(FallbackPointerOp::KeyTap(KeyUsage::F15));
                 }
             },
         }
@@ -537,28 +595,194 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tablet_pointer_fallback_tracks_hover_contact_transitions_buttons_and_gesture() {
-        let mut fb = TabletPointerFallback::new();
-        let p0 = Point::new(100 * 256, 200 * 256).unwrap();
-        let p1 = Point::new(120 * 256, 220 * 256).unwrap();
-        let p2 = Point::new(140 * 256, 240 * 256).unwrap();
+    fn fixed_pt(x_px: u32, y_px: u32) -> Point {
+        Point::new(x_px * 256, y_px * 256).unwrap()
+    }
 
-        let hover0 = TabletPose::Hover(HoverPose::new(p0, 5000, 0, 0, 0, 0).unwrap());
-        let contact1 = TabletPose::Contact(ContactPose::new(p1, 30_000, 0, 0, 0, 4167).unwrap());
-        let hover2 = TabletPose::Hover(HoverPose::new(p2, 1000, 0, 0, 0, 4167).unwrap());
+    fn hover_pose(at: Point) -> TabletPose {
+        TabletPose::Hover(HoverPose::new(at, 1000, 0, 0, 0, 4167).unwrap())
+    }
+
+    fn contact_pose(at: Point) -> TabletPose {
+        TabletPose::Contact(ContactPose::new(at, 30_000, 0, 0, 0, 4167).unwrap())
+    }
+
+    #[test]
+    fn tablet_pointer_fallback_tap_slop_suppresses_landing_and_lift_wobble() {
+        let mut fb = TabletPointerFallback::new();
+        let p_hover = fixed_pt(100, 200);
+        let anchor = fixed_pt(120, 220);
+        // 240 Hz sub-pixel landing/lift wobble inside the 10 px circular deadzone:
+        // (5, 0) -> 25, (6, 8) -> 100 (exact circle), (-7, -7) -> 98, (9, 0) -> 81.
+        let wobble_1 = fixed_pt(125, 220);
+        let wobble_boundary = fixed_pt(126, 228);
+        let wobble_diag = fixed_pt(113, 213);
+        let wobble_lift = fixed_pt(129, 220);
+        let hover_after = fixed_pt(140, 240);
 
         assert_eq!(
             fb.apply(&TabletFrame::ProximityIn(TabletProximityIn {
                 tool: TabletTool::Pen,
-                pose: hover0,
+                pose: hover_pose(p_hover),
+            })),
+            vec![FallbackPointerOp::Move(p_hover)]
+        );
+
+        let tap_batch = TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(
+                vec![
+                    contact_pose(anchor),
+                    contact_pose(wobble_1),
+                    contact_pose(wobble_boundary),
+                    contact_pose(wobble_diag),
+                    contact_pose(wobble_lift),
+                    hover_pose(hover_after),
+                ],
+                Vec::new(),
+            )
+            .unwrap(),
+        ));
+        // ZERO Move ops while Primary is held: button releases at exact anchor before hover move.
+        assert_eq!(
+            fb.apply(&tap_batch),
+            vec![
+                FallbackPointerOp::Move(anchor),
+                FallbackPointerOp::Button(Button::Primary, true),
+                FallbackPointerOp::Button(Button::Primary, false),
+                FallbackPointerOp::Move(hover_after),
+            ]
+        );
+    }
+
+    #[test]
+    fn tablet_pointer_fallback_drag_exits_deadzone_and_streams_all_subsequent_moves() {
+        let mut fb = TabletPointerFallback::new();
+        let anchor = fixed_pt(100, 100);
+        // Exact boundary (10 px, 0) stays TapPending; +1/256 px exits to Dragging.
+        let on_boundary = Point::new(anchor.x() + TAP_SLOP_FIXED, anchor.y()).unwrap();
+        let past_boundary = Point::new(anchor.x() + TAP_SLOP_FIXED + 1, anchor.y()).unwrap();
+        let back_near_anchor = fixed_pt(102, 100);
+        let lift_hover = fixed_pt(105, 100);
+
+        let batch = TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(
+                vec![
+                    contact_pose(anchor),
+                    contact_pose(on_boundary),
+                    contact_pose(past_boundary),
+                    contact_pose(back_near_anchor),
+                    hover_pose(lift_hover),
+                ],
+                Vec::new(),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            fb.apply(&batch),
+            vec![
+                FallbackPointerOp::Move(anchor),
+                FallbackPointerOp::Button(Button::Primary, true),
+                FallbackPointerOp::Move(past_boundary),
+                FallbackPointerOp::Move(back_near_anchor),
+                FallbackPointerOp::Move(lift_hover),
+                FallbackPointerOp::Button(Button::Primary, false),
+            ]
+        );
+
+        // Verify circular isotropy on diagonal: (7, 7) -> 98 <= 100 stays TapPending,
+        // while (8, 8) -> 128 > 100 transitions to Dragging.
+        let diag_in = fixed_pt(107, 107);
+        let diag_out = fixed_pt(108, 108);
+        let diag_batch = TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(
+                vec![
+                    contact_pose(anchor),
+                    contact_pose(diag_in),
+                    contact_pose(diag_out),
+                ],
+                Vec::new(),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            fb.apply(&diag_batch),
+            vec![
+                FallbackPointerOp::Move(anchor),
+                FallbackPointerOp::Button(Button::Primary, true),
+                FallbackPointerOp::Move(diag_out),
+            ]
+        );
+        assert_eq!(
+            fb.apply(&TabletFrame::ProximityOut),
+            vec![FallbackPointerOp::Button(Button::Primary, false)]
+        );
+        assert!(fb.apply(&TabletFrame::ProximityOut).is_empty());
+    }
+
+    #[test]
+    fn tablet_pointer_fallback_proximity_out_and_reset_while_tap_pending() {
+        let mut fb = TabletPointerFallback::new();
+        let anchor = fixed_pt(200, 300);
+        let wobble = fixed_pt(204, 303);
+
+        assert_eq!(
+            fb.apply(&TabletFrame::Update(TabletUpdate::Poses(
+                TabletPoses::new(vec![contact_pose(anchor), contact_pose(wobble)], Vec::new())
+                    .unwrap(),
+            ))),
+            vec![
+                FallbackPointerOp::Move(anchor),
+                FallbackPointerOp::Button(Button::Primary, true),
+            ]
+        );
+        // ProximityOut while TapPending releases Primary cleanly with zero extra Move.
+        assert_eq!(
+            fb.apply(&TabletFrame::ProximityOut),
+            vec![FallbackPointerOp::Button(Button::Primary, false)]
+        );
+        assert!(fb.apply(&TabletFrame::ProximityOut).is_empty());
+
+        // reset() clears TapPending state silently so subsequent ProximityOut emits nothing.
+        assert_eq!(
+            fb.apply(&TabletFrame::ProximityIn(TabletProximityIn {
+                tool: TabletTool::Pen,
+                pose: contact_pose(anchor),
+            })),
+            vec![
+                FallbackPointerOp::Move(anchor),
+                FallbackPointerOp::Button(Button::Primary, true),
+            ]
+        );
+        fb.reset();
+        assert!(fb.apply(&TabletFrame::ProximityOut).is_empty());
+    }
+
+    #[test]
+    fn tablet_pointer_fallback_squeeze_double_tap_and_barrel_buttons() {
+        let mut fb = TabletPointerFallback::new();
+        let p0 = fixed_pt(100, 200);
+        let p1 = fixed_pt(120, 220);
+        let p2 = fixed_pt(140, 240);
+
+        // DoubleTap emits KeyTap(F15) even while out of proximity.
+        assert_eq!(
+            fb.apply(&TabletFrame::Gesture(TabletGesture::DoubleTap)),
+            vec![FallbackPointerOp::KeyTap(KeyUsage::F15)]
+        );
+
+        assert_eq!(
+            fb.apply(&TabletFrame::ProximityIn(TabletProximityIn {
+                tool: TabletTool::Pen,
+                pose: hover_pose(p0),
             })),
             vec![FallbackPointerOp::Move(p0)]
         );
 
+        // Single-contact tap + Squeeze (Stylus) pressed: tap releases Primary at p1 before
+        // moving to p2, and Stylus emits KeyTap(F14) instead of Button::Secondary.
         let batch = TabletFrame::Update(TabletUpdate::Poses(
             TabletPoses::new(
-                vec![contact1, hover2],
+                vec![contact_pose(p1), hover_pose(p2)],
                 vec![TabletButtonChange {
                     button: TabletButton::Stylus,
                     state: ButtonState::Pressed,
@@ -571,36 +795,69 @@ mod tests {
             vec![
                 FallbackPointerOp::Move(p1),
                 FallbackPointerOp::Button(Button::Primary, true),
-                FallbackPointerOp::Move(p2),
                 FallbackPointerOp::Button(Button::Primary, false),
-                FallbackPointerOp::Button(Button::Secondary, true),
+                FallbackPointerOp::Move(p2),
+                FallbackPointerOp::KeyTap(KeyUsage::F14),
             ]
         );
 
-        // Gesture is a clean no-op in fallback mode.
-        assert!(fb
-            .apply(&TabletFrame::Gesture(TabletGesture::DoubleTap))
-            .is_empty());
+        // Repeated Stylus Pressed emits no duplicate F14; Released emits nothing; next Pressed fires F14 again.
+        let squeeze_press = TabletFrame::Update(TabletUpdate::Buttons(
+            TabletButtons::new(vec![TabletButtonChange {
+                button: TabletButton::Stylus,
+                state: ButtonState::Pressed,
+            }])
+            .unwrap(),
+        ));
+        let squeeze_release = TabletFrame::Update(TabletUpdate::Buttons(
+            TabletButtons::new(vec![TabletButtonChange {
+                button: TabletButton::Stylus,
+                state: ButtonState::Released,
+            }])
+            .unwrap(),
+        ));
+        assert!(fb.apply(&squeeze_press).is_empty());
+        assert!(fb.apply(&squeeze_release).is_empty());
+        assert_eq!(
+            fb.apply(&squeeze_press),
+            vec![FallbackPointerOp::KeyTap(KeyUsage::F14)]
+        );
 
-        // Button-only update and ProximityOut release cleanly.
+        // DoubleTap also emits KeyTap(F15) while in proximity.
+        assert_eq!(
+            fb.apply(&TabletFrame::Gesture(TabletGesture::DoubleTap)),
+            vec![FallbackPointerOp::KeyTap(KeyUsage::F15)]
+        );
+
+        // Stylus2 maps to Button::Tertiary; Stylus3 maps to None.
         assert_eq!(
             fb.apply(&TabletFrame::Update(TabletUpdate::Buttons(
-                TabletButtons::new(vec![TabletButtonChange {
-                    button: TabletButton::Stylus2,
-                    state: ButtonState::Pressed,
-                }])
+                TabletButtons::new(vec![
+                    TabletButtonChange {
+                        button: TabletButton::Stylus2,
+                        state: ButtonState::Pressed,
+                    },
+                    TabletButtonChange {
+                        button: TabletButton::Stylus3,
+                        state: ButtonState::Pressed,
+                    },
+                ])
                 .unwrap()
             ))),
             vec![FallbackPointerOp::Button(Button::Tertiary, true)]
         );
+
+        // ProximityOut releases Tertiary cleanly without emitting any bogus Secondary release,
+        // and clears Stylus latch so a later squeeze fires F14 again.
         assert_eq!(
             fb.apply(&TabletFrame::ProximityOut),
-            vec![
-                FallbackPointerOp::Button(Button::Secondary, false),
-                FallbackPointerOp::Button(Button::Tertiary, false),
-            ]
+            vec![FallbackPointerOp::Button(Button::Tertiary, false)]
         );
         assert!(fb.apply(&TabletFrame::ProximityOut).is_empty());
+        assert_eq!(
+            fb.apply(&squeeze_press),
+            vec![FallbackPointerOp::KeyTap(KeyUsage::F14)]
+        );
     }
 
     #[test]

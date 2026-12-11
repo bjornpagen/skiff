@@ -1,8 +1,10 @@
 #if canImport(UIKit)
+    import Foundation
     import Skiff
     import SkiffVideoToolbox
     import SkiffWire
     import UIKit
+    import UniformTypeIdentifiers
 
     extension ScreenView {
         func handleFrameNotice(_ notice: SampleBufferPresenter.FrameNotice) {
@@ -131,6 +133,22 @@
                 return
             }
             offerClipboard(trigger: .explicitPaste, allowAsyncImage: false)
+        }
+
+        /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
+        /// session (and records the local pasteboard write so automatic sync won't prompt).
+        func pushClipboardPNG(_ pngData: Data) {
+            guard !pngData.isEmpty else { return }
+            UIPasteboard.general.setData(pngData, forPasteboardType: UTType.png.identifier)
+            guard let selection = ClipboardMIME.buildSelection(
+                from: [("image/png", .bytes(pngData))])
+            else { return }
+            if case .open(let active) = running {
+                let newCount = UIPasteboard.general.changeCount
+                _ = Self.clipboardRegister.recordLocal(
+                    selection, changeCount: newCount, sessionID: active.id)
+                say([.selection(selection)])
+            }
         }
 
         /// Syncs `UIPasteboard.general` to the remote desktop before invoking `afterSync`.

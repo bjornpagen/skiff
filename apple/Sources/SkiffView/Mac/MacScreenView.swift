@@ -561,6 +561,21 @@
             offerClipboard(trigger: .explicitPaste)
         }
 
+        func pushClipboardPNG(_ pngData: Data) {
+            guard !pngData.isEmpty else { return }
+            let board = NSPasteboard.general
+            board.clearContents()
+            board.setData(pngData, forType: .png)
+            guard let selection = ClipboardMIME.buildSelection(
+                from: [("image/png", .bytes(pngData))])
+            else { return }
+            if case .open(let active) = running {
+                _ = Self.clipboardRegister.recordLocal(
+                    selection, changeCount: board.changeCount, sessionID: active.id)
+                say([.selection(selection)])
+            }
+        }
+
         private func offerClipboard(trigger: ClipboardTrigger) {
             guard case .open = running else { return }
             let board = MacPasteboard()

@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+    import Foundation
     import Skiff
     import SkiffVideoToolbox
     import SkiffWire
@@ -45,6 +46,18 @@
         /// on the active session.
         public func pushClipboardText(_ text: String? = nil) {
             screen.pushClipboardText(text)
+        }
+
+        /// Immediately pushes lossless PNG bytes as `Up.selection(image/png)` on the active
+        /// session.
+        public func pushClipboardPNG(_ pngData: Data) {
+            screen.pushClipboardPNG(pngData)
+        }
+
+        /// Optional local interceptor for Apple Pencil Double-Tap over the desktop screen.
+        public var onPencilDoubleTap: (@MainActor () -> Bool)? {
+            get { screen.onPencilDoubleTap }
+            set { screen.onPencilDoubleTap = newValue }
         }
 
         /// Applies updated desktop audio / microphone preferences from Settings live.
@@ -105,8 +118,14 @@
             controller?.onSyncClipboard = { [weak vc] text in
                 vc?.pushClipboardText(text)
             }
+            controller?.onSyncClipboardPNG = { [weak vc] pngData in
+                vc?.pushClipboardPNG(pngData)
+            }
             controller?.onAudioPreferences = { [weak vc] audioEnabled, micEnabled in
                 vc?.applyAudioPreferences(audioEnabled: audioEnabled, micEnabled: micEnabled)
+            }
+            vc.onPencilDoubleTap = { [weak controller] in
+                controller?.onPencilDoubleTap?() ?? false
             }
         }
     }
