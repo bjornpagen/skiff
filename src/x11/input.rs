@@ -550,7 +550,8 @@ impl Injector {
             .ok()?
             .reply()
             .ok()?;
-        reply.value32()?.next()
+        let val = reply.value32()?.next();
+        val
     }
 
     /// Returns `true` iff the currently focused X11 window or any of its up-to-8 ancestors
