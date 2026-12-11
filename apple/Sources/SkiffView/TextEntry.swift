@@ -3,7 +3,7 @@
     import UIKit
 
     @MainActor
-    final class TextEntry: UIView, UITextInput {
+    final class TextEntry: UIView, UITextInput, UIScribbleInteractionDelegate {
         private final class Position: UITextPosition {
             let offset: Int
             init(_ offset: Int) { self.offset = offset }
@@ -65,6 +65,16 @@
             super.init(frame: .zero)
             inputAssistantItem.leadingBarButtonGroups = []
             inputAssistantItem.trailingBarButtonGroups = []
+            // TextEntry is the hidden keyboard/dictation proxy (Scribble lives exclusively in
+            // WriteBar); opt out so Pencil taps on the keyboard button never get hijacked by Scribble.
+            addInteraction(UIScribbleInteraction(delegate: self))
+        }
+
+        func scribbleInteraction(
+            _ interaction: UIScribbleInteraction,
+            shouldBeginAt location: CGPoint
+        ) -> Bool {
+            false
         }
 
         @available(*, unavailable)

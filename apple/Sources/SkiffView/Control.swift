@@ -7,7 +7,7 @@
     import UIKit
 
     @MainActor
-    final class Control: UIButton {
+    final class Control: UIButton, UIScribbleInteractionDelegate {
         /// The side of every control, and the height of every key of the key bar: the least
         /// Apple's Human Interface Guidelines give a control that is touched on iOS and
         /// iPadOS, 44 by 44 points.
@@ -46,6 +46,14 @@
                 heightAnchor.constraint(equalToConstant: Control.side),
             ])
             show(face)
+            addInteraction(UIScribbleInteraction(delegate: self))
+        }
+
+        func scribbleInteraction(
+            _ interaction: UIScribbleInteraction,
+            shouldBeginAt location: CGPoint
+        ) -> Bool {
+            false
         }
 
         @available(*, unavailable)
