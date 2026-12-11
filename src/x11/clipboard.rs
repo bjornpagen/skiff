@@ -212,6 +212,7 @@ pub(crate) mod x11_owner {
 
     pub(crate) struct Atoms {
         pub clipboard: u32,
+        pub clipboard_manager: u32,
         pub primary: u32,
         pub targets: u32,
         pub utf8: u32,
@@ -227,6 +228,7 @@ pub(crate) mod x11_owner {
         pub(crate) fn intern(conn: &RustConnection) -> Result<Self, String> {
             Ok(Self {
                 clipboard: intern_atom(conn, "CLIPBOARD")?,
+                clipboard_manager: intern_atom(conn, "CLIPBOARD_MANAGER")?,
                 primary: u32::from(AtomEnum::PRIMARY),
                 targets: intern_atom(conn, "TARGETS")?,
                 utf8: intern_atom(conn, "UTF8_STRING")?,

@@ -696,6 +696,7 @@ impl Injector {
         let submit = deliver.submit();
         let target_token = deliver.target();
 
+        let mut focused_wid: Option<u32> = None;
         if let Some(token) = target_token {
             let native_id = self.targets.lock().lookup(token);
             let Some(target_wid) = native_id
@@ -710,10 +711,20 @@ impl Injector {
             if !self.activate_target_window(target_wid) {
                 return;
             }
+            focused_wid = Some(target_wid);
+        } else if let Some(reply) = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()) {
+            let focus_win = reply.focus;
+            if focus_win != x11rb::NONE
+                && focus_win != u32::from(xproto::InputFocus::POINTER_ROOT)
+                && focus_win != self.root
+            {
+                focused_wid = Some(focus_win);
+            }
         }
 
+        let expected_client = if is_text { focused_wid } else { None };
         let selection = deliver.into_selection();
-        let Some(consumed_rx) = self.delivery.arm_delivery(selection) else {
+        let Some(consumed_rx) = self.delivery.arm_delivery(selection, expected_client) else {
             return;
         };
 

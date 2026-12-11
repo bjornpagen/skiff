@@ -234,9 +234,10 @@ pub const ALL_MODIFIERS: [KeyUsage; 8] = [
 /// giving GTK/VTE and GUI toolkits time to complete FocusIn state transitions.
 pub const DELIVER_FOCUS_SETTLE: Duration = Duration::from_millis(40);
 
-/// Settle delay after the focused window consumes a delivered payload before tapping Return,
-/// giving terminal emulators (VTE/GTK) and rich text editors time to ingest bracketed paste.
-pub const DELIVER_SUBMIT_SETTLE: Duration = Duration::from_millis(80);
+/// Settle delay after the target window consumes a delivered payload before tapping Return,
+/// giving terminal emulators (VTE/GTK) and TUI frameworks (e.g. Claude Code / Ink) time to
+/// finish ingesting bracketed paste before Return submits the prompt.
+pub const DELIVER_SUBMIT_SETTLE: Duration = Duration::from_millis(180);
 
 /// Initial consumption wait before emitting a fallback paste chord (e.g. `Ctrl+Shift+V` after
 /// `Ctrl+V` on an unrecognized Linux terminal, or `Ctrl+V` after `Ctrl+Shift+V` on Wayland).
@@ -324,6 +325,41 @@ pub const fn x11_paste_chord(is_text: bool, focus: FocusKind) -> PasteChord {
         (true, FocusKind::Terminal) => PasteChord::CtrlShiftV,
         (true, FocusKind::Gui) => PasteChord::CtrlV,
         (false, FocusKind::Terminal | FocusKind::Gui) => PasteChord::CtrlV,
+    }
+}
+
+/// Returns `true` iff two non-zero X11 resource IDs belong to the same X11 client connection
+/// under the server's `resource_id_mask` (e.g. a terminal's top-level window `0x360000f` and
+/// its GTK clipboard requestor window `0x36f2327` share client base `0x3600000`).
+pub const fn x11_same_client(a: u32, b: u32, resource_id_mask: u32) -> bool {
+    let client_mask = !resource_id_mask;
+    a != 0 && b != 0 && (a & client_mask) == (b & client_mask)
+}
+
+/// Returns `true` iff an X11 `SelectionRequest` from `requestor` represents genuine paste
+/// consumption by the delivery target rather than a background clipboard manager scrape
+/// (such as XFCE's `xfsettingsd` owning `CLIPBOARD_MANAGER`).
+///
+/// - Any requestor belonging to `clip_mgr_owner`'s X11 client is always rejected.
+/// - When `expected_client` is `Some(win)` (text deliveries to a known focused/target window),
+///   only requestors from that exact X11 client count as consumption.
+/// - When `expected_client` is `None` (e.g. PNG deliveries read via external helper `xclip`),
+///   any non-clipboard-manager requestor counts as consumption.
+pub const fn x11_matches_delivery_requestor(
+    requestor: u32,
+    expected_client: Option<u32>,
+    clip_mgr_owner: u32,
+    resource_id_mask: u32,
+) -> bool {
+    if requestor == 0 {
+        return false;
+    }
+    if clip_mgr_owner != 0 && x11_same_client(requestor, clip_mgr_owner, resource_id_mask) {
+        return false;
+    }
+    match expected_client {
+        Some(expected) => x11_same_client(requestor, expected, resource_id_mask),
+        None => true,
     }
 }
 
@@ -1430,5 +1466,62 @@ mod tests {
 
         // NoopWindowResolver always returns None.
         assert_eq!(NoopWindowResolver.resolve_origin(0x2400007), None);
+    }
+
+    #[test]
+    fn x11_delivery_requestor_filter_rejects_clipboard_manager_and_matches_target_client() {
+        let mask = 0x001f_ffff;
+        let term_win = 0x0360_000f;
+        let term_clip_win = 0x036f_2327;
+        let xfsettingsd = 0x0160_0003;
+        let other_app = 0x0480_0002;
+        let xclip_helper = 0x0600_0001;
+
+        assert!(x11_same_client(term_win, term_clip_win, mask));
+        assert!(!x11_same_client(term_win, xfsettingsd, mask));
+        assert!(!x11_same_client(0, term_win, mask));
+
+        // Text delivery targeting terminal: xfsettingsd and unrelated apps are ignored;
+        // terminal's own hidden GTK clipboard requestor window matches.
+        assert!(!x11_matches_delivery_requestor(
+            xfsettingsd,
+            Some(term_win),
+            xfsettingsd,
+            mask
+        ));
+        assert!(!x11_matches_delivery_requestor(
+            other_app,
+            Some(term_win),
+            xfsettingsd,
+            mask
+        ));
+        assert!(x11_matches_delivery_requestor(
+            term_clip_win,
+            Some(term_win),
+            xfsettingsd,
+            mask
+        ));
+        assert!(x11_matches_delivery_requestor(
+            term_win,
+            Some(term_win),
+            xfsettingsd,
+            mask
+        ));
+
+        // PNG delivery (`expected_client = None`): still rejects CLIPBOARD_MANAGER
+        // (xfsettingsd) while accepting external helpers like xclip.
+        assert!(!x11_matches_delivery_requestor(
+            xfsettingsd,
+            None,
+            xfsettingsd,
+            mask
+        ));
+        assert!(x11_matches_delivery_requestor(
+            xclip_helper,
+            None,
+            xfsettingsd,
+            mask
+        ));
+        assert!(!x11_matches_delivery_requestor(0, None, xfsettingsd, mask));
     }
 }

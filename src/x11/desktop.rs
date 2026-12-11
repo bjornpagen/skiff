@@ -12,8 +12,8 @@ use super::clipboard::{
 use super::connection::{said, AtomCache};
 use super::cursor::publish_cursor;
 use crate::backend::{
-    sanitize_origin_title, ClipboardSink, DeliveryOutcome, DesktopSink, ResolvedWindow,
-    WindowResolver,
+    sanitize_origin_title, x11_matches_delivery_requestor, ClipboardSink, DeliveryOutcome,
+    DesktopSink, ResolvedWindow, WindowResolver,
 };
 use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
 use crate::seat::Wake;
@@ -45,6 +45,7 @@ enum ClipboardCommand {
     },
     ArmDelivery {
         selection: Selection,
+        expected_client: Option<u32>,
         armed_ack: mpsc::SyncSender<()>,
         consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
     },
@@ -94,6 +95,7 @@ impl X11DeliveryBridge {
     pub(crate) fn arm_delivery(
         &self,
         selection: Selection,
+        expected_client: Option<u32>,
     ) -> Option<mpsc::Receiver<DeliveryOutcome>> {
         let (armed_tx, armed_rx) = mpsc::sync_channel(1);
         let (consumed_tx, consumed_rx) = mpsc::sync_channel(1);
@@ -101,6 +103,7 @@ impl X11DeliveryBridge {
             .tx
             .send(ClipboardCommand::ArmDelivery {
                 selection,
+                expected_client,
                 armed_ack: armed_tx,
                 consumed_tx,
             })
@@ -269,6 +272,11 @@ enum ClipFetch {
     },
 }
 
+struct PendingDelivery {
+    tx: mpsc::SyncSender<DeliveryOutcome>,
+    expected_client: Option<u32>,
+}
+
 struct Desktop {
     conn: RustConnection,
     win: u32,
@@ -279,13 +287,13 @@ struct Desktop {
     fetch: ClipFetch,
     outbound_incrs: HashMap<(u32, u32), OutboundIncrTransfer>,
     last_published: Option<Selection>,
-    pending_delivery: Option<mpsc::SyncSender<DeliveryOutcome>>,
+    pending_delivery: Option<PendingDelivery>,
 }
 
 impl Desktop {
     fn supersede_pending_delivery(&mut self) {
-        if let Some(tx) = self.pending_delivery.take() {
-            let _ = tx.try_send(DeliveryOutcome::Superseded);
+        if let Some(pending) = self.pending_delivery.take() {
+            let _ = pending.tx.try_send(DeliveryOutcome::Superseded);
         }
     }
 
@@ -313,6 +321,7 @@ impl Desktop {
                     },
                     ClipboardCommand::ArmDelivery {
                         selection,
+                        expected_client,
                         armed_ack,
                         consumed_tx,
                     } => {
@@ -322,7 +331,7 @@ impl Desktop {
                                 let _ = ack.try_send(());
                             }
                         }
-                        self.own_for_deliver(selection, consumed_tx)?;
+                        self.own_for_deliver(selection, expected_client, consumed_tx)?;
                         let _ = armed_ack.try_send(());
                     }
                     ClipboardCommand::ResolveWindow { raw_id, reply } => {
@@ -384,15 +393,19 @@ impl Desktop {
     fn own_for_deliver(
         &mut self,
         selection: Selection,
+        expected_client: Option<u32>,
         consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
     ) -> Result<(), ConnectionError> {
         log::debug!(
-            "X11 delivery arm: {} item(s), {} bytes",
+            "X11 delivery arm: {} item(s), {} bytes, expected_client={expected_client:#x?}",
             selection.representations().len(),
             selection.total_bytes()
         );
         self.supersede_pending_delivery();
-        self.pending_delivery = Some(consumed_tx);
+        self.pending_delivery = Some(PendingDelivery {
+            tx: consumed_tx,
+            expected_client,
+        });
         self.last_published = Some(selection.clone());
         self.owned.set_clipboard_only(selection);
         self.fetch = ClipFetch::Idle;
@@ -760,12 +773,42 @@ impl Desktop {
         };
         let is_clipboard_payload =
             e.selection == self.atoms.clipboard && e.target != self.atoms.targets;
+        let is_matching_consumer = if is_clipboard_payload {
+            if let Some(pending) = self.pending_delivery.as_ref() {
+                let id_mask = self.conn.setup().resource_id_mask;
+                let clip_mgr_owner = said(
+                    self.conn
+                        .get_selection_owner(self.atoms.clipboard_manager)?
+                        .reply(),
+                )
+                .map_or(0, |r| r.owner);
+                let matched = x11_matches_delivery_requestor(
+                    e.requestor,
+                    pending.expected_client,
+                    clip_mgr_owner,
+                    id_mask,
+                );
+                if !matched {
+                    log::debug!(
+                        "X11 delivery ignoring non-target SelectionRequest from 0x{:x} (clip_mgr=0x{:x}, expected={:#x?})",
+                        e.requestor,
+                        clip_mgr_owner,
+                        pending.expected_client
+                    );
+                }
+                matched
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let (given, direct_consumed) = match outcome {
             AnswerOutcome::Refused => (false, false),
-            AnswerOutcome::Direct => (true, is_clipboard_payload),
+            AnswerOutcome::Direct => (true, is_matching_consumer),
             AnswerOutcome::Incr(mut transfer) => {
-                if is_clipboard_payload {
-                    transfer.on_complete = self.pending_delivery.take();
+                if is_matching_consumer {
+                    transfer.on_complete = self.pending_delivery.take().map(|p| p.tx);
                 }
                 if self.outbound_incrs.len() >= MAX_CONCURRENT_OUTBOUND_INCR {
                     // Drop the oldest transfer to keep memory strictly bounded.
@@ -795,8 +838,8 @@ impl Desktop {
             .send_event(false, e.requestor, EventMask::NO_EVENT, notify)?;
         self.conn.flush()?;
         if direct_consumed {
-            if let Some(tx) = self.pending_delivery.take() {
-                let _ = tx.try_send(DeliveryOutcome::Consumed);
+            if let Some(pending) = self.pending_delivery.take() {
+                let _ = pending.tx.try_send(DeliveryOutcome::Consumed);
             }
         }
         Ok(())
