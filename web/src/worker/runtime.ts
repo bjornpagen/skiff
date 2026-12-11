@@ -10,7 +10,7 @@ import {
 } from '../session/index.ts';
 import { Count, Timed, holds, took } from '../stats.ts';
 import { Track } from '../track.ts';
-import type { AudioWish, DisplayWish, ToPage } from '../wire/types.ts';
+import type { DisplayWish, StreamWish, ToPage } from '../wire/types.ts';
 import { AudioPlayer } from './audio-player.ts';
 import { RelaySocket } from './socket.ts';
 
@@ -36,7 +36,7 @@ export class WorkerRuntime {
 	readonly #audio: AudioPlayer;
 
 	#wantsVideo: boolean;
-	#wantsAudio: AudioWish;
+	#wantsAudio: StreamWish;
 	#displayWish: DisplayWish | undefined;
 	#nextSessionId = 0;
 	#active: ActiveConnection | undefined = undefined;
@@ -273,7 +273,10 @@ export class WorkerRuntime {
 				};
 				active.sentDisplay = this.#displayWish;
 				const watchIdx = actions.findIndex(
-					(a) => a.kind === 'send' && a.up.kind === 'watch'
+					(a) =>
+						a.kind === 'send' &&
+						a.up.kind === 'watch' &&
+						a.up.watch.is === 'watching'
 				);
 				actions =
 					watchIdx === -1
@@ -330,8 +333,8 @@ export class WorkerRuntime {
 				case 'selection':
 					this.#post({ t: 'selection', selection: action.selection }, []);
 					break;
-				case 'link':
-					this.#post({ t: 'link', url: action.url }, []);
+				case 'openTarget':
+					this.#post({ t: 'openTarget', target: action.target }, []);
 					break;
 				case 'end':
 					conn.socket.close();

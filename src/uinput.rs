@@ -14,13 +14,14 @@
 //! Event encoding ([`TabletEncoder`], [`PointerEncoder`], [`encode_tablet_events`]) is pure
 //! and platform-independent so full unit tests run on macOS and CI without `/dev/uinput`.
 
+use crate::backend::{scale_fixed_to_u16, DetentAccumulator};
 #[cfg(target_os = "linux")]
 use crate::keys::KeyUsage;
 #[cfg(target_os = "linux")]
 use crate::protocol::KeyState;
 use crate::protocol::{
-    Button, ButtonState, Point, TabletButton, TabletFrame, TabletMotion, TabletProximityIn,
-    TabletSample, TabletTip, TabletTool,
+    Button, ButtonState, Point, TabletButton, TabletButtonChange, TabletFrame, TabletGesture,
+    TabletPose, TabletProximityIn, TabletTool, TabletUpdate,
 };
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
@@ -162,20 +163,19 @@ pub(crate) struct UinputAbsSetup {
 /// Maps a 1/256th picture-pixel [`Point`] in `[0..screen_w*256, 0..screen_h*256]` into
 /// `0..=65535` for `ABS_X` / `ABS_Y`.
 pub fn point_to_abs(pt: Point, screen_w: u32, screen_h: u32) -> (i32, i32) {
-    let scale = |coord: u32, extent: u32| -> i32 {
-        let denom = u64::from(extent.max(1)) * 256;
-        let clamped = u64::from(coord).min(denom);
-        ((clamped * (ABS_COORD_MAX as u64) + denom / 2) / denom).min(ABS_COORD_MAX as u64) as i32
-    };
-    (scale(pt.x(), screen_w), scale(pt.y(), screen_h))
+    (
+        i32::from(scale_fixed_to_u16(pt.x(), screen_w)),
+        i32::from(scale_fixed_to_u16(pt.y(), screen_h)),
+    )
 }
 
 /// Converts a 1/256th-degree tilt value (`-23040..=23040`) to rounded integer degrees (`-90..=90`).
-pub const fn tilt_256_to_deg(tilt_256: i32) -> i32 {
-    let rounded = if tilt_256 >= 0 {
-        (tilt_256 + 128) / 256
+pub const fn tilt_256_to_deg(tilt_256: i16) -> i32 {
+    let t = tilt_256 as i32;
+    let rounded = if t >= 0 {
+        (t + 128) / 256
     } else {
-        (tilt_256 - 128) / 256
+        (t - 128) / 256
     };
     if rounded < ABS_TILT_MIN {
         ABS_TILT_MIN
@@ -287,18 +287,22 @@ impl TabletEncoder {
     }
 
     /// Encodes one [`TabletFrame`] into Linux `input_event` packets, preserving every
-    /// coalesced sample with its own `SYN_REPORT`.
+    /// coalesced pose with its own `SYN_REPORT` and driving `BTN_TOUCH` directly from
+    /// `TabletPose::Hover` vs `TabletPose::Contact`.
     pub fn encode(&mut self, frame: &TabletFrame, screen_w: u32, screen_h: u32) -> Vec<InputEvent> {
         let mut out = Vec::new();
         match frame {
             TabletFrame::ProximityIn(prox) => {
-                self.encode_proximity_in(*prox, screen_w, screen_h, &mut out);
+                self.encode_proximity_in(prox, screen_w, screen_h, &mut out);
             }
-            TabletFrame::Motion(motion) => {
-                self.encode_motion(motion, screen_w, screen_h, &mut out);
+            TabletFrame::Update(update) => {
+                self.encode_update(update, screen_w, screen_h, &mut out);
             }
             TabletFrame::ProximityOut => {
                 self.encode_proximity_out(&mut out);
+            }
+            TabletFrame::Gesture(gesture) => {
+                self.encode_gesture(*gesture, &mut out);
             }
         }
         out
@@ -311,39 +315,68 @@ impl TabletEncoder {
         out
     }
 
-    fn emit_pose(
+    fn apply_tip(&mut self, want_down: bool, out: &mut Vec<InputEvent>) {
+        if self.tip_down != want_down {
+            self.tip_down = want_down;
+            out.push(InputEvent::key(BTN_TOUCH, want_down));
+            if want_down {
+                // Force ABS_DISTANCE to 0 when tip touches down (`libinput` requires
+                // zero distance during contact).
+                out.push(InputEvent::abs(ABS_DISTANCE, 0));
+            }
+        }
+    }
+
+    fn apply_buttons(&mut self, buttons: &[TabletButtonChange], out: &mut Vec<InputEvent>) {
+        for ch in buttons {
+            let idx = tablet_button_idx(ch.button);
+            let want = match ch.state {
+                ButtonState::Pressed => true,
+                ButtonState::Released => false,
+            };
+            if self.held_buttons[idx] != want {
+                self.held_buttons[idx] = want;
+                out.push(InputEvent::key(tablet_button_code(ch.button), want));
+            }
+        }
+    }
+
+    fn emit_pose_axes(
         &self,
-        sample: TabletSample,
+        pose: &TabletPose,
         screen_w: u32,
         screen_h: u32,
         out: &mut Vec<InputEvent>,
     ) {
-        let (ax, ay) = point_to_abs(sample.at(), screen_w, screen_h);
+        let (ax, ay) = point_to_abs(pose.at(), screen_w, screen_h);
         out.push(InputEvent::abs(ABS_X, ax));
         out.push(InputEvent::abs(ABS_Y, ay));
-        if self.tip_down {
-            out.push(InputEvent::abs(ABS_PRESSURE, i32::from(sample.pressure())));
-        } else {
-            out.push(InputEvent::abs(ABS_PRESSURE, 0));
-            out.push(InputEvent::abs(ABS_DISTANCE, i32::from(sample.distance())));
+        match pose {
+            TabletPose::Contact(_) => {
+                out.push(InputEvent::abs(ABS_PRESSURE, i32::from(pose.pressure())));
+            }
+            TabletPose::Hover(_) => {
+                out.push(InputEvent::abs(ABS_PRESSURE, 0));
+                out.push(InputEvent::abs(ABS_DISTANCE, i32::from(pose.distance())));
+            }
         }
         out.push(InputEvent::abs(
             ABS_TILT_X,
-            tilt_256_to_deg(sample.tilt_x_256()),
+            tilt_256_to_deg(pose.tilt_x_256()),
         ));
         out.push(InputEvent::abs(
             ABS_TILT_Y,
-            tilt_256_to_deg(sample.tilt_y_256()),
+            tilt_256_to_deg(pose.tilt_y_256()),
         ));
         out.push(InputEvent::abs(
             ABS_Z,
-            rotation_256_to_abs_z(sample.rotation_256()),
+            rotation_256_to_abs_z(pose.rotation_256()),
         ));
     }
 
     fn encode_proximity_in(
         &mut self,
-        prox: TabletProximityIn,
+        prox: &TabletProximityIn,
         screen_w: u32,
         screen_h: u32,
         out: &mut Vec<InputEvent>,
@@ -357,73 +390,67 @@ impl TabletEncoder {
             self.active_tool = Some(prox.tool);
             out.push(InputEvent::key(tablet_tool_code(prox.tool), true));
         }
-        self.emit_pose(prox.pose, screen_w, screen_h, out);
+        self.apply_tip(prox.pose.is_contact(), out);
+        self.emit_pose_axes(&prox.pose, screen_w, screen_h, out);
         out.push(InputEvent::syn_report());
     }
 
-    fn encode_motion(
+    fn encode_update(
         &mut self,
-        motion: &TabletMotion,
+        update: &TabletUpdate,
         screen_w: u32,
         screen_h: u32,
         out: &mut Vec<InputEvent>,
     ) {
-        // Ensure a tool is in proximity before emitting motion/tip/button events so libinput
+        let before = out.len();
+        // Ensure a tool is in proximity before emitting pose/tip/button events so libinput
         // never observes orphan ABS/BTN_TOUCH packets.
         if self.active_tool.is_none() {
             self.active_tool = Some(TabletTool::Pen);
             out.push(InputEvent::key(BTN_TOOL_PEN, true));
         }
 
-        let samples = motion.samples();
-        if let Some((last, leading)) = samples.split_last() {
-            // Intermediate coalesced samples (0..N-1) each get their own SYN_REPORT packet
-            // without dropping any telemetry sample.
-            for &sample in leading {
-                self.emit_pose(sample, screen_w, screen_h, out);
-                out.push(InputEvent::syn_report());
+        match update {
+            TabletUpdate::Poses(tp) => {
+                let poses = tp.poses();
+                let last_idx = poses.len().saturating_sub(1);
+                for (idx, pose) in poses.iter().enumerate() {
+                    self.apply_tip(pose.is_contact(), out);
+                    if idx == last_idx {
+                        self.apply_buttons(tp.buttons(), out);
+                    }
+                    self.emit_pose_axes(pose, screen_w, screen_h, out);
+                    out.push(InputEvent::syn_report());
+                }
             }
-
-            // Final sample + optional tip transition + barrel button changes in one atomic packet.
-            self.apply_tip_and_buttons(motion, out);
-            self.emit_pose(*last, screen_w, screen_h, out);
-            out.push(InputEvent::syn_report());
-        } else {
-            let before = out.len();
-            self.apply_tip_and_buttons(motion, out);
-            if out.len() > before {
-                out.push(InputEvent::syn_report());
+            TabletUpdate::Buttons(tb) => {
+                self.apply_buttons(tb.buttons(), out);
+                if out.len() > before {
+                    out.push(InputEvent::syn_report());
+                }
             }
         }
     }
 
-    fn apply_tip_and_buttons(&mut self, motion: &TabletMotion, out: &mut Vec<InputEvent>) {
-        if let Some(tip) = motion.tip() {
-            let want_down = match tip {
-                TabletTip::Down => true,
-                TabletTip::Up => false,
-            };
-            if self.tip_down != want_down {
-                self.tip_down = want_down;
-                out.push(InputEvent::key(BTN_TOUCH, want_down));
-                if want_down {
-                    // Force ABS_DISTANCE to 0 when tip touches down (`libinput` requires
-                    // zero distance during contact).
-                    out.push(InputEvent::abs(ABS_DISTANCE, 0));
-                } else {
-                    out.push(InputEvent::abs(ABS_PRESSURE, 0));
+    fn encode_gesture(&mut self, gesture: TabletGesture, out: &mut Vec<InputEvent>) {
+        match gesture {
+            TabletGesture::DoubleTap => {
+                let idx = tablet_button_idx(TabletButton::Stylus2);
+                if self.held_buttons[idx] {
+                    return;
                 }
-            }
-        }
-        for ch in motion.buttons() {
-            let idx = tablet_button_idx(ch.button);
-            let want = match ch.state {
-                ButtonState::Pressed => true,
-                ButtonState::Released => false,
-            };
-            if self.held_buttons[idx] != want {
-                self.held_buttons[idx] = want;
-                out.push(InputEvent::key(tablet_button_code(ch.button), want));
+                let synthetic_prox = self.active_tool.is_none();
+                if synthetic_prox {
+                    out.push(InputEvent::key(BTN_TOOL_PEN, true));
+                }
+                out.push(InputEvent::key(BTN_STYLUS2, true));
+                out.push(InputEvent::syn_report());
+                out.push(InputEvent::key(BTN_STYLUS2, false));
+                out.push(InputEvent::syn_report());
+                if synthetic_prox {
+                    out.push(InputEvent::key(BTN_TOOL_PEN, false));
+                    out.push(InputEvent::syn_report());
+                }
             }
         }
     }
@@ -469,8 +496,7 @@ pub fn encode_tablet_events(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PointerEncoder {
     held_buttons: [bool; 5],
-    wheel_rem_x: i32,
-    wheel_rem_y: i32,
+    wheel_acc: DetentAccumulator,
 }
 
 impl PointerEncoder {
@@ -509,21 +535,16 @@ impl PointerEncoder {
     /// cross multiples of 120.
     pub fn encode_scroll_v120(&mut self, dx_120: i32, dy_120: i32) -> Vec<InputEvent> {
         let mut out = Vec::with_capacity(5);
+        let evdev_y = dy_120.saturating_neg();
+        let (notches_x, notches_y) = self.wheel_acc.step(dx_120, evdev_y, 120);
         if dy_120 != 0 {
-            let evdev_y = dy_120.saturating_neg();
             out.push(InputEvent::rel(REL_WHEEL_HI_RES, evdev_y));
-            let total_y = self.wheel_rem_y.saturating_add(evdev_y);
-            let notches_y = total_y / 120;
-            self.wheel_rem_y = total_y % 120;
             if notches_y != 0 {
                 out.push(InputEvent::rel(REL_WHEEL, notches_y));
             }
         }
         if dx_120 != 0 {
             out.push(InputEvent::rel(REL_HWHEEL_HI_RES, dx_120));
-            let total_x = self.wheel_rem_x.saturating_add(dx_120);
-            let notches_x = total_x / 120;
-            self.wheel_rem_x = total_x % 120;
             if notches_x != 0 {
                 out.push(InputEvent::rel(REL_HWHEEL, notches_x));
             }
@@ -543,8 +564,7 @@ impl PointerEncoder {
                 out.push(InputEvent::key(pointer_button_code(btn), false));
             }
         }
-        self.wheel_rem_x = 0;
-        self.wheel_rem_y = 0;
+        self.wheel_acc.reset();
         if !out.is_empty() {
             out.push(InputEvent::syn_report());
         }
@@ -1009,28 +1029,49 @@ pub use linux::{VirtualKeyboard, VirtualPointer, VirtualTablet};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TabletButtonChange;
+    use crate::protocol::{ContactPose, HoverPose, TabletButtons, TabletPoses};
     use std::mem::size_of;
 
-    fn sample(
+    fn hover_pose(
+        x_px: u32,
+        y_px: u32,
+        distance: u16,
+        tilt_x_deg: i16,
+        tilt_y_deg: i16,
+        rot_deg: u32,
+    ) -> TabletPose {
+        TabletPose::Hover(
+            HoverPose::new(
+                Point::new(x_px * 256, y_px * 256).unwrap(),
+                distance,
+                tilt_x_deg * 256,
+                tilt_y_deg * 256,
+                rot_deg * 256,
+                0,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn contact_pose(
         x_px: u32,
         y_px: u32,
         pressure: u16,
-        distance: u16,
-        tilt_x_deg: i32,
-        tilt_y_deg: i32,
+        tilt_x_deg: i16,
+        tilt_y_deg: i16,
         rot_deg: u32,
-    ) -> TabletSample {
-        TabletSample::new(
-            Point::new(x_px * 256, y_px * 256).unwrap(),
-            pressure,
-            distance,
-            tilt_x_deg * 256,
-            tilt_y_deg * 256,
-            rot_deg * 256,
-            0,
+    ) -> TabletPose {
+        TabletPose::Contact(
+            ContactPose::new(
+                Point::new(x_px * 256, y_px * 256).unwrap(),
+                pressure,
+                tilt_x_deg * 256,
+                tilt_y_deg * 256,
+                rot_deg * 256,
+                4_167,
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     #[test]
@@ -1075,13 +1116,34 @@ mod tests {
     }
 
     #[test]
-    fn tablet_proximity_hover_contact_coalesced_motion_and_out_sequence() {
+    fn tablet_proximity_hover_contact_coalesced_poses_gesture_and_out_sequence() {
         let mut enc = TabletEncoder::new();
+
+        // 0. DoubleTap out of proximity emits synthetic Pen proximity + BTN_STYLUS2 pulse and exits.
+        let dt_out = encode_tablet_events(
+            &mut enc,
+            &TabletFrame::Gesture(TabletGesture::DoubleTap),
+            1920,
+            1080,
+        );
+        assert_eq!(enc.active_tool(), None);
+        assert_eq!(
+            dt_out,
+            vec![
+                InputEvent::key(BTN_TOOL_PEN, true),
+                InputEvent::key(BTN_STYLUS2, true),
+                InputEvent::syn_report(),
+                InputEvent::key(BTN_STYLUS2, false),
+                InputEvent::syn_report(),
+                InputEvent::key(BTN_TOOL_PEN, false),
+                InputEvent::syn_report(),
+            ]
+        );
 
         // 1. ProximityIn (hovering with distance=20000, pressure forced to 0).
         let prox = TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Pen,
-            pose: sample(960, 540, 0, 20_000, 15, -30, 90),
+            pose: hover_pose(960, 540, 20_000, 15, -30, 90),
         });
         let evs = encode_tablet_events(&mut enc, &prox, 1920, 1080);
         assert_eq!(enc.active_tool(), Some(TabletTool::Pen));
@@ -1096,44 +1158,38 @@ mod tests {
         assert!(evs.contains(&InputEvent::abs(ABS_Z, 900)));
         assert_eq!(evs.last(), Some(&InputEvent::syn_report()));
 
-        // 2. Motion with 2 coalesced samples + tip Down + Stylus button press:
-        //    - Sample 0 emits while still hovering (own SYN_REPORT).
-        //    - Sample 1 emits with BTN_TOUCH=1, ABS_DISTANCE=0, BTN_STYLUS=1, ABS_PRESSURE=40000.
-        let m = TabletFrame::Motion(
-            TabletMotion::new(
+        // 2. Update::Poses with 3 poses transitioning Hover -> Contact -> Hover + Stylus press:
+        //    - Pose 0: Hover (own SYN_REPORT)
+        //    - Pose 1: Contact -> BTN_TOUCH=1, ABS_DISTANCE=0, ABS_PRESSURE=40000
+        //    - Pose 2: Hover -> BTN_TOUCH=0, ABS_PRESSURE=0, ABS_DISTANCE=5000, BTN_STYLUS=1
+        let m = TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(
                 vec![
-                    sample(100, 100, 0, 10_000, 10, 10, 45),
-                    sample(200, 200, 40_000, 5_000, 20, 20, 180),
+                    hover_pose(100, 100, 10_000, 10, 10, 45),
+                    contact_pose(200, 200, 40_000, 20, 20, 180),
+                    hover_pose(250, 250, 5_000, 20, 20, 180),
                 ],
-                Some(TabletTip::Down),
                 vec![TabletButtonChange {
                     button: TabletButton::Stylus,
                     state: ButtonState::Pressed,
                 }],
             )
             .unwrap(),
-        );
+        ));
         let evs = encode_tablet_events(&mut enc, &m, 1920, 1080);
-        assert!(enc.tip_down());
-        let syn_count = evs
-            .iter()
-            .filter(|&&e| e == InputEvent::syn_report())
-            .count();
-        assert_eq!(
-            syn_count, 2,
-            "every coalesced sample gets its own SYN_REPORT"
-        );
+        assert!(!enc.tip_down());
         let packets: Vec<&[InputEvent]> = evs
             .split(|&e| e == InputEvent::syn_report())
             .filter(|p| !p.is_empty())
             .collect();
-        assert_eq!(packets.len(), 2);
-        // First packet: hovering sample 0.
+        assert_eq!(
+            packets.len(),
+            3,
+            "every coalesced pose gets its own SYN_REPORT"
+        );
         assert!(packets[0].contains(&InputEvent::abs(ABS_DISTANCE, 10_000)));
-        // Second packet: tip down forces ABS_DISTANCE=0 and emits pressure=40000 + BTN_STYLUS=1.
         assert!(packets[1].contains(&InputEvent::key(BTN_TOUCH, true)));
         assert!(packets[1].contains(&InputEvent::abs(ABS_DISTANCE, 0)));
-        assert!(packets[1].contains(&InputEvent::key(BTN_STYLUS, true)));
         assert!(packets[1].contains(&InputEvent::abs(ABS_PRESSURE, 40_000)));
         assert!(packets[1].contains(&InputEvent::abs(ABS_Z, 1_800)));
         assert!(
@@ -1142,26 +1198,74 @@ mod tests {
                 .any(|e| e.ty == EV_ABS && e.code == ABS_DISTANCE && e.value != 0),
             "non-zero ABS_DISTANCE must never be emitted while BTN_TOUCH == 1"
         );
+        assert!(packets[2].contains(&InputEvent::key(BTN_TOUCH, false)));
+        assert!(packets[2].contains(&InputEvent::abs(ABS_PRESSURE, 0)));
+        assert!(packets[2].contains(&InputEvent::abs(ABS_DISTANCE, 5_000)));
+        assert!(packets[2].contains(&InputEvent::key(BTN_STYLUS, true)));
 
-        // 3. Switching directly to Eraser cleanly exits Pen first.
+        // 2b. DoubleTap in proximity pulses BTN_STYLUS2 cleanly without changing tool.
+        let dt_in = encode_tablet_events(
+            &mut enc,
+            &TabletFrame::Gesture(TabletGesture::DoubleTap),
+            1920,
+            1080,
+        );
+        assert_eq!(
+            dt_in,
+            vec![
+                InputEvent::key(BTN_STYLUS2, true),
+                InputEvent::syn_report(),
+                InputEvent::key(BTN_STYLUS2, false),
+                InputEvent::syn_report(),
+            ]
+        );
+
+        // 2c. Button-only update holding Stylus2 makes DoubleTap a safe no-op.
+        let btn_dn = TabletFrame::Update(TabletUpdate::Buttons(
+            TabletButtons::new(vec![TabletButtonChange {
+                button: TabletButton::Stylus2,
+                state: ButtonState::Pressed,
+            }])
+            .unwrap(),
+        ));
+        let evs = encode_tablet_events(&mut enc, &btn_dn, 1920, 1080);
+        assert_eq!(
+            evs,
+            vec![InputEvent::key(BTN_STYLUS2, true), InputEvent::syn_report(),]
+        );
+        assert!(encode_tablet_events(
+            &mut enc,
+            &TabletFrame::Gesture(TabletGesture::DoubleTap),
+            1920,
+            1080,
+        )
+        .is_empty());
+
+        // 3. Switching directly to Eraser in Contact cleanly exits Pen (releasing buttons)
+        //    then enters Eraser with BTN_TOUCH=1 immediately.
         let switch = TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Eraser,
-            pose: sample(500, 500, 0, 8_000, 0, 0, 0),
+            pose: contact_pose(500, 500, 32_000, 0, 0, 0),
         });
         let evs = encode_tablet_events(&mut enc, &switch, 1920, 1080);
         assert_eq!(enc.active_tool(), Some(TabletTool::Eraser));
-        assert!(!enc.tip_down());
-        assert!(evs.contains(&InputEvent::key(BTN_TOUCH, false)));
+        assert!(enc.tip_down());
         assert!(evs.contains(&InputEvent::key(BTN_STYLUS, false)));
+        assert!(evs.contains(&InputEvent::key(BTN_STYLUS2, false)));
         assert!(evs.contains(&InputEvent::key(BTN_TOOL_PEN, false)));
         assert!(evs.contains(&InputEvent::key(BTN_TOOL_RUBBER, true)));
+        assert!(evs.contains(&InputEvent::key(BTN_TOUCH, true)));
+        assert!(evs.contains(&InputEvent::abs(ABS_PRESSURE, 32_000)));
 
-        // 4. ProximityOut releases tool cleanly and is idempotent.
+        // 4. ProximityOut releases tip and tool cleanly and is idempotent.
         let out = encode_tablet_events(&mut enc, &TabletFrame::ProximityOut, 1920, 1080);
         assert_eq!(enc.active_tool(), None);
+        assert!(!enc.tip_down());
         assert_eq!(
             out,
             vec![
+                InputEvent::key(BTN_TOUCH, false),
+                InputEvent::abs(ABS_PRESSURE, 0),
                 InputEvent::key(BTN_TOOL_RUBBER, false),
                 InputEvent::syn_report()
             ]

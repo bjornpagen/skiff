@@ -21,7 +21,7 @@ pub(crate) mod spsc;
 #[cfg(test)]
 mod tests;
 
-use crate::protocol::{AudioPacket, AudioStatus, AudioWish, Failure, MicWish};
+use crate::protocol::{AudioPacket, AudioStatus, Failure, StreamWish};
 use crate::seat::SeatToken;
 use constants::{DECODED_MAX_SAMPLES, MIC_CHANNELS};
 use jitter::JitterBuffer;
@@ -74,8 +74,8 @@ pub trait AudioBackend: Send + 'static {
 /// Commands dispatched by the seated session's control reader to the audio coordinator.
 #[derive(Debug)]
 pub enum AudioCommand {
-    SetAudio(SeatToken, AudioWish),
-    SetMic(SeatToken, MicWish),
+    SetAudio(SeatToken, StreamWish),
+    SetMic(SeatToken, StreamWish),
     MicPacket(SeatToken, AudioPacket),
     SessionEnded(SeatToken),
 }
@@ -260,13 +260,13 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
         }
     }
 
-    fn set_audio(&mut self, token: SeatToken, wish: AudioWish) {
+    fn set_audio(&mut self, token: SeatToken, wish: StreamWish) {
         match wish {
-            AudioWish::Off => {
+            StreamWish::Off => {
                 self.desktop = DesktopState::Off;
                 self.sink.on_audio_status(token, AudioStatus::Off);
             }
-            AudioWish::On => {
+            StreamWish::On => {
                 if matches!(self.desktop, DesktopState::Active { token: t, .. } if t == token) {
                     self.sink.on_audio_status(token, AudioStatus::Active);
                     return;
@@ -298,9 +298,9 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
         }
     }
 
-    fn set_mic(&mut self, token: SeatToken, wish: MicWish) {
+    fn set_mic(&mut self, token: SeatToken, wish: StreamWish) {
         match wish {
-            MicWish::Off => {
+            StreamWish::Off => {
                 self.mic = MicState::Off;
                 let stats = self.jitter.lock().reset();
                 if stats.dropped_samples > 0 || stats.underruns > 0 {
@@ -312,7 +312,7 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                 }
                 self.sink.on_mic_status(token, AudioStatus::Off);
             }
-            MicWish::On => {
+            StreamWish::On => {
                 if matches!(self.mic, MicState::Active { token: t, .. } if t == token) {
                     self.sink.on_mic_status(token, AudioStatus::Active);
                     return;

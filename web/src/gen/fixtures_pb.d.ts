@@ -5,7 +5,7 @@
 
 import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import type { AudioPacket, AudioStatus, Cursor, Down, Frame, KeyUsage, LaneOpening, Link, Selection, Up } from "./skiff_pb.js";
+import type { AudioPacket, AudioStatus, Cursor, Down, Frame, KeyUsage, LaneOpening, OpenTarget, Selection, Up } from "./skiff_pb.js";
 
 /**
  * Describes the file fixtures.proto.
@@ -471,10 +471,10 @@ export declare type SessionAction = Message<"skiff.fixtures.SessionAction"> & {
     case: "selection";
   } | {
     /**
-     * @generated from field: skiff.Link link = 10;
+     * @generated from field: skiff.OpenTarget open_target = 10;
      */
-    value: Link;
-    case: "link";
+    value: OpenTarget;
+    case: "openTarget";
   } | {
     /**
      * @generated from field: string end = 11;
@@ -553,6 +553,10 @@ export enum MessageKind {
 export declare const MessageKindSchema: GenEnum<MessageKind>;
 
 /**
+ * Tightened refusal vocabulary: empty PointerFrame, empty TabletMotion, empty TextDelete,
+ * and non-terminal zero-delta ContinuousScroll are now structurally unrepresentable or
+ * caught directly by MissingOneof / OutOfRange / InvalidLength.
+ *
  * @generated from enum skiff.fixtures.RefusalRule
  */
 export enum RefusalRule {
@@ -637,64 +641,49 @@ export enum RefusalRule {
   REPRESENTATION_TEXT = 16,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_LINK_SCHEME = 17;
+   * @generated from enum value: REFUSAL_RULE_URL_SCHEME = 17;
    */
-  LINK_SCHEME = 17,
+  URL_SCHEME = 17,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_LINK_URI = 18;
+   * @generated from enum value: REFUSAL_RULE_URL_INVALID = 18;
    */
-  LINK_URI = 18,
+  URL_INVALID = 18,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_LINK_WITHOUT_HOST = 19;
+   * @generated from enum value: REFUSAL_RULE_URL_WITHOUT_HOST = 19;
    */
-  LINK_WITHOUT_HOST = 19,
+  URL_WITHOUT_HOST = 19,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_POINTER_EMPTY = 20;
+   * @generated from enum value: REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 20;
    */
-  POINTER_EMPTY = 20,
+  POINTER_BUTTONS_UNIQUE = 20,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 21;
+   * @generated from enum value: REFUSAL_RULE_SCROLL_MOVE_EMPTY = 21;
    */
-  POINTER_BUTTONS_UNIQUE = 21,
+  SCROLL_MOVE_EMPTY = 21,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY = 22;
+   * @generated from enum value: REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 22;
    */
-  CONTINUOUS_SCROLL_EMPTY = 22,
+  DISCRETE_SCROLL_EMPTY = 22,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 23;
+   * @generated from enum value: REFUSAL_RULE_TEXT_COMMIT_NUL = 23;
    */
-  DISCRETE_SCROLL_EMPTY = 23,
+  TEXT_COMMIT_NUL = 23,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_TEXT_COMMIT_NUL = 24;
+   * @generated from enum value: REFUSAL_RULE_AUDIO_SAMPLES = 24;
    */
-  TEXT_COMMIT_NUL = 24,
+  AUDIO_SAMPLES = 24,
 
   /**
-   * @generated from enum value: REFUSAL_RULE_TEXT_DELETE_EMPTY = 25;
+   * @generated from enum value: REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 25;
    */
-  TEXT_DELETE_EMPTY = 25,
-
-  /**
-   * @generated from enum value: REFUSAL_RULE_AUDIO_SAMPLES = 26;
-   */
-  AUDIO_SAMPLES = 26,
-
-  /**
-   * @generated from enum value: REFUSAL_RULE_TABLET_MOTION_EMPTY = 27;
-   */
-  TABLET_MOTION_EMPTY = 27,
-
-  /**
-   * @generated from enum value: REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 28;
-   */
-  TABLET_BUTTONS_UNIQUE = 28,
+  TABLET_BUTTONS_UNIQUE = 25,
 }
 
 /**

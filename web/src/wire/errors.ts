@@ -15,7 +15,7 @@ export const CAPABILITY_LEN = 32;
 /** SHA-256 schema digest byte length. */
 export const SCHEMA_DIGEST_LEN = 32;
 
-/** All 28 wire refusal rules, 1-to-1 with skiff.fixtures.RefusalRule. */
+/** All 25 wire refusal rules, 1-to-1 with skiff.fixtures.RefusalRule. */
 export const REFUSAL_RULES = [
 	'TRUNCATED',
 	'OVERLONG_VARINT',
@@ -33,17 +33,14 @@ export const REFUSAL_RULES = [
 	'SELECTION_UNIQUE',
 	'SELECTION_TOO_LARGE',
 	'REPRESENTATION_TEXT',
-	'LINK_SCHEME',
-	'LINK_URI',
-	'LINK_WITHOUT_HOST',
-	'POINTER_EMPTY',
+	'URL_SCHEME',
+	'URL_INVALID',
+	'URL_WITHOUT_HOST',
 	'POINTER_BUTTONS_UNIQUE',
-	'CONTINUOUS_SCROLL_EMPTY',
+	'SCROLL_MOVE_EMPTY',
 	'DISCRETE_SCROLL_EMPTY',
 	'TEXT_COMMIT_NUL',
-	'TEXT_DELETE_EMPTY',
 	'AUDIO_SAMPLES',
-	'TABLET_MOTION_EMPTY',
 	'TABLET_BUTTONS_UNIQUE',
 ] as const;
 

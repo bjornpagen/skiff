@@ -98,14 +98,14 @@ public struct Session: Equatable, Sendable {
                     capability: cap,
                     expecting: .any(version),
                     lane: .open(standing: standing))
-                actions.append(.send(.took(Took(version: version))))
+                actions.append(.send(.took(version)))
             case .keyed(let cap, _, .drainingDecoding(version: let expected))
                 where version == expected:
                 state = .keyed(
                     capability: cap,
                     expecting: .any(version),
                     lane: .asking)
-                actions.append(.send(.took(Took(version: version))))
+                actions.append(.send(.took(version)))
                 actions.append(.connectLane)
             default:
                 break
@@ -119,9 +119,9 @@ public struct Session: Equatable, Sendable {
                     capability: cap,
                     expecting: .resyncKey,
                     lane: .open(standing: standing))
-                actions.append(.send(.took(Took(version: version))))
+                actions.append(.send(.took(version)))
                 if watching {
-                    actions.append(.send(.watch(Watch(holds: .nothing))))
+                    actions.append(.send(.watch(.watching(.nothing))))
                 }
             case .keyed(let cap, _, .drainingDecoding(version: let expected))
                 where version == expected:
@@ -129,9 +129,9 @@ public struct Session: Equatable, Sendable {
                     capability: cap,
                     expecting: .firstKey,
                     lane: .asking)
-                actions.append(.send(.took(Took(version: version))))
+                actions.append(.send(.took(version)))
                 if watching {
-                    actions.append(.send(.watch(Watch(holds: .nothing))))
+                    actions.append(.send(.watch(.watching(.nothing))))
                 }
                 actions.append(.connectLane)
             default:
@@ -149,7 +149,7 @@ public struct Session: Equatable, Sendable {
             guard watching != on else { return }
             watching = on
             guard case .keyed(_, let expecting, _) = state else { return }
-            actions.append(.send(on ? .watch(Watch(holds: expecting.holds)) : .unwatch))
+            actions.append(.send(.watch(on ? .watching(expecting.holds) : .off)))
 
         case .wantsAudio(let on):
             guard wantsAudio != on else { return }
@@ -171,7 +171,7 @@ public struct Session: Equatable, Sendable {
             state = .keyed(capability: open.capability, expecting: .firstKey, lane: .asking)
             actions.append(.connectLane)
             if watching {
-                actions.append(.send(.watch(Watch(holds: .nothing))))
+                actions.append(.send(.watch(.watching(.nothing))))
             }
             if wantsAudio {
                 actions.append(.send(.audio(.on)))
@@ -187,8 +187,8 @@ public struct Session: Equatable, Sendable {
             actions.append(.cursor(cursor))
         case (.keyed, .selection(let selection)):
             actions.append(.selection(selection))
-        case (.keyed, .link(let link)):
-            actions.append(.link(link))
+        case (.keyed, .openTarget(let target)):
+            actions.append(.openTarget(target))
         case (.keyed, .ended(.displaced)):
             throw .displaced
         case (.keyed, .ended(.refused(let failure))):
@@ -222,7 +222,7 @@ public struct Session: Equatable, Sendable {
         case (.firstKey, .delta):
             throw .deltaBeforeKeyframe
         case (.resyncKey, .delta):
-            actions.append(.send(.took(Took(version: frame.version))))
+            actions.append(.send(.took(frame.version)))
         case (.firstKey, .key), (.resyncKey, .key), (.any, .key), (.any, .delta):
             state = .keyed(
                 capability: cap,

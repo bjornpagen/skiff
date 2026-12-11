@@ -76,7 +76,7 @@ public protocol Viewer: Sendable {
     func opened(_ open: Open) async
     func cursor(_ cursor: Cursor) async
     func selection(_ selection: Selection) async
-    func link(_ link: Link) async
+    func openTarget(_ target: OpenTarget) async
     func audioStatus(_ status: AudioStatus) async
     func micStatus(_ status: AudioStatus) async
 }

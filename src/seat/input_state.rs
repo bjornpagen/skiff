@@ -5,8 +5,9 @@
 
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Button, ButtonState, Key, KeyState, KeyboardEnter, Lock, PointerFrame, Scroll, ScrollPhase,
-    TabletButton, TabletFrame, TabletTip, TabletTool, TextCommit, TextDelete,
+    Button, ButtonState, ContinuousScroll, Key, KeyState, KeyboardEnter, Lock, PointerEvent,
+    Scroll, ScrollMovePhase, ScrollStop, TabletButton, TabletFrame, TabletGesture, TabletPose,
+    TabletTool, TabletUpdate, TextCommit, TextDelete,
 };
 use std::collections::HashSet;
 
@@ -188,10 +189,10 @@ impl InputState {
         Ok(())
     }
 
-    /// Validates all button transitions in `frame` atomically **before** mutating state.
-    pub fn on_pointer(&mut self, frame: &PointerFrame) -> Result<(), InputRefused> {
+    /// Validates all button transitions in `event` atomically **before** mutating state.
+    pub fn on_pointer(&mut self, event: &PointerEvent) -> Result<(), InputRefused> {
         let mut next_buttons = self.held_buttons;
-        for change in frame.buttons() {
+        for change in event.buttons() {
             let bit = button_bit(change.button);
             let held = next_buttons & bit != 0;
             match (change.state, held) {
@@ -206,11 +207,17 @@ impl InputState {
             }
         }
         self.held_buttons = next_buttons;
-        if let Some(Scroll::Continuous(scroll)) = frame.scroll() {
-            match scroll.phase() {
-                Some(ScrollPhase::Began | ScrollPhase::Changed) => self.scroll_active = true,
-                Some(ScrollPhase::Ended | ScrollPhase::Cancelled) => self.scroll_active = false,
-                None => {}
+        if let Some(Scroll::Continuous(scroll)) = event.scroll() {
+            match scroll {
+                ContinuousScroll::Move(mv) => match mv.phase() {
+                    Some(ScrollMovePhase::Began | ScrollMovePhase::Changed) => {
+                        self.scroll_active = true;
+                    }
+                    None => {}
+                },
+                ContinuousScroll::Stop(ScrollStop::Ended | ScrollStop::Cancelled) => {
+                    self.scroll_active = false;
+                }
             }
         }
         Ok(())
@@ -225,33 +232,28 @@ impl InputState {
                 }
                 self.tablet = TabletState::InProximity {
                     tool: prox.tool,
-                    tip_down: false,
+                    tip_down: prox.pose.is_contact(),
                     held_buttons: 0,
                 };
                 Ok(())
             }
-            TabletFrame::Motion(motion) => {
+            TabletFrame::Update(update) => {
                 let TabletState::InProximity {
                     tool,
                     tip_down,
                     held_buttons,
                 } = self.tablet
                 else {
-                    return Err(InputRefused("tablet motion outside proximity"));
+                    return Err(InputRefused("tablet update outside proximity"));
                 };
-                let next_tip_down = match (motion.tip(), tip_down) {
-                    (None, cur) => cur,
-                    (Some(TabletTip::Down), false) => true,
-                    (Some(TabletTip::Down), true) => {
-                        return Err(InputRefused("tablet tip already down"));
+                let next_tip_down = match update {
+                    TabletUpdate::Poses(poses) => {
+                        poses.poses().last().is_some_and(TabletPose::is_contact)
                     }
-                    (Some(TabletTip::Up), true) => false,
-                    (Some(TabletTip::Up), false) => {
-                        return Err(InputRefused("tablet tip already up"));
-                    }
+                    TabletUpdate::Buttons(_) => tip_down,
                 };
                 let mut next_buttons = held_buttons;
-                for change in motion.buttons() {
+                for change in update.buttons() {
                     let bit = tablet_button_bit(change.button);
                     let held = next_buttons & bit != 0;
                     match (change.state, held) {
@@ -279,6 +281,7 @@ impl InputState {
                 self.tablet = TabletState::OutOfProximity;
                 Ok(())
             }
+            TabletFrame::Gesture(TabletGesture::DoubleTap) => Ok(()),
         }
     }
 

@@ -7,7 +7,7 @@ import SkiffWire
 public enum Expecting: Equatable, Hashable, Sendable {
     /// A fresh lane opened with `Holds.nothing`: a delta here is a protocol fault.
     case firstKey
-    /// Mid-lane recovery after `decoderLost` emitted `Watch(Holds.nothing)`:
+    /// Mid-lane recovery after `decoderLost` emitted `WatchState.watching(.nothing)`:
     /// stale in-flight delta frames are discarded while still sending `Up.took(v)`
     /// until a recovery keyframe arrives.
     case resyncKey
@@ -53,6 +53,6 @@ public enum Action: Equatable, Sendable {
     case micStatus(AudioStatus)
     case cursor(Cursor)
     case selection(Selection)
-    case link(Link)
+    case openTarget(OpenTarget)
     case end(End)
 }

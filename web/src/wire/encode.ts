@@ -10,9 +10,11 @@ import {
 	encodeKeyState,
 	encodeKeyUsage,
 	encodeLock,
-	encodeScrollPhase,
+	encodeScrollMovePhase,
+	encodeScrollStop,
+	encodeStreamWish,
 	encodeTabletButton,
-	encodeTabletTip,
+	encodeTabletGesture,
 	encodeTabletTool,
 	encodeTold,
 } from './enums.ts';
@@ -21,8 +23,8 @@ import type {
 	Answer,
 	AudioPacket,
 	AudioStatus,
-	AudioWish,
 	ButtonChange,
+	ContinuousScroll,
 	Cursor,
 	CursorImage,
 	DisplayWish,
@@ -34,50 +36,53 @@ import type {
 	Key,
 	KeyboardEnter,
 	LaneOpening,
-	MicWish,
 	Open,
+	OpenTarget,
 	Opening,
 	Point,
-	PointerFrame,
+	PointerEvent,
 	RelayEnded,
 	Representation,
 	Scroll,
 	Selection,
+	SurfaceAction,
 	TabletButtonChange,
 	TabletFrame,
-	TabletMotion,
+	TabletPose,
 	TabletProximityIn,
-	TabletSample,
+	TabletUpdate,
 	TextCommit,
 	TextDelete,
 	ToPage,
 	Took,
 	Up,
-	Watch,
+	WatchState,
 } from './types.ts';
 import {
 	assertUint32,
 	validateAudioPacket,
+	validateContinuousScroll,
 	validateCursorImage,
 	validateDetail,
 	validateDisplayWish,
 	validateFrame,
 	validateKeyboardEnter,
 	validateLaneOpening,
-	validateLinkUrl,
 	validateOpen,
+	validateOpenTarget,
 	validatePng,
 	validatePoint,
-	validatePointerFrame,
+	validatePointerEvent,
 	validateRepresentation,
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
-	validateTabletMotion,
+	validateTabletPose,
 	validateTabletProximityIn,
-	validateTabletSample,
+	validateTabletUpdate,
 	validateTextCommit,
 	validateTextDelete,
+	validateUrl,
 } from './validate.ts';
 
 function checkMaxEncoded(
@@ -92,9 +97,36 @@ function checkMaxEncoded(
 	return bytes;
 }
 
-function toLinkProto(url: string): pb.Link {
-	validateLinkUrl(url);
-	return create(pb.LinkSchema, { url });
+function toUrlProto(raw: string): pb.Url {
+	validateUrl(raw);
+	return create(pb.UrlSchema, { raw });
+}
+
+function toSurfaceActionProto(v: SurfaceAction): pb.SurfaceAction {
+	switch (v.is) {
+		case 'show':
+			return create(pb.SurfaceActionSchema, {
+				is: { case: 'show', value: toUrlProto(v.url) },
+			});
+		case 'dismiss':
+			return create(pb.SurfaceActionSchema, {
+				is: { case: 'dismiss', value: create(pb.SurfaceDismissSchema) },
+			});
+	}
+}
+
+function toOpenTargetProto(v: OpenTarget): pb.OpenTarget {
+	validateOpenTarget(v);
+	switch (v.kind) {
+		case 'external':
+			return create(pb.OpenTargetSchema, {
+				kind: { case: 'external', value: toUrlProto(v.url) },
+			});
+		case 'surface':
+			return create(pb.OpenTargetSchema, {
+				kind: { case: 'surface', value: toSurfaceActionProto(v.action) },
+			});
+	}
 }
 
 function toFailureProto(detail: string): pb.Failure {
@@ -183,41 +215,15 @@ function toAudioPacketProto(v: AudioPacket): pb.AudioPacket {
 	});
 }
 
-function toAudioWishProto(v: AudioWish): pb.AudioWish {
-	switch (v) {
-		case 'off':
-			return create(pb.AudioWishSchema, {
-				is: { case: 'off', value: create(pb.AudioOffSchema) },
-			});
-		case 'on':
-			return create(pb.AudioWishSchema, {
-				is: { case: 'on', value: create(pb.AudioOnSchema) },
-			});
-	}
-}
-
-function toMicWishProto(v: MicWish): pb.MicWish {
-	switch (v) {
-		case 'off':
-			return create(pb.MicWishSchema, {
-				is: { case: 'off', value: create(pb.AudioOffSchema) },
-			});
-		case 'on':
-			return create(pb.MicWishSchema, {
-				is: { case: 'on', value: create(pb.AudioOnSchema) },
-			});
-	}
-}
-
 function toAudioStatusProto(v: AudioStatus): pb.AudioStatus {
 	switch (v.kind) {
 		case 'off':
 			return create(pb.AudioStatusSchema, {
-				is: { case: 'off', value: create(pb.AudioOffSchema) },
+				is: { case: 'off', value: create(pb.AudioInactiveSchema) },
 			});
 		case 'active':
 			return create(pb.AudioStatusSchema, {
-				is: { case: 'active', value: create(pb.AudioOnSchema) },
+				is: { case: 'active', value: create(pb.AudioActiveSchema) },
 			});
 		case 'unavailable':
 			return create(pb.AudioStatusSchema, {
@@ -238,18 +244,39 @@ function toButtonChangeProto(v: ButtonChange): pb.ButtonChange {
 	});
 }
 
+function toContinuousScrollProto(v: ContinuousScroll): pb.ContinuousScroll {
+	validateContinuousScroll(v);
+	switch (v.is) {
+		case 'move':
+			return create(pb.ContinuousScrollSchema, {
+				is: {
+					case: 'move',
+					value: create(
+						pb.ScrollMoveSchema,
+						v.phase !== undefined
+							? {
+									dx: v.dx,
+									dy: v.dy,
+									phase: encodeScrollMovePhase(v.phase),
+								}
+							: { dx: v.dx, dy: v.dy }
+					),
+				},
+			});
+		case 'stop':
+			return create(pb.ContinuousScrollSchema, {
+				is: { case: 'stop', value: encodeScrollStop(v.stop) },
+			});
+	}
+}
+
 function toScrollProto(v: Scroll): pb.Scroll {
 	validateScroll(v);
 	if (v.kind === 'continuous') {
 		return create(pb.ScrollSchema, {
 			kind: {
 				case: 'continuous',
-				value: create(
-					pb.ContinuousScrollSchema,
-					v.phase !== undefined
-						? { dx: v.dx, dy: v.dy, phase: encodeScrollPhase(v.phase) }
-						: { dx: v.dx, dy: v.dy }
-				),
+				value: toContinuousScrollProto(v.continuous),
 			},
 		});
 	}
@@ -264,13 +291,39 @@ function toScrollProto(v: Scroll): pb.Scroll {
 	});
 }
 
-function toPointerFrameProto(v: PointerFrame): pb.PointerFrame {
-	validatePointerFrame(v);
-	return create(pb.PointerFrameSchema, {
-		...(v.at !== undefined ? { at: toPointProto(v.at) } : {}),
-		buttons: v.buttons.map(toButtonChangeProto),
-		...(v.scroll !== undefined ? { scroll: toScrollProto(v.scroll) } : {}),
-	});
+function toPointerEventProto(v: PointerEvent): pb.PointerEvent {
+	validatePointerEvent(v);
+	switch (v.is) {
+		case 'move':
+			return create(pb.PointerEventSchema, {
+				is: {
+					case: 'move',
+					value: create(pb.PointerMoveSchema, {
+						at: toPointProto(v.at),
+						buttons: v.buttons.map(toButtonChangeProto),
+						...(v.scroll !== undefined
+							? { scroll: toScrollProto(v.scroll) }
+							: {}),
+					}),
+				},
+			});
+		case 'buttons':
+			return create(pb.PointerEventSchema, {
+				is: {
+					case: 'buttons',
+					value: create(pb.PointerButtonsSchema, {
+						buttons: v.buttons.map(toButtonChangeProto),
+						...(v.scroll !== undefined
+							? { scroll: toScrollProto(v.scroll) }
+							: {}),
+					}),
+				},
+			});
+		case 'scroll':
+			return create(pb.PointerEventSchema, {
+				is: { case: 'scroll', value: toScrollProto(v.scroll) },
+			});
+	}
 }
 
 function toKeyboardEnterProto(v: KeyboardEnter): pb.KeyboardEnter {
@@ -295,7 +348,26 @@ function toTextCommitProto(v: TextCommit): pb.TextCommit {
 
 function toTextDeleteProto(v: TextDelete): pb.TextDelete {
 	validateTextDelete(v);
-	return create(pb.TextDeleteSchema, { before: v.before, after: v.after });
+	switch (v.is) {
+		case 'before':
+			return create(pb.TextDeleteSchema, {
+				is: { case: 'before', value: v.count },
+			});
+		case 'after':
+			return create(pb.TextDeleteSchema, {
+				is: { case: 'after', value: v.count },
+			});
+		case 'both':
+			return create(pb.TextDeleteSchema, {
+				is: {
+					case: 'both',
+					value: create(pb.TextDeleteRangeSchema, {
+						before: v.before,
+						after: v.after,
+					}),
+				},
+			});
+	}
 }
 
 function toDisplayWishProto(v: DisplayWish): pb.DisplayWish {
@@ -321,8 +393,17 @@ function toHoldsProto(v: Holds): pb.Holds {
 	}
 }
 
-function toWatchProto(v: Watch): pb.Watch {
-	return create(pb.WatchSchema, { holds: toHoldsProto(v.holds) });
+function toWatchStateProto(v: WatchState): pb.WatchState {
+	switch (v.is) {
+		case 'off':
+			return create(pb.WatchStateSchema, {
+				is: { case: 'off', value: create(pb.UnwatchedSchema) },
+			});
+		case 'watching':
+			return create(pb.WatchStateSchema, {
+				is: { case: 'watching', value: toHoldsProto(v.holds) },
+			});
+	}
 }
 
 function toTookProto(v: Took): pb.Took {
@@ -339,34 +420,71 @@ function toTabletButtonChangeProto(
 	});
 }
 
-function toTabletSampleProto(v: TabletSample): pb.TabletSample {
-	validateTabletSample(v);
-	return create(pb.TabletSampleSchema, {
-		at: toPointProto(v.at),
-		pressure: v.pressure,
-		distance: v.distance,
-		tiltX256: v.tiltX256,
-		tiltY256: v.tiltY256,
-		rotation256: v.rotation256,
-		dtUs: v.dtUs,
-	});
+function toTabletPoseProto(v: TabletPose): pb.TabletPose {
+	validateTabletPose(v);
+	switch (v.state) {
+		case 'hover':
+			return create(pb.TabletPoseSchema, {
+				state: {
+					case: 'hover',
+					value: create(pb.HoverPoseSchema, {
+						at: toPointProto(v.at),
+						distance: v.distance,
+						tiltX256: v.tiltX256,
+						tiltY256: v.tiltY256,
+						rotation256: v.rotation256,
+						dtUs: v.dtUs,
+					}),
+				},
+			});
+		case 'contact':
+			return create(pb.TabletPoseSchema, {
+				state: {
+					case: 'contact',
+					value: create(pb.ContactPoseSchema, {
+						at: toPointProto(v.at),
+						pressure: v.pressure,
+						tiltX256: v.tiltX256,
+						tiltY256: v.tiltY256,
+						rotation256: v.rotation256,
+						dtUs: v.dtUs,
+					}),
+				},
+			});
+	}
 }
 
 function toTabletProximityInProto(v: TabletProximityIn): pb.TabletProximityIn {
 	validateTabletProximityIn(v);
 	return create(pb.TabletProximityInSchema, {
 		tool: encodeTabletTool(v.tool),
-		pose: toTabletSampleProto(v.pose),
+		pose: toTabletPoseProto(v.pose),
 	});
 }
 
-function toTabletMotionProto(v: TabletMotion): pb.TabletMotion {
-	validateTabletMotion(v);
-	return create(pb.TabletMotionSchema, {
-		samples: v.samples.map(toTabletSampleProto),
-		...(v.tip !== undefined ? { tip: encodeTabletTip(v.tip) } : {}),
-		buttons: v.buttons.map(toTabletButtonChangeProto),
-	});
+function toTabletUpdateProto(v: TabletUpdate): pb.TabletUpdate {
+	validateTabletUpdate(v);
+	switch (v.is) {
+		case 'poses':
+			return create(pb.TabletUpdateSchema, {
+				is: {
+					case: 'poses',
+					value: create(pb.TabletPosesSchema, {
+						poses: v.poses.map(toTabletPoseProto),
+						buttons: v.buttons.map(toTabletButtonChangeProto),
+					}),
+				},
+			});
+		case 'buttons':
+			return create(pb.TabletUpdateSchema, {
+				is: {
+					case: 'buttons',
+					value: create(pb.TabletButtonsSchema, {
+						buttons: v.buttons.map(toTabletButtonChangeProto),
+					}),
+				},
+			});
+	}
 }
 
 function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
@@ -378,11 +496,11 @@ function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
 					value: toTabletProximityInProto(v.proximityIn),
 				},
 			});
-		case 'motion':
+		case 'update':
 			return create(pb.TabletFrameSchema, {
 				event: {
-					case: 'motion',
-					value: toTabletMotionProto(v.motion),
+					case: 'update',
+					value: toTabletUpdateProto(v.update),
 				},
 			});
 		case 'proximityOut':
@@ -390,6 +508,13 @@ function toTabletFrameProto(v: TabletFrame): pb.TabletFrame {
 				event: {
 					case: 'proximityOut',
 					value: create(pb.TabletProximityOutSchema),
+				},
+			});
+		case 'gesture':
+			return create(pb.TabletFrameSchema, {
+				event: {
+					case: 'gesture',
+					value: encodeTabletGesture(v.gesture),
 				},
 			});
 	}
@@ -438,9 +563,9 @@ function toDownProto(v: Down): pb.Down {
 			return create(pb.DownSchema, {
 				is: { case: 'selection', value: toSelectionProto(v.selection) },
 			});
-		case 'link':
+		case 'openTarget':
 			return create(pb.DownSchema, {
-				is: { case: 'link', value: toLinkProto(v.url) },
+				is: { case: 'openTarget', value: toOpenTargetProto(v.target) },
 			});
 		case 'ended':
 			return create(pb.DownSchema, {
@@ -465,7 +590,7 @@ function toUpProto(v: Up): pb.Up {
 	switch (v.kind) {
 		case 'pointer':
 			return create(pb.UpSchema, {
-				is: { case: 'pointer', value: toPointerFrameProto(v.pointer) },
+				is: { case: 'pointer', value: toPointerEventProto(v.pointer) },
 			});
 		case 'keyboardEnter':
 			return create(pb.UpSchema, {
@@ -500,11 +625,7 @@ function toUpProto(v: Up): pb.Up {
 			});
 		case 'watch':
 			return create(pb.UpSchema, {
-				is: { case: 'watch', value: toWatchProto(v.watch) },
-			});
-		case 'unwatch':
-			return create(pb.UpSchema, {
-				is: { case: 'unwatch', value: create(pb.UnwatchSchema) },
+				is: { case: 'watch', value: toWatchStateProto(v.watch) },
 			});
 		case 'took':
 			return create(pb.UpSchema, {
@@ -512,11 +633,11 @@ function toUpProto(v: Up): pb.Up {
 			});
 		case 'audio':
 			return create(pb.UpSchema, {
-				is: { case: 'audio', value: toAudioWishProto(v.audio) },
+				is: { case: 'audio', value: encodeStreamWish(v.audio) },
 			});
 		case 'mic':
 			return create(pb.UpSchema, {
-				is: { case: 'mic', value: toMicWishProto(v.mic) },
+				is: { case: 'mic', value: encodeStreamWish(v.mic) },
 			});
 		case 'micPacket':
 			return create(pb.UpSchema, {
@@ -567,7 +688,7 @@ export function encodeOpening(v: Opening): Uint8Array<ArrayBuffer> {
 			break;
 		case 'open':
 			proto = create(pb.OpeningSchema, {
-				is: { case: 'open', value: toLinkProto(v.url) },
+				is: { case: 'open', value: toOpenTargetProto(v.target) },
 			});
 			break;
 	}

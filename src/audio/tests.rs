@@ -16,7 +16,7 @@ use super::spsc::spsc_ring;
 use super::{
     AudioBackend, AudioCommand, AudioController, AudioEvent, AudioSink, AudioSource, MicSink,
 };
-use crate::protocol::{AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, MicWish};
+use crate::protocol::{AudioChannels, AudioPacket, AudioSamples, AudioStatus, StreamWish};
 use crate::seat::token::TokenMint;
 use crate::seat::SeatToken;
 use parking_lot::Mutex;
@@ -273,7 +273,7 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     assert_eq!(ctrl.mic_status(), AudioStatus::Off);
 
     // Turn desktop audio on for t1 -> active + packet forwarded with t1.
-    ctrl.handle(AudioCommand::SetAudio(t1, AudioWish::On));
+    ctrl.handle(AudioCommand::SetAudio(t1, StreamWish::On));
     assert_eq!(ctrl.desktop_status(), AudioStatus::Active);
     assert_eq!(sink.packets.lock().len(), 1);
     assert_eq!(sink.packets.lock()[0].0, t1);
@@ -300,7 +300,7 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     assert!(ctrl.jitter().lock().is_empty());
 
     // Turn mic on for t1 -> decodes mono MicPacket into jitter buffer.
-    ctrl.handle(AudioCommand::SetMic(t1, MicWish::On));
+    ctrl.handle(AudioCommand::SetMic(t1, StreamWish::On));
     assert_eq!(ctrl.mic_status(), AudioStatus::Active);
     ctrl.handle(AudioCommand::MicPacket(t1, mic_pkt.clone()));
     assert_eq!(ctrl.jitter().lock().len(), MIC_MONO_SAMPLES);
@@ -317,7 +317,7 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     assert_eq!(ctrl.jitter().lock().len(), MIC_MONO_SAMPLES);
 
     // Commands from non-active token t2 are ignored while t1 holds the seat.
-    ctrl.handle(AudioCommand::SetAudio(t2, AudioWish::Off));
+    ctrl.handle(AudioCommand::SetAudio(t2, StreamWish::Off));
     assert_eq!(ctrl.desktop_status(), AudioStatus::Active);
     ctrl.handle(AudioCommand::MicPacket(t2, mic_pkt.clone()));
     assert_eq!(ctrl.jitter().lock().len(), MIC_MONO_SAMPLES);
@@ -343,11 +343,11 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     ctrl.handle(AudioCommand::SessionEnded(t1));
     assert_eq!(ctrl.desktop_status(), AudioStatus::Off);
     assert_eq!(ctrl.mic_status(), AudioStatus::Off);
-    ctrl.handle(AudioCommand::SetAudio(t1, AudioWish::On));
+    ctrl.handle(AudioCommand::SetAudio(t1, StreamWish::On));
     assert_eq!(ctrl.desktop_status(), AudioStatus::Off);
 
     // Session t2 takes over; stale SessionEnded(t1) and stale AudioEvent(t1) do NOT disturb t2.
-    ctrl.handle(AudioCommand::SetAudio(t2, AudioWish::On));
+    ctrl.handle(AudioCommand::SetAudio(t2, StreamWish::On));
     assert_eq!(ctrl.desktop_status(), AudioStatus::Active);
     ctrl.handle(AudioCommand::SessionEnded(t1));
     ctrl.handle_event(t1, AudioEvent::DesktopFailed("late t1 error".into()));
@@ -362,10 +362,10 @@ fn audio_controller_reports_unavailable_without_panicking() {
     let backend = MockBackend::new(true, true);
     let mut ctrl = AudioController::new(backend, sink.clone());
 
-    ctrl.handle(AudioCommand::SetAudio(tok, AudioWish::On));
+    ctrl.handle(AudioCommand::SetAudio(tok, StreamWish::On));
     assert!(matches!(ctrl.desktop_status(), AudioStatus::Unavailable(_)));
 
-    ctrl.handle(AudioCommand::SetMic(tok, MicWish::On));
+    ctrl.handle(AudioCommand::SetMic(tok, StreamWish::On));
     assert!(matches!(ctrl.mic_status(), AudioStatus::Unavailable(_)));
 }
 
@@ -462,7 +462,7 @@ fn macos_virtual_mic_honestly_reports_unavailable() {
     let tok = mint.next();
     let sink = Arc::new(RecordingSink::default());
     let mut ctrl = AudioController::new(super::macos::MacOsBackend::new(), sink.clone());
-    ctrl.handle(AudioCommand::SetMic(tok, MicWish::On));
+    ctrl.handle(AudioCommand::SetMic(tok, StreamWish::On));
     match ctrl.mic_status() {
         AudioStatus::Unavailable(detail) => {
             assert!(

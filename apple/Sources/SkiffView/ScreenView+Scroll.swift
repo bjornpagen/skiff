@@ -18,46 +18,82 @@
             return [continuous, discrete]
         }
 
-        private static func scrollPhase(for state: UIGestureRecognizer.State) -> ScrollPhase? {
-            switch state {
-            case .began: .began
-            case .changed: .changed
-            case .ended: .ended
-            case .cancelled, .failed: .cancelled
-            case .possible: nil
-            @unknown default: nil
-            }
-        }
-
         private func consumeTranslation(of pan: UIPanGestureRecognizer) -> CGPoint {
             let delta = pan.translation(in: self)
             pan.setTranslation(.zero, in: self)
             return delta
         }
 
-        func handleFingerPan(_ pan: UIPanGestureRecognizer) {
-            if pan.state == .began {
-                fingersPanAt = .at(pan.location(in: self))
+        private func sendContinuousScroll(
+            state: UIGestureRecognizer.State,
+            dx: Double,
+            dy: Double,
+            at place: Place?,
+            on surface: Surface,
+            of desk: Desk
+        ) -> [Up] {
+            switch state {
+            case .began:
+                pointer.continuousScroll(
+                    dx: dx, dy: dy, phase: .began, at: place, on: surface, of: desk)
+            case .changed:
+                pointer.continuousScroll(
+                    dx: dx, dy: dy, phase: .changed, at: place, on: surface, of: desk)
+            case .ended:
+                pointer.continuousScroll(
+                    dx: dx, dy: dy, phase: .ended, at: place, on: surface, of: desk)
+            case .cancelled, .failed:
+                pointer.continuousScroll(
+                    dx: dx, dy: dy, phase: .cancelled, at: place, on: surface, of: desk)
+            case .possible:
+                []
+            @unknown default:
+                []
             }
-            guard let phase = Self.scrollPhase(for: pan.state),
-                case .at(let anchor) = fingersPanAt
-            else { return }
+        }
+
+        func handleFingerPan(_ pan: UIPanGestureRecognizer) {
+            let state = pan.state
+            switch state {
+            case .began:
+                fingerPanAnchor = pan.location(in: self)
+            case .changed, .ended, .cancelled, .failed:
+                break
+            case .possible:
+                return
+            @unknown default:
+                return
+            }
+            guard let anchor = fingerPanAnchor else { return }
             let delta = consumeTranslation(of: pan)
-            if phase == .ended || phase == .cancelled {
-                fingersPanAt = .away
+            if state == .ended || state == .cancelled || state == .failed {
+                fingerPanAnchor = nil
             }
             withPoint(at: anchor, .event(.scroll, Stopwatch.began())) { place, surface, desk in
-                pointer.continuousScroll(
-                    dx: -delta.x, dy: -delta.y, phase: phase, at: place, on: surface, of: desk)
+                sendContinuousScroll(
+                    state: state,
+                    dx: -delta.x,
+                    dy: -delta.y,
+                    at: place,
+                    on: surface,
+                    of: desk)
             }
         }
 
         @objc private func continuousScrolled(_ pan: UIPanGestureRecognizer) {
-            guard let phase = Self.scrollPhase(for: pan.state) else { return }
+            let state = pan.state
+            guard state == .began || state == .changed || state == .ended || state == .cancelled
+                || state == .failed
+            else { return }
             let delta = consumeTranslation(of: pan)
             withLiveDesktop(.event(.scroll, Stopwatch.began())) { surface, desk in
-                pointer.continuousScroll(
-                    dx: -delta.x, dy: -delta.y, phase: phase, at: nil, on: surface, of: desk)
+                sendContinuousScroll(
+                    state: state,
+                    dx: -delta.x,
+                    dy: -delta.y,
+                    at: nil,
+                    on: surface,
+                    of: desk)
             }
         }
 

@@ -9,7 +9,7 @@ pub mod opening {
         Join(::buffa::alloc::boxed::Box<super::super::super::Join>),
         Stats(::buffa::alloc::boxed::Box<super::super::super::StatsQuery>),
         Screenshot(::buffa::alloc::boxed::Box<super::super::super::ScreenshotQuery>),
-        Open(::buffa::alloc::boxed::Box<super::super::super::Link>),
+        Open(::buffa::alloc::boxed::Box<super::super::super::OpenTarget>),
     }
     impl ::buffa::Oneof for Is {}
     impl From<super::super::super::Join> for Is {
@@ -42,13 +42,13 @@ pub mod opening {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::Link> for Is {
-        fn from(v: super::super::super::Link) -> Self {
+    impl From<super::super::super::OpenTarget> for Is {
+        fn from(v: super::super::super::OpenTarget) -> Self {
             Self::Open(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::Link> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::Link) -> Self {
+    impl From<super::super::super::OpenTarget> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::OpenTarget) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -84,7 +84,7 @@ pub mod down {
         LaneAttached(::buffa::alloc::boxed::Box<super::super::super::LaneAttached>),
         Cursor(::buffa::alloc::boxed::Box<super::super::super::Cursor>),
         Selection(::buffa::alloc::boxed::Box<super::super::super::Selection>),
-        Link(::buffa::alloc::boxed::Box<super::super::super::Link>),
+        OpenTarget(::buffa::alloc::boxed::Box<super::super::super::OpenTarget>),
         Ended(::buffa::alloc::boxed::Box<super::super::super::Ended>),
         Audio(::buffa::alloc::boxed::Box<super::super::super::AudioPacket>),
         AudioStatus(::buffa::alloc::boxed::Box<super::super::super::AudioStatus>),
@@ -131,13 +131,13 @@ pub mod down {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::Link> for Is {
-        fn from(v: super::super::super::Link) -> Self {
-            Self::Link(::buffa::alloc::boxed::Box::new(v))
+    impl From<super::super::super::OpenTarget> for Is {
+        fn from(v: super::super::super::OpenTarget) -> Self {
+            Self::OpenTarget(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::Link> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::Link) -> Self {
+    impl From<super::super::super::OpenTarget> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::OpenTarget) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -202,6 +202,66 @@ pub mod representation {
     }
     impl ::buffa::Oneof for Content {}
 }
+pub mod open_target {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Kind {
+        External(::buffa::alloc::boxed::Box<super::super::super::Url>),
+        Surface(::buffa::alloc::boxed::Box<super::super::super::SurfaceAction>),
+    }
+    impl ::buffa::Oneof for Kind {}
+    impl From<super::super::super::Url> for Kind {
+        fn from(v: super::super::super::Url) -> Self {
+            Self::External(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Url> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::Url) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::SurfaceAction> for Kind {
+        fn from(v: super::super::super::SurfaceAction) -> Self {
+            Self::Surface(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::SurfaceAction> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::SurfaceAction) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+}
+pub mod surface_action {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Show(::buffa::alloc::boxed::Box<super::super::super::Url>),
+        Dismiss(::buffa::alloc::boxed::Box<super::super::super::SurfaceDismiss>),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::Url> for Is {
+        fn from(v: super::super::super::Url) -> Self {
+            Self::Show(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Url> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::Url) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+    impl From<super::super::super::SurfaceDismiss> for Is {
+        fn from(v: super::super::super::SurfaceDismiss) -> Self {
+            Self::Dismiss(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::SurfaceDismiss> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::SurfaceDismiss) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+}
 pub mod ended {
     #[allow(unused_imports)]
     use super::*;
@@ -232,93 +292,33 @@ pub mod ended {
         }
     }
 }
-pub mod audio_wish {
-    #[allow(unused_imports)]
-    use super::*;
-    #[derive(Clone, PartialEq, Debug)]
-    pub enum Is {
-        Off(::buffa::alloc::boxed::Box<super::super::super::AudioOff>),
-        On(::buffa::alloc::boxed::Box<super::super::super::AudioOn>),
-    }
-    impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::AudioOff> for Is {
-        fn from(v: super::super::super::AudioOff) -> Self {
-            Self::Off(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::AudioOff> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOff) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-    impl From<super::super::super::AudioOn> for Is {
-        fn from(v: super::super::super::AudioOn) -> Self {
-            Self::On(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::AudioOn> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOn) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-}
-pub mod mic_wish {
-    #[allow(unused_imports)]
-    use super::*;
-    #[derive(Clone, PartialEq, Debug)]
-    pub enum Is {
-        Off(::buffa::alloc::boxed::Box<super::super::super::AudioOff>),
-        On(::buffa::alloc::boxed::Box<super::super::super::AudioOn>),
-    }
-    impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::AudioOff> for Is {
-        fn from(v: super::super::super::AudioOff) -> Self {
-            Self::Off(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::AudioOff> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOff) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-    impl From<super::super::super::AudioOn> for Is {
-        fn from(v: super::super::super::AudioOn) -> Self {
-            Self::On(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::AudioOn> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOn) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-}
 pub mod audio_status {
     #[allow(unused_imports)]
     use super::*;
     #[derive(Clone, PartialEq, Debug)]
     pub enum Is {
-        Off(::buffa::alloc::boxed::Box<super::super::super::AudioOff>),
-        Active(::buffa::alloc::boxed::Box<super::super::super::AudioOn>),
+        Off(::buffa::alloc::boxed::Box<super::super::super::AudioInactive>),
+        Active(::buffa::alloc::boxed::Box<super::super::super::AudioActive>),
         Unavailable(::buffa::alloc::boxed::Box<super::super::super::Failure>),
     }
     impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::AudioOff> for Is {
-        fn from(v: super::super::super::AudioOff) -> Self {
+    impl From<super::super::super::AudioInactive> for Is {
+        fn from(v: super::super::super::AudioInactive) -> Self {
             Self::Off(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::AudioOff> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOff) -> Self {
+    impl From<super::super::super::AudioInactive> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::AudioInactive) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::AudioOn> for Is {
-        fn from(v: super::super::super::AudioOn) -> Self {
+    impl From<super::super::super::AudioActive> for Is {
+        fn from(v: super::super::super::AudioActive) -> Self {
             Self::Active(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::AudioOn> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioOn) -> Self {
+    impl From<super::super::super::AudioActive> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::AudioActive) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -338,7 +338,7 @@ pub mod up {
     use super::*;
     #[derive(Clone, PartialEq, Debug)]
     pub enum Is {
-        Pointer(::buffa::alloc::boxed::Box<super::super::super::PointerFrame>),
+        Pointer(::buffa::alloc::boxed::Box<super::super::super::PointerEvent>),
         KeyboardEnter(::buffa::alloc::boxed::Box<super::super::super::KeyboardEnter>),
         Key(::buffa::alloc::boxed::Box<super::super::super::Key>),
         Leave(::buffa::alloc::boxed::Box<super::super::super::Leave>),
@@ -346,22 +346,21 @@ pub mod up {
         TextDelete(::buffa::alloc::boxed::Box<super::super::super::TextDelete>),
         Selection(::buffa::alloc::boxed::Box<super::super::super::Selection>),
         Display(::buffa::alloc::boxed::Box<super::super::super::DisplayWish>),
-        Watch(::buffa::alloc::boxed::Box<super::super::super::Watch>),
-        Unwatch(::buffa::alloc::boxed::Box<super::super::super::Unwatch>),
+        Watch(::buffa::alloc::boxed::Box<super::super::super::WatchState>),
         Took(::buffa::alloc::boxed::Box<super::super::super::Took>),
-        Audio(::buffa::alloc::boxed::Box<super::super::super::AudioWish>),
-        Mic(::buffa::alloc::boxed::Box<super::super::super::MicWish>),
+        Audio(super::super::super::StreamWish),
+        Mic(super::super::super::StreamWish),
         MicPacket(::buffa::alloc::boxed::Box<super::super::super::AudioPacket>),
         Tablet(::buffa::alloc::boxed::Box<super::super::super::TabletFrame>),
     }
     impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::PointerFrame> for Is {
-        fn from(v: super::super::super::PointerFrame) -> Self {
+    impl From<super::super::super::PointerEvent> for Is {
+        fn from(v: super::super::super::PointerEvent) -> Self {
             Self::Pointer(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::PointerFrame> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::PointerFrame) -> Self {
+    impl From<super::super::super::PointerEvent> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::PointerEvent) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -435,23 +434,13 @@ pub mod up {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::Watch> for Is {
-        fn from(v: super::super::super::Watch) -> Self {
+    impl From<super::super::super::WatchState> for Is {
+        fn from(v: super::super::super::WatchState) -> Self {
             Self::Watch(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::Watch> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::Watch) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-    impl From<super::super::super::Unwatch> for Is {
-        fn from(v: super::super::super::Unwatch) -> Self {
-            Self::Unwatch(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::Unwatch> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::Unwatch) -> Self {
+    impl From<super::super::super::WatchState> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::WatchState) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -462,26 +451,6 @@ pub mod up {
     }
     impl From<super::super::super::Took> for ::core::option::Option<Is> {
         fn from(v: super::super::super::Took) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-    impl From<super::super::super::AudioWish> for Is {
-        fn from(v: super::super::super::AudioWish) -> Self {
-            Self::Audio(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::AudioWish> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::AudioWish) -> Self {
-            Self::Some(Is::from(v))
-        }
-    }
-    impl From<super::super::super::MicWish> for Is {
-        fn from(v: super::super::super::MicWish) -> Self {
-            Self::Mic(::buffa::alloc::boxed::Box::new(v))
-        }
-    }
-    impl From<super::super::super::MicWish> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::MicWish) -> Self {
             Self::Some(Is::from(v))
         }
     }
@@ -506,16 +475,77 @@ pub mod up {
         }
     }
 }
+pub mod tablet_pose {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum State {
+        Hover(::buffa::alloc::boxed::Box<super::super::super::HoverPose>),
+        Contact(::buffa::alloc::boxed::Box<super::super::super::ContactPose>),
+    }
+    impl ::buffa::Oneof for State {}
+    impl From<super::super::super::HoverPose> for State {
+        fn from(v: super::super::super::HoverPose) -> Self {
+            Self::Hover(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::HoverPose> for ::core::option::Option<State> {
+        fn from(v: super::super::super::HoverPose) -> Self {
+            Self::Some(State::from(v))
+        }
+    }
+    impl From<super::super::super::ContactPose> for State {
+        fn from(v: super::super::super::ContactPose) -> Self {
+            Self::Contact(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::ContactPose> for ::core::option::Option<State> {
+        fn from(v: super::super::super::ContactPose) -> Self {
+            Self::Some(State::from(v))
+        }
+    }
+}
+pub mod tablet_update {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Poses(::buffa::alloc::boxed::Box<super::super::super::TabletPoses>),
+        Buttons(::buffa::alloc::boxed::Box<super::super::super::TabletButtons>),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::TabletPoses> for Is {
+        fn from(v: super::super::super::TabletPoses) -> Self {
+            Self::Poses(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::TabletPoses> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::TabletPoses) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+    impl From<super::super::super::TabletButtons> for Is {
+        fn from(v: super::super::super::TabletButtons) -> Self {
+            Self::Buttons(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::TabletButtons> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::TabletButtons) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+}
 pub mod tablet_frame {
     #[allow(unused_imports)]
     use super::*;
     #[derive(Clone, PartialEq, Debug)]
     pub enum Event {
         ProximityIn(::buffa::alloc::boxed::Box<super::super::super::TabletProximityIn>),
-        Motion(::buffa::alloc::boxed::Box<super::super::super::TabletMotion>),
+        Update(::buffa::alloc::boxed::Box<super::super::super::TabletUpdate>),
         ProximityOut(
             ::buffa::alloc::boxed::Box<super::super::super::TabletProximityOut>,
         ),
+        Gesture(super::super::super::TabletGesture),
     }
     impl ::buffa::Oneof for Event {}
     impl From<super::super::super::TabletProximityIn> for Event {
@@ -528,13 +558,13 @@ pub mod tablet_frame {
             Self::Some(Event::from(v))
         }
     }
-    impl From<super::super::super::TabletMotion> for Event {
-        fn from(v: super::super::super::TabletMotion) -> Self {
-            Self::Motion(::buffa::alloc::boxed::Box::new(v))
+    impl From<super::super::super::TabletUpdate> for Event {
+        fn from(v: super::super::super::TabletUpdate) -> Self {
+            Self::Update(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::TabletMotion> for ::core::option::Option<Event> {
-        fn from(v: super::super::super::TabletMotion) -> Self {
+    impl From<super::super::super::TabletUpdate> for ::core::option::Option<Event> {
+        fn from(v: super::super::super::TabletUpdate) -> Self {
             Self::Some(Event::from(v))
         }
     }
@@ -547,6 +577,47 @@ pub mod tablet_frame {
     for ::core::option::Option<Event> {
         fn from(v: super::super::super::TabletProximityOut) -> Self {
             Self::Some(Event::from(v))
+        }
+    }
+}
+pub mod pointer_event {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Move(::buffa::alloc::boxed::Box<super::super::super::PointerMove>),
+        Buttons(::buffa::alloc::boxed::Box<super::super::super::PointerButtons>),
+        Scroll(::buffa::alloc::boxed::Box<super::super::super::Scroll>),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::PointerMove> for Is {
+        fn from(v: super::super::super::PointerMove) -> Self {
+            Self::Move(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::PointerMove> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::PointerMove) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+    impl From<super::super::super::PointerButtons> for Is {
+        fn from(v: super::super::super::PointerButtons) -> Self {
+            Self::Buttons(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::PointerButtons> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::PointerButtons) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+    impl From<super::super::super::Scroll> for Is {
+        fn from(v: super::super::super::Scroll) -> Self {
+            Self::Scroll(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Scroll> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::Scroll) -> Self {
+            Self::Some(Is::from(v))
         }
     }
 }
@@ -577,6 +648,77 @@ pub mod scroll {
     impl From<super::super::super::DiscreteScroll> for ::core::option::Option<Kind> {
         fn from(v: super::super::super::DiscreteScroll) -> Self {
             Self::Some(Kind::from(v))
+        }
+    }
+}
+pub mod continuous_scroll {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Move(::buffa::alloc::boxed::Box<super::super::super::ScrollMove>),
+        Stop(super::super::super::ScrollStop),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::ScrollMove> for Is {
+        fn from(v: super::super::super::ScrollMove) -> Self {
+            Self::Move(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::ScrollMove> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::ScrollMove) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+}
+pub mod text_delete {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Before(u32),
+        After(u32),
+        Both(::buffa::alloc::boxed::Box<super::super::super::TextDeleteRange>),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::TextDeleteRange> for Is {
+        fn from(v: super::super::super::TextDeleteRange) -> Self {
+            Self::Both(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::TextDeleteRange> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::TextDeleteRange) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+}
+pub mod watch_state {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Is {
+        Off(::buffa::alloc::boxed::Box<super::super::super::Unwatched>),
+        Watching(::buffa::alloc::boxed::Box<super::super::super::Holds>),
+    }
+    impl ::buffa::Oneof for Is {}
+    impl From<super::super::super::Unwatched> for Is {
+        fn from(v: super::super::super::Unwatched) -> Self {
+            Self::Off(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Unwatched> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::Unwatched) -> Self {
+            Self::Some(Is::from(v))
+        }
+    }
+    impl From<super::super::super::Holds> for Is {
+        fn from(v: super::super::super::Holds) -> Self {
+            Self::Watching(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::Holds> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::Holds) -> Self {
+            Self::Some(Is::from(v))
         }
     }
 }

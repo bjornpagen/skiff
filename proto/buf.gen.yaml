@@ -3,18 +3,15 @@ plugins:
   - local: protoc-gen-buffa
     out: ../src/proto
     opt:
-      - exclude_package=.buf.validate
+      - views=false
   - local: protoc-gen-buffa-packaging
     out: ../src/proto
-    opt:
-      - exclude_package=.buf.validate
   - local: protoc-gen-swift
     out: ../apple/Sources/SkiffWire/Generated
     opt:
       - Visibility=Internal
   - local: ../node_modules/.bin/protoc-gen-es
     out: ../web/src/gen
-    include_imports: true
     opt:
       - target=js+dts
       - import_extension=js

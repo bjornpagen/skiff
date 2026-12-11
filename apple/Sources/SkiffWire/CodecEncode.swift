@@ -35,6 +35,13 @@ private func encodeAudioChannels(_ value: AudioChannels) -> Skiff_AudioChannels 
     }
 }
 
+private func encodeStreamWish(_ value: StreamWish) -> Skiff_StreamWish {
+    switch value {
+    case .off: return .off
+    case .on: return .on
+    }
+}
+
 private func encodeButton(_ value: Button) -> Skiff_Button {
     switch value {
     case .primary: return .primary
@@ -52,10 +59,15 @@ private func encodeButtonState(_ value: ButtonState) -> Skiff_ButtonState {
     }
 }
 
-private func encodeScrollPhase(_ value: ScrollPhase) -> Skiff_ScrollPhase {
+private func encodeScrollMovePhase(_ value: ScrollMovePhase) -> Skiff_ScrollMovePhase {
     switch value {
     case .began: return .began
     case .changed: return .changed
+    }
+}
+
+private func encodeScrollStop(_ value: ScrollStop) -> Skiff_ScrollStop {
+    switch value {
     case .ended: return .ended
     case .cancelled: return .cancelled
     }
@@ -98,10 +110,9 @@ private func encodeTabletButton(_ value: TabletButton) -> Skiff_TabletButton {
     }
 }
 
-private func encodeTabletTip(_ value: TabletTip) -> Skiff_TabletTip {
+private func encodeTabletGesture(_ value: TabletGesture) -> Skiff_TabletGesture {
     switch value {
-    case .up: return .up
-    case .down: return .down
+    case .doubleTap: return .doubleTap
     }
 }
 
@@ -112,11 +123,10 @@ private func encodeTabletButtonChange(_ value: TabletButtonChange) -> Skiff_Tabl
     return msg
 }
 
-private func encodeTabletSample(_ value: TabletSample) -> Skiff_TabletSample {
-    var msg = Skiff_TabletSample()
+private func encodeHoverPose(_ value: HoverPose) -> Skiff_HoverPose {
+    var msg = Skiff_HoverPose()
     msg.at = encodePoint(value.at)
-    msg.pressure = UInt32(value.pressure)
-    msg.distance = UInt32(value.distance)
+    msg.distance = value.distance
     msg.tiltX256 = value.tiltX256
     msg.tiltY256 = value.tiltY256
     msg.rotation256 = value.rotation256
@@ -124,20 +134,56 @@ private func encodeTabletSample(_ value: TabletSample) -> Skiff_TabletSample {
     return msg
 }
 
-private func encodeTabletProximityIn(_ value: TabletProximityIn) -> Skiff_TabletProximityIn {
-    var msg = Skiff_TabletProximityIn()
-    msg.tool = encodeTabletTool(value.tool)
-    msg.pose = encodeTabletSample(value.pose)
+private func encodeContactPose(_ value: ContactPose) -> Skiff_ContactPose {
+    var msg = Skiff_ContactPose()
+    msg.at = encodePoint(value.at)
+    msg.pressure = value.pressure
+    msg.tiltX256 = value.tiltX256
+    msg.tiltY256 = value.tiltY256
+    msg.rotation256 = value.rotation256
+    msg.dtUs = value.dtUs
     return msg
 }
 
-private func encodeTabletMotion(_ value: TabletMotion) -> Skiff_TabletMotion {
-    var msg = Skiff_TabletMotion()
-    msg.samples = value.samples.map(encodeTabletSample)
-    if let tip = value.tip {
-        msg.tip = encodeTabletTip(tip)
+private func encodeTabletPose(_ value: TabletPose) -> Skiff_TabletPose {
+    var msg = Skiff_TabletPose()
+    switch value {
+    case .hover(let h):
+        msg.state = .hover(encodeHoverPose(h))
+    case .contact(let c):
+        msg.state = .contact(encodeContactPose(c))
     }
+    return msg
+}
+
+private func encodeTabletProximityIn(_ value: TabletProximityIn) -> Skiff_TabletProximityIn {
+    var msg = Skiff_TabletProximityIn()
+    msg.tool = encodeTabletTool(value.tool)
+    msg.pose = encodeTabletPose(value.pose)
+    return msg
+}
+
+private func encodeTabletPoses(_ value: TabletPoses) -> Skiff_TabletPoses {
+    var msg = Skiff_TabletPoses()
+    msg.poses = value.poses.map(encodeTabletPose)
     msg.buttons = value.buttons.map(encodeTabletButtonChange)
+    return msg
+}
+
+private func encodeTabletButtons(_ value: TabletButtons) -> Skiff_TabletButtons {
+    var msg = Skiff_TabletButtons()
+    msg.buttons = value.buttons.map(encodeTabletButtonChange)
+    return msg
+}
+
+private func encodeTabletUpdate(_ value: TabletUpdate) -> Skiff_TabletUpdate {
+    var msg = Skiff_TabletUpdate()
+    switch value {
+    case .poses(let p):
+        msg.is = .poses(encodeTabletPoses(p))
+    case .buttons(let b):
+        msg.is = .buttons(encodeTabletButtons(b))
+    }
     return msg
 }
 
@@ -146,17 +192,41 @@ private func encodeTabletFrame(_ value: TabletFrame) -> Skiff_TabletFrame {
     switch value {
     case .proximityIn(let p):
         msg.event = .proximityIn(encodeTabletProximityIn(p))
-    case .motion(let m):
-        msg.event = .motion(encodeTabletMotion(m))
+    case .update(let u):
+        msg.event = .update(encodeTabletUpdate(u))
     case .proximityOut:
         msg.event = .proximityOut(Skiff_TabletProximityOut())
+    case .gesture(let g):
+        msg.event = .gesture(encodeTabletGesture(g))
     }
     return msg
 }
 
-private func encodeLink(_ value: Link) -> Skiff_Link {
-    var msg = Skiff_Link()
-    msg.url = value.url
+private func encodeURL(_ value: SkiffURL) -> Skiff_Url {
+    var msg = Skiff_Url()
+    msg.raw = value.raw
+    return msg
+}
+
+private func encodeSurfaceAction(_ value: SurfaceAction) -> Skiff_SurfaceAction {
+    var msg = Skiff_SurfaceAction()
+    switch value {
+    case .show(let url):
+        msg.is = .show(encodeURL(url))
+    case .dismiss:
+        msg.is = .dismiss(Skiff_SurfaceDismiss())
+    }
+    return msg
+}
+
+private func encodeOpenTarget(_ value: OpenTarget) -> Skiff_OpenTarget {
+    var msg = Skiff_OpenTarget()
+    switch value {
+    case .external(let url):
+        msg.kind = .external(encodeURL(url))
+    case .surface(let action):
+        msg.kind = .surface(encodeSurfaceAction(action))
+    }
     return msg
 }
 
@@ -235,31 +305,13 @@ private func encodeAudioPacket(_ value: AudioPacket) -> Skiff_AudioPacket {
     return msg
 }
 
-private func encodeAudioWish(_ value: AudioWish) -> Skiff_AudioWish {
-    var msg = Skiff_AudioWish()
-    switch value {
-    case .off: msg.is = .off(Skiff_AudioOff())
-    case .on: msg.is = .on(Skiff_AudioOn())
-    }
-    return msg
-}
-
-private func encodeMicWish(_ value: MicWish) -> Skiff_MicWish {
-    var msg = Skiff_MicWish()
-    switch value {
-    case .off: msg.is = .off(Skiff_AudioOff())
-    case .on: msg.is = .on(Skiff_AudioOn())
-    }
-    return msg
-}
-
 private func encodeAudioStatus(_ value: AudioStatus) -> Skiff_AudioStatus {
     var msg = Skiff_AudioStatus()
     switch value {
     case .off:
-        msg.is = .off(Skiff_AudioOff())
+        msg.is = .off(Skiff_AudioInactive())
     case .active:
-        msg.is = .active(Skiff_AudioOn())
+        msg.is = .active(Skiff_AudioActive())
     case .unavailable(let failure):
         msg.is = .unavailable(encodeFailure(failure))
     }
@@ -280,12 +332,23 @@ private func encodeButtonChange(_ value: ButtonChange) -> Skiff_ButtonChange {
     return msg
 }
 
-private func encodeContinuousScroll(_ value: ContinuousScroll) -> Skiff_ContinuousScroll {
-    var msg = Skiff_ContinuousScroll()
+private func encodeScrollMove(_ value: ScrollMove) -> Skiff_ScrollMove {
+    var msg = Skiff_ScrollMove()
     msg.dx = value.dx
     msg.dy = value.dy
     if let phase = value.phase {
-        msg.phase = encodeScrollPhase(phase)
+        msg.phase = encodeScrollMovePhase(phase)
+    }
+    return msg
+}
+
+private func encodeContinuousScroll(_ value: ContinuousScroll) -> Skiff_ContinuousScroll {
+    var msg = Skiff_ContinuousScroll()
+    switch value {
+    case .move(let m):
+        msg.is = .move(encodeScrollMove(m))
+    case .stop(let s):
+        msg.is = .stop(encodeScrollStop(s))
     }
     return msg
 }
@@ -308,14 +371,34 @@ private func encodeScroll(_ value: Scroll) -> Skiff_Scroll {
     return msg
 }
 
-private func encodePointerFrame(_ value: PointerFrame) -> Skiff_PointerFrame {
-    var msg = Skiff_PointerFrame()
-    if let at = value.at {
-        msg.at = encodePoint(at)
-    }
+private func encodePointerMove(_ value: PointerMove) -> Skiff_PointerMove {
+    var msg = Skiff_PointerMove()
+    msg.at = encodePoint(value.at)
     msg.buttons = value.buttons.map(encodeButtonChange)
     if let scroll = value.scroll {
         msg.scroll = encodeScroll(scroll)
+    }
+    return msg
+}
+
+private func encodePointerButtons(_ value: PointerButtons) -> Skiff_PointerButtons {
+    var msg = Skiff_PointerButtons()
+    msg.buttons = value.buttons.map(encodeButtonChange)
+    if let scroll = value.scroll {
+        msg.scroll = encodeScroll(scroll)
+    }
+    return msg
+}
+
+private func encodePointerEvent(_ value: PointerEvent) -> Skiff_PointerEvent {
+    var msg = Skiff_PointerEvent()
+    switch value {
+    case .move(let m):
+        msg.is = .move(encodePointerMove(m))
+    case .buttons(let b):
+        msg.is = .buttons(encodePointerButtons(b))
+    case .scroll(let s):
+        msg.is = .scroll(encodeScroll(s))
     }
     return msg
 }
@@ -342,8 +425,17 @@ private func encodeTextCommit(_ value: TextCommit) -> Skiff_TextCommit {
 
 private func encodeTextDelete(_ value: TextDelete) -> Skiff_TextDelete {
     var msg = Skiff_TextDelete()
-    msg.before = value.before
-    msg.after = value.after
+    switch value {
+    case .before(let b):
+        msg.is = .before(b)
+    case .after(let a):
+        msg.is = .after(a)
+    case .both(let before, let after):
+        var range = Skiff_TextDeleteRange()
+        range.before = before
+        range.after = after
+        msg.is = .both(range)
+    }
     return msg
 }
 
@@ -366,15 +458,20 @@ private func encodeHolds(_ value: Holds) -> Skiff_Holds {
     return msg
 }
 
-private func encodeWatch(_ value: Watch) -> Skiff_Watch {
-    var msg = Skiff_Watch()
-    msg.holds = encodeHolds(value.holds)
+private func encodeWatchState(_ value: WatchState) -> Skiff_WatchState {
+    var msg = Skiff_WatchState()
+    switch value {
+    case .off:
+        msg.is = .off(Skiff_Unwatched())
+    case .watching(let holds):
+        msg.is = .watching(encodeHolds(holds))
+    }
     return msg
 }
 
-private func encodeTook(_ value: Took) -> Skiff_Took {
+private func encodeTook(_ version: UInt32) -> Skiff_Took {
     var msg = Skiff_Took()
-    msg.version = value.version
+    msg.version = version
     return msg
 }
 
@@ -404,8 +501,8 @@ private func toProtoOpening(_ value: Opening) -> Skiff_Opening {
         msg.is = .stats(Skiff_StatsQuery())
     case .screenshot:
         msg.is = .screenshot(Skiff_ScreenshotQuery())
-    case .open(let link):
-        msg.is = .open(encodeLink(link))
+    case .open(let target):
+        msg.is = .open(encodeOpenTarget(target))
     }
     return msg
 }
@@ -436,8 +533,8 @@ private func toProtoDown(_ value: Down) -> Skiff_Down {
         msg.is = .cursor(encodeCursor(c))
     case .selection(let s):
         msg.is = .selection(encodeSelection(s))
-    case .link(let l):
-        msg.is = .link(encodeLink(l))
+    case .openTarget(let target):
+        msg.is = .openTarget(encodeOpenTarget(target))
     case .ended(let e):
         msg.is = .ended(encodeEnded(e))
     case .audio(let a):
@@ -454,7 +551,7 @@ private func toProtoUp(_ value: Up) -> Skiff_Up {
     var msg = Skiff_Up()
     switch value {
     case .pointer(let p):
-        msg.is = .pointer(encodePointerFrame(p))
+        msg.is = .pointer(encodePointerEvent(p))
     case .keyboardEnter(let ke):
         msg.is = .keyboardEnter(encodeKeyboardEnter(ke))
     case .key(let k):
@@ -470,15 +567,13 @@ private func toProtoUp(_ value: Up) -> Skiff_Up {
     case .display(let d):
         msg.is = .display(encodeDisplayWish(d))
     case .watch(let w):
-        msg.is = .watch(encodeWatch(w))
-    case .unwatch:
-        msg.is = .unwatch(Skiff_Unwatch())
-    case .took(let t):
-        msg.is = .took(encodeTook(t))
+        msg.is = .watch(encodeWatchState(w))
+    case .took(let v):
+        msg.is = .took(encodeTook(v))
     case .audio(let a):
-        msg.is = .audio(encodeAudioWish(a))
+        msg.is = .audio(encodeStreamWish(a))
     case .mic(let m):
-        msg.is = .mic(encodeMicWish(m))
+        msg.is = .mic(encodeStreamWish(m))
     case .micPacket(let p):
         msg.is = .micPacket(encodeAudioPacket(p))
     case .tablet(let tf):

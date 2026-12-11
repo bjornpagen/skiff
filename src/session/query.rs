@@ -1,7 +1,10 @@
 //! Local control-socket queries (`skiff stats`, `skiff screenshot`, `skiff open`) using
 //! protobuf `Opening` / `Answer` messages over varint framing.
 
-use crate::protocol::{Answer, Failure, Framer, Opening, Png, StatsJson, Told, WireMessage as _};
+use crate::protocol::{
+    Answer, Failure, Framer, OpenTarget, Opening, Png, StatsJson, SurfaceAction, Told,
+    WireMessage as _,
+};
 use crate::seat::Desk;
 use std::path::Path;
 use std::sync::Arc;
@@ -76,10 +79,20 @@ pub async fn answer(
             Ok(png) => Answer::Png(png),
             Err(e) => Answer::Failed(failure(&e)),
         },
-        Opening::Open(link) => {
-            let told = desk.open_link(link.clone());
+        Opening::Open(target) => {
+            let told = desk.open_target(target.clone());
             if told == Told::Viewer {
-                log::info!("opened {} on seated viewer", link.as_str());
+                match &target {
+                    OpenTarget::External(url) => {
+                        log::info!("opened external {} on seated viewer", url.as_str());
+                    }
+                    OpenTarget::Surface(SurfaceAction::Show(url)) => {
+                        log::info!("opened surface {} on seated viewer", url.as_str());
+                    }
+                    OpenTarget::Surface(SurfaceAction::Dismiss) => {
+                        log::info!("dismissed surface on seated viewer");
+                    }
+                }
             }
             Answer::Told(told)
         }
@@ -195,7 +208,7 @@ pub async fn ask(
         }
         (Opening::Open(_), Answer::Told(Told::Viewer)) => Ok(Asked::Answered),
         (Opening::Open(_), Answer::Told(Told::Nobody)) => Ok(Asked::Refused(
-            "no viewer is attached to open the link".into(),
+            "no viewer is attached to open the target".into(),
         )),
         (_, Answer::Failed(f)) => Ok(Asked::Refused(f.into_string())),
         (

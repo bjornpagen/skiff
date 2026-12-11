@@ -9,9 +9,11 @@ import {
 	decodeKeyState,
 	decodeKeyUsage,
 	decodeLock,
-	decodeScrollPhase,
+	decodeScrollMovePhase,
+	decodeScrollStop,
+	decodeStreamWish,
 	decodeTabletButton,
-	decodeTabletTip,
+	decodeTabletGesture,
 	decodeTabletTool,
 	decodeTold,
 } from './enums.ts';
@@ -26,8 +28,8 @@ import type {
 	Answer,
 	AudioPacket,
 	AudioStatus,
-	AudioWish,
 	ButtonChange,
+	ContinuousScroll,
 	Cursor,
 	CursorImage,
 	DisplayWish,
@@ -39,60 +41,90 @@ import type {
 	Key,
 	KeyboardEnter,
 	LaneOpening,
-	MicWish,
 	Open,
+	OpenTarget,
 	Opening,
 	Point,
-	PointerFrame,
+	PointerEvent,
 	RelayEnded,
 	Representation,
 	Scroll,
 	Selection,
+	SurfaceAction,
 	TabletButtonChange,
 	TabletFrame,
-	TabletMotion,
+	TabletPose,
 	TabletProximityIn,
-	TabletSample,
+	TabletUpdate,
 	TextCommit,
 	TextDelete,
 	ToPage,
 	Took,
 	Up,
-	Watch,
+	WatchState,
 } from './types.ts';
 import {
 	validateAudioPacket,
 	validateAudioSamples,
 	validateCapability,
 	validateCodec,
+	validateContinuousScroll,
 	validateCursorImage,
 	validateDetail,
 	validateDisplayWish,
 	validateFrame,
 	validateKeyboardEnter,
 	validateLaneOpening,
-	validateLinkUrl,
 	validateMime,
 	validateOpen,
 	validatePng,
 	validatePoint,
-	validatePointerFrame,
+	validatePointerEvent,
 	validateRepresentation,
 	validateSchemaDigest,
 	validateScroll,
 	validateSelection,
 	validateStatsJson,
-	validateTabletMotion,
+	validateTabletPose,
 	validateTabletProximityIn,
-	validateTabletSample,
+	validateTabletUpdate,
 	validateTextCommit,
 	validateTextDelete,
+	validateUrl,
 } from './validate.ts';
 
-function decodeLinkMsg(m: pb.Link): string {
+function decodeUrlMsg(m: pb.Url): string {
 	checkUnknown(m);
-	requireField(pb.LinkSchema, m, 'url', 'link.url');
-	return validateLinkUrl(m.url);
+	requireField(pb.UrlSchema, m, 'raw', 'url.raw');
+	return validateUrl(m.raw);
+}
+
+function decodeSurfaceActionMsg(m: pb.SurfaceAction): SurfaceAction {
+	checkUnknown(m);
+	switch (m.is.case) {
+		case 'show':
+			return { is: 'show', url: decodeUrlMsg(m.is.value) };
+		case 'dismiss':
+			checkUnknown(m.is.value);
+			return { is: 'dismiss' };
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'surface_action.is');
+	}
+}
+
+function decodeOpenTargetMsg(m: pb.OpenTarget): OpenTarget {
+	checkUnknown(m);
+	switch (m.kind.case) {
+		case 'external':
+			return { kind: 'external', url: decodeUrlMsg(m.kind.value) };
+		case 'surface':
+			return {
+				kind: 'surface',
+				action: decodeSurfaceActionMsg(m.kind.value),
+			};
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'open_target.kind');
+	}
 }
 
 function decodeFailureMsg(m: pb.Failure): string {
@@ -206,34 +238,6 @@ function decodeAudioPacketMsg(m: pb.AudioPacket): AudioPacket {
 	});
 }
 
-function decodeAudioWishMsg(m: pb.AudioWish): AudioWish {
-	checkUnknown(m);
-	switch (m.is.case) {
-		case 'off':
-			checkUnknown(m.is.value);
-			return 'off';
-		case 'on':
-			checkUnknown(m.is.value);
-			return 'on';
-		case undefined:
-			throw new ProtocolError('MISSING_ONEOF', 'audio_wish.is');
-	}
-}
-
-function decodeMicWishMsg(m: pb.MicWish): MicWish {
-	checkUnknown(m);
-	switch (m.is.case) {
-		case 'off':
-			checkUnknown(m.is.value);
-			return 'off';
-		case 'on':
-			checkUnknown(m.is.value);
-			return 'on';
-		case undefined:
-			throw new ProtocolError('MISSING_ONEOF', 'mic_wish.is');
-	}
-}
-
 function decodeAudioStatusMsg(m: pb.AudioStatus): AudioStatus {
 	checkUnknown(m);
 	switch (m.is.case) {
@@ -267,23 +271,38 @@ function decodeButtonChangeMsg(m: pb.ButtonChange): ButtonChange {
 	};
 }
 
+function decodeContinuousScrollMsg(m: pb.ContinuousScroll): ContinuousScroll {
+	checkUnknown(m);
+	switch (m.is.case) {
+		case 'move': {
+			const mv = m.is.value;
+			checkUnknown(mv);
+			requireField(pb.ScrollMoveSchema, mv, 'dx', 'scroll_move.dx');
+			requireField(pb.ScrollMoveSchema, mv, 'dy', 'scroll_move.dy');
+			const phase = hasField(pb.ScrollMoveSchema, mv, 'phase')
+				? decodeScrollMovePhase(mv.phase)
+				: undefined;
+			return validateContinuousScroll(
+				phase !== undefined
+					? { is: 'move', dx: mv.dx, dy: mv.dy, phase }
+					: { is: 'move', dx: mv.dx, dy: mv.dy }
+			);
+		}
+		case 'stop':
+			return { is: 'stop', stop: decodeScrollStop(m.is.value) };
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'continuous_scroll.is');
+	}
+}
+
 function decodeScrollMsg(m: pb.Scroll): Scroll {
 	checkUnknown(m);
 	switch (m.kind.case) {
-		case 'continuous': {
-			const c = m.kind.value;
-			checkUnknown(c);
-			requireField(pb.ContinuousScrollSchema, c, 'dx', 'continuous_scroll.dx');
-			requireField(pb.ContinuousScrollSchema, c, 'dy', 'continuous_scroll.dy');
-			const phase = hasField(pb.ContinuousScrollSchema, c, 'phase')
-				? decodeScrollPhase(c.phase)
-				: undefined;
-			return validateScroll(
-				phase !== undefined
-					? { kind: 'continuous', dx: c.dx, dy: c.dy, phase }
-					: { kind: 'continuous', dx: c.dx, dy: c.dy }
-			);
-		}
+		case 'continuous':
+			return {
+				kind: 'continuous',
+				continuous: decodeContinuousScrollMsg(m.kind.value),
+			};
 		case 'discrete': {
 			const d = m.kind.value;
 			checkUnknown(d);
@@ -310,19 +329,49 @@ function decodeScrollMsg(m: pb.Scroll): Scroll {
 	}
 }
 
-function decodePointerFrameMsg(m: pb.PointerFrame): PointerFrame {
+function decodePointerEventMsg(m: pb.PointerEvent): PointerEvent {
 	checkUnknown(m);
-	if (m.buttons.length > 5) {
-		throw new ProtocolError('INVALID_LENGTH', 'pointer_frame.buttons');
+	switch (m.is.case) {
+		case 'move': {
+			const mv = m.is.value;
+			checkUnknown(mv);
+			if (mv.at === undefined) {
+				throw new ProtocolError('MISSING_REQUIRED', 'pointer_move.at');
+			}
+			if (mv.buttons.length > 5) {
+				throw new ProtocolError('INVALID_LENGTH', 'pointer_move.buttons');
+			}
+			const at = decodePointMsg(mv.at);
+			const buttons = mv.buttons.map(decodeButtonChangeMsg);
+			const scroll =
+				mv.scroll !== undefined ? decodeScrollMsg(mv.scroll) : undefined;
+			return validatePointerEvent({
+				is: 'move',
+				at,
+				buttons,
+				...(scroll !== undefined ? { scroll } : {}),
+			});
+		}
+		case 'buttons': {
+			const bs = m.is.value;
+			checkUnknown(bs);
+			if (bs.buttons.length < 1 || bs.buttons.length > 5) {
+				throw new ProtocolError('INVALID_LENGTH', 'pointer_buttons.buttons');
+			}
+			const buttons = bs.buttons.map(decodeButtonChangeMsg);
+			const scroll =
+				bs.scroll !== undefined ? decodeScrollMsg(bs.scroll) : undefined;
+			return validatePointerEvent({
+				is: 'buttons',
+				buttons,
+				...(scroll !== undefined ? { scroll } : {}),
+			});
+		}
+		case 'scroll':
+			return { is: 'scroll', scroll: decodeScrollMsg(m.is.value) };
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'pointer_event.is');
 	}
-	const at = m.at !== undefined ? decodePointMsg(m.at) : undefined;
-	const buttons = m.buttons.map(decodeButtonChangeMsg);
-	const scroll = m.scroll !== undefined ? decodeScrollMsg(m.scroll) : undefined;
-	return validatePointerFrame({
-		...(at !== undefined ? { at } : {}),
-		buttons,
-		...(scroll !== undefined ? { scroll } : {}),
-	});
 }
 
 function decodeKeyboardEnterMsg(m: pb.KeyboardEnter): KeyboardEnter {
@@ -348,9 +397,35 @@ function decodeTextCommitMsg(m: pb.TextCommit): TextCommit {
 
 function decodeTextDeleteMsg(m: pb.TextDelete): TextDelete {
 	checkUnknown(m);
-	requireField(pb.TextDeleteSchema, m, 'before', 'text_delete.before');
-	requireField(pb.TextDeleteSchema, m, 'after', 'text_delete.after');
-	return validateTextDelete({ before: m.before, after: m.after });
+	switch (m.is.case) {
+		case 'before':
+			return validateTextDelete({ is: 'before', count: m.is.value });
+		case 'after':
+			return validateTextDelete({ is: 'after', count: m.is.value });
+		case 'both': {
+			const b = m.is.value;
+			checkUnknown(b);
+			requireField(
+				pb.TextDeleteRangeSchema,
+				b,
+				'before',
+				'text_delete_range.before'
+			);
+			requireField(
+				pb.TextDeleteRangeSchema,
+				b,
+				'after',
+				'text_delete_range.after'
+			);
+			return validateTextDelete({
+				is: 'both',
+				before: b.before,
+				after: b.after,
+			});
+		}
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'text_delete.is');
+	}
 }
 
 function decodeDisplayWishMsg(m: pb.DisplayWish): DisplayWish {
@@ -378,12 +453,17 @@ function decodeHoldsMsg(m: pb.Holds): Holds {
 	}
 }
 
-function decodeWatchMsg(m: pb.Watch): Watch {
+function decodeWatchStateMsg(m: pb.WatchState): WatchState {
 	checkUnknown(m);
-	if (m.holds === undefined) {
-		throw new ProtocolError('MISSING_REQUIRED', 'watch.holds');
+	switch (m.is.case) {
+		case 'off':
+			checkUnknown(m.is.value);
+			return { is: 'off' };
+		case 'watching':
+			return { is: 'watching', holds: decodeHoldsMsg(m.is.value) };
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'watch_state.is');
 	}
-	return { holds: decodeHoldsMsg(m.holds) };
 }
 
 function decodeTookMsg(m: pb.Took): Took {
@@ -414,41 +494,79 @@ function decodeTabletButtonChangeMsg(
 	};
 }
 
-function decodeTabletSampleMsg(m: pb.TabletSample): TabletSample {
+function decodeTabletPoseMsg(m: pb.TabletPose): TabletPose {
 	checkUnknown(m);
-	if (m.at === undefined) {
-		throw new ProtocolError('MISSING_REQUIRED', 'tablet_sample.at');
+	switch (m.state.case) {
+		case 'hover': {
+			const h = m.state.value;
+			checkUnknown(h);
+			if (h.at === undefined) {
+				throw new ProtocolError('MISSING_REQUIRED', 'hover_pose.at');
+			}
+			requireField(pb.HoverPoseSchema, h, 'distance', 'hover_pose.distance');
+			requireField(pb.HoverPoseSchema, h, 'tiltX256', 'hover_pose.tilt_x_256');
+			requireField(pb.HoverPoseSchema, h, 'tiltY256', 'hover_pose.tilt_y_256');
+			requireField(
+				pb.HoverPoseSchema,
+				h,
+				'rotation256',
+				'hover_pose.rotation_256'
+			);
+			requireField(pb.HoverPoseSchema, h, 'dtUs', 'hover_pose.dt_us');
+			return validateTabletPose({
+				state: 'hover',
+				at: decodePointMsg(h.at),
+				distance: h.distance,
+				tiltX256: h.tiltX256,
+				tiltY256: h.tiltY256,
+				rotation256: h.rotation256,
+				dtUs: h.dtUs,
+			});
+		}
+		case 'contact': {
+			const c = m.state.value;
+			checkUnknown(c);
+			if (c.at === undefined) {
+				throw new ProtocolError('MISSING_REQUIRED', 'contact_pose.at');
+			}
+			requireField(
+				pb.ContactPoseSchema,
+				c,
+				'pressure',
+				'contact_pose.pressure'
+			);
+			requireField(
+				pb.ContactPoseSchema,
+				c,
+				'tiltX256',
+				'contact_pose.tilt_x_256'
+			);
+			requireField(
+				pb.ContactPoseSchema,
+				c,
+				'tiltY256',
+				'contact_pose.tilt_y_256'
+			);
+			requireField(
+				pb.ContactPoseSchema,
+				c,
+				'rotation256',
+				'contact_pose.rotation_256'
+			);
+			requireField(pb.ContactPoseSchema, c, 'dtUs', 'contact_pose.dt_us');
+			return validateTabletPose({
+				state: 'contact',
+				at: decodePointMsg(c.at),
+				pressure: c.pressure,
+				tiltX256: c.tiltX256,
+				tiltY256: c.tiltY256,
+				rotation256: c.rotation256,
+				dtUs: c.dtUs,
+			});
+		}
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'tablet_pose.state');
 	}
-	requireField(pb.TabletSampleSchema, m, 'pressure', 'tablet_sample.pressure');
-	requireField(pb.TabletSampleSchema, m, 'distance', 'tablet_sample.distance');
-	requireField(
-		pb.TabletSampleSchema,
-		m,
-		'tiltX256',
-		'tablet_sample.tilt_x_256'
-	);
-	requireField(
-		pb.TabletSampleSchema,
-		m,
-		'tiltY256',
-		'tablet_sample.tilt_y_256'
-	);
-	requireField(
-		pb.TabletSampleSchema,
-		m,
-		'rotation256',
-		'tablet_sample.rotation_256'
-	);
-	requireField(pb.TabletSampleSchema, m, 'dtUs', 'tablet_sample.dt_us');
-	return validateTabletSample({
-		at: decodePointMsg(m.at),
-		pressure: m.pressure,
-		distance: m.distance,
-		tiltX256: m.tiltX256,
-		tiltY256: m.tiltY256,
-		rotation256: m.rotation256,
-		dtUs: m.dtUs,
-	});
 }
 
 function decodeTabletProximityInMsg(
@@ -466,28 +584,42 @@ function decodeTabletProximityInMsg(
 	}
 	return validateTabletProximityIn({
 		tool: decodeTabletTool(m.tool),
-		pose: decodeTabletSampleMsg(m.pose),
+		pose: decodeTabletPoseMsg(m.pose),
 	});
 }
 
-function decodeTabletMotionMsg(m: pb.TabletMotion): TabletMotion {
+function decodeTabletUpdateMsg(m: pb.TabletUpdate): TabletUpdate {
 	checkUnknown(m);
-	if (m.samples.length > 64) {
-		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.samples');
+	switch (m.is.case) {
+		case 'poses': {
+			const p = m.is.value;
+			checkUnknown(p);
+			if (p.poses.length < 1 || p.poses.length > 64) {
+				throw new ProtocolError('INVALID_LENGTH', 'tablet_poses.poses');
+			}
+			if (p.buttons.length > 3) {
+				throw new ProtocolError('INVALID_LENGTH', 'tablet_poses.buttons');
+			}
+			return validateTabletUpdate({
+				is: 'poses',
+				poses: p.poses.map(decodeTabletPoseMsg),
+				buttons: p.buttons.map(decodeTabletButtonChangeMsg),
+			});
+		}
+		case 'buttons': {
+			const b = m.is.value;
+			checkUnknown(b);
+			if (b.buttons.length < 1 || b.buttons.length > 3) {
+				throw new ProtocolError('INVALID_LENGTH', 'tablet_buttons.buttons');
+			}
+			return validateTabletUpdate({
+				is: 'buttons',
+				buttons: b.buttons.map(decodeTabletButtonChangeMsg),
+			});
+		}
+		case undefined:
+			throw new ProtocolError('MISSING_ONEOF', 'tablet_update.is');
 	}
-	if (m.buttons.length > 3) {
-		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.buttons');
-	}
-	const samples = m.samples.map(decodeTabletSampleMsg);
-	const tip = hasField(pb.TabletMotionSchema, m, 'tip')
-		? decodeTabletTip(m.tip)
-		: undefined;
-	const buttons = m.buttons.map(decodeTabletButtonChangeMsg);
-	return validateTabletMotion({
-		samples,
-		...(tip !== undefined ? { tip } : {}),
-		buttons,
-	});
 }
 
 function decodeTabletFrameMsg(m: pb.TabletFrame): TabletFrame {
@@ -498,14 +630,19 @@ function decodeTabletFrameMsg(m: pb.TabletFrame): TabletFrame {
 				kind: 'proximityIn',
 				proximityIn: decodeTabletProximityInMsg(m.event.value),
 			};
-		case 'motion':
+		case 'update':
 			return {
-				kind: 'motion',
-				motion: decodeTabletMotionMsg(m.event.value),
+				kind: 'update',
+				update: decodeTabletUpdateMsg(m.event.value),
 			};
 		case 'proximityOut':
 			checkUnknown(m.event.value);
 			return { kind: 'proximityOut' };
+		case 'gesture':
+			return {
+				kind: 'gesture',
+				gesture: decodeTabletGesture(m.event.value),
+			};
 		case undefined:
 			throw new ProtocolError('MISSING_ONEOF', 'tablet_frame.event');
 	}
@@ -543,7 +680,7 @@ function decodeOpeningMsg(m: pb.Opening): Opening {
 			checkUnknown(m.is.value);
 			return { kind: 'screenshot' };
 		case 'open':
-			return { kind: 'open', url: decodeLinkMsg(m.is.value) };
+			return { kind: 'open', target: decodeOpenTargetMsg(m.is.value) };
 		case undefined:
 			throw new ProtocolError('MISSING_ONEOF', 'opening.is');
 	}
@@ -577,8 +714,8 @@ function decodeDownMsg(m: pb.Down): Down {
 			return { kind: 'cursor', cursor: decodeCursorMsg(m.is.value) };
 		case 'selection':
 			return { kind: 'selection', selection: decodeSelectionMsg(m.is.value) };
-		case 'link':
-			return { kind: 'link', url: decodeLinkMsg(m.is.value) };
+		case 'openTarget':
+			return { kind: 'openTarget', target: decodeOpenTargetMsg(m.is.value) };
 		case 'ended':
 			return { kind: 'ended', ended: decodeEndedMsg(m.is.value) };
 		case 'audio':
@@ -596,7 +733,7 @@ function decodeUpMsg(m: pb.Up): Up {
 	checkUnknown(m);
 	switch (m.is.case) {
 		case 'pointer':
-			return { kind: 'pointer', pointer: decodePointerFrameMsg(m.is.value) };
+			return { kind: 'pointer', pointer: decodePointerEventMsg(m.is.value) };
 		case 'keyboardEnter':
 			return {
 				kind: 'keyboardEnter',
@@ -622,16 +759,13 @@ function decodeUpMsg(m: pb.Up): Up {
 		case 'display':
 			return { kind: 'display', display: decodeDisplayWishMsg(m.is.value) };
 		case 'watch':
-			return { kind: 'watch', watch: decodeWatchMsg(m.is.value) };
-		case 'unwatch':
-			checkUnknown(m.is.value);
-			return { kind: 'unwatch' };
+			return { kind: 'watch', watch: decodeWatchStateMsg(m.is.value) };
 		case 'took':
 			return { kind: 'took', took: decodeTookMsg(m.is.value) };
 		case 'audio':
-			return { kind: 'audio', audio: decodeAudioWishMsg(m.is.value) };
+			return { kind: 'audio', audio: decodeStreamWish(m.is.value) };
 		case 'mic':
-			return { kind: 'mic', mic: decodeMicWishMsg(m.is.value) };
+			return { kind: 'mic', mic: decodeStreamWish(m.is.value) };
 		case 'micPacket':
 			return {
 				kind: 'micPacket',

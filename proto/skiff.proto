@@ -2,8 +2,6 @@ edition = "2023";
 
 package skiff;
 
-import "buf/validate/validate.proto";
-
 option features.enum_type = CLOSED;
 
 // ---------------------------------------------------------------------------
@@ -13,11 +11,10 @@ option features.enum_type = CLOSED;
 
 message Opening {
   oneof is {
-    option (buf.validate.oneof).required = true;
     Join join = 1;                  // a session: its control stream follows (`skiff attach`)
     StatsQuery stats = 2;           // `skiff stats`
     ScreenshotQuery screenshot = 3; // `skiff screenshot`
-    Link open = 4;                  // `skiff open`
+    OpenTarget open = 4;            // `skiff open [--surface|--dismiss] ...`
   }
 }
 message Join {}
@@ -27,9 +24,8 @@ message ScreenshotQuery {}
 // A local query's one answer.
 message Answer {
   oneof is {
-    option (buf.validate.oneof).required = true;
-    string stats_json = 1 [(buf.validate.field).string.min_len = 1];
-    bytes png = 2 [(buf.validate.field).bytes.min_len = 1];
+    string stats_json = 1;
+    bytes png = 2;
     Told told = 3;                  // `skiff open`: exit 0 or 1
     Failure failed = 4;             // query failed on the daemon
   }
@@ -44,12 +40,11 @@ enum Told {
 
 message Down {
   oneof is {
-    option (buf.validate.oneof).required = true;
     Open open = 1;
     LaneAttached lane_attached = 2;
     Cursor cursor = 3;
     Selection selection = 4;
-    Link link = 5;
+    OpenTarget open_target = 5;
     Ended ended = 6;
     AudioPacket audio = 7;          // desktop audio Opus frame (never blocked by video gate)
     AudioStatus audio_status = 8;   // desktop audio stream status
@@ -58,21 +53,17 @@ message Down {
 }
 
 message Open {
-  bytes capability = 1 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
+  bytes capability = 1;             // exactly 32 bytes
   // WebCodecs codec string of the stream's maximum profile/level: av01.<profile>.<level><tier>.<depth>.
-  string codec = 2 [
-    (buf.validate.field).required = true,
-    (buf.validate.field).string.pattern = "^av01\\.[0-2]\\.[0-9]{2}[MH]\\.(08|10|12)$"
-  ];
+  string codec = 2;
   // SHA-256 of proto/skiff.proto: a viewer built from another schema ends without retrying.
-  bytes schema = 3 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
+  bytes schema = 3;                 // exactly 32 bytes
 }
 
 message LaneAttached {}
 
 message Cursor {
   oneof is {
-    option (buf.validate.oneof).required = true;
     CursorHidden hidden = 1;
     CursorImage image = 2;
   }
@@ -81,78 +72,61 @@ message CursorHidden {}
 
 // The desktop's cursor image in picture pixels: premultiplied BGRA8 (four bytes per pixel:
 // B, G, R, A — native to CoreGraphics 32BGRA, Wayland LE ARGB8888, and XFixes ARGB32),
-// row-major, and its hot spot inside the image.
+// row-major, and its hot spot inside the image (width, height in 1..=512).
 message CursorImage {
-  option (buf.validate.message).cel = {
-    id: "cursor.pixels"
-    message: "bgra holds width * height pixels"
-    expression: "size(this.bgra) == int(this.width) * int(this.height) * 4"
-  };
-  option (buf.validate.message).cel = {
-    id: "cursor.hot"
-    message: "the hot spot is inside the image"
-    expression: "this.hot_x < this.width && this.hot_y < this.height"
-  };
-  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 512}];
-  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 512}];
-  uint32 hot_x = 3 [(buf.validate.field).required = true];
-  uint32 hot_y = 4 [(buf.validate.field).required = true];
-  bytes bgra = 5 [(buf.validate.field).required = true];
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 hot_x = 3;
+  uint32 hot_y = 4;
+  bytes bgra = 5;
 }
 
 // The clipboard, both ways: every representation offered by its owner, keyed by canonical
 // bare lowercase MIME type (type/subtype, no parameters). Sent whole when the clipboard
-// changes. Total payload across representations is capped at 16 MiB at the boundary.
+// changes. 1..=32 unique representations; total payload capped at 16 MiB at the boundary.
 message Selection {
-  option (buf.validate.message).cel = {
-    id: "selection.unique"
-    message: "each MIME type once"
-    expression: "this.representations.map(r, r.mime).unique()"
-  };
-  repeated Representation representations = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 32}];
+  repeated Representation representations = 1;
 }
 message Representation {
-  option (buf.validate.message).cel = {
-    id: "representation.text"
-    message: "a text/ type carries UTF-8 text, any other type carries bytes"
-    expression: "this.mime.startsWith('text/') == has(this.text)"
-  };
-  string mime = 1 [
-    (buf.validate.field).required = true,
-    (buf.validate.field).string = {
-      max_len: 255
-      pattern: "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
-    }
-  ];
+  string mime = 1;                  // bare lowercase type/subtype, <= 255 bytes
   oneof content {
-    option (buf.validate.oneof).required = true;
-    string text = 2 [(buf.validate.field).string = {min_len: 1, max_bytes: 16777216}];
-    bytes data = 3 [(buf.validate.field).bytes = {min_len: 1, max_len: 16777216}];
+    string text = 2;                // iff mime starts with "text/", 1..=16 MiB
+    bytes data = 3;                 // iff mime does not start with "text/", 1..=16 MiB
   }
 }
 
-// A web link the desktop opened (`skiff open`): the viewer opens it in the system's handler, never in itself.
-// Must be an http or https URI with a non-empty host (host checked at the boundary).
-message Link {
-  option (buf.validate.message).cel = {
-    id: "link.scheme"
-    message: "http or https"
-    expression: "this.url.startsWith('https://') || this.url.startsWith('http://')"
-  };
-  string url = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {uri: true, max_len: 8192}];
+// A web target sent by the desktop (`skiff open`).
+// External opens in the device's system browser; Surface controls the viewer's native in-app web surface.
+message OpenTarget {
+  oneof kind {
+    Url external = 1;
+    SurfaceAction surface = 2;
+  }
+}
+
+message SurfaceAction {
+  oneof is {
+    Url show = 1;
+    SurfaceDismiss dismiss = 2;
+  }
+}
+message SurfaceDismiss {}
+
+// An http or https URL with a non-empty host (printable ASCII, 1..=8192 bytes).
+message Url {
+  string raw = 1;
 }
 
 // Why the daemon ended this session. The daemon flushes this message and closes the stream.
 message Ended {
   oneof why {
-    option (buf.validate.oneof).required = true;
-    Displaced displaced = 1;  // another session took the seat: never retried
-    Refused refused = 2;      // the viewer sent what the schema or state machine refuses
+    Displaced displaced = 1;        // another session took the seat: never retried
+    Refused refused = 2;            // the viewer sent what the schema or state machine refuses
   }
 }
 message Displaced {}
 message Refused {
-  string detail = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_len: 1024}];
+  string detail = 1;                // 1..=1024 bytes
 }
 
 // ---------------------------------------------------------------------------
@@ -168,50 +142,33 @@ enum AudioChannels {
 // `samples` is restricted to the 6 standard 48 kHz Opus frame durations:
 // 2.5 ms (120), 5 ms (240), 10 ms (480), 20 ms (960), 40 ms (1920), 60 ms (2880).
 message AudioPacket {
-  uint64 pts_us = 1 [(buf.validate.field).required = true];
-  uint32 samples = 2 [
-    (buf.validate.field).required = true,
-    (buf.validate.field).uint32 = {in: [120, 240, 480, 960, 1920, 2880]}
-  ];
-  AudioChannels channels = 3 [(buf.validate.field).required = true];
-  bytes opus = 4 [(buf.validate.field).required = true, (buf.validate.field).bytes = {min_len: 1, max_len: 4096}];
+  uint64 pts_us = 1;
+  uint32 samples = 2;
+  AudioChannels channels = 3;
+  bytes opus = 4;                   // 1..=4096 bytes
 }
 
-message AudioOff {}
-message AudioOn {}
-
-message AudioWish {
-  oneof is {
-    option (buf.validate.oneof).required = true;
-    AudioOff off = 1;
-    AudioOn on = 2;
-  }
-}
-
-message MicWish {
-  oneof is {
-    option (buf.validate.oneof).required = true;
-    AudioOff off = 1;
-    AudioOn on = 2;
-  }
+enum StreamWish {
+  STREAM_WISH_OFF = 1;
+  STREAM_WISH_ON = 2;
 }
 
 message AudioStatus {
   oneof is {
-    option (buf.validate.oneof).required = true;
-    AudioOff off = 1;
-    AudioOn active = 2;
+    AudioInactive off = 1;
+    AudioActive active = 2;
     Failure unavailable = 3;
   }
 }
+message AudioInactive {}
+message AudioActive {}
 
 // ---------------------------------------------------------------------------
 // The control stream, viewer to daemon. A viewer sends nothing before reading Open.
 
 message Up {
   oneof is {
-    option (buf.validate.oneof).required = true;
-    PointerFrame pointer = 1;
+    PointerEvent pointer = 1;
     KeyboardEnter keyboard_enter = 2;
     Key key = 3;
     Leave leave = 4;
@@ -219,24 +176,26 @@ message Up {
     TextDelete text_delete = 6;
     Selection selection = 7;
     DisplayWish display = 8;
-    Watch watch = 9;
-    Unwatch unwatch = 10;
-    Took took = 11;
-    AudioWish audio = 12;
-    MicWish mic = 13;
-    AudioPacket mic_packet = 14;
-    TabletFrame tablet = 15;
+    WatchState watch = 9;
+    Took took = 10;
+    StreamWish audio = 11;
+    StreamWish mic = 12;
+    AudioPacket mic_packet = 13;
+    TabletFrame tablet = 14;
   }
 }
 
+// ---------------------------------------------------------------------------
 // Stylus / graphics tablet input (Apple Pencil Pro, Wacom, browser PointerEvent pen).
-// Uses native hardware/OS units shared across Wayland wp_tablet_tool_v2, Linux evdev/libinput,
-// and macOS Quartz NXTabletPointData:
+// Hover and Contact are separate arms so hovering-with-pressure and touching-with-distance
+// are unrepresentable by construction.
 // - Position: `Point` in 1/256th picture pixels (wl_fixed_t).
-// - Pressure: 0..65535 (wp_tablet_tool_v2.pressure and NXTabletPointData.pressure).
-// - Distance: 0 (contact) .. 65535 (max hover height; UIKit zOffset * 65535, Wayland distance).
-// - Tilt: -90..+90 deg in 1/256th deg (-23040..23040, wl_fixed_t deg; +X right, +Y down).
-// - Rotation (barrel roll): [0, 360) deg clockwise in 1/256th deg (0..92159, wl_fixed_t deg).
+// - Pressure: 0..65535 (Contact only).
+// - Distance: 0..65535 (Hover only; UIKit zOffset * 65535).
+// - Tilt: -90..+90 deg in 1/256th deg (-23040..23040, +X right, +Y down).
+// - Rotation (barrel roll): [0, 360) deg clockwise in 1/256th deg (0..92159).
+// - dt_us: microseconds since previous pose in the same batch (0..100000).
+
 enum TabletTool {
   TABLET_TOOL_PEN = 1;
   TABLET_TOOL_ERASER = 2;
@@ -248,92 +207,106 @@ enum TabletButton {
   TABLET_BUTTON_STYLUS3 = 3;  // Tertiary barrel switch (BTN_STYLUS3)
 }
 
+enum TabletGesture {
+  TABLET_GESTURE_DOUBLE_TAP = 1; // Raw stylus double-tap (e.g. Apple Pencil Double-Tap)
+}
+
 message TabletButtonChange {
-  TabletButton button = 1 [(buf.validate.field).required = true];
-  ButtonState state = 2 [(buf.validate.field).required = true];
+  TabletButton button = 1;
+  ButtonState state = 2;
 }
 
-enum TabletTip {
-  TABLET_TIP_UP = 0;
-  TABLET_TIP_DOWN = 1;
+message HoverPose {
+  Point at = 1;
+  uint32 distance = 2;
+  sint32 tilt_x_256 = 3;
+  sint32 tilt_y_256 = 4;
+  uint32 rotation_256 = 5;
+  uint32 dt_us = 6;
 }
 
-// One high-rate (up to 240 Hz) stylus telemetry sample, batched inside TabletMotion.
-message TabletSample {
-  Point at = 1 [(buf.validate.field).required = true];
-  uint32 pressure = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 65535];
-  uint32 distance = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 65535];
-  sint32 tilt_x_256 = 4 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -23040, lte: 23040}];
-  sint32 tilt_y_256 = 5 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -23040, lte: 23040}];
-  uint32 rotation_256 = 6 [(buf.validate.field).required = true, (buf.validate.field).uint32.lt = 92160];
-  // Microseconds elapsed since the previous sample in the same batch (0 for the first sample).
-  uint32 dt_us = 7 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 100000];
+message ContactPose {
+  Point at = 1;
+  uint32 pressure = 2;
+  sint32 tilt_x_256 = 3;
+  sint32 tilt_y_256 = 4;
+  uint32 rotation_256 = 5;
+  uint32 dt_us = 6;
 }
 
-// Stylus entered digitizer proximity with its initial hover or contact pose.
+message TabletPose {
+  oneof state {
+    HoverPose hover = 1;
+    ContactPose contact = 2;
+  }
+}
+
 message TabletProximityIn {
-  TabletTool tool = 1 [(buf.validate.field).required = true];
-  TabletSample pose = 2 [(buf.validate.field).required = true];
+  TabletTool tool = 1;
+  TabletPose pose = 2;
 }
 
-// Motion, tip contact change, and/or barrel button changes while in proximity.
-// Applied in order: intermediate samples (0..N-1), final sample + tip transition + button changes.
-message TabletMotion {
-  option (buf.validate.message).cel = {
-    id: "tablet.motion.something"
-    message: "a tablet motion changes pose, tip, or buttons"
-    expression: "size(this.samples) > 0 || has(this.tip) || size(this.buttons) > 0"
-  };
-  option (buf.validate.message).cel = {
-    id: "tablet.buttons.unique"
-    message: "each tablet button once per frame"
-    expression: "this.buttons.map(b, b.button).unique()"
-  };
-  repeated TabletSample samples = 1 [(buf.validate.field).repeated.max_items = 64];
-  TabletTip tip = 2;  // optional: only set when tip contact state changes
-  repeated TabletButtonChange buttons = 3 [(buf.validate.field).repeated.max_items = 3];
+// Non-empty in-proximity update: 1..=64 poses (with 0..=3 unique buttons) OR 1..=3 unique buttons.
+message TabletUpdate {
+  oneof is {
+    TabletPoses poses = 1;
+    TabletButtons buttons = 2;
+  }
 }
 
-// Stylus left digitizer proximity (releases tip and any held barrel buttons cleanly).
+message TabletPoses {
+  repeated TabletPose poses = 1;            // 1..=64
+  repeated TabletButtonChange buttons = 2;  // 0..=3 unique
+}
+
+message TabletButtons {
+  repeated TabletButtonChange buttons = 1;  // 1..=3 unique
+}
+
 message TabletProximityOut {}
 
 message TabletFrame {
   oneof event {
-    option (buf.validate.oneof).required = true;
     TabletProximityIn proximity_in = 1;
-    TabletMotion motion = 2;
+    TabletUpdate update = 2;
     TabletProximityOut proximity_out = 3;
+    TabletGesture gesture = 4;              // raw stylus gesture (valid in or out of proximity)
   }
 }
 
-// What the pointer did at one moment (wl_pointer.frame), applied in field order:
-// motion, then button state changes, then scroll.
-message PointerFrame {
-  option (buf.validate.message).cel = {
-    id: "pointer.something"
-    message: "a frame changes something"
-    expression: "has(this.at) || size(this.buttons) > 0 || has(this.scroll)"
-  };
-  option (buf.validate.message).cel = {
-    id: "pointer.buttons.unique"
-    message: "each button once per frame"
-    expression: "this.buttons.map(b, b.button).unique()"
-  };
-  Point at = 1;                                                               // absent: no motion
-  repeated ButtonChange buttons = 2 [(buf.validate.field).repeated.max_items = 5];
-  Scroll scroll = 3;                                                          // absent: no scroll
+// ---------------------------------------------------------------------------
+// Pointer events (wl_pointer.frame): non-empty by construction.
+// Applied in field order: motion (at), button changes, scroll.
+
+message PointerEvent {
+  oneof is {
+    PointerMove move = 1;
+    PointerButtons buttons = 2;
+    Scroll scroll = 3;
+  }
+}
+
+message PointerMove {
+  Point at = 1;
+  repeated ButtonChange buttons = 2;        // 0..=5 unique
+  Scroll scroll = 3;                        // optional
+}
+
+message PointerButtons {
+  repeated ButtonChange buttons = 1;        // 1..=5 unique
+  Scroll scroll = 2;                        // optional
 }
 
 // Position in 1/256ths of a picture pixel (Wayland wl_fixed_t precision, picture-pixel space).
-// The desktop clamps to its current display bounds if a resize raced in flight.
+// Range: 0..=16777216.
 message Point {
-  uint32 x = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 16777216];
-  uint32 y = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 16777216];
+  uint32 x = 1;
+  uint32 y = 2;
 }
 
 message ButtonChange {
-  Button button = 1 [(buf.validate.field).required = true];
-  ButtonState state = 2 [(buf.validate.field).required = true];
+  Button button = 1;
+  ButtonState state = 2;
 }
 
 // USB HID button usage page (0x09) numbers: what the pointer hardware reports.
@@ -352,146 +325,127 @@ enum ButtonState {
 }
 
 // Scroll input, distinguishing continuous pixel surfaces (trackpad, touch) from discrete
-// mouse wheels. Positive values scroll content down and right (the viewer applies its
-// platform's natural-scrolling direction before sending).
+// mouse wheels. Positive values scroll content down and right.
 message Scroll {
   oneof kind {
-    option (buf.validate.oneof).required = true;
     ContinuousScroll continuous = 1;
     DiscreteScroll discrete = 2;
   }
 }
 
-// Continuous scroll in 1/256ths of a picture pixel (wl_fixed_t precision).
-// When the viewer's platform reports gesture phases (Quartz/UIKit trackpad & touch),
-// `phase` is set; ENDED and CANCELLED may carry zero delta (Wayland wl_pointer.axis_stop,
-// Quartz kCGScrollPhaseEnded/Cancelled). Browser WheelEvents leave `phase` unset.
+// Continuous scroll: either a non-zero movement or a zero-delta gesture stop.
 message ContinuousScroll {
-  option (buf.validate.message).cel = {
-    id: "scroll.continuous.something"
-    message: "non-terminal continuous scroll must move"
-    expression: "(this.dx != 0 || this.dy != 0) || (has(this.phase) && (this.phase == 3 || this.phase == 4))"
-  };
-  sint32 dx = 1 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -16777216, lte: 16777216}];
-  sint32 dy = 2 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -16777216, lte: 16777216}];
-  ScrollPhase phase = 3;  // optional
+  oneof is {
+    ScrollMove move = 1;
+    ScrollStop stop = 2;
+  }
 }
 
-enum ScrollPhase {
-  SCROLL_PHASE_BEGAN = 1;
-  SCROLL_PHASE_CHANGED = 2;
-  SCROLL_PHASE_ENDED = 3;
-  SCROLL_PHASE_CANCELLED = 4;
+// Non-zero delta in 1/256ths of a picture pixel (-16777216..=16777216; dx != 0 || dy != 0).
+message ScrollMove {
+  sint32 dx = 1;
+  sint32 dy = 2;
+  ScrollMovePhase phase = 3;                // optional: absent for unphased browser WheelEvent
 }
 
-// Discrete wheel scroll in 1/120ths of a logical wheel detent (Wayland wl_pointer.axis_value120,
-// libei ei_scroll.scroll_discrete, Linux REL_WHEEL_HI_RES).
+enum ScrollMovePhase {
+  SCROLL_MOVE_PHASE_BEGAN = 1;
+  SCROLL_MOVE_PHASE_CHANGED = 2;
+}
+
+enum ScrollStop {
+  SCROLL_STOP_ENDED = 1;
+  SCROLL_STOP_CANCELLED = 2;
+}
+
+// Non-zero discrete wheel scroll in 1/120ths of a logical wheel detent (-120000..=120000).
 message DiscreteScroll {
-  option (buf.validate.message).cel = {
-    id: "scroll.discrete.something"
-    message: "a discrete scroll must move"
-    expression: "this.dx_120 != 0 || this.dy_120 != 0"
-  };
-  sint32 dx_120 = 1 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -120000, lte: 120000}];
-  sint32 dy_120 = 2 [(buf.validate.field).required = true, (buf.validate.field).sint32 = {gte: -120000, lte: 120000}];
+  sint32 dx_120 = 1;
+  sint32 dy_120 = 2;
 }
 
-// The viewer gained keyboard focus (wl_keyboard.enter): keys already held and lock states on.
-// Sent before the first Key after session start or after Leave.
+// ---------------------------------------------------------------------------
+// Keyboard & non-physical text entry.
+
 message KeyboardEnter {
-  repeated KeyUsage pressed = 1 [(buf.validate.field).repeated = {unique: true, max_items: 16}];
-  repeated Lock locked = 2 [(buf.validate.field).repeated.unique = true];
+  repeated KeyUsage pressed = 1;            // 0..=16 unique
+  repeated Lock locked = 2;                 // 0..=2 unique
 }
 enum Lock {
   LOCK_CAPS = 1;
   LOCK_NUM = 2;
 }
 
-// A physical key event (wl_keyboard.key shape, USB HID usage name). The desktop's keymap decides what it types.
 message Key {
-  KeyUsage usage = 1 [(buf.validate.field).required = true];
-  KeyState state = 2 [(buf.validate.field).required = true];
+  KeyUsage usage = 1;
+  KeyState state = 2;
 }
 
-// wl_keyboard.key_state values (version 10): REPEATED is viewer-driven key repeat.
 enum KeyState {
   KEY_STATE_RELEASED = 0;
   KEY_STATE_PRESSED = 1;
   KEY_STATE_REPEATED = 2;
 }
 
-// The viewer lost focus (wl_keyboard.leave + pointer leave): every held key and button is released.
 message Leave {}
 
-// Settled text that is not a physical key (on-screen keyboard, dictation, keyboard extensions).
-// Never carries pre-edit/composing text or NUL bytes.
+// Settled UTF-8 text (1..=4096 bytes, no NUL bytes).
 message TextCommit {
-  option (buf.validate.message).cel = {
-    id: "text_commit.no_nul"
-    message: "committed text must not contain NUL"
-    expression: "!this.text.contains('\\u0000')"
-  };
-  string text = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_bytes: 4096}];
+  string text = 1;
 }
 
-// Editing steps (characters/code points) to delete before and after the insertion point.
+// Non-empty deletion around the insertion point (each count 1..=1024).
 message TextDelete {
-  option (buf.validate.message).cel = {
-    id: "delete.something"
-    message: "a deletion deletes at least one unit"
-    expression: "this.before + this.after > 0u"
-  };
-  uint32 before = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 1024];
-  uint32 after = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.lte = 1024];
+  oneof is {
+    uint32 before = 1;
+    uint32 after = 2;
+    TextDeleteRange both = 3;
+  }
+}
+message TextDeleteRange {
+  uint32 before = 1;
+  uint32 after = 2;
 }
 
-// The display geometry the viewer wishes for: its window's physical device pixels and backing
-// scale factor in 1/120ths (Wayland wp_fractional_scale_v1 unit: 120 = 1x, 240 = 2x, 360 = 3x).
-// Always a wish, never refused for size or alignment: each desktop takes the nearest it can
-// produce, and the decoded keyframe's size is the truth.
+// ---------------------------------------------------------------------------
+// Display geometry, video watch state, and 1-frame lane.
+
 message DisplayWish {
-  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 16384}];
-  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 16384}];
-  uint32 scale_120 = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 30, lte: 1200}];
+  uint32 width = 1;                         // 1..=16384
+  uint32 height = 2;                        // 1..=16384
+  uint32 scale_120 = 3;                     // 30..=1200
 }
 
-// The picture is wanted, the viewer holding what it says. A viewer whose decoder was lost
-// sends Watch(HoldsNothing) without reopening the lane.
-message Watch {
-  Holds holds = 1 [(buf.validate.field).required = true];
+message WatchState {
+  oneof is {
+    Unwatched off = 1;
+    Holds watching = 2;
+  }
 }
-message Unwatch {}
+message Unwatched {}
 
 message Holds {
   oneof is {
-    option (buf.validate.oneof).required = true;
     HoldsNothing nothing = 1;
-    uint32 through = 2;  // version of the newest frame decoded cleanly
+    uint32 through = 2;
   }
 }
 message HoldsNothing {}
 
-// The viewer is done with this frame version: decoded and handed on, or discarded while
-// waiting for a recovery keyframe after Watch(HoldsNothing).
 message Took {
-  uint32 version = 1 [(buf.validate.field).required = true];
+  uint32 version = 1;
 }
 
-// ---------------------------------------------------------------------------
-// The lane: one opening from the viewer, then video frames from the daemon, one way.
-
 message LaneOpening {
-  bytes capability = 1 [(buf.validate.field).required = true, (buf.validate.field).bytes.len = 32];
-  Holds holds = 2 [(buf.validate.field).required = true];
+  bytes capability = 1;                     // exactly 32 bytes
+  Holds holds = 2;
 }
 
 message Frame {
-  uint32 version = 1 [(buf.validate.field).required = true];
-  Coding coding = 2 [(buf.validate.field).required = true];
-  // Capture to lane send in microseconds.
-  uint32 pipe_us = 3 [(buf.validate.field).required = true];
-  // One AV1 temporal unit (starts with temporal delimiter OBU).
-  bytes av1 = 4 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+  uint32 version = 1;
+  Coding coding = 2;
+  uint32 pipe_us = 3;
+  bytes av1 = 4;                            // non-empty AV1 temporal unit
 }
 enum Coding {
   CODING_KEY = 1;
@@ -503,14 +457,12 @@ enum Coding {
 
 message FromPage {
   oneof is {
-    option (buf.validate.oneof).required = true;
     Up up = 1;
     LaneOpening open_lane = 2;
   }
 }
 message ToPage {
   oneof is {
-    option (buf.validate.oneof).required = true;
     Down down = 1;
     Frame frame = 2;
     LaneEnded lane_ended = 3;
@@ -520,26 +472,22 @@ message ToPage {
 message LaneEnded {}
 message RelayEnded {
   oneof why {
-    option (buf.validate.oneof).required = true;
-    NoDoor no_door = 1;           // ssh has no master connection to ride: open the door first
-    Failure ssh = 2;              // ssh failed to start or exited
-    Failure control_ended = 3;    // the control stream ended unexpectedly without Ended
-    Failure lane_refused = 4;     // the lane socket refused or failed during LaneOpening write
-    Failure malformed = 5;        // framing or envelope violation on the relay's inspected fields
+    NoDoor no_door = 1;
+    Failure ssh = 2;
+    Failure control_ended = 3;
+    Failure lane_refused = 4;
+    Failure malformed = 5;
   }
 }
 message NoDoor {}
 message Failure {
-  string detail = 1 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_len: 1024}];
+  string detail = 1;                        // 1..=1024 bytes
 }
 
 // ---------------------------------------------------------------------------
 // USB HID Keyboard/Keypad usage page (0x07), matching UIKey.keyCode directly.
-// Exactly the 144 usages in 0x04..0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
-// (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1) that have both a W3C KeyboardEvent.code
-// and a Linux evdev code (a superset of every macOS Quartz virtual key code on page 0x07;
-// zero duplicate DOM, evdev, or Mac codes).
-// Named after W3C KeyboardEvent.code in UPPER_SNAKE_CASE under KEY_USAGE_.
+// Exactly the 144 usages in 0x04..=0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
+// (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1).
 enum KeyUsage {
   KEY_USAGE_KEY_A = 0x04;
   KEY_USAGE_KEY_B = 0x05;

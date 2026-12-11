@@ -1,7 +1,7 @@
 // Pure state transitions for the viewer Session state machine.
 // Zero I/O, zero clocks, zero timers: events in, next context + ordered actions out.
 
-import type { AudioWish, Down, Frame, Up } from '../wire/types.ts';
+import type { Down, Frame, StreamWish, Up } from '../wire/types.ts';
 import {
 	FIRST_KEY,
 	afterDecoded,
@@ -55,7 +55,10 @@ function handleDownUnkeyed(ctx: SessionContext, down: Down): StepResult {
 			if (ctx.wantsVideo) {
 				actions.push({
 					kind: 'send',
-					up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+					up: {
+						kind: 'watch',
+						watch: { is: 'watching', holds: { kind: 'nothing' } },
+					},
 				});
 			}
 			if (ctx.wantsAudio === 'on') {
@@ -79,7 +82,7 @@ function handleDownUnkeyed(ctx: SessionContext, down: Down): StepResult {
 		case 'laneAttached':
 		case 'cursor':
 		case 'selection':
-		case 'link':
+		case 'openTarget':
 		case 'audio':
 		case 'audioStatus':
 		case 'micStatus':
@@ -122,8 +125,8 @@ function handleDownKeyed(
 			return keep(ctx, [{ kind: 'cursor', cursor: down.cursor }]);
 		case 'selection':
 			return keep(ctx, [{ kind: 'selection', selection: down.selection }]);
-		case 'link':
-			return keep(ctx, [{ kind: 'link', url: down.url }]);
+		case 'openTarget':
+			return keep(ctx, [{ kind: 'openTarget', target: down.target }]);
 		case 'ended':
 			return endWith(
 				ctx,
@@ -306,7 +309,10 @@ function handleDecoderLost(
 	if (ctx.wantsVideo) {
 		actions.push({
 			kind: 'send',
-			up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+			up: {
+				kind: 'watch',
+				watch: { is: 'watching', holds: { kind: 'nothing' } },
+			},
 		});
 	}
 	const expecting = afterDecoderLost();
@@ -337,13 +343,16 @@ function handleWantsVideo(ctx: SessionContext, on: boolean): StepResult {
 	if (ctx.wantsVideo === on) return keep(ctx);
 	const next = { ...ctx, wantsVideo: on };
 	if (ctx.state.kind !== 'keyed') return keep(next);
-	const up: Up = on
-		? { kind: 'watch', watch: { holds: holdsOf(ctx.state.expecting) } }
-		: { kind: 'unwatch' };
+	const up: Up = {
+		kind: 'watch',
+		watch: on
+			? { is: 'watching', holds: holdsOf(ctx.state.expecting) }
+			: { is: 'off' },
+	};
 	return keep(next, [{ kind: 'send', up }]);
 }
 
-function handleWantsAudio(ctx: SessionContext, wish: AudioWish): StepResult {
+function handleWantsAudio(ctx: SessionContext, wish: StreamWish): StepResult {
 	if (ctx.wantsAudio === wish) return keep(ctx);
 	const next = { ...ctx, wantsAudio: wish };
 	if (ctx.state.kind !== 'keyed') return keep(next);

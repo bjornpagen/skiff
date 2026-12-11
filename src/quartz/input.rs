@@ -10,11 +10,12 @@
 use super::ffi::*;
 use super::tablet::QuartzTablet;
 use super::DisplayGeometry;
+use crate::backend::DetentAccumulator;
 use crate::event::{self, DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ButtonState, ContinuousScroll, DiscreteScroll, Key, KeyState, KeyboardEnter, Lock,
-    PointerFrame, Scroll, ScrollPhase, TextCommit, TextDelete,
+    PointerEvent, Scroll, ScrollMovePhase, ScrollStop, TextCommit, TextDelete,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -78,13 +79,19 @@ const fn extra_key_flags(usage: KeyUsage) -> u64 {
     }
 }
 
-/// Maps protocol [`ScrollPhase`] to CoreGraphics `CGScrollPhase`.
-pub const fn cg_scroll_phase(phase: ScrollPhase) -> i64 {
+/// Maps protocol [`ScrollMovePhase`] to CoreGraphics `CGScrollPhase`.
+pub const fn cg_scroll_move_phase(phase: ScrollMovePhase) -> i64 {
     match phase {
-        ScrollPhase::Began => kCGScrollPhaseBegan,
-        ScrollPhase::Changed => kCGScrollPhaseChanged,
-        ScrollPhase::Ended => kCGScrollPhaseEnded,
-        ScrollPhase::Cancelled => kCGScrollPhaseCancelled,
+        ScrollMovePhase::Began => kCGScrollPhaseBegan,
+        ScrollMovePhase::Changed => kCGScrollPhaseChanged,
+    }
+}
+
+/// Maps protocol [`ScrollStop`] to CoreGraphics `CGScrollPhase`.
+pub const fn cg_scroll_stop_phase(stop: ScrollStop) -> i64 {
+    match stop {
+        ScrollStop::Ended => kCGScrollPhaseEnded,
+        ScrollStop::Cancelled => kCGScrollPhaseCancelled,
     }
 }
 
@@ -124,7 +131,7 @@ struct QuartzInjector {
     last_click: (Instant, CGPoint, usize),
     click_count: i64,
     scroll_px_acc: (f64, f64),
-    scroll_discrete_acc: (i32, i32),
+    scroll_discrete_acc: DetentAccumulator,
     held_modifiers: HashMap<KeyUsage, (u16, u64)>,
     held_keys: HashSet<KeyUsage>,
     caps_lock: bool,
@@ -155,7 +162,7 @@ impl QuartzInjector {
             last_click: (Instant::now() - Duration::from_secs(10), initial_pos, 0),
             click_count: 1,
             scroll_px_acc: (0.0, 0.0),
-            scroll_discrete_acc: (0, 0),
+            scroll_discrete_acc: DetentAccumulator::new(),
             held_modifiers: HashMap::new(),
             held_keys: HashSet::new(),
             caps_lock: false,
@@ -202,9 +209,9 @@ impl QuartzInjector {
         }
     }
 
-    fn handle_pointer(&mut self, frame: PointerFrame) {
+    fn handle_pointer(&mut self, event: PointerEvent) {
         let geom = self.geom();
-        if let Some(pt) = frame.at() {
+        if let Some(pt) = event.at() {
             self.pos = geom.fixed_to_cg_point(pt.x(), pt.y());
             let (ev_type, btn) = if self.held_buttons[0] {
                 (kCGEventLeftMouseDragged, kCGMouseButtonLeft)
@@ -218,7 +225,7 @@ impl QuartzInjector {
             self.post_mouse(ev_type, btn, None);
         }
 
-        for ch in frame.buttons() {
+        for ch in event.buttons() {
             let (cg_btn, dn_ty, up_ty, idx) = mouse_button_spec(ch.button);
             let want = match ch.state {
                 ButtonState::Pressed => true,
@@ -245,7 +252,7 @@ impl QuartzInjector {
             }
         }
 
-        if let Some(scroll) = frame.scroll() {
+        if let Some(scroll) = event.scroll() {
             match scroll {
                 Scroll::Continuous(c) => self.handle_continuous_scroll(c, geom),
                 Scroll::Discrete(d) => self.handle_discrete_scroll(d),
@@ -253,27 +260,14 @@ impl QuartzInjector {
         }
     }
 
-    fn handle_continuous_scroll(&mut self, c: ContinuousScroll, geom: DisplayGeometry) {
-        let scale = geom.scale_x().max(1.0);
-        // Protocol positive dy/dx scrolls viewport down/right; CoreGraphics uses opposite sign.
-        let pts_x = -(f64::from(c.dx())) / (256.0 * scale);
-        let pts_y = -(f64::from(c.dy())) / (256.0 * scale);
-
-        self.scroll_px_acc.0 += pts_x;
-        self.scroll_px_acc.1 += pts_y;
-        let ix = self.scroll_px_acc.0.trunc() as i32;
-        let iy = self.scroll_px_acc.1.trunc() as i32;
-        self.scroll_px_acc.0 -= f64::from(ix);
-        self.scroll_px_acc.1 -= f64::from(iy);
-
-        let is_terminal = matches!(c.phase(), Some(ScrollPhase::Ended | ScrollPhase::Cancelled));
-        if is_terminal {
-            self.scroll_px_acc = (0.0, 0.0);
-        }
-        if ix == 0 && iy == 0 && c.phase().is_none() {
-            return;
-        }
-
+    fn post_continuous_scroll(
+        &self,
+        ix: i32,
+        iy: i32,
+        pts_x: f64,
+        pts_y: f64,
+        cg_phase: Option<i64>,
+    ) {
         // SAFETY: creates a pixel-unit continuous scroll wheel event and sets phase/fixed-pt fields.
         unsafe {
             let ev =
@@ -287,25 +281,45 @@ impl QuartzInjector {
             CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, i64::from(ix));
             CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, pts_y);
             CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, pts_x);
-            if let Some(phase) = c.phase() {
-                CGEventSetIntegerValueField(
-                    ev,
-                    kCGScrollWheelEventScrollPhase,
-                    cg_scroll_phase(phase),
-                );
+            if let Some(phase) = cg_phase {
+                CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
             }
             self.post(ev);
         }
     }
 
-    fn handle_discrete_scroll(&mut self, d: DiscreteScroll) {
-        self.scroll_discrete_acc.0 = self.scroll_discrete_acc.0.saturating_add(d.dx_120());
-        self.scroll_discrete_acc.1 = self.scroll_discrete_acc.1.saturating_add(d.dy_120());
+    fn handle_continuous_scroll(&mut self, c: &ContinuousScroll, geom: DisplayGeometry) {
+        match c {
+            ContinuousScroll::Move(m) => {
+                let scale = geom.scale_x().max(1.0);
+                // Protocol positive dy/dx scrolls viewport down/right; CoreGraphics uses opposite sign.
+                let pts_x = -(f64::from(m.dx())) / (256.0 * scale);
+                let pts_y = -(f64::from(m.dy())) / (256.0 * scale);
 
-        let lines_x = self.scroll_discrete_acc.0 / DISCRETE_UNITS_PER_LINE;
-        let lines_y = self.scroll_discrete_acc.1 / DISCRETE_UNITS_PER_LINE;
-        self.scroll_discrete_acc.0 %= DISCRETE_UNITS_PER_LINE;
-        self.scroll_discrete_acc.1 %= DISCRETE_UNITS_PER_LINE;
+                self.scroll_px_acc.0 += pts_x;
+                self.scroll_px_acc.1 += pts_y;
+                let ix = self.scroll_px_acc.0.trunc() as i32;
+                let iy = self.scroll_px_acc.1.trunc() as i32;
+                self.scroll_px_acc.0 -= f64::from(ix);
+                self.scroll_px_acc.1 -= f64::from(iy);
+
+                let phase = m.phase().map(cg_scroll_move_phase);
+                if ix == 0 && iy == 0 && phase.is_none() {
+                    return;
+                }
+                self.post_continuous_scroll(ix, iy, pts_x, pts_y, phase);
+            }
+            ContinuousScroll::Stop(stop) => {
+                self.scroll_px_acc = (0.0, 0.0);
+                self.post_continuous_scroll(0, 0, 0.0, 0.0, Some(cg_scroll_stop_phase(*stop)));
+            }
+        }
+    }
+
+    fn handle_discrete_scroll(&mut self, d: &DiscreteScroll) {
+        let (lines_x, lines_y) =
+            self.scroll_discrete_acc
+                .step(d.dx_120(), d.dy_120(), DISCRETE_UNITS_PER_LINE);
 
         if lines_x == 0 && lines_y == 0 {
             return;
@@ -456,11 +470,11 @@ impl QuartzInjector {
     }
 
     fn handle_text_delete(&self, delete: TextDelete) {
-        for _ in 0..delete.before() {
+        for _ in 0..delete.before_count() {
             self.post_key(kVK_Delete, true, 0, false);
             self.post_key(kVK_Delete, false, 0, false);
         }
-        for _ in 0..delete.after() {
+        for _ in 0..delete.after_count() {
             self.post_key(kVK_ForwardDelete, true, kCGEventFlagMaskSecondaryFn, false);
             self.post_key(kVK_ForwardDelete, false, kCGEventFlagMaskSecondaryFn, false);
         }
@@ -506,7 +520,7 @@ impl QuartzInjector {
         }
 
         self.scroll_px_acc = (0.0, 0.0);
-        self.scroll_discrete_acc = (0, 0);
+        self.scroll_discrete_acc.reset();
     }
 }
 

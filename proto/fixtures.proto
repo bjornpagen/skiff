@@ -2,7 +2,6 @@ edition = "2023";
 
 package skiff.fixtures;
 
-import "buf/validate/validate.proto";
 import "skiff.proto";
 
 option features.enum_type = CLOSED;
@@ -13,16 +12,16 @@ option features.enum_type = CLOSED;
 // commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1.
 
 message KeyTable {
-  repeated KeyRow rows = 1 [(buf.validate.field).repeated = {min_items: 144, max_items: 144}];
+  repeated KeyRow rows = 1;
 }
 
 message KeyRow {
-  skiff.KeyUsage usage = 1 [(buf.validate.field).required = true];
-  string dom_code = 2 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
-  uint32 evdev = 3 [(buf.validate.field).required = true, (buf.validate.field).uint32 = {gte: 1, lte: 247}];
+  skiff.KeyUsage usage = 1;
+  string dom_code = 2;
+  uint32 evdev = 3;
   // Absent when macOS has no virtual key code (e.g. PrintScreen, F21..F24).
   // NEVER use 0 for absent: 0x00 is kVK_ANSI_A (KeyA)!
-  uint32 mac_virtual_key = 4 [(buf.validate.field).uint32.lte = 0x7F];
+  uint32 mac_virtual_key = 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -43,6 +42,9 @@ enum MessageKind {
   MESSAGE_KIND_TO_PAGE = 8;
 }
 
+// Tightened refusal vocabulary: empty PointerFrame, empty TabletMotion, empty TextDelete,
+// and non-terminal zero-delta ContinuousScroll are now structurally unrepresentable or
+// caught directly by MissingOneof / OutOfRange / InvalidLength.
 enum RefusalRule {
   REFUSAL_RULE_TRUNCATED = 1;
   REFUSAL_RULE_OVERLONG_VARINT = 2;
@@ -60,34 +62,29 @@ enum RefusalRule {
   REFUSAL_RULE_SELECTION_UNIQUE = 14;
   REFUSAL_RULE_SELECTION_TOO_LARGE = 15;
   REFUSAL_RULE_REPRESENTATION_TEXT = 16;
-  REFUSAL_RULE_LINK_SCHEME = 17;
-  REFUSAL_RULE_LINK_URI = 18;
-  REFUSAL_RULE_LINK_WITHOUT_HOST = 19;
-  REFUSAL_RULE_POINTER_EMPTY = 20;
-  REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 21;
-  REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY = 22;
-  REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 23;
-  REFUSAL_RULE_TEXT_COMMIT_NUL = 24;
-  REFUSAL_RULE_TEXT_DELETE_EMPTY = 25;
-  REFUSAL_RULE_AUDIO_SAMPLES = 26;
-  REFUSAL_RULE_TABLET_MOTION_EMPTY = 27;
-  REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 28;
+  REFUSAL_RULE_URL_SCHEME = 17;
+  REFUSAL_RULE_URL_INVALID = 18;
+  REFUSAL_RULE_URL_WITHOUT_HOST = 19;
+  REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 20;
+  REFUSAL_RULE_SCROLL_MOVE_EMPTY = 21;
+  REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 22;
+  REFUSAL_RULE_TEXT_COMMIT_NUL = 23;
+  REFUSAL_RULE_AUDIO_SAMPLES = 24;
+  REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 25;
 }
 
 message WireMessage {
-  MessageKind kind = 1 [(buf.validate.field).required = true];
-  bytes payload = 2 [(buf.validate.field).required = true];
+  MessageKind kind = 1;
+  bytes payload = 2;
 }
 
 message WireCase {
-  string name = 1 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
+  string name = 1;
   oneof input {
-    option (buf.validate.oneof).required = true;
     WireMessage message = 2;
     bytes framed = 3;
   }
   oneof verdict {
-    option (buf.validate.oneof).required = true;
     bytes canonical = 4;
     RefusalRule refused = 5;
   }
@@ -97,18 +94,18 @@ message WireCase {
 // Recorded AV1 streams (apple/Fixtures/av1.binpb).
 
 message Av1Clip {
-  repeated Av1Stream streams = 1 [(buf.validate.field).repeated.min_items = 1];
+  repeated Av1Stream streams = 1;
 }
 
 message Av1Stream {
-  uint32 width = 1 [(buf.validate.field).required = true, (buf.validate.field).uint32.gte = 1];
-  uint32 height = 2 [(buf.validate.field).required = true, (buf.validate.field).uint32.gte = 1];
-  string codec = 3 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
-  uint32 level = 4 [(buf.validate.field).required = true];
-  bytes sequence_header = 5 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
-  bytes av1c = 6 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
-  bytes key = 7 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
-  bytes delta = 8 [(buf.validate.field).required = true, (buf.validate.field).bytes.min_len = 1];
+  uint32 width = 1;
+  uint32 height = 2;
+  string codec = 3;
+  uint32 level = 4;
+  bytes sequence_header = 5;
+  bytes av1c = 6;
+  bytes key = 7;
+  bytes delta = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,20 +116,19 @@ message SessionTraces {
 }
 
 message SessionTrace {
-  string name = 1 [(buf.validate.field).required = true, (buf.validate.field).string.min_len = 1];
-  bool initial_watch = 2 [(buf.validate.field).required = true];
-  bool initial_audio = 3 [(buf.validate.field).required = true];
+  string name = 1;
+  bool initial_watch = 2;
+  bool initial_audio = 3;
   repeated SessionStep steps = 4;
 }
 
 message SessionStep {
-  SessionEvent event = 1 [(buf.validate.field).required = true];
+  SessionEvent event = 1;
   repeated SessionAction actions = 2;
 }
 
 message SessionEvent {
   oneof is {
-    option (buf.validate.oneof).required = true;
     skiff.Down down = 1;
     string control_ended = 2;
     LaneConnected lane_connected = 3;
@@ -154,7 +150,6 @@ message SessionClose {}
 
 message SessionAction {
   oneof is {
-    option (buf.validate.oneof).required = true;
     ConnectLane connect_lane = 1;
     skiff.LaneOpening attach_lane = 2;
     skiff.Up send = 3;
@@ -164,7 +159,7 @@ message SessionAction {
     skiff.AudioStatus mic_status = 7;
     skiff.Cursor cursor = 8;
     skiff.Selection selection = 9;
-    skiff.Link link = 10;
+    skiff.OpenTarget open_target = 10;
     string end = 11;
   }
 }

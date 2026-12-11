@@ -51,9 +51,116 @@
             case image(CGImage, CursorImage)
         }
 
-        enum Pointing {
+        enum IndirectMouseState: Equatable {
             case away
-            case at(CGPoint)
+            case hovering(CGPoint)
+            case pressing(CGPoint)
+
+            var location: CGPoint? {
+                switch self {
+                case .away: nil
+                case .hovering(let point), .pressing(let point): point
+                }
+            }
+
+            var isPressing: Bool {
+                if case .pressing = self { true } else { false }
+            }
+
+            mutating func releasePress() {
+                if case .pressing = self {
+                    self = .away
+                }
+            }
+        }
+
+        enum CursorPresentation: Equatable {
+            case systemPointer
+            case hidden
+            case customImage(frame: CGRect?)
+
+            var hidesSystemPointer: Bool {
+                switch self {
+                case .systemPointer: false
+                case .hidden, .customImage: true
+                }
+            }
+        }
+
+        /// Tracks live Apple Pencil proximity and contact ownership for palm isolation and
+        /// `Tablet` lifecycle reconciliation.
+        ///
+        /// Self-heals if UIKit ends or cancels a `UITouch` without delivering `touchesEnded`,
+        /// and checks the live `UIHoverGestureRecognizer` state so stuck palm isolation is
+        /// unrepresentable.
+        struct PencilTrackingState {
+            final class WeakTouch {
+                weak var touch: UITouch?
+                init(_ touch: UITouch) { self.touch = touch }
+            }
+
+            enum Phase {
+                case idle
+                case hovering
+                case contact(WeakTouch)
+            }
+
+            private(set) var phase: Phase = .idle
+            private weak var hoverRecognizer: UIHoverGestureRecognizer?
+
+            mutating func attachHoverRecognizer(_ recognizer: UIHoverGestureRecognizer) {
+                hoverRecognizer = recognizer
+            }
+
+            var isHovering: Bool {
+                guard let rec = hoverRecognizer else { return false }
+                return rec.state == .began || rec.state == .changed
+            }
+
+            var hasLiveContact: Bool {
+                guard case .contact(let box) = phase, let touch = box.touch else { return false }
+                return touch.phase != .ended && touch.phase != .cancelled
+            }
+
+            mutating func isTouching() -> Bool {
+                guard case .contact(let box) = phase else { return false }
+                guard let touch = box.touch,
+                    touch.phase != .ended,
+                    touch.phase != .cancelled
+                else {
+                    phase = isHovering ? .hovering : .idle
+                    return false
+                }
+                return true
+            }
+
+            func isActiveContact(_ touch: UITouch) -> Bool {
+                guard case .contact(let box) = phase, let active = box.touch else { return false }
+                return active === touch && active.phase != .ended && active.phase != .cancelled
+            }
+
+            /// True strictly while Apple Pencil is actively hovering or touching right now.
+            /// Never depends on `tablet.isInProximity`, making stuck palm isolation unrepresentable.
+            mutating func shouldRejectPalm() -> Bool {
+                isTouching() || isHovering
+            }
+
+            mutating func hoverChanged(active: Bool) {
+                if hasLiveContact { return }
+                phase = active ? .hovering : .idle
+            }
+
+            mutating func contactBegan(_ touch: UITouch) {
+                phase = .contact(WeakTouch(touch))
+            }
+
+            mutating func contactEnded() {
+                phase = isHovering ? .hovering : .idle
+            }
+
+            mutating func reset() {
+                phase = .idle
+            }
         }
 
         enum Stamp {
@@ -78,7 +185,7 @@
             onActivity: { [weak self, cadence] in
                 if cadence.recordFrame() {
                     Task { @MainActor [weak self] in
-                        self?.syncPaceFromActivity()
+                        self?.updatePace()
                     }
                 }
             },
@@ -90,11 +197,10 @@
         let waiting = UIButton(configuration: .glass())
 
         var look = Look.system
-        var hovering = Pointing.away
-        var pressing = Pointing.away
+        var indirectMouse = IndirectMouseState.away
+        var appliedCursorPresentation = CursorPresentation.systemPointer
         let cursorLayer = CALayer()
         lazy var pointerInteraction = UIPointerInteraction(delegate: self)
-        var hidesPointer = false
 
         var measuring = Measuring.off
         var paceLink: CADisplayLink?
@@ -124,22 +230,18 @@
 
         var pointer = Pointer()
         var tablet = Tablet()
-        weak var activePencilTouch: UITouch?
-        weak var pencilHoverRecognizer: UIHoverGestureRecognizer?
+        var pencilTracking = PencilTrackingState()
         lazy var pencilInteraction = UIPencilInteraction(delegate: self)
         lazy var canvasFeedback = UICanvasFeedbackGenerator(view: self)
         var presses: [UIGestureRecognizer: (FingerGesture.Press, Button)] = [:]
         var slides: [UIPanGestureRecognizer: FingerGesture.Slide] = [:]
         var longPressRecognizers: [UILongPressGestureRecognizer] = []
-        var fingersPanAt = Pointing.away
+        var fingerPanAnchor: CGPoint?
 
         let audioPlayer = AudioPlayer()
         let micCapture = MicCapture()
-        var audioWanted = false
-        var micWanted = false
-        var remoteAudioStatus = AudioStatus.off
-        var remoteMicStatus = AudioStatus.off
-        var micPermissionTask: Task<Void, Never>?
+        var audioState = AudioPlaybackState.muted
+        var micState = MicrophoneState.off
 
         enum ClipboardReadState {
             case idle
@@ -192,7 +294,7 @@
         isolated deinit {
             cooldownTimer?.invalidate()
             paceLink?.invalidate()
-            micPermissionTask?.cancel()
+            micState.transition(to: .off)
             clipboardRead.cancel()
             micCapture.stop()
             audioPlayer.stop()
@@ -209,7 +311,7 @@
             case .unseen(let pending) where pending.id == attachment.id:
                 return
             case .connecting, .open, .unseen:
-                stopCurrentSession(notifyEnd: false, clearPicture: false)
+                teardownSession(notifyEnd: nil, clearPicture: false)
             case .detached:
                 break
             }
@@ -223,64 +325,77 @@
         }
 
         func detach(clearPicture: Bool = false) {
-            stopCurrentSession(notifyEnd: false, clearPicture: clearPicture)
-            mark()
+            teardownSession(notifyEnd: nil, clearPicture: clearPicture)
         }
 
         func close() {
-            stopCurrentSession(notifyEnd: true, clearPicture: true)
-            mark()
+            teardownSession(notifyEnd: .closed, clearPicture: true)
         }
 
         private func resetInputState() {
             pasteGate.reset()
             mousePasteGate = .idle
+            indirectMouse.releasePress()
+            pencilTracking.reset()
+            fingerPanAnchor = nil
             _ = keyboard.leave()
             _ = pointer.leave()
             tablet.reset()
-            activePencilTouch = nil
             keyBar.stopRepeating(releaseHeld: false)
         }
 
-        private func stopCurrentSession(notifyEnd: Bool, clearPicture: Bool) {
-            micPermissionTask?.cancel()
-            micPermissionTask = nil
+        /// Canonical session teardown path shared by `attach` replacement, `detach`, `close`,
+        /// and `Driver.run` completion so audio, mic, clipboard, input, presenter, cursor, and
+        /// pace cleanup can never diverge.
+        private func teardownSession(notifyEnd: End?, clearPicture: Bool) {
+            let previous = running
+            running = .detached
+
             clipboardRead.cancel()
+            micState.transition(to: .off)
             micCapture.stop()
             audioPlayer.stop()
-            micWanted = false
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
+            audioState.resetForSessionEnd(inBackground: sceneActivity == .background)
             updateAudioControls()
             resetInputState()
-            switch running {
+
+            let onEndCallback: (@MainActor @Sendable (End) -> Void)?
+            switch previous {
             case .detached:
-                break
+                onEndCallback = nil
             case .unseen(let pending):
-                running = .detached
                 rest()
                 suspendPace()
-                if notifyEnd { pending.onEnd(.closed) }
+                onEndCallback = pending.onEnd
             case .connecting(let active), .open(let active):
-                running = .detached
                 presenter.endSession(id: active.id)
                 audioPlayer.endSession(id: active.id)
                 active.inputs.finish()
                 rest()
                 suspendPace()
-                if notifyEnd { active.onEnd(.closed) }
+                onEndCallback = active.onEnd
             }
+
             if clearPicture {
                 presenter.clearLastSample()
                 showing = .nothing(.open)
                 pictureLayer.isHidden = true
             }
+
+            drawCursor()
+            mark()
+
+            if let end = notifyEnd, let onEndCallback {
+                onEndCallback(end)
+            }
         }
 
         func begin(_ attachment: SessionAttachment, initialDisplay: DisplayWish) {
             resetInputState()
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
+            audioState.prepareForForegroundSession()
+            if case .unavailable = micState {
+                micState.transition(to: .off)
+            }
             updateAudioControls()
 
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
@@ -298,8 +413,9 @@
             if case .on = measuring { alwaysNotify = true } else { alwaysNotify = false }
             presenter.beginSession(id: sessionID, alwaysNotify: alwaysNotify)
 
+            let wantsAudio = audioState.isEnabledForForeground
             audioPlayer.beginSession(id: sessionID)
-            audioPlayer.setMuted(!audioWanted)
+            audioPlayer.setMuted(!wantsAudio)
             let audioSink = audioPlayer.output(forSession: sessionID)
 
             let rawDecoder = attachment.decoder { picture async throws(DecoderFault) in
@@ -317,8 +433,6 @@
             }
 
             let viewer = Onlooker(self, sessionID: sessionID)
-            let wantsAudio = self.audioWanted
-            let onEnd = attachment.onEnd
 
             Task { [weak self] in
                 let end = await Driver.run(
@@ -330,31 +444,13 @@
                     watch: true,
                     wantsAudio: wantsAudio,
                     inputs: stream)
-                self?.sessionEnded(id: sessionID, end: end, onEnd: onEnd)
+                self?.sessionEnded(id: sessionID, end: end)
             }
         }
 
-        private func sessionEnded(id: UInt64, end: End, onEnd: @MainActor @Sendable (End) -> Void) {
-            guard let active = running.activeSession, active.id == id else {
-                return
-            }
-            micPermissionTask?.cancel()
-            micPermissionTask = nil
-            clipboardRead.cancel()
-            running = .detached
-            presenter.endSession(id: active.id)
-            audioPlayer.endSession(id: active.id)
-            micCapture.stop()
-            audioPlayer.stop()
-            micWanted = false
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
-            updateAudioControls()
-            resetInputState()
-            rest()
-            mark()
-            suspendPace()
-            onEnd(end)
+        private func sessionEnded(id: UInt64, end: End) {
+            guard running.activeSession?.id == id else { return }
+            teardownSession(notifyEnd: end, clearPicture: false)
         }
 
         func tell(_ inputs: [SessionInput]) {

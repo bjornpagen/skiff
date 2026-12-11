@@ -11,7 +11,7 @@
 
 use crate::event::DesktopInput;
 use crate::protocol::{
-    Capability, Down, Framer, Opening, Up, WireMessage as _, MAX_OPENING, MAX_UP,
+    Capability, Down, Framer, Opening, Up, WatchState, WireMessage as _, MAX_OPENING, MAX_UP,
 };
 use crate::seat::{ControlReceiver, Desk, InputState, SeatToken};
 use std::sync::Arc;
@@ -286,14 +286,14 @@ fn dispatch_up(
         Up::Display(wish) => {
             desk.resize(token, wish);
         }
-        Up::Watch(watch) => {
-            desk.watch(token, watch.holds);
+        Up::Watch(WatchState::Watching(holds)) => {
+            desk.watch(token, holds);
         }
-        Up::Unwatch => {
+        Up::Watch(WatchState::Off) => {
             desk.unwatch(token);
         }
-        Up::Took(took) => {
-            desk.took(token, took.version);
+        Up::Took(version) => {
+            desk.took(token, version);
         }
         Up::Audio(wish) => {
             desk.set_audio(token, wish);

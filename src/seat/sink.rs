@@ -1,7 +1,7 @@
 //! Bounded control-stream output sink (`ControlSink` / `ControlReceiver`).
 //!
 //! Prevents a stalled half-open viewer socket from exhausting daemon memory:
-//! - Discrete control messages (`Open`, `LaneAttached`, `Link`, `AudioStatus`, `MicStatus`,
+//! - Discrete control messages (`Open`, `LaneAttached`, `OpenTarget`, `AudioStatus`, `MicStatus`,
 //!   `Ended`) use a bounded queue whose overflow closes the stalled session.
 //! - Cursor updates coalesce in a single `latest_cursor` slot.
 //! - Clipboard selection updates coalesce in a single `latest_selection` slot.
@@ -106,7 +106,7 @@ impl ControlSink {
             }
             other @ (Down::Open(_)
             | Down::LaneAttached
-            | Down::Link(_)
+            | Down::OpenTarget(_)
             | Down::Ended(_)
             | Down::AudioStatus(_)
             | Down::MicStatus(_)) => {

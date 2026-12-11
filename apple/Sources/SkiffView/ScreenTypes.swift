@@ -5,7 +5,7 @@ import SkiffWire
 
 /// Non-video events forwarded from a session to its host app.
 public enum ViewerEvent: Sendable {
-    case open(Link)
+    case open(OpenTarget)
 }
 
 /// Display refresh-rate pacing mode while a live session is visible.
@@ -56,6 +56,7 @@ public struct SessionAttachment: Sendable {
 @MainActor
 public final class SkiffScreenController {
     var onDetach: (@MainActor (_ clearPicture: Bool) -> Void)?
+    var onSyncClipboard: (@MainActor (_ text: String?) -> Void)?
 
     public init() {}
 
@@ -63,6 +64,107 @@ public final class SkiffScreenController {
     /// optionally releases the retained `lastSample` pixel buffer.
     public func detachNow(clearPicture: Bool = true) {
         onDetach?(clearPicture)
+    }
+
+    /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
+    /// on the active session — used by Skiff's in-app `WKWebView` surface on "Copy notes"
+    /// for instant, zero-prompt clipboard handoff to the desktop.
+    public func pushClipboardText(_ text: String? = nil) {
+        onSyncClipboard?(text)
+    }
+}
+
+/// Explicit state machine for desktop Opus playback (`Up.audio` / `Down.audioStatus`),
+/// collapsing user preference, background suspension, and daemon unavailability into one
+/// value so impossible combinations (e.g. playing while unavailable) are unrepresentable.
+enum AudioPlaybackState: Equatable {
+    /// User muted desktop audio.
+    case muted
+    /// User enabled desktop audio on the foreground session.
+    case enabled
+    /// User enabled desktop audio, temporarily silenced while the scene is in background;
+    /// automatically resumes when the scene becomes active again.
+    case backgroundSilenced
+    /// Current session's daemon reported desktop audio unavailable (disables control).
+    /// Remembers whether the user wanted audio so reconnecting restores that preference.
+    case unavailable(restoreOnReconnect: Bool)
+
+    var isControlLit: Bool {
+        switch self {
+        case .muted, .unavailable(restoreOnReconnect: false): false
+        case .enabled, .backgroundSilenced, .unavailable(restoreOnReconnect: true): true
+        }
+    }
+
+    var isControlEnabled: Bool {
+        if case .unavailable = self { false } else { true }
+    }
+
+    var isEnabledForForeground: Bool {
+        self == .enabled
+    }
+
+    /// Resets transient session unavailability and background suspension before starting a
+    /// new foreground session, preserving the user's audio preference across reconnects.
+    mutating func prepareForForegroundSession() {
+        switch self {
+        case .muted, .unavailable(restoreOnReconnect: false):
+            self = .muted
+        case .enabled, .backgroundSilenced, .unavailable(restoreOnReconnect: true):
+            self = .enabled
+        }
+    }
+
+    /// Clears per-session unavailability on teardown while preserving user preference and
+    /// any active background suspension.
+    mutating func resetForSessionEnd(inBackground: Bool) {
+        switch self {
+        case .muted, .unavailable(restoreOnReconnect: false):
+            self = .muted
+        case .enabled, .backgroundSilenced, .unavailable(restoreOnReconnect: true):
+            self = inBackground ? .backgroundSilenced : .enabled
+        }
+    }
+}
+
+/// Explicit state machine for microphone capture (`Up.mic` / `Up.micPacket` / `Down.micStatus`),
+/// owning any in-flight OS record permission `Task` inside `.awaitingPermission` so orphaned
+/// permission tasks or capturing while unavailable are unrepresentable.
+enum MicrophoneState {
+    /// Microphone is off and available to enable.
+    case off
+    /// Current session's daemon reported microphone unavailable (disables control).
+    case unavailable
+    /// User enabled microphone (`Up.mic(.on)` sent once open); awaiting daemon `.active`.
+    case requested
+    /// Daemon confirmed `.active`; awaiting OS record permission prompt for `sessionID`.
+    case awaitingPermission(sessionID: UInt64, task: Task<Void, Never>)
+    /// Daemon confirmed `.active` and `MicCapture` is actively streaming Opus packets.
+    case capturing(sessionID: UInt64)
+
+    var isWanted: Bool {
+        switch self {
+        case .off, .unavailable: false
+        case .requested, .awaitingPermission, .capturing: true
+        }
+    }
+
+    var isControlLit: Bool {
+        switch self {
+        case .off, .unavailable, .requested: false
+        case .awaitingPermission, .capturing: true
+        }
+    }
+
+    var isControlEnabled: Bool {
+        if case .unavailable = self { false } else { true }
+    }
+
+    mutating func transition(to next: MicrophoneState) {
+        if case .awaitingPermission(_, let task) = self {
+            task.cancel()
+        }
+        self = next
     }
 }
 
@@ -113,8 +215,8 @@ public final class SkiffScreenController {
             screen?.receiveSelection(selection, sessionID: sessionID)
         }
 
-        func link(_ link: Link) async {
-            screen?.notifyEvent(.open(link), sessionID: sessionID)
+        func openTarget(_ target: OpenTarget) async {
+            screen?.notifyEvent(.open(target), sessionID: sessionID)
         }
 
         func audioStatus(_ status: AudioStatus) async {

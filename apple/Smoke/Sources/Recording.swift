@@ -79,8 +79,8 @@ actor RecordingPlayer {
     private func hear(_ data: Data) async {
         incoming.push(data)
         while let payload = try? incoming.nextFrame() {
-            guard case .took(let took)? = try? Up.decode(payload),
-                took.version == frames.last?.version
+            guard case .took(let version)? = try? Up.decode(payload),
+                version == frames.last?.version
             else { continue }
             await control.close()
         }

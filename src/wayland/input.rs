@@ -141,10 +141,13 @@ pub fn scale_point_for_ei(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::backend::{
+        FallbackPointerOp, ScrollAccumulator, TabletPointerFallback, NON_SHIFT_MODIFIERS,
+    };
     use crate::event::{DesktopInput, Inject, Input};
     use crate::protocol::{
-        Button, ButtonState, ContinuousScroll, Key, KeyState, KeyboardEnter, PointerFrame, Scroll,
-        ScrollPhase, TabletButton, TabletFrame, TabletTip, TextCommit, TextDelete,
+        Button, ButtonState, ContinuousScroll, Key, KeyState, KeyboardEnter, PointerEvent, Scroll,
+        ScrollStop, TabletFrame, TextCommit, TextDelete,
     };
     use crate::uinput::{pointer_button_code, VirtualKeyboard, VirtualPointer, VirtualTablet};
     use crate::wayland::unpack_size;
@@ -159,57 +162,11 @@ mod linux {
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    const PX_PER_NOTCH: i64 = 180;
-    const CONTINUOUS_DENOM: i64 = 256 * PX_PER_NOTCH;
-
-    const NON_SHIFT_MODIFIERS: [KeyUsage; 6] = [
-        KeyUsage::ControlLeft,
-        KeyUsage::ControlRight,
-        KeyUsage::AltLeft,
-        KeyUsage::AltRight,
-        KeyUsage::MetaLeft,
-        KeyUsage::MetaRight,
-    ];
-
     fn now_micros() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0)
-    }
-
-    #[derive(Default)]
-    struct ContinuousToV120 {
-        rem_x: i64,
-        rem_y: i64,
-    }
-
-    impl ContinuousToV120 {
-        fn reset(&mut self) {
-            self.rem_x = 0;
-            self.rem_y = 0;
-        }
-
-        fn step(&mut self, scroll: Scroll) -> Option<(i32, i32)> {
-            match scroll {
-                Scroll::Discrete(d) => {
-                    let (dx, dy) = (d.dx_120(), d.dy_120());
-                    (dx != 0 || dy != 0).then_some((dx, dy))
-                }
-                Scroll::Continuous(c) => {
-                    let num_x = self.rem_x + i64::from(c.dx()) * 120;
-                    let num_y = self.rem_y + i64::from(c.dy()) * 120;
-                    let vx = num_x / CONTINUOUS_DENOM;
-                    let vy = num_y / CONTINUOUS_DENOM;
-                    self.rem_x = num_x % CONTINUOUS_DENOM;
-                    self.rem_y = num_y % CONTINUOUS_DENOM;
-                    if matches!(c.phase(), Some(ScrollPhase::Ended | ScrollPhase::Cancelled)) {
-                        self.reset();
-                    }
-                    (vx != 0 || vy != 0).then_some((vx as i32, vy as i32))
-                }
-            }
-        }
     }
 
     struct EiSession {
@@ -465,7 +422,7 @@ mod linux {
             btn.button(u32::from(pointer_button_code(button)), ei_state);
         }
 
-        fn pointer_scroll(&self, scroll: Scroll) {
+        fn pointer_scroll(&self, scroll: &Scroll) {
             if !self.pointer_emulating {
                 return;
             }
@@ -473,18 +430,13 @@ mod linux {
                 return;
             };
             match scroll {
-                Scroll::Continuous(ContinuousScroll { .. }) => {
-                    if let Scroll::Continuous(c) = scroll {
-                        if c.dx() != 0 || c.dy() != 0 {
-                            sc.scroll(c.dx() as f32 / 256.0, c.dy() as f32 / 256.0);
-                        }
-                        match c.phase() {
-                            Some(ScrollPhase::Ended) => sc.scroll_stop(1, 1, 0),
-                            Some(ScrollPhase::Cancelled) => sc.scroll_stop(1, 1, 1),
-                            Some(ScrollPhase::Began | ScrollPhase::Changed) | None => {}
-                        }
-                    }
+                Scroll::Continuous(ContinuousScroll::Move(m)) => {
+                    sc.scroll(m.dx() as f32 / 256.0, m.dy() as f32 / 256.0);
                 }
+                Scroll::Continuous(ContinuousScroll::Stop(stop)) => match stop {
+                    ScrollStop::Ended => sc.scroll_stop(1, 1, 0),
+                    ScrollStop::Cancelled => sc.scroll_stop(1, 1, 1),
+                },
                 Scroll::Discrete(d) => {
                     sc.scroll_discrete(d.dx_120(), d.dy_120());
                 }
@@ -733,19 +685,13 @@ mod linux {
         Uinput {
             pointer: VirtualPointer,
             keyboard: VirtualKeyboard,
-            scroll: ContinuousToV120,
+            scroll: ScrollAccumulator,
         },
-    }
-
-    #[derive(Default)]
-    struct PointerFallbackTablet {
-        tip_down: bool,
-        stylus_down: [bool; 3],
     }
 
     enum TabletBackend {
         Uinput(VirtualTablet),
-        PointerFallback(PointerFallbackTablet),
+        PointerFallback(TabletPointerFallback),
     }
 
     enum PreparedBackend {
@@ -785,7 +731,7 @@ mod linux {
                     log::info!(
                         "Wayland /dev/uinput tablet unavailable ({e}); mapping stylus to pointer"
                     );
-                    TabletBackend::PointerFallback(PointerFallbackTablet::default())
+                    TabletBackend::PointerFallback(TabletPointerFallback::new())
                 }
             };
 
@@ -813,7 +759,7 @@ mod linux {
                 PreparedBackend::Uinput { pointer, keyboard } => PointerKeyboardBackend::Uinput {
                     pointer,
                     keyboard,
-                    scroll: ContinuousToV120::default(),
+                    scroll: ScrollAccumulator::new(),
                 },
             };
             WaylandInjector {
@@ -836,18 +782,18 @@ mod linux {
             (w.max(1), h.max(1))
         }
 
-        fn handle_pointer(&mut self, frame: PointerFrame) {
+        fn handle_pointer(&mut self, event: PointerEvent) {
             let (w, h) = self.screen_size();
             match &mut self.backend {
                 PointerKeyboardBackend::Ei(ei) => {
                     ei.drain_events();
-                    if let Some(pt) = frame.at() {
+                    if let Some(pt) = event.at() {
                         ei.pointer_motion(pt, w, h);
                     }
-                    for ch in frame.buttons() {
+                    for ch in event.buttons() {
                         ei.pointer_button(ch.button, ch.state);
                     }
-                    if let Some(scroll) = frame.scroll() {
+                    if let Some(scroll) = event.scroll() {
                         ei.pointer_scroll(scroll);
                     }
                     ei.pointer_frame();
@@ -855,13 +801,13 @@ mod linux {
                 PointerKeyboardBackend::Uinput {
                     pointer, scroll, ..
                 } => {
-                    if let Some(pt) = frame.at() {
+                    if let Some(pt) = event.at() {
                         pointer.motion(pt, w, h);
                     }
-                    for ch in frame.buttons() {
+                    for ch in event.buttons() {
                         pointer.button(ch.button, ch.state);
                     }
-                    if let Some(sc) = frame.scroll() {
+                    if let Some(sc) = event.scroll() {
                         if let Some((hx, vy)) = scroll.step(sc) {
                             pointer.scroll_v120(hx, vy);
                         }
@@ -872,9 +818,18 @@ mod linux {
 
         fn handle_tablet(&mut self, frame: TabletFrame) {
             let (w, h) = self.screen_size();
-            match &mut self.tablet {
-                TabletBackend::Uinput(vt) => vt.inject(&frame, w, h),
-                TabletBackend::PointerFallback(_) => self.handle_tablet_fallback(frame, w, h),
+            let ops = match &mut self.tablet {
+                TabletBackend::Uinput(vt) => {
+                    vt.inject(&frame, w, h);
+                    return;
+                }
+                TabletBackend::PointerFallback(fb) => fb.apply(&frame),
+            };
+            for op in ops {
+                match op {
+                    FallbackPointerOp::Move(pt) => self.emit_fallback_motion(pt, w, h),
+                    FallbackPointerOp::Button(btn, down) => self.emit_fallback_button(btn, down),
+                }
             }
         }
 
@@ -900,65 +855,6 @@ mod linux {
                     ei.pointer_frame();
                 }
                 PointerKeyboardBackend::Uinput { pointer, .. } => pointer.button(button, state),
-            }
-        }
-
-        fn handle_tablet_fallback(&mut self, frame: TabletFrame, w: u32, h: u32) {
-            match frame {
-                TabletFrame::ProximityIn(prox) => self.emit_fallback_motion(prox.pose.at(), w, h),
-                TabletFrame::Motion(motion) => {
-                    for s in motion.samples() {
-                        self.emit_fallback_motion(s.at(), w, h);
-                    }
-                    if let Some(tip) = motion.tip() {
-                        let down = match tip {
-                            TabletTip::Down => true,
-                            TabletTip::Up => false,
-                        };
-                        if let TabletBackend::PointerFallback(st) = &mut self.tablet {
-                            st.tip_down = down;
-                        }
-                        self.emit_fallback_button(Button::Primary, down);
-                    }
-                    for ch in motion.buttons() {
-                        let down = match ch.state {
-                            ButtonState::Pressed => true,
-                            ButtonState::Released => false,
-                        };
-                        let (idx, mapped) = match ch.button {
-                            TabletButton::Stylus => (0, Some(Button::Secondary)),
-                            TabletButton::Stylus2 => (1, Some(Button::Tertiary)),
-                            TabletButton::Stylus3 => (2, None),
-                        };
-                        if let TabletBackend::PointerFallback(st) = &mut self.tablet {
-                            st.stylus_down[idx] = down;
-                        }
-                        if let Some(b) = mapped {
-                            self.emit_fallback_button(b, down);
-                        }
-                    }
-                }
-                TabletFrame::ProximityOut => {
-                    let (tip, s0, s1) = if let TabletBackend::PointerFallback(st) = &mut self.tablet
-                    {
-                        let t = std::mem::take(&mut st.tip_down);
-                        let b0 = std::mem::take(&mut st.stylus_down[0]);
-                        let b1 = std::mem::take(&mut st.stylus_down[1]);
-                        st.stylus_down[2] = false;
-                        (t, b0, b1)
-                    } else {
-                        (false, false, false)
-                    };
-                    if tip {
-                        self.emit_fallback_button(Button::Primary, false);
-                    }
-                    if s0 {
-                        self.emit_fallback_button(Button::Secondary, false);
-                    }
-                    if s1 {
-                        self.emit_fallback_button(Button::Tertiary, false);
-                    }
-                }
             }
         }
 
@@ -1001,7 +897,7 @@ mod linux {
         }
 
         fn handle_text_delete(&mut self, delete: TextDelete) {
-            for _ in 0..delete.before() {
+            for _ in 0..delete.before_count() {
                 match &mut self.backend {
                     PointerKeyboardBackend::Ei(ei) => ei.tap(KeyUsage::Backspace),
                     PointerKeyboardBackend::Uinput { keyboard, .. } => {
@@ -1009,7 +905,7 @@ mod linux {
                     }
                 }
             }
-            for _ in 0..delete.after() {
+            for _ in 0..delete.after_count() {
                 match &mut self.backend {
                     PointerKeyboardBackend::Ei(ei) => ei.tap(KeyUsage::Delete),
                     PointerKeyboardBackend::Uinput { keyboard, .. } => {
@@ -1034,10 +930,7 @@ mod linux {
             }
             match &mut self.tablet {
                 TabletBackend::Uinput(vt) => vt.release_all(),
-                TabletBackend::PointerFallback(st) => {
-                    st.tip_down = false;
-                    st.stylus_down = [false; 3];
-                }
+                TabletBackend::PointerFallback(fb) => fb.reset(),
             }
         }
     }

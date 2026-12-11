@@ -3,8 +3,8 @@ import SwiftProtobuf
 
 // ---------------------------------------------------------------------------
 // Strict protobuf-to-domain decoding enforcing zero unknown fields (including
-// closed-enum unknowns) recursively, wire-type mismatches, and every
-// `protovalidate` + boundary invariant.
+// closed-enum unknowns) recursively, wire-type mismatches, and every schema
+// boundary invariant.
 
 internal func decodeFixtureProto<M: SwiftProtobuf.Message>(_ type: M.Type, from data: Data) throws -> M {
     var options = BinaryDecodingOptions()
@@ -41,7 +41,6 @@ private func checkUnknownFields(
     let data = storage.data
     guard !data.isEmpty else { return }
 
-    // Read the first field tag varint stored in unknownFields.data.
     let firstTag: UInt64? = data.withUnsafeBytes { raw in
         var value: UInt64 = 0
         var shift: UInt64 = 0
@@ -96,6 +95,13 @@ private func decodeAudioChannels(_ value: Skiff_AudioChannels) -> AudioChannels 
     }
 }
 
+private func decodeStreamWish(_ value: Skiff_StreamWish) -> StreamWish {
+    switch value {
+    case .off: return .off
+    case .on: return .on
+    }
+}
+
 private func decodeButton(_ value: Skiff_Button) -> Button {
     switch value {
     case .primary: return .primary
@@ -113,10 +119,15 @@ private func decodeButtonState(_ value: Skiff_ButtonState) -> ButtonState {
     }
 }
 
-private func decodeScrollPhase(_ value: Skiff_ScrollPhase) -> ScrollPhase {
+private func decodeScrollMovePhase(_ value: Skiff_ScrollMovePhase) -> ScrollMovePhase {
     switch value {
     case .began: return .began
     case .changed: return .changed
+    }
+}
+
+private func decodeScrollStop(_ value: Skiff_ScrollStop) -> ScrollStop {
+    switch value {
     case .ended: return .ended
     case .cancelled: return .cancelled
     }
@@ -159,10 +170,9 @@ private func decodeTabletButton(_ value: Skiff_TabletButton) -> TabletButton {
     }
 }
 
-private func decodeTabletTip(_ value: Skiff_TabletTip) -> TabletTip {
+private func decodeTabletGesture(_ value: Skiff_TabletGesture) -> TabletGesture {
     switch value {
-    case .up: return .up
-    case .down: return .down
+    case .doubleTap: return .doubleTap
     }
 }
 
@@ -178,30 +188,51 @@ private func decodeTabletButtonChange(_ m: Skiff_TabletButtonChange) throws(Prot
     )
 }
 
-private func decodeTabletSample(_ m: Skiff_TabletSample) throws(ProtocolError) -> TabletSample {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...7)
-    guard m.hasAt else { throw .missingRequired("tablet_sample.at") }
-    guard m.hasPressure else { throw .missingRequired("tablet_sample.pressure") }
-    guard m.hasDistance else { throw .missingRequired("tablet_sample.distance") }
-    guard m.hasTiltX256 else { throw .missingRequired("tablet_sample.tilt_x_256") }
-    guard m.hasTiltY256 else { throw .missingRequired("tablet_sample.tilt_y_256") }
-    guard m.hasRotation256 else { throw .missingRequired("tablet_sample.rotation_256") }
-    guard m.hasDtUs else { throw .missingRequired("tablet_sample.dt_us") }
-    guard let pressure = UInt16(exactly: m.pressure) else {
-        throw .outOfRange("tablet_sample.pressure")
-    }
-    guard let distance = UInt16(exactly: m.distance) else {
-        throw .outOfRange("tablet_sample.distance")
-    }
-    return try TabletSample(
+private func decodeHoverPose(_ m: Skiff_HoverPose) throws(ProtocolError) -> HoverPose {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...6)
+    guard m.hasAt else { throw .missingRequired("hover_pose.at") }
+    guard m.hasDistance else { throw .missingRequired("hover_pose.distance") }
+    guard m.hasTiltX256 else { throw .missingRequired("hover_pose.tilt_x_256") }
+    guard m.hasTiltY256 else { throw .missingRequired("hover_pose.tilt_y_256") }
+    guard m.hasRotation256 else { throw .missingRequired("hover_pose.rotation_256") }
+    guard m.hasDtUs else { throw .missingRequired("hover_pose.dt_us") }
+    return try HoverPose(
         at: try decodePoint(m.at),
-        pressure: pressure,
-        distance: distance,
+        distance: m.distance,
         tiltX256: m.tiltX256,
         tiltY256: m.tiltY256,
         rotation256: m.rotation256,
         dtUs: m.dtUs
     )
+}
+
+private func decodeContactPose(_ m: Skiff_ContactPose) throws(ProtocolError) -> ContactPose {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...6)
+    guard m.hasAt else { throw .missingRequired("contact_pose.at") }
+    guard m.hasPressure else { throw .missingRequired("contact_pose.pressure") }
+    guard m.hasTiltX256 else { throw .missingRequired("contact_pose.tilt_x_256") }
+    guard m.hasTiltY256 else { throw .missingRequired("contact_pose.tilt_y_256") }
+    guard m.hasRotation256 else { throw .missingRequired("contact_pose.rotation_256") }
+    guard m.hasDtUs else { throw .missingRequired("contact_pose.dt_us") }
+    return try ContactPose(
+        at: try decodePoint(m.at),
+        pressure: m.pressure,
+        tiltX256: m.tiltX256,
+        tiltY256: m.tiltY256,
+        rotation256: m.rotation256,
+        dtUs: m.dtUs
+    )
+}
+
+private func decodeTabletPose(_ m: Skiff_TabletPose) throws(ProtocolError) -> TabletPose {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard let state = m.state else { throw .missingOneof("tablet_pose.state") }
+    switch state {
+    case .hover(let h):
+        return .hover(try decodeHoverPose(h))
+    case .contact(let c):
+        return .contact(try decodeContactPose(c))
+    }
 }
 
 private func decodeTabletProximityIn(_ m: Skiff_TabletProximityIn) throws(ProtocolError)
@@ -212,50 +243,98 @@ private func decodeTabletProximityIn(_ m: Skiff_TabletProximityIn) throws(Protoc
     guard m.hasPose else { throw .missingRequired("tablet_proximity_in.pose") }
     return TabletProximityIn(
         tool: decodeTabletTool(m.tool),
-        pose: try decodeTabletSample(m.pose)
+        pose: try decodeTabletPose(m.pose)
     )
 }
 
-private func decodeTabletMotion(_ m: Skiff_TabletMotion) throws(ProtocolError) -> TabletMotion {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...3, enumFields: [2])
-    guard m.samples.count <= TabletMotion.maxSamples else {
-        throw .invalidLength("tablet_motion.samples")
+private func decodeTabletPoses(_ m: Skiff_TabletPoses) throws(ProtocolError) -> TabletPoses {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard (TabletPoses.minPoses...TabletPoses.maxPoses).contains(m.poses.count) else {
+        throw .invalidLength("tablet_poses.poses")
     }
-    guard m.buttons.count <= TabletMotion.maxButtons else {
-        throw .invalidLength("tablet_motion.buttons")
+    guard m.buttons.count <= TabletPoses.maxButtons else {
+        throw .invalidLength("tablet_poses.buttons")
     }
-    var samples: [TabletSample] = []
-    samples.reserveCapacity(m.samples.count)
-    for raw in m.samples {
-        samples.append(try decodeTabletSample(raw))
+    var poses: [TabletPose] = []
+    poses.reserveCapacity(m.poses.count)
+    for raw in m.poses {
+        poses.append(try decodeTabletPose(raw))
     }
-    let tip: TabletTip? = m.hasTip ? decodeTabletTip(m.tip) : nil
     var buttons: [TabletButtonChange] = []
     buttons.reserveCapacity(m.buttons.count)
     for raw in m.buttons {
         buttons.append(try decodeTabletButtonChange(raw))
     }
-    return try TabletMotion(samples: samples, tip: tip, buttons: buttons)
+    return try TabletPoses(poses: poses, buttons: buttons)
+}
+
+private func decodeTabletButtons(_ m: Skiff_TabletButtons) throws(ProtocolError) -> TabletButtons {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...1)
+    guard (TabletButtons.minButtons...TabletButtons.maxButtons).contains(m.buttons.count) else {
+        throw .invalidLength("tablet_buttons.buttons")
+    }
+    var buttons: [TabletButtonChange] = []
+    buttons.reserveCapacity(m.buttons.count)
+    for raw in m.buttons {
+        buttons.append(try decodeTabletButtonChange(raw))
+    }
+    return try TabletButtons(buttons: buttons)
+}
+
+private func decodeTabletUpdate(_ m: Skiff_TabletUpdate) throws(ProtocolError) -> TabletUpdate {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard let isCase = m.is else { throw .missingOneof("tablet_update.is") }
+    switch isCase {
+    case .poses(let p):
+        return .poses(try decodeTabletPoses(p))
+    case .buttons(let b):
+        return .buttons(try decodeTabletButtons(b))
+    }
 }
 
 private func decodeTabletFrame(_ m: Skiff_TabletFrame) throws(ProtocolError) -> TabletFrame {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    try checkUnknownFields(m.unknownFields, knownFields: 1...4, enumFields: [4])
     guard let event = m.event else { throw .missingOneof("tablet_frame.event") }
     switch event {
     case .proximityIn(let p):
         return .proximityIn(try decodeTabletProximityIn(p))
-    case .motion(let mot):
-        return .motion(try decodeTabletMotion(mot))
+    case .update(let u):
+        return .update(try decodeTabletUpdate(u))
     case .proximityOut(let o):
         try checkUnknownFields(o.unknownFields)
         return .proximityOut
+    case .gesture(let g):
+        return .gesture(decodeTabletGesture(g))
     }
 }
 
-private func decodeLink(_ m: Skiff_Link) throws(ProtocolError) -> Link {
+private func decodeURL(_ m: Skiff_Url) throws(ProtocolError) -> SkiffURL {
     try checkUnknownFields(m.unknownFields, knownFields: 1...1)
-    guard m.hasURL else { throw .missingRequired("link.url") }
-    return try Link(m.url)
+    guard m.hasRaw else { throw .missingRequired("url.raw") }
+    return try SkiffURL(m.raw)
+}
+
+private func decodeSurfaceAction(_ m: Skiff_SurfaceAction) throws(ProtocolError) -> SurfaceAction {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard let isCase = m.is else { throw .missingOneof("surface_action.is") }
+    switch isCase {
+    case .show(let url):
+        return .show(try decodeURL(url))
+    case .dismiss(let d):
+        try checkUnknownFields(d.unknownFields)
+        return .dismiss
+    }
+}
+
+private func decodeOpenTarget(_ m: Skiff_OpenTarget) throws(ProtocolError) -> OpenTarget {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard let kind = m.kind else { throw .missingOneof("open_target.kind") }
+    switch kind {
+    case .external(let url):
+        return .external(try decodeURL(url))
+    case .surface(let action):
+        return .surface(try decodeSurfaceAction(action))
+    }
 }
 
 private func decodeFailure(_ m: Skiff_Failure) throws(ProtocolError) -> Failure {
@@ -359,32 +438,6 @@ private func decodeAudioPacket(_ m: Skiff_AudioPacket) throws(ProtocolError) -> 
     )
 }
 
-private func decodeAudioWish(_ m: Skiff_AudioWish) throws(ProtocolError) -> AudioWish {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
-    guard let isCase = m.is else { throw .missingOneof("audio_wish.is") }
-    switch isCase {
-    case .off(let o):
-        try checkUnknownFields(o.unknownFields)
-        return .off
-    case .on(let o):
-        try checkUnknownFields(o.unknownFields)
-        return .on
-    }
-}
-
-private func decodeMicWish(_ m: Skiff_MicWish) throws(ProtocolError) -> MicWish {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
-    guard let isCase = m.is else { throw .missingOneof("mic_wish.is") }
-    switch isCase {
-    case .off(let o):
-        try checkUnknownFields(o.unknownFields)
-        return .off
-    case .on(let o):
-        try checkUnknownFields(o.unknownFields)
-        return .on
-    }
-}
-
 private func decodeAudioStatus(_ m: Skiff_AudioStatus) throws(ProtocolError) -> AudioStatus {
     try checkUnknownFields(m.unknownFields, knownFields: 1...3)
     guard let isCase = m.is else { throw .missingOneof("audio_status.is") }
@@ -417,12 +470,23 @@ private func decodeButtonChange(_ m: Skiff_ButtonChange) throws(ProtocolError) -
     )
 }
 
-private func decodeContinuousScroll(_ m: Skiff_ContinuousScroll) throws(ProtocolError) -> ContinuousScroll {
+private func decodeScrollMove(_ m: Skiff_ScrollMove) throws(ProtocolError) -> ScrollMove {
     try checkUnknownFields(m.unknownFields, knownFields: 1...3, enumFields: [3])
-    guard m.hasDx else { throw .missingRequired("continuous_scroll.dx") }
-    guard m.hasDy else { throw .missingRequired("continuous_scroll.dy") }
-    let phase: ScrollPhase? = m.hasPhase ? decodeScrollPhase(m.phase) : nil
-    return try ContinuousScroll(dx: m.dx, dy: m.dy, phase: phase)
+    guard m.hasDx else { throw .missingRequired("scroll_move.dx") }
+    guard m.hasDy else { throw .missingRequired("scroll_move.dy") }
+    let phase: ScrollMovePhase? = m.hasPhase ? decodeScrollMovePhase(m.phase) : nil
+    return try ScrollMove(dx: m.dx, dy: m.dy, phase: phase)
+}
+
+private func decodeContinuousScroll(_ m: Skiff_ContinuousScroll) throws(ProtocolError) -> ContinuousScroll {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2, enumFields: [2])
+    guard let isCase = m.is else { throw .missingOneof("continuous_scroll.is") }
+    switch isCase {
+    case .move(let sm):
+        return .move(try decodeScrollMove(sm))
+    case .stop(let s):
+        return .stop(decodeScrollStop(s))
+    }
 }
 
 private func decodeDiscreteScroll(_ m: Skiff_DiscreteScroll) throws(ProtocolError) -> DiscreteScroll {
@@ -443,19 +507,47 @@ private func decodeScroll(_ m: Skiff_Scroll) throws(ProtocolError) -> Scroll {
     }
 }
 
-private func decodePointerFrame(_ m: Skiff_PointerFrame) throws(ProtocolError) -> PointerFrame {
+private func decodePointerMove(_ m: Skiff_PointerMove) throws(ProtocolError) -> PointerMove {
     try checkUnknownFields(m.unknownFields, knownFields: 1...3)
-    guard m.buttons.count <= PointerFrame.maxButtons else {
-        throw .invalidLength("pointer_frame.buttons")
+    guard m.hasAt else { throw .missingRequired("pointer_move.at") }
+    guard m.buttons.count <= PointerMove.maxButtons else {
+        throw .invalidLength("pointer_move.buttons")
     }
-    let at: Point? = m.hasAt ? try decodePoint(m.at) : nil
+    let at = try decodePoint(m.at)
     var buttons: [ButtonChange] = []
     buttons.reserveCapacity(m.buttons.count)
     for raw in m.buttons {
         buttons.append(try decodeButtonChange(raw))
     }
     let scroll: Scroll? = m.hasScroll ? try decodeScroll(m.scroll) : nil
-    return try PointerFrame(at: at, buttons: buttons, scroll: scroll)
+    return try PointerMove(at: at, buttons: buttons, scroll: scroll)
+}
+
+private func decodePointerButtons(_ m: Skiff_PointerButtons) throws(ProtocolError) -> PointerButtons {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard (PointerButtons.minButtons...PointerButtons.maxButtons).contains(m.buttons.count) else {
+        throw .invalidLength("pointer_buttons.buttons")
+    }
+    var buttons: [ButtonChange] = []
+    buttons.reserveCapacity(m.buttons.count)
+    for raw in m.buttons {
+        buttons.append(try decodeButtonChange(raw))
+    }
+    let scroll: Scroll? = m.hasScroll ? try decodeScroll(m.scroll) : nil
+    return try PointerButtons(buttons: buttons, scroll: scroll)
+}
+
+private func decodePointerEvent(_ m: Skiff_PointerEvent) throws(ProtocolError) -> PointerEvent {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    guard let isCase = m.is else { throw .missingOneof("pointer_event.is") }
+    switch isCase {
+    case .move(let mv):
+        return .move(try decodePointerMove(mv))
+    case .buttons(let b):
+        return .buttons(try decodePointerButtons(b))
+    case .scroll(let s):
+        return .scroll(try decodeScroll(s))
+    }
 }
 
 private func decodeKeyboardEnter(_ m: Skiff_KeyboardEnter) throws(ProtocolError) -> KeyboardEnter {
@@ -491,10 +583,31 @@ private func decodeTextCommit(_ m: Skiff_TextCommit) throws(ProtocolError) -> Te
 }
 
 private func decodeTextDelete(_ m: Skiff_TextDelete) throws(ProtocolError) -> TextDelete {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
-    guard m.hasBefore else { throw .missingRequired("text_delete.before") }
-    guard m.hasAfter else { throw .missingRequired("text_delete.after") }
-    return try TextDelete(before: m.before, after: m.after)
+    try checkUnknownFields(m.unknownFields, knownFields: 1...3)
+    guard let isCase = m.is else { throw .missingOneof("text_delete.is") }
+    switch isCase {
+    case .before(let b):
+        guard (TextDelete.minSide...TextDelete.maxSide).contains(b) else {
+            throw .outOfRange("text_delete.before")
+        }
+        return .before(b)
+    case .after(let a):
+        guard (TextDelete.minSide...TextDelete.maxSide).contains(a) else {
+            throw .outOfRange("text_delete.after")
+        }
+        return .after(a)
+    case .both(let r):
+        try checkUnknownFields(r.unknownFields, knownFields: 1...2)
+        guard r.hasBefore else { throw .missingRequired("text_delete_range.before") }
+        guard r.hasAfter else { throw .missingRequired("text_delete_range.after") }
+        guard (TextDelete.minSide...TextDelete.maxSide).contains(r.before) else {
+            throw .outOfRange("text_delete_range.before")
+        }
+        guard (TextDelete.minSide...TextDelete.maxSide).contains(r.after) else {
+            throw .outOfRange("text_delete_range.after")
+        }
+        return .both(before: r.before, after: r.after)
+    }
 }
 
 private func decodeDisplayWish(_ m: Skiff_DisplayWish) throws(ProtocolError) -> DisplayWish {
@@ -517,16 +630,22 @@ private func decodeHolds(_ m: Skiff_Holds) throws(ProtocolError) -> Holds {
     }
 }
 
-private func decodeWatch(_ m: Skiff_Watch) throws(ProtocolError) -> Watch {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...1)
-    guard m.hasHolds else { throw .missingRequired("watch.holds") }
-    return Watch(holds: try decodeHolds(m.holds))
+private func decodeWatchState(_ m: Skiff_WatchState) throws(ProtocolError) -> WatchState {
+    try checkUnknownFields(m.unknownFields, knownFields: 1...2)
+    guard let isCase = m.is else { throw .missingOneof("watch_state.is") }
+    switch isCase {
+    case .off(let u):
+        try checkUnknownFields(u.unknownFields)
+        return .off
+    case .watching(let h):
+        return .watching(try decodeHolds(h))
+    }
 }
 
-private func decodeTook(_ m: Skiff_Took) throws(ProtocolError) -> Took {
+private func decodeTook(_ m: Skiff_Took) throws(ProtocolError) -> UInt32 {
     try checkUnknownFields(m.unknownFields, knownFields: 1...1)
     guard m.hasVersion else { throw .missingRequired("took.version") }
-    return Took(version: m.version)
+    return m.version
 }
 
 private func decodeRelayEnded(_ m: Skiff_RelayEnded) throws(ProtocolError) -> RelayEnded {
@@ -560,8 +679,8 @@ private func decodeOpeningMessage(_ m: Skiff_Opening) throws(ProtocolError) -> O
     case .screenshot(let s):
         try checkUnknownFields(s.unknownFields)
         return .screenshot
-    case .open(let l):
-        return .open(try decodeLink(l))
+    case .open(let target):
+        return .open(try decodeOpenTarget(target))
     }
 }
 
@@ -593,8 +712,8 @@ private func decodeDownMessage(_ m: Skiff_Down) throws(ProtocolError) -> Down {
         return .cursor(try decodeCursor(c))
     case .selection(let s):
         return .selection(try decodeSelection(s))
-    case .link(let l):
-        return .link(try decodeLink(l))
+    case .openTarget(let target):
+        return .openTarget(try decodeOpenTarget(target))
     case .ended(let e):
         return .ended(try decodeEnded(e))
     case .audio(let a):
@@ -607,11 +726,11 @@ private func decodeDownMessage(_ m: Skiff_Down) throws(ProtocolError) -> Down {
 }
 
 private func decodeUpMessage(_ m: Skiff_Up) throws(ProtocolError) -> Up {
-    try checkUnknownFields(m.unknownFields, knownFields: 1...15)
+    try checkUnknownFields(m.unknownFields, knownFields: 1...14, enumFields: [11, 12])
     guard let isCase = m.is else { throw .missingOneof("up.is") }
     switch isCase {
     case .pointer(let p):
-        return .pointer(try decodePointerFrame(p))
+        return .pointer(try decodePointerEvent(p))
     case .keyboardEnter(let ke):
         return .keyboardEnter(try decodeKeyboardEnter(ke))
     case .key(let k):
@@ -628,16 +747,13 @@ private func decodeUpMessage(_ m: Skiff_Up) throws(ProtocolError) -> Up {
     case .display(let d):
         return .display(try decodeDisplayWish(d))
     case .watch(let w):
-        return .watch(try decodeWatch(w))
-    case .unwatch(let u):
-        try checkUnknownFields(u.unknownFields)
-        return .unwatch
+        return .watch(try decodeWatchState(w))
     case .took(let t):
         return .took(try decodeTook(t))
     case .audio(let a):
-        return .audio(try decodeAudioWish(a))
+        return .audio(decodeStreamWish(a))
     case .mic(let mw):
-        return .mic(try decodeMicWish(mw))
+        return .mic(decodeStreamWish(mw))
     case .micPacket(let p):
         return .micPacket(try decodeAudioPacket(p))
     case .tablet(let tf):

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Maximum wire message or framed payload size in bytes (64 MiB).
@@ -111,49 +112,83 @@ public struct Codec: Equatable, Hashable, Sendable, CustomStringConvertible {
 private func isValidAV1Codec(_ s: String) -> Bool {
     let b = Array(s.utf8)
     guard b.count == 13 else { return false }
-    // "av01."
     guard b[0] == 0x61, b[1] == 0x76, b[2] == 0x30, b[3] == 0x31, b[4] == 0x2E else {
         return false
     }
-    // [0-2]
     guard (0x30...0x32).contains(b[5]) else { return false }
-    // '.'
     guard b[6] == 0x2E else { return false }
-    // [0-9]{2}
     guard (0x30...0x39).contains(b[7]), (0x30...0x39).contains(b[8]) else { return false }
-    // [MH]
     guard b[9] == 0x4D || b[9] == 0x48 else { return false }
-    // '.'
     guard b[10] == 0x2E else { return false }
-    // (08|10|12)
     return (b[11] == 0x30 && b[12] == 0x38)
         || (b[11] == 0x31 && b[12] == 0x30)
         || (b[11] == 0x31 && b[12] == 0x32)
 }
 
-/// Validated `http://` or `https://` RFC 3986 URI with a non-empty host (`<= 8192` Unicode scalars).
-public struct Link: Equatable, Hashable, Sendable, CustomStringConvertible {
-    public static let maxLength = 8192
+/// Validated printable-ASCII `http://` or `https://` URL with non-empty host (`1...8192` bytes).
+public struct SkiffURL: Equatable, Hashable, Sendable, CustomStringConvertible {
+    public static let maxBytes = 8192
 
-    public let url: String
+    public let raw: String
 
-    public init(_ url: String) throws(ProtocolError) {
-        if url.unicodeScalars.count > Self.maxLength {
-            throw .invalidLength("link.url")
+    public init(_ raw: String) throws(ProtocolError) {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty && bytes.count <= Self.maxBytes else {
+            throw .invalidLength("url.raw")
         }
-        guard let parsedHost = parseRFC3986URI(url) else {
-            throw .linkURI
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            guard (0x21...0x7E).contains(b) else { throw .urlInvalid }
+            if b == 0x25 {
+                guard i + 2 < bytes.count,
+                    isASCIIHexDigit(bytes[i + 1]),
+                    isASCIIHexDigit(bytes[i + 2])
+                else { throw .urlInvalid }
+                i += 3
+            } else {
+                i += 1
+            }
         }
-        guard url.hasPrefix("https://") || url.hasPrefix("http://") else {
-            throw .linkScheme
+        guard let components = URLComponents(string: raw, encodingInvalidCharacters: false),
+            components.scheme != nil
+        else { throw .urlInvalid }
+        guard raw.hasPrefix("http://") || raw.hasPrefix("https://") else {
+            throw .urlScheme
         }
-        guard let host = parsedHost, !host.isEmpty else {
-            throw .linkWithoutHost
+        guard let pctHost = components.percentEncodedHost, !pctHost.isEmpty else {
+            throw .urlWithoutHost
         }
-        self.url = url
+        guard let host = components.host, !host.isEmpty else {
+            throw .urlInvalid
+        }
+        if pctHost.hasPrefix("[") {
+            guard pctHost.hasSuffix("]") else { throw .urlInvalid }
+            let inner = pctHost.dropFirst().dropLast()
+            let ipPart: Substring
+            if let zone = inner.range(of: "%25") {
+                guard zone.upperBound < inner.endIndex else { throw .urlInvalid }
+                ipPart = inner[..<zone.lowerBound]
+            } else {
+                ipPart = inner
+            }
+            var addr = in6_addr()
+            guard String(ipPart).withCString({ inet_pton(AF_INET6, $0, &addr) == 1 }) else {
+                throw .urlInvalid
+            }
+        }
+        if let portRange = components.rangeOfPort, UInt16(raw[portRange]) == nil {
+            throw .urlInvalid
+        }
+        self.raw = raw
     }
 
-    public var description: String { url }
+    public var foundationURL: URL? { URL(string: raw) }
+    public var description: String { raw }
+}
+
+private func isASCIIHexDigit(_ b: UInt8) -> Bool {
+    (0x30...0x39).contains(b) || (0x41...0x46).contains(b) || (0x61...0x66).contains(b)
 }
 
 /// Diagnostic failure detail (`1...1024` Unicode scalar values).
@@ -280,6 +315,12 @@ public enum AudioSamples: UInt32, Equatable, Hashable, Sendable, CaseIterable, C
     }
 }
 
+/// Viewer stream toggle for desktop audio playback (`Up.audio`) and microphone (`Up.mic`).
+public enum StreamWish: Equatable, Hashable, Sendable, CaseIterable {
+    case off
+    case on
+}
+
 /// Stylus tool type reported on digitizer proximity enter.
 public enum TabletTool: Equatable, Hashable, Sendable, CaseIterable {
     case pen
@@ -300,8 +341,7 @@ public enum TabletButton: Int, Equatable, Hashable, Sendable, CaseIterable, Comp
     }
 }
 
-/// Stylus tip contact state transition.
-public enum TabletTip: Equatable, Hashable, Sendable, CaseIterable {
-    case up
-    case down
+/// Raw stylus hardware gesture (`Up.tablet(.gesture(...))`).
+public enum TabletGesture: Equatable, Hashable, Sendable, CaseIterable {
+    case doubleTap
 }

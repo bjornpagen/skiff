@@ -71,7 +71,9 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
     let selection = try Selection(representations: [
         try Representation.text(mime: ClipboardMIME.plainText, "hello from desktop")
     ])
-    let link = try Link("https://example.com/docs")
+    let target = OpenTarget.external(try SkiffURL("https://example.com/docs"))
+    let surfaceShow = OpenTarget.surface(.show(try SkiffURL("https://example.com/preview")))
+    let surfaceDismiss = OpenTarget.surface(.dismiss)
     let display = try DisplayWish(width: 2388, height: 1668, scale120: 240)
     let unavail = try Failure("no audio device")
     let refused = try Failure("key already held")
@@ -94,7 +96,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                 .close,
             ]),
 
-        // 2. Open arrives with control events (cursor/selection/link) before lane connects.
+        // 2. Open arrives with control events (cursor/selection/openTarget) before lane connects.
         recordTrace(
             name: "open_before_connect_with_control_events",
             initialWatch: true,
@@ -103,7 +105,9 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                 .down(.open(open)),
                 .down(.cursor(.image(cursorImg))),
                 .down(.selection(selection)),
-                .down(.link(link)),
+                .down(.openTarget(target)),
+                .down(.openTarget(surfaceShow)),
+                .down(.openTarget(surfaceDismiss)),
                 .laneConnected,
                 .down(.laneAttached),
                 .frame(key1),
@@ -419,7 +423,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
         #expect(
             session.handle(.down(.open(open))) == [
                 .connectLane,
-                .send(.watch(Watch(holds: .nothing))),
+                .send(.watch(.watching(.nothing))),
                 .opened(open),
             ])
         #expect(
@@ -431,34 +435,34 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
 
         let f1 = try testFrame(1, .key)
         #expect(session.handle(.frame(f1)) == [.decode(f1)])
-        #expect(session.handle(.decoded(1)) == [.send(.took(Took(version: 1)))])
+        #expect(session.handle(.decoded(1)) == [.send(.took(1))])
         #expect(session.expecting == .any(1))
 
         let f2 = try testFrame(2, .delta)
         #expect(session.handle(.frame(f2)) == [.decode(f2)])
         #expect(
             session.handle(.decoderLost(2)) == [
-                .send(.took(Took(version: 2))),
-                .send(.watch(Watch(holds: .nothing))),
+                .send(.took(2)),
+                .send(.watch(.watching(.nothing))),
             ])
         #expect(session.expecting == .resyncKey)
 
         // Stale deltas must be discarded without decoding while still emitting Up.took.
         for v: UInt32 in [3, 4, 5] {
             let stale = try testFrame(v, .delta)
-            #expect(session.handle(.frame(stale)) == [.send(.took(Took(version: v)))])
+            #expect(session.handle(.frame(stale)) == [.send(.took(v))])
             #expect(session.expecting == .resyncKey)
         }
 
         // Recovery keyframe restores normal decoding.
         let f6 = try testFrame(6, .key)
         #expect(session.handle(.frame(f6)) == [.decode(f6)])
-        #expect(session.handle(.decoded(6)) == [.send(.took(Took(version: 6)))])
+        #expect(session.handle(.decoded(6)) == [.send(.took(6))])
         #expect(session.expecting == .any(6))
 
         let f7 = try testFrame(7, .delta)
         #expect(session.handle(.frame(f7)) == [.decode(f7)])
-        #expect(session.handle(.decoded(7)) == [.send(.took(Took(version: 7)))])
+        #expect(session.handle(.decoded(7)) == [.send(.took(7))])
         #expect(session.expecting == .any(7))
     }
 
@@ -495,14 +499,14 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                     decodingVersion = nil
                     if rng.once(in: 3) {
                         let actions = session.handle(.decoderLost(v))
-                        var want: [Action] = [.send(.took(Took(version: v)))]
-                        if watching { want.append(.send(.watch(Watch(holds: .nothing)))) }
+                        var want: [Action] = [.send(.took(v))]
+                        if watching { want.append(.send(.watch(.watching(.nothing)))) }
                         #expect(actions == want, "run \(run)")
                         expectedHolds = .nothing
                         inResync = true
                         resyncRecoveries += 1
                     } else {
-                        #expect(session.handle(.decoded(v)) == [.send(.took(Took(version: v)))])
+                        #expect(session.handle(.decoded(v)) == [.send(.took(v))])
                         expectedHolds = .through(v)
                         inResync = false
                     }
@@ -517,7 +521,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                     nextVersion &+= 1
                     let actions = session.handle(.frame(frame))
                     if inResync && coding == .delta {
-                        #expect(actions == [.send(.took(Took(version: frame.version)))])
+                        #expect(actions == [.send(.took(frame.version))])
                         staleDeltasDrained += 1
                     } else {
                         #expect(actions == [.decode(frame)])
@@ -534,7 +538,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
                 } else if roll == 8 {
                     watching.toggle()
                     let actions = session.handle(.wantsVideo(watching))
-                    #expect(actions == [.send(watching ? .watch(Watch(holds: expectedHolds)) : .unwatch)])
+                    #expect(actions == [.send(.watch(watching ? .watching(expectedHolds) : .off))])
                 } else if laneConfirmed && decodingVersion == nil {
                     #expect(session.handle(.laneEnded("drop")) == [.connectLane])
                     laneConfirmed = false
@@ -571,7 +575,7 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             #expect(session.handle(.laneEnded("reset during decode")) == [])
             #expect(
                 session.handle(.decoded(1)) == [
-                    .send(.took(Took(version: 1))),
+                    .send(.took(1)),
                     .connectLane,
                 ])
             #expect(
@@ -591,8 +595,8 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
             #expect(session.handle(.laneEnded("reset")) == [])
             #expect(
                 session.handle(.decoderLost(1)) == [
-                    .send(.took(Took(version: 1))),
-                    .send(.watch(Watch(holds: .nothing))),
+                    .send(.took(1)),
+                    .send(.watch(.watching(.nothing))),
                     .connectLane,
                 ])
             #expect(

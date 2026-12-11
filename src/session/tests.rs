@@ -6,11 +6,12 @@ use crate::backend::ClipboardSink;
 use crate::event::DesktopInput;
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Answer, AudioChannels, AudioPacket, AudioSamples, AudioWish, Capability, Coding, DisplayWish,
-    Down, Ended, Frame, Framer, Holds, Key, KeyState, KeyboardEnter, LaneOpening, Link as WebLink,
-    MicWish, MimeType, Opening, Point, Representation, Selection, TabletFrame, TabletMotion,
-    TabletProximityIn, TabletSample, TabletTip, TabletTool, Told, Took, Up, Watch,
-    WireMessage as _,
+    Answer, AudioChannels, AudioPacket, AudioSamples, ButtonState, Capability, Coding, ContactPose,
+    DisplayWish, Down, Ended, Frame, Framer, Holds, HoverPose, Key, KeyState, KeyboardEnter,
+    LaneOpening, MimeType, OpenTarget, Opening, Point, Representation, Selection, StreamWish,
+    SurfaceAction, TabletButton, TabletButtonChange, TabletButtons, TabletFrame, TabletGesture,
+    TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Up, Url,
+    WatchState, WireMessage as _,
 };
 use crate::seat::{Desk, Viewer};
 use parking_lot::Mutex;
@@ -236,10 +237,8 @@ async fn lane_carries_protobuf_frames_and_took_wakes_capture() {
     .await;
     assert_eq!(peer.next_down().await, Some(Down::LaneAttached));
 
-    peer.send_up(Up::Watch(Watch {
-        holds: Holds::Nothing,
-    }))
-    .await;
+    peer.send_up(Up::Watch(WatchState::Watching(Holds::Nothing)))
+        .await;
     settle().await;
     assert_eq!(desk.viewer(), Some(Viewer::Watching(Holds::Nothing)));
 
@@ -259,7 +258,7 @@ async fn lane_carries_protobuf_frames_and_took_wakes_capture() {
     assert_eq!(frame.av1(), &[0x12, 0x00, 0xAB]);
 
     desk.drain_wake();
-    peer.send_up(Up::Took(Took { version: 7 })).await;
+    peer.send_up(Up::Took(7)).await;
     settle().await;
     let mut wake_fd = [nix::poll::PollFd::new(
         desk.waker.waitable(),
@@ -282,10 +281,8 @@ async fn a_still_desktop_sends_nothing_after_open() {
     )
     .await;
     assert_eq!(peer.next_down().await, Some(Down::LaneAttached));
-    peer.send_up(Up::Watch(Watch {
-        holds: Holds::Nothing,
-    }))
-    .await;
+    peer.send_up(Up::Watch(WatchState::Watching(Holds::Nothing)))
+        .await;
     assert!(peer.silent().await);
     tokio::time::advance(Duration::from_secs(600)).await;
     assert!(peer.silent().await);
@@ -307,20 +304,39 @@ async fn queries_use_opening_and_answer_and_respect_single_seat() {
     assert!(parsed["session"].is_null());
 
     // Open with empty seat returns Told::Nobody.
-    let link = WebLink::parse("https://example.com/docs").unwrap();
+    let external = OpenTarget::External(Url::parse("https://example.com/docs").unwrap());
     assert_eq!(
-        ask_query(&desk, Opening::Open(link.clone())).await,
+        ask_query(&desk, Opening::Open(external.clone())).await,
         Answer::Told(Told::Nobody)
     );
 
-    // Seat a viewer -> Open returns Told::Viewer and delivers Down::Link.
+    // Seat a viewer -> Open returns Told::Viewer and delivers Down::OpenTarget (external & surface).
     let mut peer = Peer::open(&desk).await;
     let _cap = peer.open_greeted().await;
     assert_eq!(
-        ask_query(&desk, Opening::Open(link.clone())).await,
+        ask_query(&desk, Opening::Open(external.clone())).await,
         Answer::Told(Told::Viewer)
     );
-    assert_eq!(peer.next_down().await, Some(Down::Link(link)));
+    assert_eq!(peer.next_down().await, Some(Down::OpenTarget(external)));
+
+    let surface_show = OpenTarget::Surface(SurfaceAction::Show(
+        Url::parse("https://example.com/app").unwrap(),
+    ));
+    assert_eq!(
+        ask_query(&desk, Opening::Open(surface_show.clone())).await,
+        Answer::Told(Told::Viewer)
+    );
+    assert_eq!(peer.next_down().await, Some(Down::OpenTarget(surface_show)));
+
+    let surface_dismiss = OpenTarget::Surface(SurfaceAction::Dismiss);
+    assert_eq!(
+        ask_query(&desk, Opening::Open(surface_dismiss.clone())).await,
+        Answer::Told(Told::Viewer)
+    );
+    assert_eq!(
+        peer.next_down().await,
+        Some(Down::OpenTarget(surface_dismiss))
+    );
 
     // Screenshot answered via capture wake.
     let cap_desk = desk.clone();
@@ -363,8 +379,8 @@ async fn audio_and_mic_commands_travel_on_control_stream() {
     let mut peer = Peer::open(&desk).await;
     let _cap = peer.open_greeted().await;
 
-    peer.send_up(Up::Audio(AudioWish::On)).await;
-    peer.send_up(Up::Mic(MicWish::On)).await;
+    peer.send_up(Up::Audio(StreamWish::On)).await;
+    peer.send_up(Up::Mic(StreamWish::On)).await;
     let pkt =
         AudioPacket::new(10_000, AudioSamples::Ms20, AudioChannels::Mono, vec![0xF8]).unwrap();
     peer.send_up(Up::MicPacket(pkt.clone())).await;
@@ -374,11 +390,11 @@ async fn audio_and_mic_commands_travel_on_control_stream() {
 
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::SetAudio(_, AudioWish::On)
+        AudioCommand::SetAudio(_, StreamWish::On)
     ));
     assert!(matches!(
         au_rx.try_recv().unwrap(),
-        AudioCommand::SetMic(_, MicWish::On)
+        AudioCommand::SetMic(_, StreamWish::On)
     ));
     assert!(matches!(
         au_rx.try_recv().unwrap(),
@@ -416,30 +432,50 @@ async fn control_routes_tablet_through_input_state_and_selection_to_clipboard_si
     .unwrap();
     peer.send_up(Up::Selection(sel.clone())).await;
 
-    let pose = TabletSample::new(Point::new(1000, 2000).unwrap(), 0, 512, 0, 0, 0, 0).unwrap();
+    let gesture = TabletFrame::Gesture(TabletGesture::DoubleTap);
+    let hover = TabletPose::Hover(
+        HoverPose::new(Point::new(1000, 2000).unwrap(), 512, 0, 0, 0, 0).unwrap(),
+    );
+    let contact = TabletPose::Contact(
+        ContactPose::new(Point::new(1024, 2048).unwrap(), 4096, 0, 0, 0, 4_167).unwrap(),
+    );
     let prox_in = TabletFrame::ProximityIn(TabletProximityIn {
         tool: TabletTool::Pen,
-        pose,
+        pose: hover,
     });
-    let motion =
-        TabletFrame::Motion(TabletMotion::new(vec![pose], Some(TabletTip::Down), vec![]).unwrap());
+    let update = TabletFrame::Update(TabletUpdate::Poses(
+        TabletPoses::new(
+            vec![contact],
+            vec![TabletButtonChange {
+                button: TabletButton::Stylus,
+                state: ButtonState::Pressed,
+            }],
+        )
+        .unwrap(),
+    ));
+    peer.send_up(Up::Tablet(gesture.clone())).await;
     peer.send_up(Up::Tablet(prox_in.clone())).await;
-    peer.send_up(Up::Tablet(motion.clone())).await;
+    peer.send_up(Up::Tablet(update.clone())).await;
     settle().await;
 
     assert_eq!(clip.0.lock().as_slice(), &[sel]);
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(gesture));
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(prox_in));
-    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(motion));
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Tablet(update));
 
-    // Invalid tablet transition (double tip down) refuses and releases all inputs.
-    peer.send_up(Up::Tablet(TabletFrame::Motion(
-        TabletMotion::new(vec![], Some(TabletTip::Down), vec![]).unwrap(),
-    )))
+    // Invalid tablet transition (double Stylus press) refuses and releases all inputs.
+    peer.send_up(Up::Tablet(TabletFrame::Update(TabletUpdate::Buttons(
+        TabletButtons::new(vec![TabletButtonChange {
+            button: TabletButton::Stylus,
+            state: ButtonState::Pressed,
+        }])
+        .unwrap(),
+    ))))
     .await;
     let Some(Down::Ended(Ended::Refused(detail))) = peer.next_down().await else {
         panic!("expected Down::Ended(Refused)");
     };
-    assert!(detail.detail().contains("tablet tip already down"));
+    assert!(detail.detail().contains("tablet button already held"));
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
     assert!(desk.is_empty());
 }
@@ -528,13 +564,13 @@ async fn control_writer_overflow_vacates_seat_immediately_without_zombie_reader(
     settle().await;
     assert!(!desk.is_empty());
 
-    // Overflow the discrete control sink by flooding Down::Link messages while client stalls.
+    // Overflow the discrete control sink by flooding Down::OpenTarget messages while client stalls.
     // Even if OS socket buffer absorbs some messages, closing client's read half triggers EPIPE
     // or overflow immediately; here we drop the client's read side via write shutdown/flood
-    // by sending MAX_DISCRETE + 2 links synchronously before yielding so ControlSink overflows.
-    let link = WebLink::parse("https://example.com/overflow").unwrap();
+    // by sending MAX_DISCRETE + 2 targets synchronously before yielding so ControlSink overflows.
+    let target = OpenTarget::External(Url::parse("https://example.com/overflow").unwrap());
     for _ in 0..=crate::seat::sink::MAX_DISCRETE + 4 {
-        let _ = desk.open_link(link.clone());
+        let _ = desk.open_target(target.clone());
     }
 
     tokio::time::timeout(Duration::from_secs(2), task)

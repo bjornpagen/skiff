@@ -64,7 +64,10 @@ export class ScrollAccumulator {
 		if (cdx !== 0 || cdy !== 0) {
 			this.#contX = remCX;
 			this.#contY = remCY;
-			out.push({ kind: 'continuous', dx: cdx, dy: cdy });
+			out.push({
+				kind: 'continuous',
+				continuous: { is: 'move', dx: cdx, dy: cdy },
+			});
 		}
 		const [ddx, remDX] = takeWhole(this.#discX, MAX_DISCRETE_DELTA);
 		const [ddy, remDY] = takeWhole(this.#discY, MAX_DISCRETE_DELTA);

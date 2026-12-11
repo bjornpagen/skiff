@@ -10,11 +10,12 @@ use crate::backend::{ClipboardSink, DesktopSink};
 use crate::event::DesktopInput;
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Button, ButtonChange,
-    ButtonState, Codec, Coding, ContinuousScroll, Cursor, DisplayWish, Down, Ended, Holds, Key,
-    KeyState, KeyboardEnter, LaneOpening, Link as WebLink, Lock, MicWish, MimeType, Point,
-    PointerFrame, Representation, Scroll, ScrollPhase, Selection, TabletButton, TabletButtonChange,
-    TabletFrame, TabletMotion, TabletProximityIn, TabletSample, TabletTip, TabletTool, Told,
+    AudioChannels, AudioPacket, AudioSamples, AudioStatus, Button, ButtonChange, ButtonState,
+    Codec, Coding, ContactPose, ContinuousScroll, Cursor, DisplayWish, Down, Ended, Holds,
+    HoverPose, Key, KeyState, KeyboardEnter, LaneOpening, Lock, MimeType, OpenTarget, Point,
+    PointerEvent, PointerMove, Representation, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
+    Selection, StreamWish, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
+    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Url,
 };
 use crate::session::link::Gate;
 use crate::xorshift::Xorshift;
@@ -78,15 +79,15 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
     desk.took(first.token, 0);
     desk.resize(first.token, DisplayWish::new(1920, 1080, 120).unwrap());
     desk.send_input(first.token, DesktopInput::ReleaseAll);
-    desk.set_audio(first.token, AudioWish::On);
-    desk.set_mic(first.token, MicWish::On);
+    desk.set_audio(first.token, StreamWish::On);
+    desk.set_mic(first.token, StreamWish::On);
     desk.refuse(first.token, "stale");
     desk.leave(first.token);
 
     // Stale AudioSink callbacks tagged with first.token must never reach second!
     let stale_pkt =
         AudioPacket::new(1, AudioSamples::Ms10, AudioChannels::Stereo, vec![0xAA]).unwrap();
-    desk.set_audio(second.token, AudioWish::On);
+    desk.set_audio(second.token, StreamWish::On);
     let _ = au_rx.try_recv();
     desk.on_audio_packet(first.token, stale_pkt);
     desk.on_audio_status(first.token, AudioStatus::Off);
@@ -101,12 +102,14 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
     assert!(au_rx.try_recv().is_err());
     assert!(desk.resize_req.lock().is_none());
     assert_eq!(
-        desk.open_link(WebLink::parse("https://example.com").unwrap()),
+        desk.open_target(OpenTarget::External(
+            Url::parse("https://example.com").unwrap()
+        )),
         Told::Viewer
     );
     assert!(matches!(
         second.control_rx.recv().await,
-        Some(Down::Link(_))
+        Some(Down::OpenTarget(_))
     ));
 }
 
@@ -443,7 +446,7 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                     }
                 }
                 4..=5 => {
-                    // Build a PointerFrame with 1..=3 distinct buttons and optional scroll phase.
+                    // Build a PointerEvent::Move with 1..=3 distinct buttons and optional scroll.
                     let mut changes = Vec::new();
                     let mut chosen = HashSet::new();
                     for _ in 0..rng.range(1, 4) {
@@ -458,25 +461,25 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                         }
                     }
                     let scroll = if rng.below(2) == 0 {
-                        let phase = match rng.below(4) {
-                            0 => Some(ScrollPhase::Began),
-                            1 => Some(ScrollPhase::Changed),
-                            2 => Some(ScrollPhase::Ended),
-                            3.. => Some(ScrollPhase::Cancelled),
+                        let cs = match rng.below(4) {
+                            0 => ContinuousScroll::Move(
+                                ScrollMove::new(10, -20, Some(ScrollMovePhase::Began)).unwrap(),
+                            ),
+                            1 => ContinuousScroll::Move(
+                                ScrollMove::new(10, -20, Some(ScrollMovePhase::Changed)).unwrap(),
+                            ),
+                            2 => ContinuousScroll::Stop(ScrollStop::Ended),
+                            3.. => ContinuousScroll::Stop(ScrollStop::Cancelled),
                         };
-                        Some(Scroll::Continuous(
-                            ContinuousScroll::new(10, -20, phase).unwrap(),
-                        ))
+                        Some(Scroll::Continuous(cs))
                     } else {
                         None
                     };
-                    let frame = PointerFrame::new(
-                        Some(Point::new(512, 256).unwrap()),
-                        changes.clone(),
-                        scroll,
-                    )
-                    .unwrap();
-                    let res = st.on_pointer(&frame);
+                    let event = PointerEvent::Move(
+                        PointerMove::new(Point::new(512, 256).unwrap(), changes.clone(), scroll)
+                            .unwrap(),
+                    );
+                    let res = st.on_pointer(&event);
 
                     let mut next_buttons = model_buttons.clone();
                     let mut expected = Ok(());
@@ -523,16 +526,29 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
 }
 
 #[test]
-fn input_state_validates_tablet_proximity_tip_buttons_and_resets_on_leave() {
-    let sample =
-        TabletSample::new(Point::new(512, 768).unwrap(), 1000, 0, 128, -256, 512, 0).unwrap();
+fn input_state_validates_tablet_proximity_poses_buttons_gesture_and_resets_on_leave() {
+    let hover = TabletPose::Hover(
+        HoverPose::new(Point::new(512, 768).unwrap(), 1000, 128, -256, 512, 0).unwrap(),
+    );
+    let contact = TabletPose::Contact(
+        ContactPose::new(Point::new(520, 770).unwrap(), 2000, 128, -256, 512, 4_167).unwrap(),
+    );
     let mut st = InputState::new();
 
-    // Motion & ProximityOut outside proximity are refused atomically.
-    let motion_hover = TabletFrame::Motion(TabletMotion::new(vec![sample], None, vec![]).unwrap());
+    // Gesture is valid out of proximity without mutating state.
     assert_eq!(
-        st.on_tablet(&motion_hover),
-        Err(InputRefused("tablet motion outside proximity"))
+        st.on_tablet(&TabletFrame::Gesture(TabletGesture::DoubleTap)),
+        Ok(())
+    );
+    assert!(!st.is_tablet_in_proximity());
+
+    // Update & ProximityOut outside proximity are refused atomically.
+    let update_hover = TabletFrame::Update(TabletUpdate::Poses(
+        TabletPoses::new(vec![hover], vec![]).unwrap(),
+    ));
+    assert_eq!(
+        st.on_tablet(&update_hover),
+        Err(InputRefused("tablet update outside proximity"))
     );
     assert_eq!(
         st.on_tablet(&TabletFrame::ProximityOut),
@@ -542,12 +558,19 @@ fn input_state_validates_tablet_proximity_tip_buttons_and_resets_on_leave() {
     // Enter proximity -> hover (tip up, no buttons).
     let prox_in = TabletFrame::ProximityIn(TabletProximityIn {
         tool: TabletTool::Pen,
-        pose: sample,
+        pose: hover,
     });
     assert_eq!(st.on_tablet(&prox_in), Ok(()));
     assert!(st.is_tablet_in_proximity());
     assert_eq!(st.tablet_tool(), Some(TabletTool::Pen));
     assert!(!st.is_tablet_tip_down());
+
+    // Gesture is also valid in proximity without disturbing state.
+    assert_eq!(
+        st.on_tablet(&TabletFrame::Gesture(TabletGesture::DoubleTap)),
+        Ok(())
+    );
+    assert!(st.is_tablet_in_proximity());
 
     // Duplicate ProximityIn refused.
     assert_eq!(
@@ -555,56 +578,56 @@ fn input_state_validates_tablet_proximity_tip_buttons_and_resets_on_leave() {
         Err(InputRefused("tablet already in proximity"))
     );
 
-    // Tip up while already up refused.
-    let tip_up =
-        TabletFrame::Motion(TabletMotion::new(vec![], Some(TabletTip::Up), vec![]).unwrap());
-    assert_eq!(
-        st.on_tablet(&tip_up),
-        Err(InputRefused("tablet tip already up"))
-    );
-
-    // Tip down + Stylus press succeeds.
-    let tip_down_btn = TabletFrame::Motion(
-        TabletMotion::new(
-            vec![sample],
-            Some(TabletTip::Down),
+    // Contact pose + Stylus press succeeds and sets tip_down.
+    let contact_btn = TabletFrame::Update(TabletUpdate::Poses(
+        TabletPoses::new(
+            vec![contact],
             vec![TabletButtonChange {
                 button: TabletButton::Stylus,
                 state: ButtonState::Pressed,
             }],
         )
         .unwrap(),
-    );
-    assert_eq!(st.on_tablet(&tip_down_btn), Ok(()));
+    ));
+    assert_eq!(st.on_tablet(&contact_btn), Ok(()));
     assert!(st.is_tablet_tip_down());
     assert!(st.is_tablet_button_held(TabletButton::Stylus));
 
-    // Atomic refusal: valid tip up paired with invalid unheld Stylus2 release mutates NOTHING.
+    // Atomic refusal: hover pose paired with invalid unheld Stylus2 release mutates NOTHING.
     let snap = st.clone();
-    let bad_atomic = TabletFrame::Motion(
-        TabletMotion::new(
-            vec![],
-            Some(TabletTip::Up),
+    let bad_atomic = TabletFrame::Update(TabletUpdate::Poses(
+        TabletPoses::new(
+            vec![hover],
             vec![TabletButtonChange {
                 button: TabletButton::Stylus2,
                 state: ButtonState::Released,
             }],
         )
         .unwrap(),
-    );
+    ));
     assert_eq!(
         st.on_tablet(&bad_atomic),
         Err(InputRefused("release of unheld tablet button"))
     );
     assert_eq!(st, snap);
 
-    // Duplicate tip down refused.
-    let tip_down =
-        TabletFrame::Motion(TabletMotion::new(vec![], Some(TabletTip::Down), vec![]).unwrap());
+    // Duplicate Stylus press refused.
+    let dup_press = TabletFrame::Update(TabletUpdate::Buttons(
+        TabletButtons::new(vec![TabletButtonChange {
+            button: TabletButton::Stylus,
+            state: ButtonState::Pressed,
+        }])
+        .unwrap(),
+    ));
     assert_eq!(
-        st.on_tablet(&tip_down),
-        Err(InputRefused("tablet tip already down"))
+        st.on_tablet(&dup_press),
+        Err(InputRefused("tablet button already held"))
     );
+
+    // Hover pose lifts tip while keeping Stylus button held.
+    assert_eq!(st.on_tablet(&update_hover), Ok(()));
+    assert!(!st.is_tablet_tip_down());
+    assert!(st.is_tablet_button_held(TabletButton::Stylus));
 
     // ProximityOut clears tip and held buttons cleanly.
     assert_eq!(st.on_tablet(&TabletFrame::ProximityOut), Ok(()));
@@ -612,9 +635,13 @@ fn input_state_validates_tablet_proximity_tip_buttons_and_resets_on_leave() {
     assert!(!st.is_tablet_tip_down());
     assert!(!st.is_tablet_button_held(TabletButton::Stylus));
 
-    // Leave while in proximity resets tablet state cleanly.
-    assert_eq!(st.on_tablet(&prox_in), Ok(()));
-    assert_eq!(st.on_tablet(&tip_down_btn), Ok(()));
+    // ProximityIn directly with Contact sets tip_down = true; Leave resets cleanly.
+    let prox_in_contact = TabletFrame::ProximityIn(TabletProximityIn {
+        tool: TabletTool::Eraser,
+        pose: contact,
+    });
+    assert_eq!(st.on_tablet(&prox_in_contact), Ok(()));
+    assert!(st.is_tablet_tip_down());
     st.on_leave();
     assert!(!st.is_tablet_in_proximity());
     assert!(!st.is_tablet_tip_down());

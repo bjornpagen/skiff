@@ -5,7 +5,10 @@ Usage: skiff [--runtime DIR] [--backend auto|wayland|x11]
        skiff attach [--runtime DIR] [--accept]
        skiff stats [--runtime DIR]           pipeline metrics and seated session, as JSON
        skiff screenshot [--runtime DIR]      the screen as a PNG on stdout
-       skiff open [--runtime DIR] LINK       open a web link on the seated viewer
+       skiff open [--runtime DIR] URL        open a URL in the seated viewer's browser
+       skiff open [--runtime DIR] --surface URL
+                                             show a URL in the seated viewer's web surface
+       skiff open [--runtime DIR] --dismiss  dismiss the seated viewer's web surface
        skiff relay ...
 
 Runs the single-seat daemon: streams the desktop as 120 fps AV1 video, 48 kHz Opus audio,

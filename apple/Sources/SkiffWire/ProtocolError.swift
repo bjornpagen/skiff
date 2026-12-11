@@ -6,7 +6,7 @@ import Foundation
 public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringConvertible {
     /// Framed input ended before a complete length prefix or payload.
     case truncated
-    /// Framed length-prefix varint is non-canonical or exceeds 10 bytes / `UInt64`.
+    /// Framed length-prefix varint is non-canonical or exceeds 5 bytes / `UInt64`.
     case overlongVarint
     /// Message or framed length exceeds `maxMessage` (64 MiB).
     case overMaxMessage(length: UInt64)
@@ -24,7 +24,7 @@ public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringCon
     case invalidLength(String)
     /// A string field failed its required pattern (`Open.codec` or `Representation.mime`).
     case invalidPattern(String)
-    /// A repeated field with `unique = true` contained a duplicate item.
+    /// A repeated field requiring unique items contained a duplicate item.
     case duplicateItem(String)
     /// `CursorImage.bgra` length did not equal `width * height * 4`.
     case cursorPixels
@@ -36,29 +36,23 @@ public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringCon
     case selectionTooLarge(total: Int)
     /// `Representation` payload kind did not match `mime.isText`.
     case representationText
-    /// `Link.url` scheme was neither `http://` nor `https://`.
-    case linkScheme
-    /// `Link.url` was not a valid RFC 3986 URI.
-    case linkURI
-    /// `Link.url` had an empty host.
-    case linkWithoutHost
-    /// `PointerFrame` carried no motion, no buttons, and no scroll.
-    case pointerEmpty
-    /// `PointerFrame.buttons` listed the same button more than once.
+    /// `SkiffURL` scheme was neither `http://` nor `https://`.
+    case urlScheme
+    /// `SkiffURL` was not a valid printable-ASCII URL.
+    case urlInvalid
+    /// `SkiffURL` had an empty host.
+    case urlWithoutHost
+    /// `PointerMove.buttons` or `PointerButtons.buttons` listed the same button more than once.
     case pointerButtonsUnique
-    /// `ContinuousScroll` had `(0, 0)` delta without `ended` or `cancelled` phase.
-    case continuousScrollEmpty
+    /// `ScrollMove` had `(0, 0)` delta.
+    case scrollMoveEmpty
     /// `DiscreteScroll` had `(0, 0)` delta.
     case discreteScrollEmpty
     /// `TextCommit.text` contained a NUL (`\0`) byte.
     case textCommitNul
-    /// `TextDelete` deleted 0 units (`before == 0 && after == 0`).
-    case textDeleteEmpty
     /// `AudioPacket.samples` was not one of `[120, 240, 480, 960, 1920, 2880]`.
     case audioSamples(UInt32)
-    /// `TabletMotion` carried no samples, no tip change, and no button changes.
-    case tabletMotionEmpty
-    /// `TabletMotion.buttons` listed the same button more than once.
+    /// `TabletPoses.buttons` or `TabletButtons.buttons` listed the same button more than once.
     case tabletButtonsUnique
 
     public var description: String {
@@ -95,30 +89,24 @@ public enum ProtocolError: Error, Equatable, Hashable, Sendable, CustomStringCon
             return "selection total \(total) bytes exceeds \(maxSelectionBytes)"
         case .representationText:
             return "text/ MIME must carry UTF-8 text; other MIME must carry bytes"
-        case .linkScheme:
-            return "link scheme must be http:// or https://"
-        case .linkURI:
-            return "link is not a valid RFC 3986 URI"
-        case .linkWithoutHost:
-            return "link must have a non-empty host"
-        case .pointerEmpty:
-            return "pointer frame changes nothing"
+        case .urlScheme:
+            return "url scheme must be http:// or https://"
+        case .urlInvalid:
+            return "url is not valid"
+        case .urlWithoutHost:
+            return "url must have a non-empty host"
         case .pointerButtonsUnique:
-            return "duplicate button in pointer frame"
-        case .continuousScrollEmpty:
-            return "non-terminal continuous scroll must move"
+            return "duplicate button in pointer event"
+        case .scrollMoveEmpty:
+            return "scroll move must have non-zero delta"
         case .discreteScrollEmpty:
             return "discrete scroll must move"
         case .textCommitNul:
             return "committed text contains NUL"
-        case .textDeleteEmpty:
-            return "text delete must delete at least 1 unit"
         case .audioSamples(let samples):
             return "unsupported 48 kHz Opus samples: \(samples)"
-        case .tabletMotionEmpty:
-            return "tablet motion changes nothing"
         case .tabletButtonsUnique:
-            return "duplicate button in tablet motion"
+            return "duplicate button in tablet update"
         }
     }
 }

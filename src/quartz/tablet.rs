@@ -11,8 +11,8 @@ use super::ffi::*;
 use super::hid_tablet::HidTablet;
 use super::DisplayGeometry;
 use crate::protocol::{
-    ButtonState, TabletButton, TabletButtonChange, TabletFrame, TabletProximityIn, TabletSample,
-    TabletTip, TabletTool,
+    ButtonState, HoverPose, Point, TabletButton, TabletButtonChange, TabletFrame, TabletGesture,
+    TabletPose, TabletProximityIn, TabletTool, TabletUpdate,
 };
 use std::time::{Duration, Instant};
 
@@ -30,33 +30,6 @@ pub const TABLET_BTN_TIP: u8 = 1 << 0;
 pub const TABLET_BTN_STYLUS: u8 = 1 << 1;
 pub const TABLET_BTN_STYLUS2: u8 = 1 << 2;
 pub const TABLET_BTN_STYLUS3: u8 = 1 << 3;
-
-/// Plain copyable snapshot of one stylus telemetry sample.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TabletPose {
-    pub x_fixed: u32,
-    pub y_fixed: u32,
-    pub pressure: u16,
-    pub distance: u16,
-    pub tilt_x_256: i32,
-    pub tilt_y_256: i32,
-    pub rotation_256: u32,
-}
-
-impl From<&TabletSample> for TabletPose {
-    fn from(s: &TabletSample) -> Self {
-        let at = s.at();
-        Self {
-            x_fixed: at.x(),
-            y_fixed: at.y(),
-            pressure: s.pressure(),
-            distance: s.distance(),
-            tilt_x_256: s.tilt_x_256(),
-            tilt_y_256: s.tilt_y_256(),
-            rotation_256: s.rotation_256(),
-        }
-    }
-}
 
 /// Converted Quartz/AppKit tablet point fields matching `NSEvent.h` & `IOLLEvent.h`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,7 +54,7 @@ pub fn normalize_pressure(pressure: u16) -> f64 {
 
 /// Converts 1/256th-degree tilt (`-23040..=23040`) to Wacom/AppKit `-1.0..=1.0` over ±60°.
 #[inline]
-pub fn normalize_tilt(tilt_256: i32) -> f64 {
+pub fn normalize_tilt(tilt_256: i16) -> f64 {
     (f64::from(tilt_256) / 256.0 / 60.0).clamp(-1.0, 1.0)
 }
 
@@ -107,30 +80,59 @@ pub const fn combine_button_mask(tip_down: bool, held_buttons: u8) -> u8 {
     (if tip_down { TABLET_BTN_TIP } else { 0 }) | (held_buttons & !TABLET_BTN_TIP)
 }
 
-/// Converts a [`TabletPose`] + active button mask into [`QuartzTabletPoint`].
+fn zero_hover_pose() -> TabletPose {
+    TabletPose::Hover(
+        HoverPose::new(
+            Point::new(0, 0).expect("origin point is valid"),
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .expect("zero hover pose is valid"),
+    )
+}
+
+fn as_hover_pose(pose: &TabletPose) -> TabletPose {
+    TabletPose::Hover(
+        HoverPose::new(
+            pose.at(),
+            0,
+            pose.tilt_x_256(),
+            pose.tilt_y_256(),
+            pose.rotation_256(),
+            0,
+        )
+        .expect("existing pose fields are in range"),
+    )
+}
+
+/// Converts a protocol [`TabletPose`] + active barrel button mask into [`QuartzTabletPoint`].
 pub fn pose_to_quartz_point(
-    pose: TabletPose,
-    tip_down: bool,
+    pose: &TabletPose,
     held_buttons: u8,
     geom: DisplayGeometry,
 ) -> QuartzTabletPoint {
-    let location = geom.fixed_to_cg_point(pose.x_fixed, pose.y_fixed);
+    let at = pose.at();
+    let location = geom.fixed_to_cg_point(at.x(), at.y());
+    let tip_down = pose.is_contact();
     let buttons = i64::from(combine_button_mask(tip_down, held_buttons));
     let pressure = if tip_down {
-        normalize_pressure(pose.pressure)
+        normalize_pressure(pose.pressure())
     } else {
         0.0
     };
     QuartzTabletPoint {
         location,
-        abs_x: i64::from(pose.x_fixed),
-        abs_y: i64::from(pose.y_fixed),
-        abs_z: i64::from(pose.distance),
+        abs_x: i64::from(at.x()),
+        abs_y: i64::from(at.y()),
+        abs_z: i64::from(pose.distance()),
         buttons,
         pressure,
-        tilt_x: normalize_tilt(pose.tilt_x_256),
-        tilt_y: normalize_tilt(pose.tilt_y_256),
-        rotation: normalize_rotation(pose.rotation_256),
+        tilt_x: normalize_tilt(pose.tilt_x_256()),
+        tilt_y: normalize_tilt(pose.tilt_y_256()),
+        rotation: normalize_rotation(pose.rotation_256()),
         device_id: TABLET_DEVICE_ID,
     }
 }
@@ -215,65 +217,26 @@ impl CgEventTablet {
     ) -> Vec<PlannedTabletEvent> {
         match frame {
             TabletFrame::ProximityIn(TabletProximityIn { tool, pose }) => {
-                self.plan_proximity_in(*tool, TabletPose::from(pose), geom)
+                self.plan_proximity_in(*tool, *pose, geom)
             }
-            TabletFrame::Motion(motion) => {
-                let poses: Vec<TabletPose> =
-                    motion.samples().iter().map(TabletPose::from).collect();
-                self.plan_motion(&poses, motion.tip(), motion.buttons(), geom)
-            }
+            TabletFrame::Update(update) => match update {
+                TabletUpdate::Poses(tp) => self.plan_poses(tp.poses(), tp.buttons(), geom),
+                TabletUpdate::Buttons(tb) => self.plan_buttons(tb.buttons(), geom),
+            },
             TabletFrame::ProximityOut => self.plan_proximity_out(geom),
+            TabletFrame::Gesture(gesture) => self.plan_gesture(*gesture, geom),
         }
     }
 
-    /// Pure state transition for `ProximityIn`.
-    pub fn plan_proximity_in(
+    fn ensure_in_proximity(
         &mut self,
-        tool: TabletTool,
-        pose: TabletPose,
+        initial: TabletPose,
         geom: DisplayGeometry,
-    ) -> Vec<PlannedTabletEvent> {
-        let mut out = Vec::with_capacity(4);
-        if matches!(self.state, TabletState::InProximity { .. }) {
-            out.extend(self.plan_proximity_out(geom));
-        }
-        let point = pose_to_quartz_point(pose, false, 0, geom);
-        out.push(PlannedTabletEvent::Proximity {
-            enter: true,
-            tool,
-            location: point.location,
-        });
-        out.push(PlannedTabletEvent::MousePoint {
-            event_type: kCGEventMouseMoved,
-            mouse_button: kCGMouseButtonLeft,
-            click_state: 0,
-            point,
-        });
-        self.state = TabletState::InProximity {
-            tool,
-            tip_down: false,
-            held_buttons: 0,
-            hover_right_down: false,
-            hover_middle_down: false,
-            last_pose: pose,
-        };
-        out
-    }
-
-    /// Pure state transition for `Motion` (intermediate samples, then final pose + tip + buttons).
-    pub fn plan_motion(
-        &mut self,
-        poses: &[TabletPose],
-        tip: Option<TabletTip>,
-        buttons: &[TabletButtonChange],
-        geom: DisplayGeometry,
-    ) -> Vec<PlannedTabletEvent> {
-        let mut out = Vec::with_capacity(poses.len() * 2 + 4);
-
-        // Auto-enter proximity if a stray motion frame arrives while OutOfProximity.
+        out: &mut Vec<PlannedTabletEvent>,
+    ) {
         if matches!(self.state, TabletState::OutOfProximity) {
-            let initial = poses.first().copied().unwrap_or_default();
-            let loc = geom.fixed_to_cg_point(initial.x_fixed, initial.y_fixed);
+            let at = initial.at();
+            let loc = geom.fixed_to_cg_point(at.x(), at.y());
             out.push(PlannedTabletEvent::Proximity {
                 enter: true,
                 tool: TabletTool::Pen,
@@ -285,9 +248,67 @@ impl CgEventTablet {
                 held_buttons: 0,
                 hover_right_down: false,
                 hover_middle_down: false,
-                last_pose: initial,
+                last_pose: as_hover_pose(&initial),
             };
         }
+    }
+
+    /// Pure state transition for `ProximityIn` (initial pose may be `Hover` or `Contact`).
+    pub fn plan_proximity_in(
+        &mut self,
+        tool: TabletTool,
+        pose: TabletPose,
+        geom: DisplayGeometry,
+    ) -> Vec<PlannedTabletEvent> {
+        let mut out = Vec::with_capacity(4);
+        if matches!(self.state, TabletState::InProximity { .. }) {
+            out.extend(self.plan_proximity_out(geom));
+        }
+        let point = pose_to_quartz_point(&pose, 0, geom);
+        out.push(PlannedTabletEvent::Proximity {
+            enter: true,
+            tool,
+            location: point.location,
+        });
+        let tip_down = pose.is_contact();
+        if tip_down {
+            let clicks = self.next_tap_count(point.location);
+            out.push(PlannedTabletEvent::MousePoint {
+                event_type: kCGEventLeftMouseDown,
+                mouse_button: kCGMouseButtonLeft,
+                click_state: clicks,
+                point,
+            });
+        } else {
+            out.push(PlannedTabletEvent::MousePoint {
+                event_type: kCGEventMouseMoved,
+                mouse_button: kCGMouseButtonLeft,
+                click_state: 0,
+                point,
+            });
+        }
+        self.state = TabletState::InProximity {
+            tool,
+            tip_down,
+            held_buttons: 0,
+            hover_right_down: false,
+            hover_middle_down: false,
+            last_pose: pose,
+        };
+        out
+    }
+
+    /// Pure state transition for `TabletUpdate::Poses` (drives tip down/up cleanly across
+    /// every `Hover` <-> `Contact` transition and applies barrel buttons on the final pose).
+    pub fn plan_poses(
+        &mut self,
+        poses: &[TabletPose],
+        buttons: &[TabletButtonChange],
+        geom: DisplayGeometry,
+    ) -> Vec<PlannedTabletEvent> {
+        let mut out = Vec::with_capacity(poses.len() * 2 + 4);
+        let initial = poses.first().copied().unwrap_or_else(zero_hover_pose);
+        self.ensure_in_proximity(initial, geom, &mut out);
 
         let TabletState::InProximity {
             tool,
@@ -301,155 +322,64 @@ impl CgEventTablet {
             unreachable!("state ensured InProximity above");
         };
 
-        // 1. Intermediate samples (0..N-1) at full rate.
-        let (intermediates, final_pose_opt) = match poses.split_last() {
-            Some((last, rest)) => (rest, Some(*last)),
-            None => (&[][..], None),
-        };
+        let last_idx = poses.len().saturating_sub(1);
+        for (idx, &pose) in poses.iter().enumerate() {
+            if idx == last_idx && !buttons.is_empty() {
+                apply_barrel_buttons(
+                    buttons,
+                    tip_down,
+                    &pose,
+                    geom,
+                    &mut held_buttons,
+                    &mut hover_right_down,
+                    &mut hover_middle_down,
+                    &mut out,
+                );
+            }
 
-        for &pose in intermediates {
-            let point = pose_to_quartz_point(pose, tip_down, held_buttons, geom);
-            let ev_type = if tip_down {
-                kCGEventLeftMouseDragged
-            } else {
-                kCGEventMouseMoved
-            };
-            out.push(PlannedTabletEvent::MousePoint {
-                event_type: ev_type,
-                mouse_button: kCGMouseButtonLeft,
-                click_state: 0,
-                point,
-            });
-            if !tip_down && hover_telemetry_changed(last_pose, pose) {
-                out.push(PlannedTabletEvent::TabletPointer { point });
-            }
-            last_pose = pose;
-        }
-
-        // 2. Final sample + tip transition + barrel button changes.
-        let prev_pose = last_pose;
-        let final_pose = final_pose_opt.unwrap_or(last_pose);
-        let had_final_sample = final_pose_opt.is_some();
-
-        // Update barrel buttons and synthesize clean secondary/tertiary clicks when hovering.
-        let mut button_changed = false;
-        let mut barrel_click_emitted = false;
-        for ch in buttons {
-            let bit = tablet_button_bit(ch.button);
-            let want = match ch.state {
-                ButtonState::Pressed => true,
-                ButtonState::Released => false,
-            };
-            let was = (held_buttons & bit) != 0;
-            if want == was {
-                continue;
-            }
-            button_changed = true;
-            if want {
-                held_buttons |= bit;
-            } else {
-                held_buttons &= !bit;
-            }
-            let point = pose_to_quartz_point(final_pose, tip_down, held_buttons, geom);
-            match ch.button {
-                TabletButton::Stylus => {
-                    if want && !tip_down && !hover_right_down {
-                        hover_right_down = true;
-                        barrel_click_emitted = true;
-                        out.push(PlannedTabletEvent::MousePoint {
-                            event_type: kCGEventRightMouseDown,
-                            mouse_button: kCGMouseButtonRight,
-                            click_state: 1,
-                            point,
-                        });
-                    } else if !want && hover_right_down {
-                        hover_right_down = false;
-                        barrel_click_emitted = true;
-                        out.push(PlannedTabletEvent::MousePoint {
-                            event_type: kCGEventRightMouseUp,
-                            mouse_button: kCGMouseButtonRight,
-                            click_state: 1,
-                            point,
-                        });
-                    }
-                }
-                TabletButton::Stylus2 => {
-                    if want && !tip_down && !hover_middle_down {
-                        hover_middle_down = true;
-                        barrel_click_emitted = true;
-                        out.push(PlannedTabletEvent::MousePoint {
-                            event_type: kCGEventOtherMouseDown,
-                            mouse_button: kCGMouseButtonCenter,
-                            click_state: 1,
-                            point,
-                        });
-                    } else if !want && hover_middle_down {
-                        hover_middle_down = false;
-                        barrel_click_emitted = true;
-                        out.push(PlannedTabletEvent::MousePoint {
-                            event_type: kCGEventOtherMouseUp,
-                            mouse_button: kCGMouseButtonCenter,
-                            click_state: 1,
-                            point,
-                        });
-                    }
-                }
-                TabletButton::Stylus3 => {}
-            }
-        }
-
-        // Apply tip transition or emit motion/drag for final sample.
-        let tip_transition = match tip {
-            Some(TabletTip::Down) if !tip_down => {
-                tip_down = true;
-                Some(TabletTip::Down)
-            }
-            Some(TabletTip::Up) if tip_down => {
-                tip_down = false;
-                Some(TabletTip::Up)
-            }
-            Some(TabletTip::Down) | Some(TabletTip::Up) | None => None,
-        };
-
-        let point = pose_to_quartz_point(final_pose, tip_down, held_buttons, geom);
-        match tip_transition {
-            Some(TabletTip::Down) => {
-                let clicks = self.next_tap_count(point.location);
-                out.push(PlannedTabletEvent::MousePoint {
-                    event_type: kCGEventLeftMouseDown,
-                    mouse_button: kCGMouseButtonLeft,
-                    click_state: clicks,
-                    point,
-                });
-            }
-            Some(TabletTip::Up) => {
-                out.push(PlannedTabletEvent::MousePoint {
-                    event_type: kCGEventLeftMouseUp,
-                    mouse_button: kCGMouseButtonLeft,
-                    click_state: self.tap_count,
-                    point,
-                });
-            }
-            None => {
-                if had_final_sample {
-                    let ev_type = if tip_down {
-                        kCGEventLeftMouseDragged
-                    } else {
-                        kCGEventMouseMoved
-                    };
+            let want_down = pose.is_contact();
+            let point = pose_to_quartz_point(&pose, held_buttons, geom);
+            match (tip_down, want_down) {
+                (false, true) => {
+                    tip_down = true;
+                    let clicks = self.next_tap_count(point.location);
                     out.push(PlannedTabletEvent::MousePoint {
-                        event_type: ev_type,
+                        event_type: kCGEventLeftMouseDown,
+                        mouse_button: kCGMouseButtonLeft,
+                        click_state: clicks,
+                        point,
+                    });
+                }
+                (true, false) => {
+                    tip_down = false;
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventLeftMouseUp,
+                        mouse_button: kCGMouseButtonLeft,
+                        click_state: self.tap_count,
+                        point,
+                    });
+                }
+                (true, true) => {
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventLeftMouseDragged,
                         mouse_button: kCGMouseButtonLeft,
                         click_state: 0,
                         point,
                     });
-                    if !tip_down && hover_telemetry_changed(prev_pose, final_pose) {
+                }
+                (false, false) => {
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventMouseMoved,
+                        mouse_button: kCGMouseButtonLeft,
+                        click_state: 0,
+                        point,
+                    });
+                    if hover_telemetry_changed(&last_pose, &pose) {
                         out.push(PlannedTabletEvent::TabletPointer { point });
                     }
-                } else if button_changed && !barrel_click_emitted {
-                    out.push(PlannedTabletEvent::TabletPointer { point });
                 }
             }
+            last_pose = pose;
         }
 
         self.state = TabletState::InProximity {
@@ -458,9 +388,127 @@ impl CgEventTablet {
             held_buttons,
             hover_right_down,
             hover_middle_down,
-            last_pose: final_pose,
+            last_pose,
         };
         out
+    }
+
+    /// Pure state transition for `TabletUpdate::Buttons` (barrel button changes without poses).
+    pub fn plan_buttons(
+        &mut self,
+        buttons: &[TabletButtonChange],
+        geom: DisplayGeometry,
+    ) -> Vec<PlannedTabletEvent> {
+        let mut out = Vec::with_capacity(buttons.len() + 2);
+        self.ensure_in_proximity(zero_hover_pose(), geom, &mut out);
+
+        let TabletState::InProximity {
+            tool,
+            tip_down,
+            mut held_buttons,
+            mut hover_right_down,
+            mut hover_middle_down,
+            last_pose,
+        } = self.state
+        else {
+            unreachable!("state ensured InProximity above");
+        };
+
+        let (button_changed, barrel_click_emitted) = apply_barrel_buttons(
+            buttons,
+            tip_down,
+            &last_pose,
+            geom,
+            &mut held_buttons,
+            &mut hover_right_down,
+            &mut hover_middle_down,
+            &mut out,
+        );
+        if button_changed && !barrel_click_emitted {
+            let point = pose_to_quartz_point(&last_pose, held_buttons, geom);
+            out.push(PlannedTabletEvent::TabletPointer { point });
+        }
+
+        self.state = TabletState::InProximity {
+            tool,
+            tip_down,
+            held_buttons,
+            hover_right_down,
+            hover_middle_down,
+            last_pose,
+        };
+        out
+    }
+
+    /// Pure state transition for `TabletFrame::Gesture` (valid in or out of proximity).
+    pub fn plan_gesture(
+        &mut self,
+        gesture: TabletGesture,
+        geom: DisplayGeometry,
+    ) -> Vec<PlannedTabletEvent> {
+        match gesture {
+            TabletGesture::DoubleTap => match self.state {
+                TabletState::InProximity {
+                    tip_down,
+                    held_buttons,
+                    hover_middle_down,
+                    last_pose,
+                    ..
+                } => {
+                    if (held_buttons & TABLET_BTN_STYLUS2) != 0 {
+                        return Vec::new();
+                    }
+                    let base_pose = if tip_down {
+                        last_pose
+                    } else {
+                        as_hover_pose(&last_pose)
+                    };
+                    let pt_down =
+                        pose_to_quartz_point(&base_pose, held_buttons | TABLET_BTN_STYLUS2, geom);
+                    let pt_up = pose_to_quartz_point(&base_pose, held_buttons, geom);
+                    if !tip_down && !hover_middle_down {
+                        vec![
+                            PlannedTabletEvent::MousePoint {
+                                event_type: kCGEventOtherMouseDown,
+                                mouse_button: kCGMouseButtonCenter,
+                                click_state: 1,
+                                point: pt_down,
+                            },
+                            PlannedTabletEvent::MousePoint {
+                                event_type: kCGEventOtherMouseUp,
+                                mouse_button: kCGMouseButtonCenter,
+                                click_state: 1,
+                                point: pt_up,
+                            },
+                        ]
+                    } else {
+                        vec![
+                            PlannedTabletEvent::TabletPointer { point: pt_down },
+                            PlannedTabletEvent::TabletPointer { point: pt_up },
+                        ]
+                    }
+                }
+                TabletState::OutOfProximity => {
+                    let zero = zero_hover_pose();
+                    let pt_down = pose_to_quartz_point(&zero, TABLET_BTN_STYLUS2, geom);
+                    let pt_up = pose_to_quartz_point(&zero, 0, geom);
+                    vec![
+                        PlannedTabletEvent::Proximity {
+                            enter: true,
+                            tool: TabletTool::Pen,
+                            location: pt_down.location,
+                        },
+                        PlannedTabletEvent::TabletPointer { point: pt_down },
+                        PlannedTabletEvent::TabletPointer { point: pt_up },
+                        PlannedTabletEvent::Proximity {
+                            enter: false,
+                            tool: TabletTool::Pen,
+                            location: pt_up.location,
+                        },
+                    ]
+                }
+            },
+        }
     }
 
     /// Pure state transition for `ProximityOut` and `ReleaseAll`.
@@ -479,7 +527,8 @@ impl CgEventTablet {
         self.state = TabletState::OutOfProximity;
 
         let mut out = Vec::with_capacity(4);
-        let point = pose_to_quartz_point(last_pose, false, 0, geom);
+        let release_pose = as_hover_pose(&last_pose);
+        let point = pose_to_quartz_point(&release_pose, 0, geom);
         if tip_down {
             out.push(PlannedTabletEvent::MousePoint {
                 event_type: kCGEventLeftMouseUp,
@@ -666,12 +715,92 @@ unsafe fn apply_tablet_point_fields(e: CGEventRef, point: QuartzTabletPoint) {
     CGEventSetIntegerValueField(e, kCGTabletEventDeviceID, point.device_id);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_barrel_buttons(
+    buttons: &[TabletButtonChange],
+    tip_down: bool,
+    pose: &TabletPose,
+    geom: DisplayGeometry,
+    held_buttons: &mut u8,
+    hover_right_down: &mut bool,
+    hover_middle_down: &mut bool,
+    out: &mut Vec<PlannedTabletEvent>,
+) -> (bool, bool) {
+    let mut button_changed = false;
+    let mut barrel_click_emitted = false;
+    let click_pose = if tip_down { *pose } else { as_hover_pose(pose) };
+    for ch in buttons {
+        let bit = tablet_button_bit(ch.button);
+        let want = match ch.state {
+            ButtonState::Pressed => true,
+            ButtonState::Released => false,
+        };
+        let was = (*held_buttons & bit) != 0;
+        if want == was {
+            continue;
+        }
+        button_changed = true;
+        if want {
+            *held_buttons |= bit;
+        } else {
+            *held_buttons &= !bit;
+        }
+        let point = pose_to_quartz_point(&click_pose, *held_buttons, geom);
+        match ch.button {
+            TabletButton::Stylus => {
+                if want && !tip_down && !*hover_right_down {
+                    *hover_right_down = true;
+                    barrel_click_emitted = true;
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventRightMouseDown,
+                        mouse_button: kCGMouseButtonRight,
+                        click_state: 1,
+                        point,
+                    });
+                } else if !want && *hover_right_down {
+                    *hover_right_down = false;
+                    barrel_click_emitted = true;
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventRightMouseUp,
+                        mouse_button: kCGMouseButtonRight,
+                        click_state: 1,
+                        point,
+                    });
+                }
+            }
+            TabletButton::Stylus2 => {
+                if want && !tip_down && !*hover_middle_down {
+                    *hover_middle_down = true;
+                    barrel_click_emitted = true;
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventOtherMouseDown,
+                        mouse_button: kCGMouseButtonCenter,
+                        click_state: 1,
+                        point,
+                    });
+                } else if !want && *hover_middle_down {
+                    *hover_middle_down = false;
+                    barrel_click_emitted = true;
+                    out.push(PlannedTabletEvent::MousePoint {
+                        event_type: kCGEventOtherMouseUp,
+                        mouse_button: kCGMouseButtonCenter,
+                        click_state: 1,
+                        point,
+                    });
+                }
+            }
+            TabletButton::Stylus3 => {}
+        }
+    }
+    (button_changed, barrel_click_emitted)
+}
+
 #[inline]
-fn hover_telemetry_changed(prev: TabletPose, curr: TabletPose) -> bool {
-    prev.tilt_x_256 != curr.tilt_x_256
-        || prev.tilt_y_256 != curr.tilt_y_256
-        || prev.rotation_256 != curr.rotation_256
-        || prev.distance != curr.distance
+fn hover_telemetry_changed(prev: &TabletPose, curr: &TabletPose) -> bool {
+    prev.tilt_x_256() != curr.tilt_x_256()
+        || prev.tilt_y_256() != curr.tilt_y_256()
+        || prev.rotation_256() != curr.rotation_256()
+        || prev.distance() != curr.distance()
 }
 
 /// Active macOS tablet backend: native kernel HID digitizer when entitled, or zero-entitlement

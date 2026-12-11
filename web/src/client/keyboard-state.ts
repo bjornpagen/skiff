@@ -7,7 +7,7 @@
 // - Paste shortcuts hold and queue subsequent key events in order until clipboard read completes.
 
 import { keyFromDomCode, type KeyUsage } from '../wire/keys.ts';
-import type { Lock, Up } from '../wire/types.ts';
+import type { Lock, TextDelete, Up } from '../wire/types.ts';
 
 export interface DomKeyEvent {
 	readonly code: string;
@@ -232,8 +232,14 @@ export class KeyboardState {
 	textDelete(before: number, after: number): readonly Up[] {
 		const b = Math.max(0, Math.min(MAX_TEXT_DELETE_SIDE, Math.trunc(before)));
 		const a = Math.max(0, Math.min(MAX_TEXT_DELETE_SIDE, Math.trunc(after)));
-		if (b + a === 0) return [];
-		return [{ kind: 'textDelete', textDelete: { before: b, after: a } }];
+		if (b === 0 && a === 0) return [];
+		const textDelete: TextDelete =
+			b > 0 && a > 0
+				? { is: 'both', before: b, after: a }
+				: b > 0
+					? { is: 'before', count: b }
+					: { is: 'after', count: a };
+		return [{ kind: 'textDelete', textDelete }];
 	}
 
 	/** Releases focus and clears all held/queued state, returning `Up.leave`. */

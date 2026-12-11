@@ -113,7 +113,7 @@ pub mod session_action {
         MicStatus(::buffa::alloc::boxed::Box<super::super::super::super::AudioStatus>),
         Cursor(::buffa::alloc::boxed::Box<super::super::super::super::Cursor>),
         Selection(::buffa::alloc::boxed::Box<super::super::super::super::Selection>),
-        Link(::buffa::alloc::boxed::Box<super::super::super::super::Link>),
+        OpenTarget(::buffa::alloc::boxed::Box<super::super::super::super::OpenTarget>),
         End(::buffa::alloc::string::String),
     }
     impl ::buffa::Oneof for Is {}
@@ -187,13 +187,13 @@ pub mod session_action {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Link> for Is {
-        fn from(v: super::super::super::super::Link) -> Self {
-            Self::Link(::buffa::alloc::boxed::Box::new(v))
+    impl From<super::super::super::super::OpenTarget> for Is {
+        fn from(v: super::super::super::super::OpenTarget) -> Self {
+            Self::OpenTarget(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Link> for ::core::option::Option<Is> {
-        fn from(v: super::super::super::super::Link) -> Self {
+    impl From<super::super::super::super::OpenTarget> for ::core::option::Option<Is> {
+        fn from(v: super::super::super::super::OpenTarget) -> Self {
             Self::Some(Is::from(v))
         }
     }

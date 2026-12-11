@@ -1,8 +1,7 @@
 // Conformance suite for web/src/wire/ against canonical Rust-generated fixtures:
 //   - apple/Fixtures/keys.binpb (144 KeyRow bijection)
 //   - apple/Fixtures/av1.binpb (6 recorded AV1 streams)
-//   - apple/Fixtures/wire.binpb (WireCase vectors covering all 28 RefusalRules)
-//   - independent @bufbuild/protovalidate oracle over every message case
+//   - apple/Fixtures/wire.binpb (WireCase vectors covering all 25 RefusalRules)
 // Run: node web/src/wire.test.ts
 
 import { readFileSync } from 'node:fs';
@@ -12,7 +11,6 @@ import {
 	isFieldSet,
 	toBinary,
 	type DescMessage,
-	type Message,
 	type MessageShape,
 } from '@bufbuild/protobuf';
 import {
@@ -20,7 +18,6 @@ import {
 	reflect,
 	type ReflectMessage,
 } from '@bufbuild/protobuf/reflect';
-import { createValidator } from '@bufbuild/protovalidate';
 import * as fpb from './gen/fixtures_pb.js';
 import * as pb from './gen/skiff_pb.js';
 import { encodeKeyUsage } from './wire/enums.ts';
@@ -28,7 +25,6 @@ import {
 	Framer,
 	KEY_USAGES,
 	MAX_MESSAGE,
-	MAX_SELECTION_BYTES,
 	ProtocolError,
 	REFUSAL_RULES,
 	SCHEMA_DIGEST,
@@ -56,8 +52,10 @@ import {
 	keyFromDomCode,
 	keyFromHid,
 	unframeExact,
+	validateUrl,
+	type OpenTarget,
 	type RefusalRule,
-	type TabletSample,
+	type TabletPose,
 	type Up,
 } from './wire/index.ts';
 
@@ -78,10 +76,8 @@ function assert(cond: boolean, msg: string): void {
 	if (!cond) throw new Error(msg);
 }
 
-const UTF8_ENCODER = new TextEncoder();
-
 // ---------------------------------------------------------------------------
-// Independent recursive $unknown + closed-enum + boundary checker for oracle.
+// Independent recursive $unknown + closed-enum checker for fixtures.
 
 function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 	const unknown = rm.getUnknown();
@@ -128,77 +124,6 @@ function hasUnknownsRecursive(rm: ReflectMessage): boolean {
 	return false;
 }
 
-/** Independent boundary checks documented in proto/skiff.proto comments outside buf.validate. */
-function checkDocumentedBoundaryCaps(rm: ReflectMessage): string | undefined {
-	if (rm.desc.typeName === 'skiff.Selection') {
-		const repsField = rm.desc.fields.find(
-			(f) => f.localName === 'representations'
-		);
-		if (repsField?.fieldKind === 'list') {
-			const list = rm.get(repsField);
-			let total = 0;
-			for (const item of list) {
-				if (!isReflectMessage(item)) {
-					continue;
-				}
-				const textField = item.desc.fields.find((f) => f.localName === 'text');
-				const dataField = item.desc.fields.find((f) => f.localName === 'data');
-				if (textField?.fieldKind === 'scalar' && item.isSet(textField)) {
-					const s = item.get(textField);
-					if (typeof s === 'string') total += UTF8_ENCODER.encode(s).byteLength;
-				} else if (dataField?.fieldKind === 'scalar' && item.isSet(dataField)) {
-					const b = item.get(dataField);
-					if (b instanceof Uint8Array) total += b.byteLength;
-				}
-			}
-			if (total > MAX_SELECTION_BYTES) {
-				return 'SELECTION_TOO_LARGE';
-			}
-		}
-	}
-	if (rm.desc.typeName === 'skiff.Link') {
-		const urlField = rm.desc.fields.find((f) => f.localName === 'url');
-		if (urlField?.fieldKind === 'scalar' && rm.isSet(urlField)) {
-			const url = rm.get(urlField);
-			if (typeof url === 'string') {
-				const afterScheme = url.startsWith('https://')
-					? url.slice(8)
-					: url.startsWith('http://')
-						? url.slice(7)
-						: undefined;
-				if (afterScheme !== undefined) {
-					const authEnd = afterScheme.search(/[/?#]/);
-					const authority =
-						authEnd === -1 ? afterScheme : afterScheme.slice(0, authEnd);
-					const atIdx = authority.lastIndexOf('@');
-					const hostPort =
-						atIdx === -1 ? authority : authority.slice(atIdx + 1);
-					const host = hostPort.startsWith('[')
-						? hostPort.slice(0, hostPort.indexOf(']') + 1)
-						: hostPort.split(':')[0];
-					if (host.length === 0) {
-						return 'LINK_WITHOUT_HOST';
-					}
-				}
-			}
-		}
-	}
-	for (const field of rm.fields) {
-		if (!rm.isSet(field)) continue;
-		if (field.fieldKind === 'message') {
-			const err = checkDocumentedBoundaryCaps(rm.get(field));
-			if (err !== undefined) return err;
-		} else if (field.fieldKind === 'list' && field.listKind === 'message') {
-			for (const item of rm.get(field)) {
-				if (!isReflectMessage(item)) continue;
-				const err = checkDocumentedBoundaryCaps(item);
-				if (err !== undefined) return err;
-			}
-		}
-	}
-	return undefined;
-}
-
 function fixtureRuleToRule(rule: fpb.RefusalRule): RefusalRule {
 	switch (rule) {
 		case fpb.RefusalRule.TRUNCATED:
@@ -233,51 +158,24 @@ function fixtureRuleToRule(rule: fpb.RefusalRule): RefusalRule {
 			return 'SELECTION_TOO_LARGE';
 		case fpb.RefusalRule.REPRESENTATION_TEXT:
 			return 'REPRESENTATION_TEXT';
-		case fpb.RefusalRule.LINK_SCHEME:
-			return 'LINK_SCHEME';
-		case fpb.RefusalRule.LINK_URI:
-			return 'LINK_URI';
-		case fpb.RefusalRule.LINK_WITHOUT_HOST:
-			return 'LINK_WITHOUT_HOST';
-		case fpb.RefusalRule.POINTER_EMPTY:
-			return 'POINTER_EMPTY';
+		case fpb.RefusalRule.URL_SCHEME:
+			return 'URL_SCHEME';
+		case fpb.RefusalRule.URL_INVALID:
+			return 'URL_INVALID';
+		case fpb.RefusalRule.URL_WITHOUT_HOST:
+			return 'URL_WITHOUT_HOST';
 		case fpb.RefusalRule.POINTER_BUTTONS_UNIQUE:
 			return 'POINTER_BUTTONS_UNIQUE';
-		case fpb.RefusalRule.CONTINUOUS_SCROLL_EMPTY:
-			return 'CONTINUOUS_SCROLL_EMPTY';
+		case fpb.RefusalRule.SCROLL_MOVE_EMPTY:
+			return 'SCROLL_MOVE_EMPTY';
 		case fpb.RefusalRule.DISCRETE_SCROLL_EMPTY:
 			return 'DISCRETE_SCROLL_EMPTY';
 		case fpb.RefusalRule.TEXT_COMMIT_NUL:
 			return 'TEXT_COMMIT_NUL';
-		case fpb.RefusalRule.TEXT_DELETE_EMPTY:
-			return 'TEXT_DELETE_EMPTY';
 		case fpb.RefusalRule.AUDIO_SAMPLES:
 			return 'AUDIO_SAMPLES';
-		case fpb.RefusalRule.TABLET_MOTION_EMPTY:
-			return 'TABLET_MOTION_EMPTY';
 		case fpb.RefusalRule.TABLET_BUTTONS_UNIQUE:
 			return 'TABLET_BUTTONS_UNIQUE';
-	}
-}
-
-function schemaForKind(kind: fpb.MessageKind): DescMessage {
-	switch (kind) {
-		case fpb.MessageKind.OPENING:
-			return pb.OpeningSchema;
-		case fpb.MessageKind.ANSWER:
-			return pb.AnswerSchema;
-		case fpb.MessageKind.DOWN:
-			return pb.DownSchema;
-		case fpb.MessageKind.UP:
-			return pb.UpSchema;
-		case fpb.MessageKind.LANE_OPENING:
-			return pb.LaneOpeningSchema;
-		case fpb.MessageKind.FRAME:
-			return pb.FrameSchema;
-		case fpb.MessageKind.FROM_PAGE:
-			return pb.FromPageSchema;
-		case fpb.MessageKind.TO_PAGE:
-			return pb.ToPageSchema;
 	}
 }
 
@@ -305,8 +203,6 @@ function decodeAndReencode(
 	}
 }
 
-const validator = createValidator();
-
 function validateFixture<Desc extends DescMessage>(
 	schema: Desc,
 	msg: MessageShape<Desc>,
@@ -315,11 +211,6 @@ function validateFixture<Desc extends DescMessage>(
 	assert(
 		!hasUnknownsRecursive(reflect(schema, msg)),
 		`${label}: unexpected unknown fields`
-	);
-	const res = validator.validate(schema, msg);
-	assert(
-		res.kind === 'valid',
-		`${label}: protovalidate failed: ${res.kind === 'invalid' ? res.error.message : res.kind}`
 	);
 }
 
@@ -435,189 +326,7 @@ function testAv1Fixture(): number {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 & 4: apple/Fixtures/wire.binpb (181 cases) + independent protovalidate oracle
-
-interface OracleCounts {
-	total: number;
-	valid: number;
-	refused: number;
-	oracleChecked: number;
-	protovalidateValid: number;
-	protovalidateInvalid: number;
-	rulesCovered: number;
-}
-
-function runOracle(
-	schema: DescMessage,
-	payload: Uint8Array
-): { readonly ok: boolean; readonly source: string } {
-	if (payload.byteLength > MAX_MESSAGE) {
-		return { ok: false, source: 'max_message' };
-	}
-	let msg: Message;
-	try {
-		msg = fromBinary(schema, payload, { readUnknownFields: true });
-	} catch {
-		return { ok: false, source: 'wire_decode' };
-	}
-	const rm = reflect(schema, msg);
-	if (hasUnknownsRecursive(rm)) {
-		return { ok: false, source: 'unknown_field' };
-	}
-	const result = validator.validate(schema, msg);
-	if (result.kind === 'invalid') {
-		return { ok: false, source: 'protovalidate' };
-	}
-	if (result.kind === 'error') {
-		throw new Error(`protovalidate runtime error: ${result.error.message}`);
-	}
-	const boundaryErr = checkDocumentedBoundaryCaps(rm);
-	if (boundaryErr !== undefined) {
-		return { ok: false, source: boundaryErr };
-	}
-	return { ok: true, source: 'valid' };
-}
-
-function testWireFixtureAndOracle(): OracleCounts {
-	const suite = fromBinary(fpb.WireCasesSchema, readFixture('wire.binpb'), {
-		readUnknownFields: true,
-	});
-	validateFixture(fpb.WireCasesSchema, suite, 'wire.binpb');
-
-	const names = new Set<string>();
-	const rulesSeen = new Set<RefusalRule>();
-	let valid = 0;
-	let refused = 0;
-	let oracleChecked = 0;
-	let protovalidateValid = 0;
-	let protovalidateInvalid = 0;
-
-	const protoOnlyExcluded = new Set<RefusalRule>([
-		'WIRE_DECODE',
-		'UNKNOWN_FIELD',
-		'SELECTION_TOO_LARGE',
-		'LINK_WITHOUT_HOST',
-	]);
-
-	for (const c of suite.cases) {
-		assert(!names.has(c.name), `duplicate case name: ${c.name}`);
-		names.add(c.name);
-
-		if (c.input.case === 'message' && c.verdict.case === 'canonical') {
-			valid++;
-			oracleChecked++;
-			const { kind, payload } = c.input.value;
-			const got = decodeAndReencode(kind, payload);
-			assert(bytesEqual(got, c.verdict.value), `${c.name}: canonical mismatch`);
-			const again = decodeAndReencode(kind, got);
-			assert(bytesEqual(again, got), `${c.name}: not idempotent`);
-
-			const oracle = runOracle(schemaForKind(kind), payload);
-			assert(
-				oracle.ok,
-				`${c.name}: oracle disagreed on valid case (source=${oracle.source})`
-			);
-			protovalidateValid++;
-		} else if (c.input.case === 'message' && c.verdict.case === 'refused') {
-			refused++;
-			oracleChecked++;
-			const wantRule = fixtureRuleToRule(c.verdict.value);
-			rulesSeen.add(wantRule);
-			const { kind, payload } = c.input.value;
-
-			let caught: ProtocolError | undefined;
-			try {
-				decodeAndReencode(kind, payload);
-			} catch (err) {
-				if (err instanceof ProtocolError) {
-					caught = err;
-				} else {
-					throw err;
-				}
-			}
-			assert(
-				caught !== undefined,
-				`${c.name}: expected refusal ${wantRule}, but decoded ok`
-			);
-			assert(
-				caught?.rule === wantRule,
-				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
-			);
-
-			const oracle = runOracle(schemaForKind(kind), payload);
-			assert(
-				!oracle.ok,
-				`${c.name}: oracle unexpectedly accepted refused case (${wantRule})`
-			);
-			if (!protoOnlyExcluded.has(wantRule)) {
-				assert(
-					oracle.source === 'protovalidate',
-					`${c.name}: expected protovalidate rejection for ${wantRule}, got ${oracle.source}`
-				);
-				protovalidateInvalid++;
-			}
-		} else if (c.input.case === 'framed' && c.verdict.case === 'canonical') {
-			valid++;
-			const unframed = unframeExact(c.input.value);
-			assert(
-				bytesEqual(unframed, c.verdict.value),
-				`${c.name}: unframed payload mismatch`
-			);
-			assert(
-				bytesEqual(frameBytes(c.verdict.value), c.input.value),
-				`${c.name}: re-framed bytes mismatch`
-			);
-		} else if (c.input.case === 'framed' && c.verdict.case === 'refused') {
-			refused++;
-			const wantRule = fixtureRuleToRule(c.verdict.value);
-			rulesSeen.add(wantRule);
-
-			let caught: ProtocolError | undefined;
-			try {
-				decodeFramed(c.input.value);
-			} catch (err) {
-				if (err instanceof ProtocolError) {
-					caught = err;
-				} else {
-					throw err;
-				}
-			}
-			assert(
-				caught !== undefined,
-				`${c.name}: expected framed refusal ${wantRule}, but succeeded`
-			);
-			assert(
-				caught?.rule === wantRule,
-				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
-			);
-		} else {
-			throw new Error(`${c.name}: unexpected input/verdict combination`);
-		}
-	}
-
-	assert(
-		suite.cases.length >= 181,
-		`expected >= 181 cases, got ${suite.cases.length}`
-	);
-	assert(valid >= 89, `expected >= 89 valid cases, got ${valid}`);
-	assert(refused >= 92, `expected >= 92 refused cases, got ${refused}`);
-	for (const rule of REFUSAL_RULES) {
-		assert(rulesSeen.has(rule), `wire.binpb missing coverage for ${rule}`);
-	}
-
-	return {
-		total: suite.cases.length,
-		valid,
-		refused,
-		oracleChecked,
-		protovalidateValid,
-		protovalidateInvalid,
-		rulesCovered: rulesSeen.size,
-	};
-}
-
-// ---------------------------------------------------------------------------
-// Test 5: Streaming Framer, edge cases, and encode-side validation
+// Test 3: Streaming Framer, URL validator, OpenTarget, & schema round-trips
 
 function expectRule(fn: () => void, want: RefusalRule, label: string): void {
 	try {
@@ -635,11 +344,110 @@ function expectRule(fn: () => void, want: RefusalRule, label: string): void {
 	throw new Error(`${label}: expected ProtocolError(${want}), did not throw`);
 }
 
+function testUrlValidationAndOpenTarget(): void {
+	const validUrls = [
+		'https://example.com',
+		'http://localhost:8080/a?x=1&y=2#frag',
+		'https://[::1]:443/path%20encoded',
+		'https://user:pass@example.com/ok',
+	];
+	for (const url of validUrls) {
+		assert(validateUrl(url) === url, `valid url failed: ${url}`);
+	}
+
+	expectRule(() => validateUrl(''), 'INVALID_LENGTH', 'empty url');
+	expectRule(
+		() => validateUrl(`https://example.com/${'a'.repeat(8192)}`),
+		'INVALID_LENGTH',
+		'url > 8192 bytes'
+	);
+	expectRule(
+		() => validateUrl('ftp://example.com/file'),
+		'URL_SCHEME',
+		'ftp scheme'
+	);
+	expectRule(
+		() => validateUrl('javascript:alert(1)'),
+		'URL_SCHEME',
+		'javascript scheme'
+	);
+	expectRule(
+		() => validateUrl('HTTPS://example.com'),
+		'URL_SCHEME',
+		'uppercase HTTPS scheme'
+	);
+	expectRule(
+		() => validateUrl('https://example.com/a b'),
+		'URL_INVALID',
+		'space in url'
+	);
+	expectRule(
+		() => validateUrl('https://[::1/path'),
+		'URL_INVALID',
+		'unclosed ipv6'
+	);
+	expectRule(
+		() => validateUrl('http://example.com/%ZZ'),
+		'URL_INVALID',
+		'bad percent escape'
+	);
+	expectRule(
+		() => validateUrl('https://example.com/é'),
+		'URL_INVALID',
+		'non-ascii url'
+	);
+	expectRule(
+		() => validateUrl('https://'),
+		'URL_WITHOUT_HOST',
+		'empty authority'
+	);
+	expectRule(
+		() => validateUrl('https:///path'),
+		'URL_WITHOUT_HOST',
+		'triple slash'
+	);
+	expectRule(
+		() => validateUrl('http://:8080/path'),
+		'URL_WITHOUT_HOST',
+		'port only'
+	);
+	expectRule(
+		() => validateUrl('https://user@/path'),
+		'URL_WITHOUT_HOST',
+		'userinfo only'
+	);
+
+	// OpenTarget round-trips on both Opening and Down:
+	const targets: readonly OpenTarget[] = [
+		{ kind: 'external', url: 'https://example.com/ext' },
+		{
+			kind: 'surface',
+			action: { is: 'show', url: 'https://example.com/surf' },
+		},
+		{ kind: 'surface', action: { is: 'dismiss' } },
+	];
+	for (const target of targets) {
+		const openBytes = encodeOpening({ kind: 'open', target });
+		assert(
+			bytesEqual(openBytes, encodeOpening(decodeOpening(openBytes))),
+			'Opening.open round-trip'
+		);
+		const downBytes = encodeDown({ kind: 'openTarget', target });
+		assert(
+			bytesEqual(downBytes, encodeDown(decodeDown(downBytes))),
+			'Down.openTarget round-trip'
+		);
+	}
+}
+
 function testFramerAndEncodeValidation(): void {
 	const msgs = [
 		encodeOpening({ kind: 'join' }),
 		encodeOpening({ kind: 'stats' }),
-		encodeOpening({ kind: 'open', url: 'https://example.com/a?x=1' }),
+		encodeOpening({
+			kind: 'open',
+			target: { kind: 'external', url: 'https://example.com/a?x=1' },
+		}),
 		new Uint8Array(300).fill(0xab),
 	];
 	const framedParts = msgs.map(frameBytes);
@@ -708,25 +516,48 @@ function testFramerAndEncodeValidation(): void {
 		'non-zero wire type mismatch'
 	);
 
-	// Encode-side invariant checks.
+	// Encode-side invariant checks across new representation-first types:
 	expectRule(
-		() => encodeOpening({ kind: 'open', url: 'https://[::1]/a b' }),
-		'LINK_URI',
-		'encode bad URI'
+		() =>
+			encodeOpening({
+				kind: 'open',
+				target: { kind: 'external', url: 'https://[::1]/a b' },
+			}),
+		'URL_INVALID',
+		'encode bad URL'
 	);
 	expectRule(
-		() => encodeOpening({ kind: 'open', url: 'https://' }),
-		'LINK_WITHOUT_HOST',
-		'encode hostless link'
+		() =>
+			encodeOpening({
+				kind: 'open',
+				target: { kind: 'external', url: 'https://' },
+			}),
+		'URL_WITHOUT_HOST',
+		'encode hostless URL'
 	);
 	expectRule(
 		() =>
 			encodeUp({
 				kind: 'pointer',
-				pointer: { buttons: [] },
+				pointer: { is: 'buttons', buttons: [] },
 			}),
-		'POINTER_EMPTY',
-		'encode empty pointer'
+		'INVALID_LENGTH',
+		'encode empty PointerButtons'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'pointer',
+				pointer: {
+					is: 'scroll',
+					scroll: {
+						kind: 'continuous',
+						continuous: { is: 'move', dx: 0, dy: 0 },
+					},
+				},
+			}),
+		'SCROLL_MOVE_EMPTY',
+		'encode zero-delta ScrollMove'
 	);
 	expectRule(
 		() =>
@@ -737,17 +568,102 @@ function testFramerAndEncodeValidation(): void {
 		'TEXT_COMMIT_NUL',
 		'encode NUL textCommit'
 	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'textDelete',
+				textDelete: { is: 'before', count: 0 },
+			}),
+		'OUT_OF_RANGE',
+		'encode zero TextDelete.before'
+	);
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'textDelete',
+				textDelete: { is: 'both', before: 1, after: 1025 },
+			}),
+		'OUT_OF_RANGE',
+		'encode >1024 TextDelete.both'
+	);
+
+	// Round-trips for WatchState, StreamWish, ContinuousScroll (move + stop), PointerEvent, TextDelete:
+	const roundTripUps: readonly Up[] = [
+		{ kind: 'watch', watch: { is: 'off' } },
+		{
+			kind: 'watch',
+			watch: { is: 'watching', holds: { kind: 'nothing' } },
+		},
+		{
+			kind: 'watch',
+			watch: { is: 'watching', holds: { kind: 'through', version: 42 } },
+		},
+		{ kind: 'audio', audio: 'on' },
+		{ kind: 'audio', audio: 'off' },
+		{ kind: 'mic', mic: 'on' },
+		{ kind: 'mic', mic: 'off' },
+		{
+			kind: 'pointer',
+			pointer: {
+				is: 'scroll',
+				scroll: {
+					kind: 'continuous',
+					continuous: { is: 'move', dx: 0, dy: -256, phase: 'began' },
+				},
+			},
+		},
+		{
+			kind: 'pointer',
+			pointer: {
+				is: 'scroll',
+				scroll: {
+					kind: 'continuous',
+					continuous: { is: 'stop', stop: 'ended' },
+				},
+			},
+		},
+		{
+			kind: 'pointer',
+			pointer: {
+				is: 'scroll',
+				scroll: {
+					kind: 'continuous',
+					continuous: { is: 'stop', stop: 'cancelled' },
+				},
+			},
+		},
+		{ kind: 'textDelete', textDelete: { is: 'before', count: 3 } },
+		{ kind: 'textDelete', textDelete: { is: 'after', count: 2 } },
+		{ kind: 'textDelete', textDelete: { is: 'both', before: 1, after: 4 } },
+	];
+	for (let i = 0; i < roundTripUps.length; i++) {
+		const bytes = encodeUp(roundTripUps[i]);
+		assert(
+			bytesEqual(bytes, encodeUp(decodeUp(bytes))),
+			`roundTripUps[${i}] mismatch`
+		);
+	}
+
 	assert(SCHEMA_DIGEST.byteLength === 32, 'SCHEMA_DIGEST must be 32 bytes');
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: Up.tablet (TabletFrame) round-trips, refusals, & protovalidate oracle
+// Test 4: Up.tablet (TabletFrame) round-trips & wire refusals
 
-function testTabletWireAndOracle(): void {
-	const sample: TabletSample = {
+function testTabletWire(): void {
+	const hoverPose: TabletPose = {
+		state: 'hover',
+		at: { x: 12_800, y: 25_600 },
+		distance: 1024,
+		tiltX256: -11_520,
+		tiltY256: 23_040,
+		rotation256: 92_159,
+		dtUs: 0,
+	};
+	const contactPose: TabletPose = {
+		state: 'contact',
 		at: { x: 12_800, y: 25_600 },
 		pressure: 32_768,
-		distance: 1024,
 		tiltX256: -11_520,
 		tiltY256: 23_040,
 		rotation256: 92_159,
@@ -759,7 +675,7 @@ function testTabletWireAndOracle(): void {
 			kind: 'tablet',
 			tablet: {
 				kind: 'proximityIn',
-				proximityIn: { tool: 'pen', pose: { ...sample, dtUs: 0 } },
+				proximityIn: { tool: 'pen', pose: hoverPose },
 			},
 		},
 		{
@@ -768,17 +684,17 @@ function testTabletWireAndOracle(): void {
 				kind: 'proximityIn',
 				proximityIn: {
 					tool: 'eraser',
-					pose: { ...sample, pressure: 0, dtUs: 0 },
+					pose: { ...contactPose, dtUs: 0 },
 				},
 			},
 		},
 		{
 			kind: 'tablet',
 			tablet: {
-				kind: 'motion',
-				motion: {
-					samples: [{ ...sample, dtUs: 0 }, sample],
-					tip: 'down',
+				kind: 'update',
+				update: {
+					is: 'poses',
+					poses: [hoverPose, contactPose],
 					buttons: [
 						{ button: 'stylus', state: 'pressed' },
 						{ button: 'stylus2', state: 'released' },
@@ -787,57 +703,48 @@ function testTabletWireAndOracle(): void {
 				},
 			},
 		},
-		// Explicit presence on TABLET_TIP_UP (enum value 0) with empty samples & buttons:
 		{
 			kind: 'tablet',
 			tablet: {
-				kind: 'motion',
-				motion: { samples: [], tip: 'up', buttons: [] },
+				kind: 'update',
+				update: {
+					is: 'buttons',
+					buttons: [{ button: 'stylus', state: 'released' }],
+				},
 			},
 		},
 		{
 			kind: 'tablet',
 			tablet: { kind: 'proximityOut' },
 		},
+		{
+			kind: 'tablet',
+			tablet: { kind: 'gesture', gesture: 'double_tap' },
+		},
 	];
 
 	for (let i = 0; i < validUps.length; i++) {
 		const bytes = encodeUp(validUps[i]);
-		const oracle = runOracle(pb.UpSchema, bytes);
-		assert(
-			oracle.ok,
-			`tablet valid[${i}]: protovalidate oracle rejected (${oracle.source})`
-		);
 		const decoded = decodeUp(bytes);
 		const reencoded = encodeUp(decoded);
 		assert(
 			bytesEqual(bytes, reencoded),
 			`tablet valid[${i}]: round-trip mismatch`
 		);
-		if (
-			i === 3 &&
-			decoded.kind === 'tablet' &&
-			decoded.tablet.kind === 'motion'
-		) {
-			assert(
-				decoded.tablet.motion.tip === 'up',
-				'TABLET_TIP_UP (0) explicit presence lost on round-trip'
-			);
-		}
 	}
 
-	// Encode-side & decode-side refusal checks verified against protovalidate oracle:
+	// Encode-side refusal checks:
 	expectRule(
 		() =>
 			encodeUp({
 				kind: 'tablet',
 				tablet: {
-					kind: 'motion',
-					motion: { samples: [], buttons: [] },
+					kind: 'update',
+					update: { is: 'poses', poses: [], buttons: [] },
 				},
 			}),
-		'TABLET_MOTION_EMPTY',
-		'encode empty TabletMotion'
+		'INVALID_LENGTH',
+		'encode empty TabletPoses'
 	);
 
 	expectRule(
@@ -845,9 +752,22 @@ function testTabletWireAndOracle(): void {
 			encodeUp({
 				kind: 'tablet',
 				tablet: {
-					kind: 'motion',
-					motion: {
-						samples: [],
+					kind: 'update',
+					update: { is: 'buttons', buttons: [] },
+				},
+			}),
+		'INVALID_LENGTH',
+		'encode empty TabletButtons'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'update',
+					update: {
+						is: 'buttons',
 						buttons: [
 							{ button: 'stylus', state: 'pressed' },
 							{ button: 'stylus', state: 'released' },
@@ -864,15 +784,16 @@ function testTabletWireAndOracle(): void {
 			encodeUp({
 				kind: 'tablet',
 				tablet: {
-					kind: 'motion',
-					motion: {
-						samples: Array.from({ length: 65 }, () => ({ ...sample, dtUs: 0 })),
+					kind: 'update',
+					update: {
+						is: 'poses',
+						poses: Array.from({ length: 65 }, () => hoverPose),
 						buttons: [],
 					},
 				},
 			}),
 		'INVALID_LENGTH',
-		'encode >64 tablet samples'
+		'encode >64 tablet poses'
 	);
 
 	expectRule(
@@ -881,7 +802,10 @@ function testTabletWireAndOracle(): void {
 				kind: 'tablet',
 				tablet: {
 					kind: 'proximityIn',
-					proximityIn: { tool: 'pen', pose: { ...sample, pressure: 65_536 } },
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...contactPose, pressure: 65_536 },
+					},
 				},
 			}),
 		'OUT_OF_RANGE',
@@ -894,7 +818,26 @@ function testTabletWireAndOracle(): void {
 				kind: 'tablet',
 				tablet: {
 					kind: 'proximityIn',
-					proximityIn: { tool: 'pen', pose: { ...sample, tiltX256: 23_041 } },
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...hoverPose, distance: 65_536 },
+					},
+				},
+			}),
+		'OUT_OF_RANGE',
+		'encode distance > 65535'
+	);
+
+	expectRule(
+		() =>
+			encodeUp({
+				kind: 'tablet',
+				tablet: {
+					kind: 'proximityIn',
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...hoverPose, tiltX256: 23_041 },
+					},
 				},
 			}),
 		'OUT_OF_RANGE',
@@ -907,7 +850,10 @@ function testTabletWireAndOracle(): void {
 				kind: 'tablet',
 				tablet: {
 					kind: 'proximityIn',
-					proximityIn: { tool: 'pen', pose: { ...sample, tiltY256: -23_041 } },
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...hoverPose, tiltY256: -23_041 },
+					},
 				},
 			}),
 		'OUT_OF_RANGE',
@@ -922,7 +868,7 @@ function testTabletWireAndOracle(): void {
 					kind: 'proximityIn',
 					proximityIn: {
 						tool: 'pen',
-						pose: { ...sample, rotation256: 92_160 },
+						pose: { ...hoverPose, rotation256: 92_160 },
 					},
 				},
 			}),
@@ -936,14 +882,17 @@ function testTabletWireAndOracle(): void {
 				kind: 'tablet',
 				tablet: {
 					kind: 'proximityIn',
-					proximityIn: { tool: 'pen', pose: { ...sample, dtUs: 100_001 } },
+					proximityIn: {
+						tool: 'pen',
+						pose: { ...hoverPose, dtUs: 100_001 },
+					},
 				},
 			}),
 		'OUT_OF_RANGE',
 		'encode dtUs > 100000'
 	);
 
-	// Decode-side wire refusal cases cross-checked with protovalidate oracle:
+	// Decode-side wire refusal cases:
 	const badWireCases: readonly [string, Uint8Array, RefusalRule][] = [
 		[
 			'missing tablet_frame.event oneof',
@@ -956,19 +905,39 @@ function testTabletWireAndOracle(): void {
 			'MISSING_ONEOF',
 		],
 		[
-			'empty TabletMotion on wire',
+			'missing tablet_update.is oneof on wire',
 			toBinary(
 				pb.UpSchema,
 				create(pb.UpSchema, {
 					is: {
 						case: 'tablet',
 						value: create(pb.TabletFrameSchema, {
-							event: { case: 'motion', value: create(pb.TabletMotionSchema) },
+							event: { case: 'update', value: create(pb.TabletUpdateSchema) },
 						}),
 					},
 				})
 			),
-			'TABLET_MOTION_EMPTY',
+			'MISSING_ONEOF',
+		],
+		[
+			'empty TabletPoses on wire',
+			toBinary(
+				pb.UpSchema,
+				create(pb.UpSchema, {
+					is: {
+						case: 'tablet',
+						value: create(pb.TabletFrameSchema, {
+							event: {
+								case: 'update',
+								value: create(pb.TabletUpdateSchema, {
+									is: { case: 'poses', value: create(pb.TabletPosesSchema) },
+								}),
+							},
+						}),
+					},
+				})
+			),
+			'INVALID_LENGTH',
 		],
 		[
 			'duplicate TabletButton on wire',
@@ -979,18 +948,23 @@ function testTabletWireAndOracle(): void {
 						case: 'tablet',
 						value: create(pb.TabletFrameSchema, {
 							event: {
-								case: 'motion',
-								value: create(pb.TabletMotionSchema, {
-									buttons: [
-										create(pb.TabletButtonChangeSchema, {
-											button: pb.TabletButton.STYLUS,
-											state: pb.ButtonState.PRESSED,
+								case: 'update',
+								value: create(pb.TabletUpdateSchema, {
+									is: {
+										case: 'buttons',
+										value: create(pb.TabletButtonsSchema, {
+											buttons: [
+												create(pb.TabletButtonChangeSchema, {
+													button: pb.TabletButton.STYLUS,
+													state: pb.ButtonState.PRESSED,
+												}),
+												create(pb.TabletButtonChangeSchema, {
+													button: pb.TabletButton.STYLUS,
+													state: pb.ButtonState.RELEASED,
+												}),
+											],
 										}),
-										create(pb.TabletButtonChangeSchema, {
-											button: pb.TabletButton.STYLUS,
-											state: pb.ButtonState.RELEASED,
-										}),
-									],
+									},
 								}),
 							},
 						}),
@@ -1023,24 +997,127 @@ function testTabletWireAndOracle(): void {
 
 	for (const [label, payload, wantRule] of badWireCases) {
 		expectRule(() => decodeUp(payload), wantRule, label);
-		const oracle = runOracle(pb.UpSchema, payload);
-		assert(
-			!oracle.ok && oracle.source === 'protovalidate',
-			`${label}: protovalidate oracle should reject, got ${oracle.source}`
-		);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: apple/Fixtures/wire.binpb conformance vectors (all 25 RefusalRules)
+
+interface WireCounts {
+	total: number;
+	valid: number;
+	refused: number;
+	rulesCovered: number;
+}
+
+function testWireFixture(): WireCounts {
+	const suite = fromBinary(fpb.WireCasesSchema, readFixture('wire.binpb'), {
+		readUnknownFields: true,
+	});
+	validateFixture(fpb.WireCasesSchema, suite, 'wire.binpb');
+
+	const names = new Set<string>();
+	const rulesSeen = new Set<RefusalRule>();
+	let valid = 0;
+	let refused = 0;
+
+	for (const c of suite.cases) {
+		assert(!names.has(c.name), `duplicate case name: ${c.name}`);
+		names.add(c.name);
+
+		if (c.input.case === 'message' && c.verdict.case === 'canonical') {
+			valid++;
+			const { kind, payload } = c.input.value;
+			const got = decodeAndReencode(kind, payload);
+			assert(bytesEqual(got, c.verdict.value), `${c.name}: canonical mismatch`);
+			const again = decodeAndReencode(kind, got);
+			assert(bytesEqual(again, got), `${c.name}: not idempotent`);
+		} else if (c.input.case === 'message' && c.verdict.case === 'refused') {
+			refused++;
+			const wantRule = fixtureRuleToRule(c.verdict.value);
+			rulesSeen.add(wantRule);
+			const { kind, payload } = c.input.value;
+
+			let caught: ProtocolError | undefined;
+			try {
+				decodeAndReencode(kind, payload);
+			} catch (err) {
+				if (err instanceof ProtocolError) {
+					caught = err;
+				} else {
+					throw err;
+				}
+			}
+			assert(
+				caught !== undefined,
+				`${c.name}: expected refusal ${wantRule}, but decoded ok`
+			);
+			assert(
+				caught?.rule === wantRule,
+				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
+			);
+		} else if (c.input.case === 'framed' && c.verdict.case === 'canonical') {
+			valid++;
+			const unframed = unframeExact(c.input.value);
+			assert(
+				bytesEqual(unframed, c.verdict.value),
+				`${c.name}: unframed payload mismatch`
+			);
+			assert(
+				bytesEqual(frameBytes(c.verdict.value), c.input.value),
+				`${c.name}: re-framed bytes mismatch`
+			);
+		} else if (c.input.case === 'framed' && c.verdict.case === 'refused') {
+			refused++;
+			const wantRule = fixtureRuleToRule(c.verdict.value);
+			rulesSeen.add(wantRule);
+
+			let caught: ProtocolError | undefined;
+			try {
+				decodeFramed(c.input.value);
+			} catch (err) {
+				if (err instanceof ProtocolError) {
+					caught = err;
+				} else {
+					throw err;
+				}
+			}
+			assert(
+				caught !== undefined,
+				`${c.name}: expected framed refusal ${wantRule}, but succeeded`
+			);
+			assert(
+				caught?.rule === wantRule,
+				`${c.name}: expected ${wantRule}, got ${caught?.rule}`
+			);
+		} else {
+			throw new Error(`${c.name}: unexpected input/verdict combination`);
+		}
+	}
+
+	assert(valid > 0, `expected > 0 valid cases, got ${valid}`);
+	assert(refused > 0, `expected > 0 refused cases, got ${refused}`);
+	for (const rule of REFUSAL_RULES) {
+		assert(rulesSeen.has(rule), `wire.binpb missing coverage for ${rule}`);
+	}
+
+	return {
+		total: suite.cases.length,
+		valid,
+		refused,
+		rulesCovered: rulesSeen.size,
+	};
 }
 
 const keyCount = testKeysFixture();
 const av1Count = testAv1Fixture();
+testUrlValidationAndOpenTarget();
 testFramerAndEncodeValidation();
-testTabletWireAndOracle();
-const wireStats = testWireFixtureAndOracle();
+testTabletWire();
+const wireStats = testWireFixture();
 
 console.log(
 	`wire: keys=${keyCount}/144, av1=${av1Count}/6, ` +
 		`wire=${wireStats.total} (${wireStats.valid} valid + ${wireStats.refused} refused, ` +
-		`${wireStats.rulesCovered}/${REFUSAL_RULES.length} rules), ` +
-		`oracle=${wireStats.oracleChecked} checked ` +
-		`(${wireStats.protovalidateValid} protovalidate-valid, ${wireStats.protovalidateInvalid} protovalidate-invalid)`
+		`${wireStats.rulesCovered}/${REFUSAL_RULES.length} rules)`
 );

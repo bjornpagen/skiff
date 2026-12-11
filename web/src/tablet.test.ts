@@ -1,7 +1,7 @@
 // Unit & property-based oracle tests for browser Pen / Stylus TabletState:
 //   node web/src/tablet.test.ts
 // Proves every emitted TabletFrame passes protobuf encodeUp AND satisfies the daemon's
-// synchronous Tablet InputState proximity/tip/button/batch invariants across 10,000 runs.
+// synchronous Tablet InputState proximity/contact/button/batch invariants across 10,000 runs.
 
 import { computeFit } from './client/fit.ts';
 import {
@@ -18,6 +18,7 @@ import {
 import {
 	encodeUp,
 	type TabletButton,
+	type TabletButtonChange,
 	type TabletFrame,
 	type TabletTool,
 } from './wire/index.ts';
@@ -44,6 +45,24 @@ class DaemonTabletOracle {
 	tipDown = false;
 	readonly heldButtons = new Set<TabletButton>();
 
+	#applyButtons(buttons: readonly TabletButtonChange[], ctx: string): void {
+		for (const change of buttons) {
+			if (change.state === 'pressed') {
+				assert(
+					!this.heldButtons.has(change.button),
+					`${ctx}: double-press ${change.button}`
+				);
+				this.heldButtons.add(change.button);
+			} else {
+				assert(
+					this.heldButtons.has(change.button),
+					`${ctx}: unheld-release ${change.button}`
+				);
+				this.heldButtons.delete(change.button);
+			}
+		}
+	}
+
 	apply(frame: TabletFrame, ctx: string): void {
 		// Validate through the full protobuf wire encoder.
 		encodeUp({ kind: 'tablet', tablet: frame });
@@ -60,41 +79,31 @@ class DaemonTabletOracle {
 				);
 				this.inProximity = true;
 				this.tool = frame.proximityIn.tool;
-				this.tipDown = false;
+				this.tipDown = frame.proximityIn.pose.state === 'contact';
 				this.heldButtons.clear();
 				break;
-			case 'motion': {
-				assert(this.inProximity, `${ctx}: motion while out of proximity`);
-				const { samples, tip, buttons } = frame.motion;
-				assert(
-					samples.length > 0 || tip !== undefined || buttons.length > 0,
-					`${ctx}: empty TabletMotion`
-				);
-				assert(samples.length <= MAX_TABLET_BATCH, `${ctx}: >64 samples`);
-				if (samples.length > 0) {
-					assert(samples[0].dtUs === 0, `${ctx}: first sample dtUs must be 0`);
-				}
-				if (tip !== undefined) {
-					const wantDown = tip === 'down';
-					assert(
-						this.tipDown !== wantDown,
-						`${ctx}: redundant tip ${tip} transition`
-					);
-					this.tipDown = wantDown;
-				}
-				for (const change of buttons) {
-					if (change.state === 'pressed') {
+			case 'update': {
+				assert(this.inProximity, `${ctx}: update while out of proximity`);
+				switch (frame.update.is) {
+					case 'poses': {
+						const { poses, buttons } = frame.update;
 						assert(
-							!this.heldButtons.has(change.button),
-							`${ctx}: double-press ${change.button}`
+							poses.length >= 1 && poses.length <= MAX_TABLET_BATCH,
+							`${ctx}: invalid poses length ${poses.length}`
 						);
-						this.heldButtons.add(change.button);
-					} else {
+						assert(poses[0].dtUs === 0, `${ctx}: first pose dtUs must be 0`);
+						this.tipDown = poses[poses.length - 1].state === 'contact';
+						this.#applyButtons(buttons, ctx);
+						break;
+					}
+					case 'buttons': {
+						const { buttons } = frame.update;
 						assert(
-							this.heldButtons.has(change.button),
-							`${ctx}: unheld-release ${change.button}`
+							buttons.length >= 1 && buttons.length <= 3,
+							`${ctx}: invalid buttons length ${buttons.length}`
 						);
-						this.heldButtons.delete(change.button);
+						this.#applyButtons(buttons, ctx);
+						break;
 					}
 				}
 				break;
@@ -105,6 +114,8 @@ class DaemonTabletOracle {
 				this.tool = undefined;
 				this.tipDown = false;
 				this.heldButtons.clear();
+				break;
+			case 'gesture':
 				break;
 		}
 	}
@@ -214,7 +225,7 @@ if (fit !== undefined) {
 	const tab = new TabletState();
 	const oracle = new DaemonTabletOracle();
 
-	// 2a. Hover entry emits only proximityIn(pen) with pressure 0.
+	// 2a. Hover entry emits only proximityIn(pen) with HoverPose (no pressure field).
 	const hoverFrames = tab.handle(
 		'move',
 		-1,
@@ -227,8 +238,9 @@ if (fit !== undefined) {
 		hoverFrames.length === 1 &&
 			hoverFrames[0].kind === 'proximityIn' &&
 			hoverFrames[0].proximityIn.tool === 'pen' &&
-			hoverFrames[0].proximityIn.pose.pressure === 0,
-		'hover entry emits proximityIn(pen) with 0 pressure'
+			hoverFrames[0].proximityIn.pose.state === 'hover' &&
+			hoverFrames[0].proximityIn.pose.distance === 0,
+		'hover entry emits proximityIn(pen) with HoverPose'
 	);
 	for (const f of hoverFrames) oracle.apply(f, 'hover');
 
@@ -243,17 +255,18 @@ if (fit !== undefined) {
 	);
 	assert(
 		downFrames.length === 1 &&
-			downFrames[0].kind === 'motion' &&
-			downFrames[0].motion.tip === 'down' &&
-			downFrames[0].motion.samples[0].pressure === MAX_TABLET_PRESSURE &&
-			downFrames[0].motion.buttons.length === 1 &&
-			downFrames[0].motion.buttons[0].button === 'stylus' &&
-			downFrames[0].motion.buttons[0].state === 'pressed',
-		'tip down + barrel press'
+			downFrames[0].kind === 'update' &&
+			downFrames[0].update.is === 'poses' &&
+			downFrames[0].update.poses[0].state === 'contact' &&
+			downFrames[0].update.poses[0].pressure === MAX_TABLET_PRESSURE &&
+			downFrames[0].update.buttons.length === 1 &&
+			downFrames[0].update.buttons[0].button === 'stylus' &&
+			downFrames[0].update.buttons[0].state === 'pressed',
+		'tip down + barrel press emits ContactPose + button change'
 	);
 	for (const f of downFrames) oracle.apply(f, 'down');
 
-	// 2c. High-rate coalesced batch > 64 samples chunks into valid <=64 TabletMotion frames.
+	// 2c. High-rate coalesced batch > 64 samples chunks into valid <=64 TabletPoses frames.
 	const burst: DomPenSample[] = [];
 	for (let i = 0; i < 70; i++) {
 		burst.push(mkPenSample(100 + i, 100 + i, 20 + i * 4.167, 0.75));
@@ -261,17 +274,22 @@ if (fit !== undefined) {
 	const burstFrames = tab.handle('move', -1, 1 | 2, burst, fit, fit.surface);
 	assert(
 		burstFrames.length === 2 &&
-			burstFrames[0].kind === 'motion' &&
-			burstFrames[0].motion.samples.length === 64 &&
-			burstFrames[1].kind === 'motion' &&
-			burstFrames[1].motion.samples.length === 6,
+			burstFrames[0].kind === 'update' &&
+			burstFrames[0].update.is === 'poses' &&
+			burstFrames[0].update.poses.length === 64 &&
+			burstFrames[1].kind === 'update' &&
+			burstFrames[1].update.is === 'poses' &&
+			burstFrames[1].update.poses.length === 6,
 		`expected 64+6 chunks, got ${burstFrames.length} frames`
 	);
 	for (const f of burstFrames) oracle.apply(f, 'burst');
-	if (burstFrames[0].kind === 'motion') {
+	if (
+		burstFrames[0].kind === 'update' &&
+		burstFrames[0].update.is === 'poses'
+	) {
 		assert(
-			burstFrames[0].motion.samples[0].dtUs === 0 &&
-				burstFrames[0].motion.samples[1].dtUs === 4167,
+			burstFrames[0].update.poses[0].dtUs === 0 &&
+				burstFrames[0].update.poses[1].dtUs === 4167,
 			'dtUs computed accurately from coalesced timeStamp'
 		);
 	}
@@ -287,13 +305,14 @@ if (fit !== undefined) {
 	);
 	assert(
 		gapFrames.length === 1 &&
-			gapFrames[0].kind === 'motion' &&
-			gapFrames[0].motion.samples[1].dtUs === MAX_TABLET_DT_US,
+			gapFrames[0].kind === 'update' &&
+			gapFrames[0].update.is === 'poses' &&
+			gapFrames[0].update.poses[1].dtUs === MAX_TABLET_DT_US,
 		'large dtUs gap clamped to 100000'
 	);
 	for (const f of gapFrames) oracle.apply(f, 'gap');
 
-	// 2d. Eraser switch (button=5, buttons=32): emits proximityOut + proximityIn(eraser) + motion(tip:down).
+	// 2d. Eraser switch (button=5, buttons=32): emits proximityOut + proximityIn(eraser, ContactPose).
 	const eraserFrames = tab.handle(
 		'down',
 		5,
@@ -303,17 +322,16 @@ if (fit !== undefined) {
 		fit.surface
 	);
 	assert(
-		eraserFrames.length === 3 &&
+		eraserFrames.length === 2 &&
 			eraserFrames[0].kind === 'proximityOut' &&
 			eraserFrames[1].kind === 'proximityIn' &&
 			eraserFrames[1].proximityIn.tool === 'eraser' &&
-			eraserFrames[2].kind === 'motion' &&
-			eraserFrames[2].motion.tip === 'down',
+			eraserFrames[1].proximityIn.pose.state === 'contact',
 		`unexpected eraser switch frames: ${JSON.stringify(eraserFrames.map((f) => f.kind))}`
 	);
 	for (const f of eraserFrames) oracle.apply(f, 'eraser-down');
 
-	// 2e. Eraser lift (button=5, buttons=0) stays in eraser tool and emits tip:up.
+	// 2e. Eraser lift (button=5, buttons=0) stays in eraser tool and emits update(poses: [HoverPose]).
 	const eraserUp = tab.handle(
 		'up',
 		5,
@@ -324,11 +342,12 @@ if (fit !== undefined) {
 	);
 	assert(
 		eraserUp.length === 1 &&
-			eraserUp[0].kind === 'motion' &&
-			eraserUp[0].motion.tip === 'up' &&
+			eraserUp[0].kind === 'update' &&
+			eraserUp[0].update.is === 'poses' &&
+			eraserUp[0].update.poses[0].state === 'hover' &&
 			tab.tool === 'eraser' &&
 			!tab.tipDown,
-		'eraser lift keeps eraser tool with tip up'
+		'eraser lift keeps eraser tool with HoverPose'
 	);
 	for (const f of eraserUp) oracle.apply(f, 'eraser-up');
 
@@ -337,6 +356,26 @@ if (fit !== undefined) {
 	assert(outFrame?.kind === 'proximityOut', 'proximityOut emitted');
 	if (outFrame !== undefined) oracle.apply(outFrame, 'prox-out');
 	assert(tab.proximityOut() === undefined, 'second proximityOut is undefined');
+
+	// 2g. Direct entry with barrel button held emits proximityIn + update(buttons).
+	const directBarrel = tab.handle(
+		'down',
+		0,
+		1 | 2,
+		[mkPenSample(120, 120, 500, 0.6)],
+		fit,
+		fit.surface
+	);
+	assert(
+		directBarrel.length === 2 &&
+			directBarrel[0].kind === 'proximityIn' &&
+			directBarrel[0].proximityIn.pose.state === 'contact' &&
+			directBarrel[1].kind === 'update' &&
+			directBarrel[1].update.is === 'buttons' &&
+			directBarrel[1].update.buttons.length === 1,
+		'direct entry with barrel button emits proximityIn + update(buttons)'
+	);
+	for (const f of directBarrel) oracle.apply(f, 'direct-barrel');
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +392,7 @@ const reached = {
 	tipUp: 0,
 	barrelPress: 0,
 	barrelRelease: 0,
+	buttonsOnlyUpdate: 0,
 	coalescedMulti: 0,
 	proximityOut: 0,
 	reset: 0,
@@ -422,6 +462,7 @@ if (fit !== undefined) {
 				fit.surface
 			);
 			for (const f of frames) {
+				const wasTipDown = oracle.tipDown;
 				if (f.kind === 'proximityIn') {
 					if (f.proximityIn.tool === 'pen') {
 						reached.proximityInPen++;
@@ -430,12 +471,23 @@ if (fit !== undefined) {
 						reached.proximityInEraser++;
 						if (prevTool === 'pen') reached.toolSwitchPenToEraser++;
 					}
-				} else if (f.kind === 'motion') {
-					if (f.motion.tip === 'down') reached.tipDown++;
-					if (f.motion.tip === 'up') reached.tipUp++;
-					for (const b of f.motion.buttons) {
-						if (b.state === 'pressed') reached.barrelPress++;
-						else reached.barrelRelease++;
+					if (f.proximityIn.pose.state === 'contact') reached.tipDown++;
+				} else if (f.kind === 'update') {
+					if (f.update.is === 'poses') {
+						const nowDown =
+							f.update.poses[f.update.poses.length - 1].state === 'contact';
+						if (!wasTipDown && nowDown) reached.tipDown++;
+						if (wasTipDown && !nowDown) reached.tipUp++;
+						for (const b of f.update.buttons) {
+							if (b.state === 'pressed') reached.barrelPress++;
+							else reached.barrelRelease++;
+						}
+					} else {
+						reached.buttonsOnlyUpdate++;
+						for (const b of f.update.buttons) {
+							if (b.state === 'pressed') reached.barrelPress++;
+							else reached.barrelRelease++;
+						}
 					}
 				}
 				oracle.apply(f, `seed ${seed} step ${step}`);

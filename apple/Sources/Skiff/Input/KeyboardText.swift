@@ -36,7 +36,7 @@ extension Keyboard {
         while remBefore > 0 || remAfter > 0 {
             let b = min(remBefore, TextDelete.maxSide)
             let a = min(remAfter, TextDelete.maxSide)
-            if let del = try? TextDelete(before: b, after: a) {
+            if let del = try? TextDelete.make(before: b, after: a) {
                 ups.append(.textDelete(del))
             }
             remBefore -= b

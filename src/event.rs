@@ -4,7 +4,7 @@
 //! are Quartz/Wayland-native domain types from [`crate::protocol`]; X11 quirks stay
 //! strictly behind `src/x11/`.
 
-use crate::protocol::{Key, KeyboardEnter, PointerFrame, TabletFrame, TextCommit, TextDelete};
+use crate::protocol::{Key, KeyboardEnter, PointerEvent, TabletFrame, TextCommit, TextDelete};
 use std::sync::mpsc;
 
 /// On or off switch used by the single-seat link when no lane is attached yet.
@@ -19,7 +19,7 @@ pub enum Switch {
 /// [`crate::backend::ClipboardSink`] so 16 MiB payloads never stall interactive input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopInput {
-    Pointer(PointerFrame),
+    Pointer(PointerEvent),
     Tablet(TabletFrame),
     KeyboardEnter(KeyboardEnter),
     Key(Key),
@@ -36,9 +36,7 @@ impl DesktopInput {
     /// stylus samples reach the desktop backend intact.
     fn is_pure_motion(&self) -> bool {
         match self {
-            DesktopInput::Pointer(frame) => {
-                frame.at().is_some() && frame.buttons().is_empty() && frame.scroll().is_none()
-            }
+            DesktopInput::Pointer(event) => event.is_pure_motion(),
             DesktopInput::Tablet(_)
             | DesktopInput::KeyboardEnter(_)
             | DesktopInput::Key(_)
@@ -111,29 +109,31 @@ mod tests {
     use super::*;
     use crate::keys::KeyUsage;
     use crate::protocol::{
-        Button, ButtonChange, ButtonState, KeyState, Point, TabletMotion, TabletSample,
+        Button, ButtonChange, ButtonState, ContactPose, KeyState, Point, PointerButtons,
+        PointerMove, TabletPose, TabletPoses, TabletUpdate,
     };
 
     fn motion(x: u32, y: u32) -> DesktopInput {
-        DesktopInput::Pointer(
-            PointerFrame::new(Some(Point::new(x, y).unwrap()), Vec::new(), None).unwrap(),
-        )
+        DesktopInput::Pointer(PointerEvent::Move(
+            PointerMove::new(Point::new(x, y).unwrap(), Vec::new(), None).unwrap(),
+        ))
     }
 
     fn tablet_motion(x: u32, y: u32) -> DesktopInput {
-        let sample = TabletSample::new(Point::new(x, y).unwrap(), 1024, 0, 0, 0, 0, 4_167).unwrap();
-        DesktopInput::Tablet(TabletFrame::Motion(
-            TabletMotion::new(vec![sample], None, vec![]).unwrap(),
-        ))
+        let pose = TabletPose::Contact(
+            ContactPose::new(Point::new(x, y).unwrap(), 1024, 0, 0, 0, 4_167).unwrap(),
+        );
+        DesktopInput::Tablet(TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(vec![pose], vec![]).unwrap(),
+        )))
     }
 
     fn event(r: u64) -> DesktopInput {
         let (x, y) = ((r >> 8) as u32 & 0xFFFF, (r >> 24) as u32 & 0xFFFF);
         match r % 11 {
             0..=5 => motion(x, y),
-            6 => DesktopInput::Pointer(
-                PointerFrame::new(
-                    None,
+            6 => DesktopInput::Pointer(PointerEvent::Buttons(
+                PointerButtons::new(
                     vec![ButtonChange {
                         button: Button::Primary,
                         state: if r & 1 == 0 {
@@ -145,7 +145,7 @@ mod tests {
                     None,
                 )
                 .unwrap(),
-            ),
+            )),
             7 => DesktopInput::Key(Key {
                 usage: KeyUsage::KeyA,
                 state: KeyState::Pressed,

@@ -7,7 +7,7 @@ use super::viewer::{Part, Viewer};
 use crate::audio::AudioSink;
 use crate::backend::DesktopSink;
 use crate::protocol::{
-    AudioPacket, AudioStatus, AudioWish, Coding, Cursor, Down, Link as WebLink, Selection, Told,
+    AudioPacket, AudioStatus, Coding, Cursor, Down, OpenTarget, Selection, StreamWish, Told,
 };
 use crate::session::link::Gate;
 use crate::session::sender::encode_framed_video;
@@ -114,11 +114,11 @@ impl Desk {
         }
     }
 
-    /// Forwards `skiff open` link to the seated viewer (if any).
-    pub fn open_link(&self, link: WebLink) -> Told {
+    /// Forwards `skiff open` target to the seated viewer (if any).
+    pub fn open_target(&self, target: OpenTarget) -> Told {
         let seat = self.seat.lock();
         match &*seat {
-            Seat::Taken(s) if s.control.send(Down::Link(link)) => Told::Viewer,
+            Seat::Taken(s) if s.control.send(Down::OpenTarget(target)) => Told::Viewer,
             Seat::Taken(_) | Seat::Empty => Told::Nobody,
         }
     }
@@ -197,7 +197,7 @@ impl AudioSink for Desk {
     fn on_audio_packet(&self, token: SeatToken, packet: AudioPacket) {
         let seat = self.seat.lock();
         if let Seat::Taken(s) = &*seat {
-            if s.token == token && s.audio == AudioWish::On {
+            if s.token == token && s.audio == StreamWish::On {
                 s.control.send(Down::Audio(packet));
             }
         }

@@ -31,17 +31,14 @@ private func refusalRule(for error: ProtocolError) -> Skiff_Fixtures_RefusalRule
     case .selectionUnique: return .selectionUnique
     case .selectionTooLarge: return .selectionTooLarge
     case .representationText: return .representationText
-    case .linkScheme: return .linkScheme
-    case .linkURI: return .linkUri
-    case .linkWithoutHost: return .linkWithoutHost
-    case .pointerEmpty: return .pointerEmpty
+    case .urlScheme: return .urlScheme
+    case .urlInvalid: return .urlInvalid
+    case .urlWithoutHost: return .urlWithoutHost
     case .pointerButtonsUnique: return .pointerButtonsUnique
-    case .continuousScrollEmpty: return .continuousScrollEmpty
+    case .scrollMoveEmpty: return .scrollMoveEmpty
     case .discreteScrollEmpty: return .discreteScrollEmpty
     case .textCommitNul: return .textCommitNul
-    case .textDeleteEmpty: return .textDeleteEmpty
     case .audioSamples: return .audioSamples
-    case .tabletMotionEmpty: return .tabletMotionEmpty
     case .tabletButtonsUnique: return .tabletButtonsUnique
     }
 }
@@ -170,7 +167,7 @@ private func roundTripMessage(
         let data = try loadFixture("wire.binpb")
         let suite = try decodeFixtureProto(Skiff_Fixtures_WireCases.self, from: data)
         #expect(!hasUnknownFields(suite))
-        #expect(suite.cases.count >= 181)
+        #expect(suite.cases.count >= 150)
 
         var seenNames = Set<String>()
         var rulesSeen = Set<Skiff_Fixtures_RefusalRule>()
@@ -250,10 +247,9 @@ private func roundTripMessage(
             }
         }
 
-        #expect(validCount >= 89)
-        #expect(refusedCount >= 92)
-        #expect(rulesSeen.count >= 26)
-        for rule in Skiff_Fixtures_RefusalRule.allCases where rule != .tabletMotionEmpty && rule != .tabletButtonsUnique {
+        #expect(validCount >= 80)
+        #expect(refusedCount >= 80)
+        for rule in Skiff_Fixtures_RefusalRule.allCases {
             #expect(rulesSeen.contains(rule), "wire.binpb missing coverage for \(rule)")
         }
     }
@@ -262,7 +258,9 @@ private func roundTripMessage(
         let messages: [Data] = [
             Opening.join.encode(),
             Opening.stats.encode(),
-            Opening.open(try Link("https://example.com/a?x=1")).encode(),
+            Opening.open(.external(try SkiffURL("https://example.com/a?x=1"))).encode(),
+            Opening.open(.surface(.show(try SkiffURL("http://localhost:3000/app")))).encode(),
+            Opening.open(.surface(.dismiss)).encode(),
             Data(repeating: 0xAB, count: 300),
         ]
         var stream = Data()
@@ -320,7 +318,7 @@ private func roundTripMessage(
         #expect(!rest.isEmpty)
     }
 
-    @Test func capabilityRedactionAndSchemaDigestAndURIEdges() throws {
+    @Test func capabilityRedactionSchemaDigestAndSkiffURLEdges() throws {
         let cap = try Capability(bytes: [UInt8](repeating: 0xDE, count: 32))
         #expect(String(describing: cap) == "Capability([REDACTED])")
         #expect(String(reflecting: cap) == "Capability([REDACTED])")
@@ -333,32 +331,83 @@ private func roundTripMessage(
         let other = try SchemaDigest(bytes: [UInt8](repeating: 0, count: 32))
         #expect(!other.isCurrent)
 
-        // RFC 6874 IPv6 zone ID and IPv4-mapped IPv6 addresses.
-        _ = try Link("http://[fe80::1%25en0]:8080/ok")
-        _ = try Link("http://[::ffff:192.0.2.1]/path")
-        _ = try Link("https://[1:2:3:4:5:6:7::]/")
-        _ = try Link("https://[::]/")
+        // Valid URLs including IPv6 zone ID, IPv4-mapped IPv6, and ports 0..65535.
+        let ok1 = try SkiffURL("http://[fe80::1%25en0]:8080/ok")
+        #expect(ok1.foundationURL != nil)
+        _ = try SkiffURL("http://[::ffff:192.0.2.1]/path")
+        _ = try SkiffURL("https://[1:2:3:4:5:6:7::]/")
+        _ = try SkiffURL("https://[::]/")
+        _ = try SkiffURL("http://example.com:0/")
+        _ = try SkiffURL("http://example.com:65535/a%20b?x=1#f")
 
-        // Rejected IPv6 / percent-UTF-8 edge cases.
-        #expect(throws: ProtocolError.linkURI) {
-            _ = try Link("https://[1:2:3:4:5:6:7:8::]/")
+        // OpenTarget round-trips on Opening & Down.
+        for target in [
+            OpenTarget.external(ok1),
+            OpenTarget.surface(.show(try SkiffURL("https://example.com/preview"))),
+            OpenTarget.surface(.dismiss),
+        ] {
+            let opening = Opening.open(target)
+            #expect(try Opening.decode(opening.encode()) == opening)
+            let down = Down.openTarget(target)
+            #expect(try Down.decode(down.encode()) == down)
         }
-        #expect(throws: ProtocolError.linkURI) {
-            _ = try Link("https://[::ffff:192.0.2.999]/")
+
+        // Rejected length, scheme, host, IPv6, port, and percent-encoding edge cases.
+        #expect(throws: ProtocolError.invalidLength("url.raw")) {
+            _ = try SkiffURL("")
         }
-        #expect(throws: ProtocolError.linkURI) {
-            _ = try Link("https://exa%ffmple.com/")
+        #expect(throws: ProtocolError.invalidLength("url.raw")) {
+            _ = try SkiffURL("https://example.com/" + String(repeating: "a", count: 8173))
         }
-        #expect(throws: ProtocolError.linkURI) {
-            _ = try Link("https://example.com/café")
+        #expect(throws: ProtocolError.urlScheme) {
+            _ = try SkiffURL("ftp://example.com/file")
+        }
+        #expect(throws: ProtocolError.urlScheme) {
+            _ = try SkiffURL("javascript:alert(1)")
+        }
+        #expect(throws: ProtocolError.urlScheme) {
+            _ = try SkiffURL("HTTPS://example.com")
+        }
+        #expect(throws: ProtocolError.urlWithoutHost) {
+            _ = try SkiffURL("https://")
+        }
+        #expect(throws: ProtocolError.urlWithoutHost) {
+            _ = try SkiffURL("https:///path")
+        }
+        #expect(throws: ProtocolError.urlWithoutHost) {
+            _ = try SkiffURL("http://:8080/path")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://example.com/a b")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://[::1/path")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("http://example.com/%ZZ")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://[1:2:3:4:5:6:7:8::]/")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://[::ffff:192.0.2.999]/")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://exa%ffmple.com/")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("https://example.com/café")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("http://example.com:65536/")
+        }
+        #expect(throws: ProtocolError.urlInvalid) {
+            _ = try SkiffURL("http://example.com:99999999999999999999/")
         }
     }
 
     @Test func wireTypeMismatchesAndNestedUnknownsAndCompaction() throws {
         // Known enum field (Answer.told = field 3) sent with wrong wire type (length-delimited) -> wireDecode.
-        #expect(throws: ProtocolError.self) {
-            _ = try Answer.decode(Data([0x1A, 0x01, 0x01]))
-        }
         do {
             _ = try Answer.decode(Data([0x1A, 0x01, 0x01]))
             Issue.record("expected wireDecode")
@@ -372,6 +421,14 @@ private func roundTripMessage(
             Issue.record("expected wireDecode")
         } catch {
             #expect(refusalRule(for: error) == .wireDecode)
+        }
+
+        // Unknown closed-enum value on Up.audio (field 11, wire 0: 0x58) and Up.mic (field 12: 0x60) -> unknownField.
+        #expect(throws: ProtocolError.unknownField) {
+            _ = try Up.decode(Data([0x58, 0x63]))
+        }
+        #expect(throws: ProtocolError.unknownField) {
+            _ = try Up.decode(Data([0x60, 0x63]))
         }
 
         // Framer compaction across >4 KiB of streamed frames.
@@ -408,79 +465,144 @@ private func roundTripMessage(
             _ = try AudioSamples(samples: 500)
         }
         #expect(AudioSamples.allCases.map(\.count) == [120, 240, 480, 960, 1920, 2880])
+
+        // PointerEvent, ScrollMove, ContinuousScroll, TextDelete, WatchState, StreamWish round-trips.
+        let p = try Point(x: 256, y: 512)
+        let events: [Up] = [
+            .pointer(.move(try PointerMove(at: p))),
+            .pointer(
+                .buttons(
+                    try PointerButtons(
+                        buttons: [ButtonChange(button: .primary, state: .pressed)],
+                        scroll: .continuous(.move(try ScrollMove(dx: 0, dy: -128, phase: .began)))))),
+            .pointer(.scroll(.continuous(.stop(.ended)))),
+            .pointer(.scroll(.continuous(.stop(.cancelled)))),
+            .textDelete(try TextDelete.make(before: 3, after: 0)),
+            .textDelete(try TextDelete.make(before: 0, after: 5)),
+            .textDelete(try TextDelete.make(before: 2, after: 4)),
+            .watch(.off),
+            .watch(.watching(.nothing)),
+            .watch(.watching(.through(42))),
+            .took(7),
+            .audio(.off),
+            .audio(.on),
+            .mic(.off),
+            .mic(.on),
+        ]
+        for up in events {
+            #expect(try Up.decode(up.encode()) == up)
+        }
+        #expect(throws: ProtocolError.scrollMoveEmpty) {
+            _ = try ScrollMove(dx: 0, dy: 0, phase: .began)
+        }
+        #expect(throws: ProtocolError.invalidLength("pointer_buttons.buttons")) {
+            _ = try PointerButtons(buttons: [])
+        }
+        #expect(throws: ProtocolError.outOfRange("text_delete.before")) {
+            _ = try TextDelete.make(before: 0, after: 0)
+        }
     }
 
     @Test func tabletFrameRoundTripAndStrictValidation() throws {
         let p = try Point(x: 12_800, y: 25_600)
-        let sample = try TabletSample(
-            at: p,
-            pressure: 32_768,
-            distance: 0,
-            tiltX256: -11_520,
-            tiltY256: 5_760,
-            rotation256: 92_159,
-            dtUs: 4_167)
+        let hover = TabletPose.hover(
+            try HoverPose(
+                at: p,
+                distance: 16_384,
+                tiltX256: -11_520,
+                tiltY256: 5_760,
+                rotation256: 92_159,
+                dtUs: 0))
+        let contact = TabletPose.contact(
+            try ContactPose(
+                at: p,
+                pressure: 32_768,
+                tiltX256: -11_520,
+                tiltY256: 5_760,
+                rotation256: 92_159,
+                dtUs: 4_167))
 
-        // ProximityIn (pen & eraser), Motion (64 samples + tip + 3 buttons), ProximityOut.
+        // ProximityIn (pen & eraser, hover & contact), Update (poses & buttons), ProximityOut, Gesture.
         for tool in TabletTool.allCases {
-            let proxIn = Up.tablet(.proximityIn(TabletProximityIn(tool: tool, pose: sample)))
-            let encoded = proxIn.encode()
-            #expect(try Up.decode(encoded) == proxIn)
-            let fromPage = FromPage.up(proxIn)
-            #expect(try FromPage.decode(fromPage.encode()) == fromPage)
+            for pose in [hover, contact] {
+                let proxIn = Up.tablet(.proximityIn(TabletProximityIn(tool: tool, pose: pose)))
+                let encoded = proxIn.encode()
+                #expect(try Up.decode(encoded) == proxIn)
+                let fromPage = FromPage.up(proxIn)
+                #expect(try FromPage.decode(fromPage.encode()) == fromPage)
+            }
         }
 
-        let batch64 = Array(repeating: sample, count: TabletMotion.maxSamples)
-        let motion = Up.tablet(
-            .motion(
-                try TabletMotion(
-                    samples: batch64,
-                    tip: .down,
-                    buttons: [
-                        TabletButtonChange(button: .stylus, state: .pressed),
-                        TabletButtonChange(button: .stylus2, state: .released),
-                        TabletButtonChange(button: .stylus3, state: .pressed),
-                    ])))
-        #expect(try Up.decode(motion.encode()) == motion)
+        let batch64 = Array(repeating: contact, count: TabletPoses.maxPoses)
+        let posesUpdate = Up.tablet(
+            .update(
+                .poses(
+                    try TabletPoses(
+                        poses: batch64,
+                        buttons: [
+                            TabletButtonChange(button: .stylus, state: .pressed),
+                            TabletButtonChange(button: .stylus2, state: .released),
+                            TabletButtonChange(button: .stylus3, state: .pressed),
+                        ]))))
+        #expect(try Up.decode(posesUpdate.encode()) == posesUpdate)
+
+        let buttonsUpdate = Up.tablet(
+            .update(
+                .buttons(
+                    try TabletButtons(buttons: [
+                        TabletButtonChange(button: .stylus, state: .released)
+                    ]))))
+        #expect(try Up.decode(buttonsUpdate.encode()) == buttonsUpdate)
 
         let proxOut = Up.tablet(.proximityOut)
         #expect(try Up.decode(proxOut.encode()) == proxOut)
 
+        let doubleTap = Up.tablet(.gesture(.doubleTap))
+        #expect(try Up.decode(doubleTap.encode()) == doubleTap)
+
         // Domain boundary refusals.
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.tilt_x_256")) {
-            _ = try TabletSample(at: p, tiltX256: 23_041)
+        #expect(throws: ProtocolError.outOfRange("hover_pose.distance")) {
+            _ = try HoverPose(at: p, distance: 65_536)
         }
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.tilt_x_256")) {
-            _ = try TabletSample(at: p, tiltX256: -23_041)
+        #expect(throws: ProtocolError.outOfRange("contact_pose.pressure")) {
+            _ = try ContactPose(at: p, pressure: 65_536)
         }
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.tilt_y_256")) {
-            _ = try TabletSample(at: p, tiltY256: 23_041)
+        #expect(throws: ProtocolError.outOfRange("contact_pose.tilt_x_256")) {
+            _ = try ContactPose(at: p, tiltX256: 23_041)
         }
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.rotation_256")) {
-            _ = try TabletSample(at: p, rotation256: 92_160)
+        #expect(throws: ProtocolError.outOfRange("contact_pose.tilt_x_256")) {
+            _ = try ContactPose(at: p, tiltX256: -23_041)
         }
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.dt_us")) {
-            _ = try TabletSample(at: p, dtUs: 100_001)
+        #expect(throws: ProtocolError.outOfRange("hover_pose.tilt_y_256")) {
+            _ = try HoverPose(at: p, tiltY256: 23_041)
         }
-        #expect(throws: ProtocolError.tabletMotionEmpty) {
-            _ = try TabletMotion()
+        #expect(throws: ProtocolError.outOfRange("contact_pose.rotation_256")) {
+            _ = try ContactPose(at: p, rotation256: 92_160)
+        }
+        #expect(throws: ProtocolError.outOfRange("hover_pose.dt_us")) {
+            _ = try HoverPose(at: p, dtUs: 100_001)
+        }
+        #expect(throws: ProtocolError.invalidLength("tablet_poses.poses")) {
+            _ = try TabletPoses(poses: [])
+        }
+        #expect(throws: ProtocolError.invalidLength("tablet_poses.poses")) {
+            _ = try TabletPoses(poses: Array(repeating: contact, count: 65))
+        }
+        #expect(throws: ProtocolError.invalidLength("tablet_buttons.buttons")) {
+            _ = try TabletButtons(buttons: [])
         }
         #expect(throws: ProtocolError.tabletButtonsUnique) {
-            _ = try TabletMotion(buttons: [
+            _ = try TabletButtons(buttons: [
                 TabletButtonChange(button: .stylus, state: .pressed),
                 TabletButtonChange(button: .stylus, state: .released),
             ])
         }
-        #expect(throws: ProtocolError.invalidLength("tablet_motion.samples")) {
-            _ = try TabletMotion(samples: Array(repeating: sample, count: 65))
-        }
 
-        // Wire-level refusals: out-of-range uint32 pressure (65536), distance (65536),
-        // missing oneof on TabletFrame, and unknown closed enum on TabletTool.
-        var badPressure = Skiff_TabletSample()
+        // Wire-level refusals: out-of-range uint32 pressure (65536), missing oneof on TabletFrame,
+        // and unknown closed enum on TabletProximityIn.tool and TabletFrame.gesture.
+        var badPressure = Skiff_ContactPose()
         badPressure.at = Skiff_Point.with { $0.x = 0; $0.y = 0 }
         badPressure.pressure = 65_536
-        badPressure.distance = 0
         badPressure.tiltX256 = 0
         badPressure.tiltY256 = 0
         badPressure.rotation256 = 0
@@ -489,10 +611,10 @@ private func roundTripMessage(
         badUp.tablet = Skiff_TabletFrame.with {
             $0.proximityIn = Skiff_TabletProximityIn.with {
                 $0.tool = .pen
-                $0.pose = badPressure
+                $0.pose = Skiff_TabletPose.with { $0.contact = badPressure }
             }
         }
-        #expect(throws: ProtocolError.outOfRange("tablet_sample.pressure")) {
+        #expect(throws: ProtocolError.outOfRange("contact_pose.pressure")) {
             _ = try Up.decode(try badUp.serializedData())
         }
 
@@ -503,12 +625,18 @@ private func roundTripMessage(
         }
 
         // Unknown closed-enum value on TabletProximityIn.tool (field 1, value 99) -> unknownField.
-        // Tag for Up.tablet (field 15, wire 2) = (15 << 3) | 2 = 0x7A.
+        // Tag for Up.tablet (field 14, wire 2) = (14 << 3) | 2 = 0x72.
         // Inside TabletFrame: proximity_in (field 1, wire 2) = 0x0A.
         // Inside TabletProximityIn: tool = 99 -> 0x08, 0x63.
-        let unknownToolWire = Data([0x7A, 0x04, 0x0A, 0x02, 0x08, 0x63])
+        let unknownToolWire = Data([0x72, 0x04, 0x0A, 0x02, 0x08, 0x63])
         #expect(throws: ProtocolError.unknownField) {
             _ = try Up.decode(unknownToolWire)
+        }
+
+        // Unknown closed-enum value on TabletFrame.gesture (field 4, wire 0: 0x20, value 99) -> unknownField.
+        let unknownGestureWire = Data([0x72, 0x02, 0x20, 0x63])
+        #expect(throws: ProtocolError.unknownField) {
+            _ = try Up.decode(unknownGestureWire)
         }
     }
 }

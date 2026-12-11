@@ -1,4 +1,4 @@
-//! Deterministic refused conformance vectors covering all 28 `RefusalRule`s.
+//! Deterministic refused conformance vectors covering all 25 `RefusalRule`s.
 //! Every vector violates exactly one rule so refusal classification is order-independent.
 
 use super::{append_bytes_field, append_varint_field, refused_framed_case, refused_msg_case};
@@ -24,10 +24,13 @@ fn wrap_up(is: oneof::up::Is) -> Vec<u8> {
     .encode_to_vec()
 }
 
-fn wrap_opening_link(url: &str) -> Vec<u8> {
+fn wrap_opening_url(raw: &str) -> Vec<u8> {
     pb::Opening {
-        is: Some(oneof::opening::Is::from(pb::Link {
-            url: Some(url.to_owned()),
+        is: Some(oneof::opening::Is::from(pb::OpenTarget {
+            kind: Some(oneof::open_target::Kind::from(pb::Url {
+                raw: Some(raw.to_owned()),
+                ..Default::default()
+            })),
             ..Default::default()
         })),
         ..Default::default()
@@ -35,10 +38,20 @@ fn wrap_opening_link(url: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
+fn wrap_up_scroll(kind: oneof::scroll::Kind) -> Vec<u8> {
+    wrap_up(oneof::up::Is::from(pb::PointerEvent {
+        is: Some(oneof::pointer_event::Is::from(pb::Scroll {
+            kind: Some(kind),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }))
+}
+
 pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     use fpb::MessageKind as K;
     use fpb::RefusalRule as R;
-    let mut v = Vec::with_capacity(96);
+    let mut v = Vec::with_capacity(110);
 
     // 1. TRUNCATED
     v.push(refused_framed_case(
@@ -157,14 +170,16 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     }
     .encode_to_vec();
     append_varint_field(9, 1, &mut point_unk_inner);
-    let mut pf_unk = Vec::new();
-    append_bytes_field(1, &point_unk_inner, &mut pf_unk);
-    let mut up_pf_unk = Vec::new();
-    append_bytes_field(1, &pf_unk, &mut up_pf_unk);
+    let mut pm_unk = Vec::new();
+    append_bytes_field(1, &point_unk_inner, &mut pm_unk);
+    let mut pe_unk = Vec::new();
+    append_bytes_field(1, &pm_unk, &mut pe_unk);
+    let mut up_pe_unk = Vec::new();
+    append_bytes_field(1, &pe_unk, &mut up_pe_unk);
     v.push(refused_msg_case(
         "refused/unknown/nested_point",
         K::MESSAGE_KIND_UP,
-        up_pf_unk,
+        up_pe_unk,
         R::REFUSAL_RULE_UNKNOWN_FIELD,
     ));
 
@@ -191,24 +206,50 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_UNKNOWN_FIELD,
     ));
 
-    let mut bad_cs = pb::ContinuousScroll {
+    let mut up_bad_stream_wish = Vec::new();
+    append_varint_field(11, 99, &mut up_bad_stream_wish); // unknown StreamWish
+    v.push(refused_msg_case(
+        "refused/unknown/enum_stream_wish",
+        K::MESSAGE_KIND_UP,
+        up_bad_stream_wish,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
+
+    let mut bad_sm = pb::ScrollMove {
         dx: Some(10),
         dy: Some(0),
         phase: None,
         ..Default::default()
     }
     .encode_to_vec();
-    append_varint_field(3, 99, &mut bad_cs); // unknown ScrollPhase
+    append_varint_field(3, 99, &mut bad_sm); // unknown ScrollMovePhase
+    let mut bad_cs = Vec::new();
+    append_bytes_field(1, &bad_sm, &mut bad_cs);
     let mut bad_scroll = Vec::new();
     append_bytes_field(1, &bad_cs, &mut bad_scroll);
-    let mut bad_pf_scroll = Vec::new();
-    append_bytes_field(3, &bad_scroll, &mut bad_pf_scroll);
+    let mut bad_pe = Vec::new();
+    append_bytes_field(3, &bad_scroll, &mut bad_pe);
     let mut up_bad_phase = Vec::new();
-    append_bytes_field(1, &bad_pf_scroll, &mut up_bad_phase);
+    append_bytes_field(1, &bad_pe, &mut up_bad_phase);
     v.push(refused_msg_case(
-        "refused/unknown/enum_scroll_phase",
+        "refused/unknown/enum_scroll_move_phase",
         K::MESSAGE_KIND_UP,
         up_bad_phase,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
+
+    let mut bad_cs_stop = Vec::new();
+    append_varint_field(2, 99, &mut bad_cs_stop); // unknown ScrollStop
+    let mut bad_scroll_stop = Vec::new();
+    append_bytes_field(1, &bad_cs_stop, &mut bad_scroll_stop);
+    let mut bad_pe_stop = Vec::new();
+    append_bytes_field(3, &bad_scroll_stop, &mut bad_pe_stop);
+    let mut up_bad_stop = Vec::new();
+    append_bytes_field(1, &bad_pe_stop, &mut up_bad_stop);
+    v.push(refused_msg_case(
+        "refused/unknown/enum_scroll_stop",
+        K::MESSAGE_KIND_UP,
+        up_bad_stop,
         R::REFUSAL_RULE_UNKNOWN_FIELD,
     ));
 
@@ -284,6 +325,29 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_MISSING_ONEOF,
     ));
     v.push(refused_msg_case(
+        "refused/missing_oneof/open_target",
+        K::MESSAGE_KIND_OPENING,
+        pb::Opening {
+            is: Some(oneof::opening::Is::from(pb::OpenTarget::default())),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/surface_action",
+        K::MESSAGE_KIND_OPENING,
+        pb::Opening {
+            is: Some(oneof::opening::Is::from(pb::OpenTarget {
+                kind: Some(oneof::open_target::Kind::from(pb::SurfaceAction::default())),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
         "refused/missing_oneof/cursor",
         K::MESSAGE_KIND_DOWN,
         wrap_down(oneof::down::Is::from(pb::Cursor::default())),
@@ -296,18 +360,36 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_MISSING_ONEOF,
     ));
     v.push(refused_msg_case(
-        "refused/missing_oneof/audio_wish",
+        "refused/missing_oneof/watch_state",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::AudioWish::default())),
+        wrap_up(oneof::up::Is::from(pb::WatchState::default())),
         R::REFUSAL_RULE_MISSING_ONEOF,
     ));
     v.push(refused_msg_case(
         "refused/missing_oneof/holds",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::Watch {
-            holds: MessageField::some(pb::Holds::default()),
+        wrap_up(oneof::up::Is::from(pb::WatchState {
+            is: Some(oneof::watch_state::Is::from(pb::Holds::default())),
             ..Default::default()
         })),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/pointer_event",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::PointerEvent::default())),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/continuous_scroll",
+        K::MESSAGE_KIND_UP,
+        wrap_up_scroll(oneof::scroll::Kind::from(pb::ContinuousScroll::default())),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/text_delete",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TextDelete::default())),
         R::REFUSAL_RULE_MISSING_ONEOF,
     ));
     v.push(refused_msg_case(
@@ -432,29 +514,29 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     v.push(refused_msg_case(
         "refused/out_of_range/point_x_too_large",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame {
-            at: MessageField::some(pb::Point {
-                x: Some(Point::MAX + 1),
-                y: Some(0),
+        wrap_up(oneof::up::Is::from(pb::PointerEvent {
+            is: Some(oneof::pointer_event::Is::from(pb::PointerMove {
+                at: MessageField::some(pb::Point {
+                    x: Some(Point::MAX + 1),
+                    y: Some(0),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         })),
         R::REFUSAL_RULE_OUT_OF_RANGE,
     ));
     v.push(refused_msg_case(
-        "refused/out_of_range/continuous_scroll_dx_low",
+        "refused/out_of_range/scroll_move_dx_low",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame {
-            scroll: MessageField::some(pb::Scroll {
-                kind: Some(oneof::scroll::Kind::from(pb::ContinuousScroll {
-                    dx: Some(ContinuousScroll::MIN - 1),
-                    dy: Some(0),
-                    phase: None,
-                    ..Default::default()
-                })),
+        wrap_up_scroll(oneof::scroll::Kind::from(pb::ContinuousScroll {
+            is: Some(oneof::continuous_scroll::Is::from(pb::ScrollMove {
+                dx: Some(ScrollMove::MIN - 1),
+                dy: Some(0),
+                phase: None,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         })),
         R::REFUSAL_RULE_OUT_OF_RANGE,
@@ -462,15 +544,9 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
     v.push(refused_msg_case(
         "refused/out_of_range/discrete_scroll_dy_high",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame {
-            scroll: MessageField::some(pb::Scroll {
-                kind: Some(oneof::scroll::Kind::from(pb::DiscreteScroll {
-                    dx_120: Some(0),
-                    dy_120: Some(DiscreteScroll::MAX + 1),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }),
+        wrap_up_scroll(oneof::scroll::Kind::from(pb::DiscreteScroll {
+            dx_120: Some(0),
+            dy_120: Some(DiscreteScroll::MAX + 1),
             ..Default::default()
         })),
         R::REFUSAL_RULE_OUT_OF_RANGE,
@@ -492,11 +568,41 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_OUT_OF_RANGE,
     ));
     v.push(refused_msg_case(
+        "refused/out_of_range/text_delete_before_0",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TextDelete {
+            is: Some(oneof::text_delete::Is::Before(0)),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/text_delete_after_0",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TextDelete {
+            is: Some(oneof::text_delete::Is::After(0)),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
+        "refused/out_of_range/text_delete_both_after_0",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TextDelete {
+            is: Some(oneof::text_delete::Is::from(pb::TextDeleteRange {
+                before: Some(1),
+                after: Some(0),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_OUT_OF_RANGE,
+    ));
+    v.push(refused_msg_case(
         "refused/out_of_range/text_delete_before_1025",
         K::MESSAGE_KIND_UP,
         wrap_up(oneof::up::Is::from(pb::TextDelete {
-            before: Some(1025),
-            after: Some(0),
+            is: Some(oneof::text_delete::Is::Before(1025)),
             ..Default::default()
         })),
         R::REFUSAL_RULE_OUT_OF_RANGE,
@@ -642,9 +748,24 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_INVALID_LENGTH,
     ));
     v.push(refused_msg_case(
-        "refused/invalid_length/link_url_8193",
+        "refused/invalid_length/url_raw_empty",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link(&format!("https://example.com/{}", "a".repeat(8173))),
+        wrap_opening_url(""),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/url_raw_8193",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_url(&format!("https://example.com/{}", "a".repeat(8173))),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/pointer_buttons_empty",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::PointerEvent {
+            is: Some(oneof::pointer_event::Is::from(pb::PointerButtons::default())),
+            ..Default::default()
+        })),
         R::REFUSAL_RULE_INVALID_LENGTH,
     ));
 
@@ -847,140 +968,138 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_REPRESENTATION_TEXT,
     ));
 
-    // 17. LINK_SCHEME
+    // 17. URL_SCHEME
     v.push(refused_msg_case(
-        "refused/link_scheme/ftp",
+        "refused/url_scheme/ftp",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("ftp://example.com/file"),
-        R::REFUSAL_RULE_LINK_SCHEME,
+        wrap_opening_url("ftp://example.com/file"),
+        R::REFUSAL_RULE_URL_SCHEME,
     ));
     v.push(refused_msg_case(
-        "refused/link_scheme/javascript",
+        "refused/url_scheme/javascript",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("javascript:alert(1)"),
-        R::REFUSAL_RULE_LINK_SCHEME,
+        wrap_opening_url("javascript:alert(1)"),
+        R::REFUSAL_RULE_URL_SCHEME,
     ));
     v.push(refused_msg_case(
-        "refused/link_scheme/uppercase_https",
+        "refused/url_scheme/uppercase_https",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("HTTPS://example.com"),
-        R::REFUSAL_RULE_LINK_SCHEME,
+        wrap_opening_url("HTTPS://example.com"),
+        R::REFUSAL_RULE_URL_SCHEME,
     ));
 
-    // 18. LINK_URI
+    // 18. URL_INVALID
     v.push(refused_msg_case(
-        "refused/link_uri/space_in_path",
+        "refused/url_invalid/space_in_path",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("https://example.com/a b"),
-        R::REFUSAL_RULE_LINK_URI,
+        wrap_opening_url("https://example.com/a b"),
+        R::REFUSAL_RULE_URL_INVALID,
     ));
     v.push(refused_msg_case(
-        "refused/link_uri/unclosed_ipv6",
+        "refused/url_invalid/unclosed_ipv6",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("https://[::1/path"),
-        R::REFUSAL_RULE_LINK_URI,
+        wrap_opening_url("https://[::1/path"),
+        R::REFUSAL_RULE_URL_INVALID,
     ));
     v.push(refused_msg_case(
-        "refused/link_uri/bad_percent",
+        "refused/url_invalid/bad_percent",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("http://example.com/%ZZ"),
-        R::REFUSAL_RULE_LINK_URI,
+        wrap_opening_url("http://example.com/%ZZ"),
+        R::REFUSAL_RULE_URL_INVALID,
+    ));
+    v.push(refused_msg_case(
+        "refused/url_invalid/port_overflow",
+        K::MESSAGE_KIND_OPENING,
+        wrap_opening_url("http://example.com:65536/path"),
+        R::REFUSAL_RULE_URL_INVALID,
     ));
 
-    // 19. LINK_WITHOUT_HOST
+    // 19. URL_WITHOUT_HOST
     v.push(refused_msg_case(
-        "refused/link_without_host/empty",
+        "refused/url_without_host/empty",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("https://"),
-        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+        wrap_opening_url("https://"),
+        R::REFUSAL_RULE_URL_WITHOUT_HOST,
     ));
     v.push(refused_msg_case(
-        "refused/link_without_host/triple_slash",
+        "refused/url_without_host/triple_slash",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("https:///path"),
-        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+        wrap_opening_url("https:///path"),
+        R::REFUSAL_RULE_URL_WITHOUT_HOST,
     ));
     v.push(refused_msg_case(
-        "refused/link_without_host/port_only",
+        "refused/url_without_host/port_only",
         K::MESSAGE_KIND_OPENING,
-        wrap_opening_link("http://:8080/path"),
-        R::REFUSAL_RULE_LINK_WITHOUT_HOST,
+        wrap_opening_url("http://:8080/path"),
+        R::REFUSAL_RULE_URL_WITHOUT_HOST,
     ));
 
-    // 20. POINTER_EMPTY
-    v.push(refused_msg_case(
-        "refused/pointer_empty/empty_frame",
-        K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame::default())),
-        R::REFUSAL_RULE_POINTER_EMPTY,
-    ));
-
-    // 21. POINTER_BUTTONS_UNIQUE
+    // 20. POINTER_BUTTONS_UNIQUE
     v.push(refused_msg_case(
         "refused/pointer_buttons_unique/duplicate_primary",
         K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame {
-            buttons: vec![
-                pb::ButtonChange {
-                    button: Some(pb::Button::BUTTON_PRIMARY),
-                    state: Some(pb::ButtonState::BUTTON_STATE_PRESSED),
-                    ..Default::default()
-                },
-                pb::ButtonChange {
-                    button: Some(pb::Button::BUTTON_PRIMARY),
-                    state: Some(pb::ButtonState::BUTTON_STATE_RELEASED),
-                    ..Default::default()
-                },
-            ],
+        wrap_up(oneof::up::Is::from(pb::PointerEvent {
+            is: Some(oneof::pointer_event::Is::from(pb::PointerButtons {
+                buttons: vec![
+                    pb::ButtonChange {
+                        button: Some(pb::Button::BUTTON_PRIMARY),
+                        state: Some(pb::ButtonState::BUTTON_STATE_PRESSED),
+                        ..Default::default()
+                    },
+                    pb::ButtonChange {
+                        button: Some(pb::Button::BUTTON_PRIMARY),
+                        state: Some(pb::ButtonState::BUTTON_STATE_RELEASED),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
             ..Default::default()
         })),
         R::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE,
     ));
 
-    // 22. CONTINUOUS_SCROLL_EMPTY
+    // 21. SCROLL_MOVE_EMPTY
     for (label, phase) in [
         ("zero_no_phase", None),
-        ("zero_began", Some(pb::ScrollPhase::SCROLL_PHASE_BEGAN)),
-        ("zero_changed", Some(pb::ScrollPhase::SCROLL_PHASE_CHANGED)),
+        (
+            "zero_began",
+            Some(pb::ScrollMovePhase::SCROLL_MOVE_PHASE_BEGAN),
+        ),
+        (
+            "zero_changed",
+            Some(pb::ScrollMovePhase::SCROLL_MOVE_PHASE_CHANGED),
+        ),
     ] {
         v.push(refused_msg_case(
-            &format!("refused/continuous_scroll_empty/{label}"),
+            &format!("refused/scroll_move_empty/{label}"),
             K::MESSAGE_KIND_UP,
-            wrap_up(oneof::up::Is::from(pb::PointerFrame {
-                scroll: MessageField::some(pb::Scroll {
-                    kind: Some(oneof::scroll::Kind::from(pb::ContinuousScroll {
-                        dx: Some(0),
-                        dy: Some(0),
-                        phase,
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            R::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY,
-        ));
-    }
-
-    // 23. DISCRETE_SCROLL_EMPTY
-    v.push(refused_msg_case(
-        "refused/discrete_scroll_empty/zero",
-        K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::PointerFrame {
-            scroll: MessageField::some(pb::Scroll {
-                kind: Some(oneof::scroll::Kind::from(pb::DiscreteScroll {
-                    dx_120: Some(0),
-                    dy_120: Some(0),
+            wrap_up_scroll(oneof::scroll::Kind::from(pb::ContinuousScroll {
+                is: Some(oneof::continuous_scroll::Is::from(pb::ScrollMove {
+                    dx: Some(0),
+                    dy: Some(0),
+                    phase,
                     ..Default::default()
                 })),
                 ..Default::default()
-            }),
+            })),
+            R::REFUSAL_RULE_SCROLL_MOVE_EMPTY,
+        ));
+    }
+
+    // 22. DISCRETE_SCROLL_EMPTY
+    v.push(refused_msg_case(
+        "refused/discrete_scroll_empty/zero",
+        K::MESSAGE_KIND_UP,
+        wrap_up_scroll(oneof::scroll::Kind::from(pb::DiscreteScroll {
+            dx_120: Some(0),
+            dy_120: Some(0),
             ..Default::default()
         })),
         R::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY,
     ));
 
-    // 24. TEXT_COMMIT_NUL
+    // 23. TEXT_COMMIT_NUL
     v.push(refused_msg_case(
         "refused/text_commit_nul/embedded_nul",
         K::MESSAGE_KIND_UP,
@@ -991,19 +1110,7 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_TEXT_COMMIT_NUL,
     ));
 
-    // 25. TEXT_DELETE_EMPTY
-    v.push(refused_msg_case(
-        "refused/text_delete_empty/zero_zero",
-        K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::TextDelete {
-            before: Some(0),
-            after: Some(0),
-            ..Default::default()
-        })),
-        R::REFUSAL_RULE_TEXT_DELETE_EMPTY,
-    ));
-
-    // 26. AUDIO_SAMPLES
+    // 24. AUDIO_SAMPLES
     for bad in [0u32, 500u32] {
         v.push(refused_msg_case(
             &format!("refused/audio_samples/invalid_{bad}"),
@@ -1019,53 +1126,104 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         ));
     }
 
-    // Tablet bounds, required fields, unknown enum, and length checks
-    let valid_pb_sample = || pb::TabletSample {
+    // Tablet bounds, required fields, unknown enum, missing oneof, and length checks
+    let valid_pb_hover = || pb::HoverPose {
         at: MessageField::some(pb::Point {
             x: Some(256),
             y: Some(512),
             ..Default::default()
         }),
-        pressure: Some(1024),
-        distance: Some(0),
+        distance: Some(1024),
         tilt_x_256: Some(0),
         tilt_y_256: Some(0),
         rotation_256: Some(0),
         dt_us: Some(0),
         ..Default::default()
     };
+    let valid_pb_contact = || pb::ContactPose {
+        at: MessageField::some(pb::Point {
+            x: Some(256),
+            y: Some(512),
+            ..Default::default()
+        }),
+        pressure: Some(1024),
+        tilt_x_256: Some(0),
+        tilt_y_256: Some(0),
+        rotation_256: Some(0),
+        dt_us: Some(0),
+        ..Default::default()
+    };
+    let valid_pb_pose = || pb::TabletPose {
+        state: Some(oneof::tablet_pose::State::from(valid_pb_contact())),
+        ..Default::default()
+    };
+
     v.push(refused_msg_case(
         "refused/missing_oneof/tablet_frame",
         K::MESSAGE_KIND_UP,
         wrap_up(oneof::up::Is::from(pb::TabletFrame::default())),
         R::REFUSAL_RULE_MISSING_ONEOF,
     ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/tablet_update",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletUpdate::default())),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+    v.push(refused_msg_case(
+        "refused/missing_oneof/tablet_pose",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
+                tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
+                pose: MessageField::some(pb::TabletPose::default()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_MISSING_ONEOF,
+    ));
+
     let mut bad_tablet_tool_in = Vec::new();
     append_varint_field(1, 99, &mut bad_tablet_tool_in); // unknown TabletTool
-    append_bytes_field(
-        2,
-        &valid_pb_sample().encode_to_vec(),
-        &mut bad_tablet_tool_in,
-    );
+    append_bytes_field(2, &valid_pb_pose().encode_to_vec(), &mut bad_tablet_tool_in);
     let mut bad_tablet_frame = Vec::new();
     append_bytes_field(1, &bad_tablet_tool_in, &mut bad_tablet_frame);
     let mut up_bad_tablet_tool = Vec::new();
-    append_bytes_field(15, &bad_tablet_frame, &mut up_bad_tablet_tool);
+    append_bytes_field(14, &bad_tablet_frame, &mut up_bad_tablet_tool);
     v.push(refused_msg_case(
         "refused/unknown/enum_tablet_tool",
         K::MESSAGE_KIND_UP,
         up_bad_tablet_tool,
         R::REFUSAL_RULE_UNKNOWN_FIELD,
     ));
+
+    let mut bad_gesture_frame = Vec::new();
+    append_varint_field(4, 99, &mut bad_gesture_frame); // unknown TabletGesture
+    let mut up_bad_gesture = Vec::new();
+    append_bytes_field(14, &bad_gesture_frame, &mut up_bad_gesture);
+    v.push(refused_msg_case(
+        "refused/unknown/enum_tablet_gesture",
+        K::MESSAGE_KIND_UP,
+        up_bad_gesture,
+        R::REFUSAL_RULE_UNKNOWN_FIELD,
+    ));
+
     v.push(refused_msg_case(
         "refused/out_of_range/tablet_pressure_65536",
         K::MESSAGE_KIND_UP,
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
             event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
                 tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
-                pose: MessageField::some(pb::TabletSample {
-                    pressure: Some(65_536),
-                    ..valid_pb_sample()
+                pose: MessageField::some(pb::TabletPose {
+                    state: Some(oneof::tablet_pose::State::from(pb::ContactPose {
+                        pressure: Some(65_536),
+                        ..valid_pb_contact()
+                    })),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1079,9 +1237,12 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
             event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
                 tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
-                pose: MessageField::some(pb::TabletSample {
-                    distance: Some(65_536),
-                    ..valid_pb_sample()
+                pose: MessageField::some(pb::TabletPose {
+                    state: Some(oneof::tablet_pose::State::from(pb::HoverPose {
+                        distance: Some(65_536),
+                        ..valid_pb_hover()
+                    })),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1095,9 +1256,12 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
             event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
                 tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
-                pose: MessageField::some(pb::TabletSample {
-                    tilt_x_256: Some(TabletSample::MIN_TILT_256 - 1),
-                    ..valid_pb_sample()
+                pose: MessageField::some(pb::TabletPose {
+                    state: Some(oneof::tablet_pose::State::from(pb::HoverPose {
+                        tilt_x_256: Some(i32::from(HoverPose::MIN_TILT_256) - 1),
+                        ..valid_pb_hover()
+                    })),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1111,9 +1275,12 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
             event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
                 tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
-                pose: MessageField::some(pb::TabletSample {
-                    rotation_256: Some(TabletSample::MAX_ROTATION_256 + 1),
-                    ..valid_pb_sample()
+                pose: MessageField::some(pb::TabletPose {
+                    state: Some(oneof::tablet_pose::State::from(pb::ContactPose {
+                        rotation_256: Some(ContactPose::MAX_ROTATION_256 + 1),
+                        ..valid_pb_contact()
+                    })),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1127,9 +1294,12 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
             event: Some(oneof::tablet_frame::Event::from(pb::TabletProximityIn {
                 tool: Some(pb::TabletTool::TABLET_TOOL_PEN),
-                pose: MessageField::some(pb::TabletSample {
-                    dt_us: Some(TabletSample::MAX_DT_US + 1),
-                    ..valid_pb_sample()
+                pose: MessageField::some(pb::TabletPose {
+                    state: Some(oneof::tablet_pose::State::from(pb::HoverPose {
+                        dt_us: Some(HoverPose::MAX_DT_US + 1),
+                        ..valid_pb_hover()
+                    })),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1138,11 +1308,38 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_OUT_OF_RANGE,
     ));
     v.push(refused_msg_case(
-        "refused/invalid_length/tablet_motion_65_samples",
+        "refused/invalid_length/tablet_poses_empty",
         K::MESSAGE_KIND_UP,
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
-            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion {
-                samples: vec![valid_pb_sample(); TabletMotion::MAX_SAMPLES + 1],
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletUpdate {
+                is: Some(oneof::tablet_update::Is::from(pb::TabletPoses::default())),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/tablet_poses_65",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletUpdate {
+                is: Some(oneof::tablet_update::Is::from(pb::TabletPoses {
+                    poses: vec![valid_pb_pose(); TabletPoses::MAX_POSES + 1],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        R::REFUSAL_RULE_INVALID_LENGTH,
+    ));
+    v.push(refused_msg_case(
+        "refused/invalid_length/tablet_buttons_empty",
+        K::MESSAGE_KIND_UP,
+        wrap_up(oneof::up::Is::from(pb::TabletFrame {
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletUpdate {
+                is: Some(oneof::tablet_update::Is::from(pb::TabletButtons::default())),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1150,35 +1347,27 @@ pub(super) fn build_refused_cases() -> Vec<fpb::WireCase> {
         R::REFUSAL_RULE_INVALID_LENGTH,
     ));
 
-    // 27. TABLET_MOTION_EMPTY
-    v.push(refused_msg_case(
-        "refused/tablet_motion_empty/empty",
-        K::MESSAGE_KIND_UP,
-        wrap_up(oneof::up::Is::from(pb::TabletFrame {
-            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion::default())),
-            ..Default::default()
-        })),
-        R::REFUSAL_RULE_TABLET_MOTION_EMPTY,
-    ));
-
-    // 28. TABLET_BUTTONS_UNIQUE
+    // 25. TABLET_BUTTONS_UNIQUE
     v.push(refused_msg_case(
         "refused/tablet_buttons_unique/duplicate_stylus",
         K::MESSAGE_KIND_UP,
         wrap_up(oneof::up::Is::from(pb::TabletFrame {
-            event: Some(oneof::tablet_frame::Event::from(pb::TabletMotion {
-                buttons: vec![
-                    pb::TabletButtonChange {
-                        button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
-                        state: Some(pb::ButtonState::BUTTON_STATE_PRESSED),
-                        ..Default::default()
-                    },
-                    pb::TabletButtonChange {
-                        button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
-                        state: Some(pb::ButtonState::BUTTON_STATE_RELEASED),
-                        ..Default::default()
-                    },
-                ],
+            event: Some(oneof::tablet_frame::Event::from(pb::TabletUpdate {
+                is: Some(oneof::tablet_update::Is::from(pb::TabletButtons {
+                    buttons: vec![
+                        pb::TabletButtonChange {
+                            button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
+                            state: Some(pb::ButtonState::BUTTON_STATE_PRESSED),
+                            ..Default::default()
+                        },
+                        pb::TabletButtonChange {
+                            button: Some(pb::TabletButton::TABLET_BUTTON_STYLUS),
+                            state: Some(pb::ButtonState::BUTTON_STATE_RELEASED),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                })),
                 ..Default::default()
             })),
             ..Default::default()

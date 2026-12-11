@@ -16,8 +16,10 @@ use super::ffi::{
     CFDictionaryCreate, CFDictionaryRef, CFRelease, CFTypeRef, DispatchQueueRef, IOReturn,
 };
 use super::DisplayGeometry;
+pub use crate::backend::scale_fixed_to_u16 as scale_fixed_to_hid_u16;
 use crate::protocol::{
-    ButtonState, TabletButton, TabletFrame, TabletProximityIn, TabletSample, TabletTip, TabletTool,
+    ButtonState, TabletButton, TabletButtonChange, TabletFrame, TabletGesture, TabletPose,
+    TabletProximityIn, TabletTool, TabletUpdate,
 };
 use std::ffi::c_void;
 
@@ -230,22 +232,15 @@ pub struct HidPenState {
     /// Tip pressure (`0..=65535`).
     pub pressure: u16,
     /// X tilt in 1/256th degrees (`-23040..=23040`).
-    pub tilt_x_256: i32,
+    pub tilt_x_256: i16,
     /// Y tilt in 1/256th degrees (`-23040..=23040`).
-    pub tilt_y_256: i32,
+    pub tilt_y_256: i16,
     /// Barrel rotation in 1/256th degrees (`0..=92159`).
     pub rotation_256: u32,
 }
 
-/// Scales a 1/256th picture-pixel coordinate onto `[0, 65535]` HID logical axis space.
-pub fn scale_fixed_to_hid_u16(fixed_coord: u32, display_pixels: u32) -> u16 {
-    let max_fixed = u64::from(display_pixels.max(1)) * 256;
-    let clamped = u64::from(fixed_coord).min(max_fixed);
-    ((clamped * 65_535 + max_fixed / 2) / max_fixed).min(65_535) as u16
-}
-
 /// Converts 1/256th-degree tilt (`-23040..=23040`) to 0.01-degree HID tilt (`-9000..=9000`).
-pub fn tilt_256_to_centideg(tilt_256: i32) -> i16 {
+pub fn tilt_256_to_centideg(tilt_256: i16) -> i16 {
     let round = if tilt_256 >= 0 { 128 } else { -128 };
     ((i64::from(tilt_256) * 100 + round) / 256).clamp(-9000, 9000) as i16
 }
@@ -536,16 +531,31 @@ impl HidTablet {
         }
     }
 
-    fn apply_sample(&mut self, sample: &TabletSample, geom: DisplayGeometry) {
-        let at = sample.at();
+    fn apply_pose(&mut self, pose: &TabletPose, geom: DisplayGeometry) {
+        let at = pose.at();
         self.state.x_fixed = at.x();
         self.state.y_fixed = at.y();
         self.state.display_width = geom.width.max(1);
         self.state.display_height = geom.height.max(1);
-        self.state.pressure = sample.pressure();
-        self.state.tilt_x_256 = sample.tilt_x_256();
-        self.state.tilt_y_256 = sample.tilt_y_256();
-        self.state.rotation_256 = sample.rotation_256();
+        self.state.tip_down = pose.is_contact();
+        self.state.pressure = pose.pressure();
+        self.state.tilt_x_256 = pose.tilt_x_256();
+        self.state.tilt_y_256 = pose.tilt_y_256();
+        self.state.rotation_256 = pose.rotation_256();
+    }
+
+    fn apply_buttons(&mut self, buttons: &[TabletButtonChange]) {
+        for ch in buttons {
+            let pressed = match ch.state {
+                ButtonState::Released => false,
+                ButtonState::Pressed => true,
+            };
+            match ch.button {
+                TabletButton::Stylus => self.state.barrel_primary = pressed,
+                TabletButton::Stylus2 => self.state.barrel_secondary = pressed,
+                TabletButton::Stylus3 => {}
+            }
+        }
     }
 
     /// Injects one validated [`TabletFrame`] as one or more native USB HID Pen reports.
@@ -557,14 +567,12 @@ impl HidTablet {
                 }
                 self.state.in_range = true;
                 self.state.tool = Some(*tool);
-                self.state.tip_down = false;
                 self.state.barrel_primary = false;
                 self.state.barrel_secondary = false;
-                self.apply_sample(pose, geom);
+                self.apply_pose(pose, geom);
                 self.send_current();
             }
-            TabletFrame::Motion(motion) => {
-                let samples = motion.samples();
+            TabletFrame::Update(update) => {
                 if !self.state.in_range {
                     self.state.in_range = true;
                     self.state.tool = Some(TabletTool::Pen);
@@ -572,35 +580,52 @@ impl HidTablet {
                     self.state.barrel_primary = false;
                     self.state.barrel_secondary = false;
                 }
-                if let Some((last, intermediates)) = samples.split_last() {
-                    for s in intermediates {
-                        self.apply_sample(s, geom);
+                match update {
+                    TabletUpdate::Poses(tp) => {
+                        if let Some((last, intermediates)) = tp.poses().split_last() {
+                            for p in intermediates {
+                                self.apply_pose(p, geom);
+                                self.send_current();
+                            }
+                            self.apply_pose(last, geom);
+                        }
+                        self.apply_buttons(tp.buttons());
                         self.send_current();
                     }
-                    self.apply_sample(last, geom);
-                }
-                if let Some(tip) = motion.tip() {
-                    self.state.tip_down = match tip {
-                        TabletTip::Up => false,
-                        TabletTip::Down => true,
-                    };
-                }
-                for ch in motion.buttons() {
-                    let pressed = match ch.state {
-                        ButtonState::Released => false,
-                        ButtonState::Pressed => true,
-                    };
-                    match ch.button {
-                        TabletButton::Stylus => self.state.barrel_primary = pressed,
-                        TabletButton::Stylus2 => self.state.barrel_secondary = pressed,
-                        TabletButton::Stylus3 => {}
+                    TabletUpdate::Buttons(tb) => {
+                        self.state.display_width = geom.width.max(1);
+                        self.state.display_height = geom.height.max(1);
+                        self.apply_buttons(tb.buttons());
+                        self.send_current();
                     }
                 }
-                self.send_current();
             }
             TabletFrame::ProximityOut => {
                 self.release_all(geom);
             }
+            TabletFrame::Gesture(gesture) => match gesture {
+                TabletGesture::DoubleTap => {
+                    if self.state.barrel_secondary {
+                        return;
+                    }
+                    self.state.display_width = geom.width.max(1);
+                    self.state.display_height = geom.height.max(1);
+                    let synthetic_prox = !self.state.in_range;
+                    if synthetic_prox {
+                        self.state.in_range = true;
+                        self.state.tool = Some(TabletTool::Pen);
+                    }
+                    self.state.barrel_secondary = true;
+                    self.send_current();
+                    self.state.barrel_secondary = false;
+                    self.send_current();
+                    if synthetic_prox {
+                        self.state.in_range = false;
+                        self.state.tool = None;
+                        self.send_current();
+                    }
+                }
+            },
         }
     }
 

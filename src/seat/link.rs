@@ -58,7 +58,7 @@ impl Link {
         writer
     }
 
-    /// `Up::Watch(holds)`: transitions from ALL viewer states to `Watching(holds)`.
+    /// `Up::Watch(WatchState::Watching(holds))`: transitions from ALL viewer states to `Watching(holds)`.
     pub fn watch(&mut self, holds: Holds) {
         match self {
             Link::Unattached { watching } => *watching = Switch::On,
@@ -66,7 +66,7 @@ impl Link {
         }
     }
 
-    /// `Up::Unwatch`: stops watching while retaining held version.
+    /// `Up::Watch(WatchState::Off)`: stops watching while retaining held version.
     pub fn unwatch(&mut self) {
         match self {
             Link::Unattached { watching } => *watching = Switch::Off,

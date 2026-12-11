@@ -121,11 +121,28 @@ actor StandInDaemon {
     private func obey(_ up: Up) async {
         let before = desktop
         switch up {
-        case .pointer(let frame):
-            if let at = frame.at {
+        case .pointer(let event):
+            let at: Point?
+            let buttons: [ButtonChange]
+            let scroll: Scroll?
+            switch event {
+            case .move(let m):
+                at = m.at
+                buttons = m.buttons
+                scroll = m.scroll
+            case .buttons(let b):
+                at = nil
+                buttons = b.buttons
+                scroll = b.scroll
+            case .scroll(let s):
+                at = nil
+                buttons = []
+                scroll = s
+            }
+            if let at {
                 desktop.pointer = [Int(at.x >> 8), Int(at.y >> 8)]
             }
-            for change in frame.buttons {
+            for change in buttons {
                 let name = "\(change.button)"
                 desktop.buttons.removeAll { $0 == name }
                 if change.state == .pressed {
@@ -134,11 +151,13 @@ actor StandInDaemon {
                     desktop.presses += 1
                 }
             }
-            if let scroll = frame.scroll {
+            if let scroll {
                 switch scroll {
-                case .continuous(let c):
-                    desktop.scrolled[0] += Double(c.dx) / 256.0
-                    desktop.scrolled[1] += Double(c.dy) / 256.0
+                case .continuous(.move(let m)):
+                    desktop.scrolled[0] += Double(m.dx) / 256.0
+                    desktop.scrolled[1] += Double(m.dy) / 256.0
+                case .continuous(.stop):
+                    break
                 case .discrete(let d):
                     desktop.scrolled[0] += Double(d.dx120) / 120.0
                     desktop.scrolled[1] += Double(d.dy120) / 120.0
@@ -173,7 +192,7 @@ actor StandInDaemon {
             await checkCommandLine()
 
         case .textDelete(let del):
-            desktop.deleteBackward(del.before)
+            desktop.deleteBackward(del.beforeCount)
 
         case .display(let wish):
             let w = Int(wish.width)
@@ -185,16 +204,16 @@ actor StandInDaemon {
             desktop.width = w
             desktop.height = h
 
-        case .watch(let watch):
+        case .watch(.watching(let holds)):
             wanted = true
-            if watch.holds == .nothing { keyframe = true }
+            if holds == .nothing { keyframe = true }
             changed = true
 
-        case .unwatch:
+        case .watch(.off):
             wanted = false
 
-        case .took(let took):
-            if case .untaken(took.version) = sent { sent = .taken }
+        case .took(let version):
+            if case .untaken(version) = sent { sent = .taken }
 
         case .selection, .audio, .mic, .micPacket, .tablet:
             break

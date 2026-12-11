@@ -5,7 +5,7 @@
 import type { FromWorker, ToWorker, WorkerStatus } from '../messages.ts';
 import { describeEnd, isTerminalEnd } from '../session/state.ts';
 import { Meter, type Stats } from '../stats.ts';
-import type { Up } from '../wire/types.ts';
+import type { OpenTarget, Up } from '../wire/types.ts';
 import { anchor, button, el, textarea, type ClientHost } from './app.ts';
 import { createAudio } from './audio.ts';
 import { createClipboard } from './clipboard.ts';
@@ -101,10 +101,24 @@ function main(): void {
 	const audio = createAudio(host);
 	const mic = createMic(host);
 
+	let surfaceTab: Window | null = null;
+
 	const hideLinkBanner = (): void => {
 		linkBanner.classList.remove('show');
 		linkAnchor.removeAttribute('href');
 		linkAnchor.textContent = '';
+	};
+
+	const showLinkBanner = (
+		url: string,
+		target: '_blank' | 'skiff-surface'
+	): void => {
+		linkAnchor.href = url;
+		linkAnchor.target = target;
+		linkAnchor.rel = 'noopener noreferrer';
+		linkAnchor.textContent = url;
+		linkAnchor.title = url;
+		linkBanner.classList.add('show');
 	};
 
 	linkBanner.addEventListener('pointerdown', (e) => e.stopPropagation());
@@ -118,14 +132,71 @@ function main(): void {
 		kbd.focus({ preventScroll: true });
 	});
 
-	function openLink(url: string): void {
-		if (!url.startsWith('https://') && !url.startsWith('http://')) return;
-		const opened = window.open(url, '_blank', 'noopener,noreferrer');
-		if (opened === null) {
-			linkAnchor.href = url;
-			linkAnchor.textContent = url;
-			linkAnchor.title = url;
-			linkBanner.classList.add('show');
+	function dismissSurfaceTab(): void {
+		if (surfaceTab !== null) {
+			try {
+				if (!surfaceTab.closed) surfaceTab.close();
+			} catch {
+				// Ignore cross-origin errors when closing the companion tab.
+			}
+			surfaceTab = null;
+		}
+		hideLinkBanner();
+	}
+
+	function handleOpenTarget(target: OpenTarget): void {
+		switch (target.kind) {
+			case 'external': {
+				const { url } = target;
+				if (!url.startsWith('https://') && !url.startsWith('http://')) return;
+				const opened = window.open(url, '_blank', 'noopener,noreferrer');
+				if (opened === null) {
+					showLinkBanner(url, '_blank');
+				} else {
+					hideLinkBanner();
+				}
+				return;
+			}
+			case 'surface': {
+				switch (target.action.is) {
+					case 'show': {
+						const { url } = target.action;
+						if (!url.startsWith('https://') && !url.startsWith('http://')) {
+							return;
+						}
+						if (surfaceTab !== null) {
+							try {
+								if (!surfaceTab.closed) {
+									surfaceTab.location.href = url;
+									surfaceTab.focus();
+									hideLinkBanner();
+									return;
+								}
+							} catch {
+								// Fall through to named window.open if cross-origin access throws.
+							}
+							surfaceTab = null;
+						}
+						const opened = window.open(url, 'skiff-surface');
+						if (opened !== null) {
+							surfaceTab = opened;
+							try {
+								opened.focus();
+							} catch {
+								// Ignore cross-origin focus errors.
+							}
+							hideLinkBanner();
+						} else {
+							showLinkBanner(url, 'skiff-surface');
+						}
+						return;
+					}
+					case 'dismiss': {
+						dismissSurfaceTab();
+						return;
+					}
+				}
+			}
 		}
 	}
 
@@ -272,8 +343,8 @@ function main(): void {
 			case 'selection':
 				clipboard.onRemote(msg.selection);
 				return;
-			case 'link':
-				openLink(msg.url);
+			case 'openTarget':
+				handleOpenTarget(msg.target);
 				return;
 			case 'audioStatus':
 				audio.onStatus(msg.status);

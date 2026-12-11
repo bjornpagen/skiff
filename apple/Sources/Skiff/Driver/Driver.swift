@@ -189,7 +189,7 @@ public enum Driver {
                     case .micStatus(let status): await viewer.micStatus(status)
                     case .cursor(let cursor): await viewer.cursor(cursor)
                     case .selection(let selection): await viewer.selection(selection)
-                    case .link(let link): await viewer.link(link)
+                    case .openTarget(let target): await viewer.openTarget(target)
                     case .end(let end): return await finish(end)
                     }
                 }

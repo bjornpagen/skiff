@@ -3,10 +3,11 @@
 import type { End } from './session/state.ts';
 import type {
 	AudioStatus,
-	AudioWish,
 	Cursor,
 	DisplayWish,
+	OpenTarget,
 	Selection,
+	StreamWish,
 	Up,
 } from './wire/types.ts';
 
@@ -24,7 +25,7 @@ export type FromWorker =
 	| { readonly t: 'open'; readonly sessionId: number; readonly codec: string }
 	| { readonly t: 'cursor'; readonly cursor: Cursor }
 	| { readonly t: 'selection'; readonly selection: Selection }
-	| { readonly t: 'link'; readonly url: string }
+	| { readonly t: 'openTarget'; readonly target: OpenTarget }
 	| { readonly t: 'audioStatus'; readonly status: AudioStatus }
 	| { readonly t: 'micStatus'; readonly status: AudioStatus }
 	| { readonly t: 'log'; readonly message: string };
@@ -37,12 +38,12 @@ export type ToWorker =
 			readonly counts: Uint32Array;
 			readonly track: WritableStream<VideoFrame>;
 			readonly watch: boolean;
-			readonly audio: AudioWish;
+			readonly audio: StreamWish;
 			readonly display?: DisplayWish;
 	  }
 	| { readonly t: 'connect' }
 	| { readonly t: 'up'; readonly sessionId: number; readonly up: Up }
 	| { readonly t: 'display'; readonly wish: DisplayWish }
 	| { readonly t: 'watch'; readonly on: boolean }
-	| { readonly t: 'audio'; readonly wish: AudioWish }
+	| { readonly t: 'audio'; readonly wish: StreamWish }
 	| { readonly t: 'audioPort'; readonly port: MessagePort };

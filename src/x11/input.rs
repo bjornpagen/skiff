@@ -7,15 +7,16 @@ use super::keys::{
     caps_lock_active, plan_key, repeat_off, set_caps_lock, set_repeat, sync_locks, x_keycode,
     KeyStroke,
 };
-use super::pointer::{
-    point_to_x11, x11_button, DiscreteWheelAccumulator, ScrollAccumulator, SmoothScroll,
-};
+use super::pointer::{point_to_x11, x11_button, DiscreteWheelAccumulator, SmoothScroll};
 use super::text::{tap_strokes, ScratchKeymap};
+use crate::backend::{
+    FallbackPointerOp, ScrollAccumulator, TabletPointerFallback, NON_SHIFT_MODIFIERS,
+};
 use crate::event::{DesktopInput, Inject, Input};
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    Button, ButtonState, Key, KeyState, KeyboardEnter, PointerFrame, TabletButton, TabletFrame,
-    TabletTip, TextCommit, TextDelete,
+    Button, ButtonState, Key, KeyState, KeyboardEnter, PointerEvent, TabletFrame, TextCommit,
+    TextDelete,
 };
 use crate::uinput::{VirtualPointer, VirtualTablet};
 use std::collections::HashSet;
@@ -27,16 +28,6 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-/// Non-Shift modifier keys temporarily masked during `TextCommit`.
-const NON_SHIFT_MODIFIERS: [KeyUsage; 6] = [
-    KeyUsage::ControlLeft,
-    KeyUsage::ControlRight,
-    KeyUsage::AltLeft,
-    KeyUsage::AltRight,
-    KeyUsage::MetaLeft,
-    KeyUsage::MetaRight,
-];
-
 /// Algebraic X11 scroll strategy: uses the best mechanism available without requiring
 /// any patched Xorg server.
 enum ScrollMethod {
@@ -45,18 +36,11 @@ enum ScrollMethod {
     DiscreteButtons(DiscreteWheelAccumulator),
 }
 
-/// Core-pointer fallback state when `/dev/uinput` is unavailable (e.g. unprivileged container).
-#[derive(Default)]
-struct CorePointerTablet {
-    tip_down: bool,
-    stylus_down: [bool; 3],
-}
-
 /// Algebraic X11 stylus injection strategy: native kernel `/dev/uinput` tablet when
 /// accessible, or clean core-pointer motion + primary/secondary button mapping otherwise.
 enum TabletInjector {
     Uinput(VirtualTablet),
-    CorePointer(CorePointerTablet),
+    CorePointer(TabletPointerFallback),
 }
 
 struct Injector {
@@ -133,7 +117,7 @@ impl Injector {
                 log::info!(
                     "X11 /dev/uinput tablet unavailable ({e}); mapping stylus to core pointer"
                 );
-                TabletInjector::CorePointer(CorePointerTablet::default())
+                TabletInjector::CorePointer(TabletPointerFallback::new())
             }
         };
 
@@ -218,20 +202,23 @@ impl Injector {
         }
     }
 
-    fn handle_pointer(&mut self, frame: PointerFrame) {
+    fn handle_pointer(&mut self, event: PointerEvent) {
         self.drain_x11_events();
-        if let Some(pt) = frame.at() {
+        if let Some(pt) = event.at() {
             if (pt.x() >> 8) >= self.screen_w || (pt.y() >> 8) >= self.screen_h {
                 self.refresh_bounds();
             }
             let (x, y) = point_to_x11(pt, self.screen_w, self.screen_h);
             self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
         }
-        for ch in frame.buttons() {
-            let want = ch.state == ButtonState::Pressed;
+        for ch in event.buttons() {
+            let want = match ch.state {
+                ButtonState::Pressed => true,
+                ButtonState::Released => false,
+            };
             self.set_core_button(ch.button, want);
         }
-        if let Some(scroll) = frame.scroll() {
+        if let Some(scroll) = event.scroll() {
             if let Some((hx, vy)) = self.scroll.step(scroll) {
                 match &mut self.scroll_method {
                     ScrollMethod::Xi2Smooth(smooth) => {
@@ -257,83 +244,24 @@ impl Injector {
     fn handle_tablet(&mut self, frame: TabletFrame) {
         self.drain_x11_events();
         let (w, h) = (self.screen_w, self.screen_h);
-        match &mut self.tablet {
+        let ops = match &mut self.tablet {
             TabletInjector::Uinput(vt) => {
                 vt.inject(&frame, w, h);
+                return;
             }
-            TabletInjector::CorePointer(_) => {
-                self.handle_tablet_core_pointer(frame);
-            }
-        }
-    }
-
-    fn handle_tablet_core_pointer(&mut self, frame: TabletFrame) {
-        match frame {
-            TabletFrame::ProximityIn(prox) => {
-                let pt = prox.pose.at();
-                if (pt.x() >> 8) >= self.screen_w || (pt.y() >> 8) >= self.screen_h {
-                    self.refresh_bounds();
-                }
-                let (x, y) = point_to_x11(pt, self.screen_w, self.screen_h);
-                self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
-            }
-            TabletFrame::Motion(motion) => {
-                let samples = motion.samples();
-                if let Some((last, leading)) = samples.split_last() {
-                    for s in leading {
-                        let (x, y) = point_to_x11(s.at(), self.screen_w, self.screen_h);
-                        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
+            TabletInjector::CorePointer(fb) => fb.apply(&frame),
+        };
+        for op in ops {
+            match op {
+                FallbackPointerOp::Move(pt) => {
+                    if (pt.x() >> 8) >= self.screen_w || (pt.y() >> 8) >= self.screen_h {
+                        self.refresh_bounds();
                     }
-                    let (x, y) = point_to_x11(last.at(), self.screen_w, self.screen_h);
+                    let (x, y) = point_to_x11(pt, self.screen_w, self.screen_h);
                     self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y);
                 }
-                if let Some(tip) = motion.tip() {
-                    let down = match tip {
-                        TabletTip::Down => true,
-                        TabletTip::Up => false,
-                    };
-                    if let TabletInjector::CorePointer(state) = &mut self.tablet {
-                        state.tip_down = down;
-                    }
-                    self.set_core_button(Button::Primary, down);
-                }
-                for ch in motion.buttons() {
-                    let down = match ch.state {
-                        ButtonState::Pressed => true,
-                        ButtonState::Released => false,
-                    };
-                    let (idx, mapped) = match ch.button {
-                        TabletButton::Stylus => (0, Some(Button::Secondary)),
-                        TabletButton::Stylus2 => (1, Some(Button::Tertiary)),
-                        TabletButton::Stylus3 => (2, None),
-                    };
-                    if let TabletInjector::CorePointer(state) = &mut self.tablet {
-                        state.stylus_down[idx] = down;
-                    }
-                    if let Some(btn) = mapped {
-                        self.set_core_button(btn, down);
-                    }
-                }
-            }
-            TabletFrame::ProximityOut => {
-                let (release_tip, release_stylus, release_stylus2) =
-                    if let TabletInjector::CorePointer(state) = &mut self.tablet {
-                        let t = std::mem::take(&mut state.tip_down);
-                        let s0 = std::mem::take(&mut state.stylus_down[0]);
-                        let s1 = std::mem::take(&mut state.stylus_down[1]);
-                        state.stylus_down[2] = false;
-                        (t, s0, s1)
-                    } else {
-                        (false, false, false)
-                    };
-                if release_tip {
-                    self.set_core_button(Button::Primary, false);
-                }
-                if release_stylus {
-                    self.set_core_button(Button::Secondary, false);
-                }
-                if release_stylus2 {
-                    self.set_core_button(Button::Tertiary, false);
+                FallbackPointerOp::Button(btn, down) => {
+                    self.set_core_button(btn, down);
                 }
             }
         }
@@ -468,10 +396,10 @@ impl Injector {
     }
 
     fn handle_text_delete(&self, delete: TextDelete) {
-        for _ in 0..delete.before() {
+        for _ in 0..delete.before_count() {
             self.tap_usage(KeyUsage::Backspace);
         }
-        for _ in 0..delete.after() {
+        for _ in 0..delete.after_count() {
             self.tap_usage(KeyUsage::Delete);
         }
     }
@@ -494,10 +422,7 @@ impl Injector {
         }
         match &mut self.tablet {
             TabletInjector::Uinput(vt) => vt.release_all(),
-            TabletInjector::CorePointer(state) => {
-                state.tip_down = false;
-                state.stylus_down = [false; 3];
-            }
+            TabletInjector::CorePointer(fb) => fb.reset(),
         }
     }
 }

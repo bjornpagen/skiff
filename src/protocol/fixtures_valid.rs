@@ -20,7 +20,7 @@ fn cap_b() -> Capability {
 
 pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     use fpb::MessageKind as K;
-    let mut v = Vec::with_capacity(96);
+    let mut v = Vec::with_capacity(110);
 
     // --- Framed valid vectors ---
     v.push(valid_framed_case("valid/framed/empty", vec![]));
@@ -34,7 +34,7 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         vec![0x3C; 16_384],
     ));
 
-    // --- Opening (all 4 oneof arms) ---
+    // --- Opening (all 4 oneof arms + all OpenTarget / SurfaceAction arms) ---
     v.push(valid_roundtrip(
         "valid/opening/join",
         K::MESSAGE_KIND_OPENING,
@@ -51,19 +51,37 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         &Opening::Screenshot,
     ));
     v.push(valid_roundtrip(
-        "valid/opening/open_https",
+        "valid/opening/open_external_https",
         K::MESSAGE_KIND_OPENING,
-        &Opening::Open(Link::parse("https://example.com/path?q=1&b=2#frag").unwrap()),
+        &Opening::Open(OpenTarget::External(
+            Url::parse("https://example.com/path?q=1&b=2#frag").unwrap(),
+        )),
     ));
     v.push(valid_roundtrip(
-        "valid/opening/open_http_ipv6",
+        "valid/opening/open_external_http_ipv6",
         K::MESSAGE_KIND_OPENING,
-        &Opening::Open(Link::parse("http://[::1]:8080/test").unwrap()),
+        &Opening::Open(OpenTarget::External(
+            Url::parse("http://[::1]:8080/test").unwrap(),
+        )),
     ));
     v.push(valid_roundtrip(
-        "valid/opening/open_userinfo_pct",
+        "valid/opening/open_external_userinfo_pct",
         K::MESSAGE_KIND_OPENING,
-        &Opening::Open(Link::parse("https://user:pass@example.org/a%20b").unwrap()),
+        &Opening::Open(OpenTarget::External(
+            Url::parse("https://user:pass@example.org/a%20b").unwrap(),
+        )),
+    ));
+    v.push(valid_roundtrip(
+        "valid/opening/open_surface_show",
+        K::MESSAGE_KIND_OPENING,
+        &Opening::Open(OpenTarget::Surface(SurfaceAction::Show(
+            Url::parse("https://example.org/surface").unwrap(),
+        ))),
+    ));
+    v.push(valid_roundtrip(
+        "valid/opening/open_surface_dismiss",
+        K::MESSAGE_KIND_OPENING,
+        &Opening::Open(OpenTarget::Surface(SurfaceAction::Dismiss)),
     ));
 
     // --- Answer (all 4 oneof arms + both Told variants) ---
@@ -168,9 +186,23 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         ),
     ));
     v.push(valid_roundtrip(
-        "valid/down/link",
+        "valid/down/open_target_external",
         K::MESSAGE_KIND_DOWN,
-        &Down::Link(Link::parse("https://example.org/docs").unwrap()),
+        &Down::OpenTarget(OpenTarget::External(
+            Url::parse("https://example.org/docs").unwrap(),
+        )),
+    ));
+    v.push(valid_roundtrip(
+        "valid/down/open_target_surface_show",
+        K::MESSAGE_KIND_DOWN,
+        &Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
+            Url::parse("https://example.org/app").unwrap(),
+        ))),
+    ));
+    v.push(valid_roundtrip(
+        "valid/down/open_target_surface_dismiss",
+        K::MESSAGE_KIND_DOWN,
+        &Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Dismiss)),
     ));
     v.push(valid_roundtrip(
         "valid/down/ended_displaced",
@@ -251,30 +283,26 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         )),
     ));
 
-    // --- Up (all 15 oneof arms + all inner variants & edges) ---
+    // --- Up (all 14 oneof arms + all inner variants & edges) ---
     v.push(valid_roundtrip(
-        "valid/up/pointer_point_min",
+        "valid/up/pointer_move_point_min",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(PointerFrame::new(Some(Point::new(0, 0).unwrap()), vec![], None).unwrap()),
+        &Up::Pointer(PointerEvent::Move(
+            PointerMove::new(Point::new(0, 0).unwrap(), vec![], None).unwrap(),
+        )),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_point_max",
+        "valid/up/pointer_move_point_max",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                Some(Point::new(Point::MAX, Point::MAX).unwrap()),
-                vec![],
-                None,
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Move(
+            PointerMove::new(Point::new(Point::MAX, Point::MAX).unwrap(), vec![], None).unwrap(),
+        )),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_all_5_buttons",
+        "valid/up/pointer_buttons_all_5",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
+        &Up::Pointer(PointerEvent::Buttons(
+            PointerButtons::new(
                 vec![
                     ButtonChange {
                         button: Button::Primary,
@@ -300,85 +328,53 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
                 None,
             )
             .unwrap(),
-        ),
+        )),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_cont_extremes",
+        "valid/up/pointer_scroll_cont_move_extremes",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
-                vec![],
-                Some(Scroll::Continuous(
-                    ContinuousScroll::new(ContinuousScroll::MIN, ContinuousScroll::MAX, None)
-                        .unwrap(),
-                )),
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Scroll(Scroll::Continuous(
+            ContinuousScroll::Move(
+                ScrollMove::new(ScrollMove::MIN, ScrollMove::MAX, None).unwrap(),
+            ),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_cont_began",
+        "valid/up/pointer_scroll_cont_move_began",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
-                vec![],
-                Some(Scroll::Continuous(
-                    ContinuousScroll::new(0, 256, Some(ScrollPhase::Began)).unwrap(),
-                )),
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Scroll(Scroll::Continuous(
+            ContinuousScroll::Move(ScrollMove::new(0, 256, Some(ScrollMovePhase::Began)).unwrap()),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_cont_changed",
+        "valid/up/pointer_scroll_cont_move_changed",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
-                vec![],
-                Some(Scroll::Continuous(
-                    ContinuousScroll::new(-128, 0, Some(ScrollPhase::Changed)).unwrap(),
-                )),
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Scroll(Scroll::Continuous(
+            ContinuousScroll::Move(
+                ScrollMove::new(-128, 0, Some(ScrollMovePhase::Changed)).unwrap(),
+            ),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_cont_ended_zero",
+        "valid/up/pointer_scroll_cont_stop_ended",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
-                vec![],
-                Some(Scroll::Continuous(
-                    ContinuousScroll::new(0, 0, Some(ScrollPhase::Ended)).unwrap(),
-                )),
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Scroll(Scroll::Continuous(
+            ContinuousScroll::Stop(ScrollStop::Ended),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_cont_cancelled_zero",
+        "valid/up/pointer_scroll_cont_stop_cancelled",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                None,
-                vec![],
-                Some(Scroll::Continuous(
-                    ContinuousScroll::new(0, 0, Some(ScrollPhase::Cancelled)).unwrap(),
-                )),
-            )
-            .unwrap(),
-        ),
+        &Up::Pointer(PointerEvent::Scroll(Scroll::Continuous(
+            ContinuousScroll::Stop(ScrollStop::Cancelled),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/pointer_scroll_discrete_extremes",
+        "valid/up/pointer_move_buttons_discrete_extremes",
         K::MESSAGE_KIND_UP,
-        &Up::Pointer(
-            PointerFrame::new(
-                Some(Point::new(1024, 2048).unwrap()),
+        &Up::Pointer(PointerEvent::Move(
+            PointerMove::new(
+                Point::new(1024, 2048).unwrap(),
                 vec![ButtonChange {
                     button: Button::Primary,
                     state: ButtonState::Pressed,
@@ -388,7 +384,7 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
                 )),
             )
             .unwrap(),
-        ),
+        )),
     ));
     v.push(valid_roundtrip(
         "valid/up/keyboard_enter_empty",
@@ -477,17 +473,17 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     v.push(valid_roundtrip(
         "valid/up/text_delete_before",
         K::MESSAGE_KIND_UP,
-        &Up::TextDelete(TextDelete::new(1, 0).unwrap()),
+        &Up::TextDelete(TextDelete::before(1).unwrap()),
     ));
     v.push(valid_roundtrip(
         "valid/up/text_delete_after",
         K::MESSAGE_KIND_UP,
-        &Up::TextDelete(TextDelete::new(0, 1).unwrap()),
+        &Up::TextDelete(TextDelete::after(1).unwrap()),
     ));
     v.push(valid_roundtrip(
-        "valid/up/text_delete_max",
+        "valid/up/text_delete_both_max",
         K::MESSAGE_KIND_UP,
-        &Up::TextDelete(TextDelete::new(TextDelete::MAX_SIDE, TextDelete::MAX_SIDE).unwrap()),
+        &Up::TextDelete(TextDelete::both(TextDelete::MAX_SIDE, TextDelete::MAX_SIDE).unwrap()),
     ));
     v.push(valid_roundtrip(
         "valid/up/selection",
@@ -531,60 +527,54 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         ),
     ));
     v.push(valid_roundtrip(
+        "valid/up/watch_off",
+        K::MESSAGE_KIND_UP,
+        &Up::Watch(WatchState::Off),
+    ));
+    v.push(valid_roundtrip(
         "valid/up/watch_nothing",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch {
-            holds: Holds::Nothing,
-        }),
+        &Up::Watch(WatchState::Watching(Holds::Nothing)),
     ));
     v.push(valid_roundtrip(
         "valid/up/watch_through_0",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch {
-            holds: Holds::Through(0),
-        }),
+        &Up::Watch(WatchState::Watching(Holds::Through(0))),
     ));
     v.push(valid_roundtrip(
         "valid/up/watch_through_max",
         K::MESSAGE_KIND_UP,
-        &Up::Watch(Watch {
-            holds: Holds::Through(u32::MAX),
-        }),
-    ));
-    v.push(valid_roundtrip(
-        "valid/up/unwatch",
-        K::MESSAGE_KIND_UP,
-        &Up::Unwatch,
+        &Up::Watch(WatchState::Watching(Holds::Through(u32::MAX))),
     ));
     v.push(valid_roundtrip(
         "valid/up/took_0",
         K::MESSAGE_KIND_UP,
-        &Up::Took(Took { version: 0 }),
+        &Up::Took(0),
     ));
     v.push(valid_roundtrip(
         "valid/up/took_42",
         K::MESSAGE_KIND_UP,
-        &Up::Took(Took { version: 42 }),
+        &Up::Took(42),
     ));
     v.push(valid_roundtrip(
         "valid/up/audio_off",
         K::MESSAGE_KIND_UP,
-        &Up::Audio(AudioWish::Off),
+        &Up::Audio(StreamWish::Off),
     ));
     v.push(valid_roundtrip(
         "valid/up/audio_on",
         K::MESSAGE_KIND_UP,
-        &Up::Audio(AudioWish::On),
+        &Up::Audio(StreamWish::On),
     ));
     v.push(valid_roundtrip(
         "valid/up/mic_off",
         K::MESSAGE_KIND_UP,
-        &Up::Mic(MicWish::Off),
+        &Up::Mic(StreamWish::Off),
     ));
     v.push(valid_roundtrip(
         "valid/up/mic_on",
         K::MESSAGE_KIND_UP,
-        &Up::Mic(MicWish::On),
+        &Up::Mic(StreamWish::On),
     ));
     v.push(valid_roundtrip(
         "valid/up/mic_packet",
@@ -599,28 +589,30 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
             .unwrap(),
         ),
     ));
-    let tablet_hover_pose = TabletSample::new(
-        Point::new(64_000, 32_000).unwrap(),
-        0,
-        TabletSample::MAX_DISTANCE,
-        TabletSample::MIN_TILT_256,
-        TabletSample::MAX_TILT_256,
-        0,
-        0,
-    )
-    .unwrap();
-    let tablet_contact_pose = TabletSample::new(
-        Point::new(64_256, 32_512).unwrap(),
-        TabletSample::MAX_PRESSURE,
-        0,
-        1536,
-        -2048,
-        TabletSample::MAX_ROTATION_256,
-        4_167,
-    )
-    .unwrap();
+    let tablet_hover_pose = TabletPose::Hover(
+        HoverPose::new(
+            Point::new(64_000, 32_000).unwrap(),
+            HoverPose::MAX_DISTANCE,
+            HoverPose::MIN_TILT_256,
+            HoverPose::MAX_TILT_256,
+            0,
+            0,
+        )
+        .unwrap(),
+    );
+    let tablet_contact_pose = TabletPose::Contact(
+        ContactPose::new(
+            Point::new(64_256, 32_512).unwrap(),
+            ContactPose::MAX_PRESSURE,
+            1536,
+            -2048,
+            ContactPose::MAX_ROTATION_256,
+            4_167,
+        )
+        .unwrap(),
+    );
     v.push(valid_roundtrip(
-        "valid/up/tablet_proximity_in_pen",
+        "valid/up/tablet_proximity_in_pen_hover",
         K::MESSAGE_KIND_UP,
         &Up::Tablet(TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Pen,
@@ -628,7 +620,7 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         })),
     ));
     v.push(valid_roundtrip(
-        "valid/up/tablet_proximity_in_eraser",
+        "valid/up/tablet_proximity_in_eraser_contact",
         K::MESSAGE_KIND_UP,
         &Up::Tablet(TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Eraser,
@@ -636,53 +628,56 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
         })),
     ));
     v.push(valid_roundtrip(
-        "valid/up/tablet_motion_samples_and_tip_down",
+        "valid/up/tablet_update_poses_hover_to_contact",
         K::MESSAGE_KIND_UP,
-        &Up::Tablet(TabletFrame::Motion(
-            TabletMotion::new(
-                vec![tablet_hover_pose, tablet_contact_pose],
-                Some(TabletTip::Down),
-                vec![],
-            )
-            .unwrap(),
-        )),
+        &Up::Tablet(TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(vec![tablet_hover_pose, tablet_contact_pose], vec![]).unwrap(),
+        ))),
     ));
     v.push(valid_roundtrip(
-        "valid/up/tablet_motion_tip_up",
+        "valid/up/tablet_update_poses_with_button",
         K::MESSAGE_KIND_UP,
-        &Up::Tablet(TabletFrame::Motion(
-            TabletMotion::new(vec![], Some(TabletTip::Up), vec![]).unwrap(),
-        )),
-    ));
-    v.push(valid_roundtrip(
-        "valid/up/tablet_motion_all_3_buttons",
-        K::MESSAGE_KIND_UP,
-        &Up::Tablet(TabletFrame::Motion(
-            TabletMotion::new(
-                vec![],
-                None,
-                vec![
-                    TabletButtonChange {
-                        button: TabletButton::Stylus,
-                        state: ButtonState::Pressed,
-                    },
-                    TabletButtonChange {
-                        button: TabletButton::Stylus2,
-                        state: ButtonState::Released,
-                    },
-                    TabletButtonChange {
-                        button: TabletButton::Stylus3,
-                        state: ButtonState::Pressed,
-                    },
-                ],
+        &Up::Tablet(TabletFrame::Update(TabletUpdate::Poses(
+            TabletPoses::new(
+                vec![tablet_contact_pose],
+                vec![TabletButtonChange {
+                    button: TabletButton::Stylus,
+                    state: ButtonState::Pressed,
+                }],
             )
             .unwrap(),
-        )),
+        ))),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_update_buttons_all_3",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::Update(TabletUpdate::Buttons(
+            TabletButtons::new(vec![
+                TabletButtonChange {
+                    button: TabletButton::Stylus,
+                    state: ButtonState::Pressed,
+                },
+                TabletButtonChange {
+                    button: TabletButton::Stylus2,
+                    state: ButtonState::Released,
+                },
+                TabletButtonChange {
+                    button: TabletButton::Stylus3,
+                    state: ButtonState::Pressed,
+                },
+            ])
+            .unwrap(),
+        ))),
     ));
     v.push(valid_roundtrip(
         "valid/up/tablet_proximity_out",
         K::MESSAGE_KIND_UP,
         &Up::Tablet(TabletFrame::ProximityOut),
+    ));
+    v.push(valid_roundtrip(
+        "valid/up/tablet_gesture_double_tap",
+        K::MESSAGE_KIND_UP,
+        &Up::Tablet(TabletFrame::Gesture(TabletGesture::DoubleTap)),
     ));
 
     // --- LaneOpening & Frame ---

@@ -112,6 +112,9 @@ impl ::buffa::Enumeration for MessageKind {
         ]
     }
 }
+/// Tightened refusal vocabulary: empty PointerFrame, empty TabletMotion, empty TextDelete,
+/// and non-terminal zero-delta ContinuousScroll are now structurally unrepresentable or
+/// caught directly by MissingOneof / OutOfRange / InvalidLength.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
@@ -132,18 +135,15 @@ pub enum RefusalRule {
     REFUSAL_RULE_SELECTION_UNIQUE = 14i32,
     REFUSAL_RULE_SELECTION_TOO_LARGE = 15i32,
     REFUSAL_RULE_REPRESENTATION_TEXT = 16i32,
-    REFUSAL_RULE_LINK_SCHEME = 17i32,
-    REFUSAL_RULE_LINK_URI = 18i32,
-    REFUSAL_RULE_LINK_WITHOUT_HOST = 19i32,
-    REFUSAL_RULE_POINTER_EMPTY = 20i32,
-    REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 21i32,
-    REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY = 22i32,
-    REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 23i32,
-    REFUSAL_RULE_TEXT_COMMIT_NUL = 24i32,
-    REFUSAL_RULE_TEXT_DELETE_EMPTY = 25i32,
-    REFUSAL_RULE_AUDIO_SAMPLES = 26i32,
-    REFUSAL_RULE_TABLET_MOTION_EMPTY = 27i32,
-    REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 28i32,
+    REFUSAL_RULE_URL_SCHEME = 17i32,
+    REFUSAL_RULE_URL_INVALID = 18i32,
+    REFUSAL_RULE_URL_WITHOUT_HOST = 19i32,
+    REFUSAL_RULE_POINTER_BUTTONS_UNIQUE = 20i32,
+    REFUSAL_RULE_SCROLL_MOVE_EMPTY = 21i32,
+    REFUSAL_RULE_DISCRETE_SCROLL_EMPTY = 22i32,
+    REFUSAL_RULE_TEXT_COMMIT_NUL = 23i32,
+    REFUSAL_RULE_AUDIO_SAMPLES = 24i32,
+    REFUSAL_RULE_TABLET_BUTTONS_UNIQUE = 25i32,
 }
 impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TRUNCATED`]; `Debug` prints the variant name.
@@ -194,39 +194,30 @@ impl RefusalRule {
     ///Idiomatic alias for [`Self::REFUSAL_RULE_REPRESENTATION_TEXT`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const RepresentationText: Self = Self::REFUSAL_RULE_REPRESENTATION_TEXT;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_LINK_SCHEME`]; `Debug` prints the variant name.
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_URL_SCHEME`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const LinkScheme: Self = Self::REFUSAL_RULE_LINK_SCHEME;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_LINK_URI`]; `Debug` prints the variant name.
+    pub const UrlScheme: Self = Self::REFUSAL_RULE_URL_SCHEME;
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_URL_INVALID`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const LinkUri: Self = Self::REFUSAL_RULE_LINK_URI;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_LINK_WITHOUT_HOST`]; `Debug` prints the variant name.
+    pub const UrlInvalid: Self = Self::REFUSAL_RULE_URL_INVALID;
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_URL_WITHOUT_HOST`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const LinkWithoutHost: Self = Self::REFUSAL_RULE_LINK_WITHOUT_HOST;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_POINTER_EMPTY`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const PointerEmpty: Self = Self::REFUSAL_RULE_POINTER_EMPTY;
+    pub const UrlWithoutHost: Self = Self::REFUSAL_RULE_URL_WITHOUT_HOST;
     ///Idiomatic alias for [`Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const PointerButtonsUnique: Self = Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY`]; `Debug` prints the variant name.
+    ///Idiomatic alias for [`Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const ContinuousScrollEmpty: Self = Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY;
+    pub const ScrollMoveEmpty: Self = Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY;
     ///Idiomatic alias for [`Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const DiscreteScrollEmpty: Self = Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY;
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TEXT_COMMIT_NUL`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const TextCommitNul: Self = Self::REFUSAL_RULE_TEXT_COMMIT_NUL;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_TEXT_DELETE_EMPTY`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const TextDeleteEmpty: Self = Self::REFUSAL_RULE_TEXT_DELETE_EMPTY;
     ///Idiomatic alias for [`Self::REFUSAL_RULE_AUDIO_SAMPLES`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const AudioSamples: Self = Self::REFUSAL_RULE_AUDIO_SAMPLES;
-    ///Idiomatic alias for [`Self::REFUSAL_RULE_TABLET_MOTION_EMPTY`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const TabletMotionEmpty: Self = Self::REFUSAL_RULE_TABLET_MOTION_EMPTY;
     ///Idiomatic alias for [`Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const TabletButtonsUnique: Self = Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE;
@@ -255,24 +246,19 @@ impl ::buffa::Enumeration for RefusalRule {
             14i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_SELECTION_UNIQUE),
             15i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_SELECTION_TOO_LARGE),
             16i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_REPRESENTATION_TEXT),
-            17i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_SCHEME),
-            18i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_URI),
-            19i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_WITHOUT_HOST),
-            20i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_POINTER_EMPTY),
-            21i32 => {
+            17i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_URL_SCHEME),
+            18i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_URL_INVALID),
+            19i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_URL_WITHOUT_HOST),
+            20i32 => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE)
             }
+            21i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY),
             22i32 => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY)
-            }
-            23i32 => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY)
             }
-            24i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_COMMIT_NUL),
-            25i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_DELETE_EMPTY),
-            26i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_AUDIO_SAMPLES),
-            27i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_MOTION_EMPTY),
-            28i32 => {
+            23i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_COMMIT_NUL),
+            24i32 => ::core::option::Option::Some(Self::REFUSAL_RULE_AUDIO_SAMPLES),
+            25i32 => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
             }
             _ => ::core::option::Option::None,
@@ -299,23 +285,18 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_SELECTION_UNIQUE => "REFUSAL_RULE_SELECTION_UNIQUE",
             Self::REFUSAL_RULE_SELECTION_TOO_LARGE => "REFUSAL_RULE_SELECTION_TOO_LARGE",
             Self::REFUSAL_RULE_REPRESENTATION_TEXT => "REFUSAL_RULE_REPRESENTATION_TEXT",
-            Self::REFUSAL_RULE_LINK_SCHEME => "REFUSAL_RULE_LINK_SCHEME",
-            Self::REFUSAL_RULE_LINK_URI => "REFUSAL_RULE_LINK_URI",
-            Self::REFUSAL_RULE_LINK_WITHOUT_HOST => "REFUSAL_RULE_LINK_WITHOUT_HOST",
-            Self::REFUSAL_RULE_POINTER_EMPTY => "REFUSAL_RULE_POINTER_EMPTY",
+            Self::REFUSAL_RULE_URL_SCHEME => "REFUSAL_RULE_URL_SCHEME",
+            Self::REFUSAL_RULE_URL_INVALID => "REFUSAL_RULE_URL_INVALID",
+            Self::REFUSAL_RULE_URL_WITHOUT_HOST => "REFUSAL_RULE_URL_WITHOUT_HOST",
             Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE => {
                 "REFUSAL_RULE_POINTER_BUTTONS_UNIQUE"
             }
-            Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY => {
-                "REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY"
-            }
+            Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY => "REFUSAL_RULE_SCROLL_MOVE_EMPTY",
             Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY => {
                 "REFUSAL_RULE_DISCRETE_SCROLL_EMPTY"
             }
             Self::REFUSAL_RULE_TEXT_COMMIT_NUL => "REFUSAL_RULE_TEXT_COMMIT_NUL",
-            Self::REFUSAL_RULE_TEXT_DELETE_EMPTY => "REFUSAL_RULE_TEXT_DELETE_EMPTY",
             Self::REFUSAL_RULE_AUDIO_SAMPLES => "REFUSAL_RULE_AUDIO_SAMPLES",
-            Self::REFUSAL_RULE_TABLET_MOTION_EMPTY => "REFUSAL_RULE_TABLET_MOTION_EMPTY",
             Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE => {
                 "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE"
             }
@@ -371,23 +352,20 @@ impl ::buffa::Enumeration for RefusalRule {
             "REFUSAL_RULE_REPRESENTATION_TEXT" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_REPRESENTATION_TEXT)
             }
-            "REFUSAL_RULE_LINK_SCHEME" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_SCHEME)
+            "REFUSAL_RULE_URL_SCHEME" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_URL_SCHEME)
             }
-            "REFUSAL_RULE_LINK_URI" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_URI)
+            "REFUSAL_RULE_URL_INVALID" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_URL_INVALID)
             }
-            "REFUSAL_RULE_LINK_WITHOUT_HOST" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_LINK_WITHOUT_HOST)
-            }
-            "REFUSAL_RULE_POINTER_EMPTY" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_POINTER_EMPTY)
+            "REFUSAL_RULE_URL_WITHOUT_HOST" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_URL_WITHOUT_HOST)
             }
             "REFUSAL_RULE_POINTER_BUTTONS_UNIQUE" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE)
             }
-            "REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY)
+            "REFUSAL_RULE_SCROLL_MOVE_EMPTY" => {
+                ::core::option::Option::Some(Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY)
             }
             "REFUSAL_RULE_DISCRETE_SCROLL_EMPTY" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY)
@@ -395,14 +373,8 @@ impl ::buffa::Enumeration for RefusalRule {
             "REFUSAL_RULE_TEXT_COMMIT_NUL" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_COMMIT_NUL)
             }
-            "REFUSAL_RULE_TEXT_DELETE_EMPTY" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_TEXT_DELETE_EMPTY)
-            }
             "REFUSAL_RULE_AUDIO_SAMPLES" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_AUDIO_SAMPLES)
-            }
-            "REFUSAL_RULE_TABLET_MOTION_EMPTY" => {
-                ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_MOTION_EMPTY)
             }
             "REFUSAL_RULE_TABLET_BUTTONS_UNIQUE" => {
                 ::core::option::Option::Some(Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE)
@@ -428,17 +400,14 @@ impl ::buffa::Enumeration for RefusalRule {
             Self::REFUSAL_RULE_SELECTION_UNIQUE,
             Self::REFUSAL_RULE_SELECTION_TOO_LARGE,
             Self::REFUSAL_RULE_REPRESENTATION_TEXT,
-            Self::REFUSAL_RULE_LINK_SCHEME,
-            Self::REFUSAL_RULE_LINK_URI,
-            Self::REFUSAL_RULE_LINK_WITHOUT_HOST,
-            Self::REFUSAL_RULE_POINTER_EMPTY,
+            Self::REFUSAL_RULE_URL_SCHEME,
+            Self::REFUSAL_RULE_URL_INVALID,
+            Self::REFUSAL_RULE_URL_WITHOUT_HOST,
             Self::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE,
-            Self::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY,
+            Self::REFUSAL_RULE_SCROLL_MOVE_EMPTY,
             Self::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY,
             Self::REFUSAL_RULE_TEXT_COMMIT_NUL,
-            Self::REFUSAL_RULE_TEXT_DELETE_EMPTY,
             Self::REFUSAL_RULE_AUDIO_SAMPLES,
-            Self::REFUSAL_RULE_TABLET_MOTION_EMPTY,
             Self::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
         ]
     }
@@ -1265,10 +1234,6 @@ pub mod wire_case {
     pub use super::__buffa::oneof::wire_case::Input;
     #[doc(inline)]
     pub use super::__buffa::oneof::wire_case::Verdict;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::wire_case::Input as InputView;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::wire_case::Verdict as VerdictView;
 }
 /// ---------------------------------------------------------------------------
 /// Recorded AV1 streams (apple/Fixtures/av1.binpb).
@@ -2569,8 +2534,6 @@ pub mod session_event {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::session_event::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::session_event::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct LaneConnected {
@@ -2844,7 +2807,7 @@ impl ::buffa::Message for SessionAction {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
-                __buffa::oneof::session_action::Is::Link(x) => {
+                __buffa::oneof::session_action::Is::OpenTarget(x) => {
                     let __slot = __cache.reserve();
                     let inner = x.compute_size(__cache);
                     __cache.set(__slot, inner);
@@ -2941,7 +2904,7 @@ impl ::buffa::Message for SessionAction {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::session_action::Is::Link(x) => {
+                __buffa::oneof::session_action::Is::OpenTarget(x) => {
                     ::buffa::types::put_len_delimited_header(
                         10u32,
                         u64::from(__cache.consume_next()),
@@ -3153,7 +3116,7 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 if let ::core::option::Option::Some(
-                    __buffa::oneof::session_action::Is::Link(ref mut existing),
+                    __buffa::oneof::session_action::Is::OpenTarget(ref mut existing),
                 ) = self.is
                 {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
@@ -3161,7 +3124,7 @@ impl ::buffa::Message for SessionAction {
                     let mut val = ::core::default::Default::default();
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
-                        __buffa::oneof::session_action::Is::Link(
+                        __buffa::oneof::session_action::Is::OpenTarget(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -3204,8 +3167,6 @@ pub mod session_action {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::session_action::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::session_action::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct ConnectLane {

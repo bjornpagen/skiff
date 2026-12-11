@@ -1,14 +1,14 @@
 // Pure browser Pen / Stylus state machine mirroring the daemon's Tablet InputState:
 // OutOfProximity | InProximity(tool, tipDown, heldButtons).
 // Converts W3C PointerEvent (Level 2 tiltX/tiltY + Level 3 altitudeAngle/azimuthAngle,
-// pressure, twist, coalesced timestamps, barrel & eraser buttons) into schema-valid TabletFrames.
+// pressure, twist, coalesced timestamps, barrel & eraser buttons) into schema-valid TabletFrames
+// with HoverPose / ContactPose separating hover and contact by construction.
 
 import type {
 	TabletButton,
 	TabletButtonChange,
 	TabletFrame,
-	TabletSample,
-	TabletTip,
+	TabletPose,
 	TabletTool,
 } from '../wire/types.ts';
 import { clientToPoint, type Fit, type SurfaceRect } from './fit.ts';
@@ -27,7 +27,7 @@ const TABLET_BUTTON_BITS: readonly (readonly [number, TabletButton])[] = [
 	[8, 'stylus3'],
 ];
 
-/** Pure subset of W3C PointerEvent needed to produce a TabletSample. */
+/** Pure subset of W3C PointerEvent needed to produce a TabletPose. */
 export interface DomPenSample {
 	readonly clientX: number;
 	readonly clientY: number;
@@ -120,24 +120,17 @@ export function penRotation256(twist: number): number {
 	return Math.round(deg * 256) % TABLET_ROTATION_MOD;
 }
 
-/** Maps a batch of coalesced browser pen samples into schema-valid TabletSamples. */
-export function buildTabletSamples(
+/** Maps a batch of coalesced browser pen samples into schema-valid TabletPoses. */
+export function buildTabletPoses(
 	raw: readonly DomPenSample[],
 	fit: Fit,
 	rect: SurfaceRect,
-	tipDown: boolean
-): TabletSample[] {
-	const out: TabletSample[] = [];
+	contact: boolean
+): TabletPose[] {
+	const out: TabletPose[] = [];
 	for (let i = 0; i < raw.length; i++) {
 		const s = raw[i];
 		const at = clientToPoint(fit, s.clientX, s.clientY, rect);
-		const pressure = tipDown
-			? clampInt(
-					(Number.isFinite(s.pressure) ? s.pressure : 0) * MAX_TABLET_PRESSURE,
-					0,
-					MAX_TABLET_PRESSURE
-				)
-			: 0;
 		const [tiltX256, tiltY256] = penTilt256(s);
 		const rotation256 = penRotation256(s.twist);
 		const rawDtUs =
@@ -147,15 +140,32 @@ export function buildTabletSamples(
 					? (s.timeStamp - raw[i - 1].timeStamp) * 1000
 					: 0;
 		const dtUs = clampInt(rawDtUs, 0, MAX_TABLET_DT_US);
-		out.push({
-			at,
-			pressure,
-			distance: 0,
-			tiltX256,
-			tiltY256,
-			rotation256,
-			dtUs,
-		});
+		if (contact) {
+			const pressure = clampInt(
+				(Number.isFinite(s.pressure) ? s.pressure : 0) * MAX_TABLET_PRESSURE,
+				0,
+				MAX_TABLET_PRESSURE
+			);
+			out.push({
+				state: 'contact',
+				at,
+				pressure,
+				tiltX256,
+				tiltY256,
+				rotation256,
+				dtUs,
+			});
+		} else {
+			out.push({
+				state: 'hover',
+				at,
+				distance: 0,
+				tiltX256,
+				tiltY256,
+				rotation256,
+				dtUs,
+			});
+		}
 	}
 	return out;
 }
@@ -169,8 +179,9 @@ type Proximity =
 			readonly heldButtons: Set<TabletButton>;
 	  };
 
-function withZeroDt(sample: TabletSample): TabletSample {
-	return sample.dtUs === 0 ? sample : { ...sample, dtUs: 0 };
+function withZeroDt(pose: TabletPose): TabletPose {
+	if (pose.dtUs === 0) return pose;
+	return pose.state === 'hover' ? { ...pose, dtUs: 0 } : { ...pose, dtUs: 0 };
 }
 
 export class TabletState {
@@ -233,7 +244,7 @@ export class TabletState {
 		const wantedTipDown =
 			wantedTool === 'eraser' ? eraserActive || penTipActive : penTipActive;
 
-		const samples = buildTabletSamples(rawSamples, fit, rect, wantedTipDown);
+		const poses = buildTabletPoses(rawSamples, fit, rect, wantedTipDown);
 		const frames: TabletFrame[] = [];
 
 		// Switching between pen and eraser requires leaving proximity of the old tool first.
@@ -242,9 +253,9 @@ export class TabletState {
 			this.#state = { s: 'out' };
 		}
 
-		let remaining: TabletSample[];
+		let remaining: TabletPose[];
 		if (this.#state.s === 'out') {
-			const pose = withZeroDt(samples[0]);
+			const pose = withZeroDt(poses[0]);
 			frames.push({
 				kind: 'proximityIn',
 				proximityIn: { tool: wantedTool, pose },
@@ -252,18 +263,13 @@ export class TabletState {
 			this.#state = {
 				s: 'in',
 				tool: wantedTool,
-				tipDown: false,
+				tipDown: pose.state === 'contact',
 				heldButtons: new Set(),
 			};
-			remaining = samples.slice(1);
+			remaining = poses.slice(1);
 		} else {
-			remaining = samples;
-		}
-
-		let tipChange: TabletTip | undefined = undefined;
-		if (this.#state.tipDown !== wantedTipDown) {
 			this.#state.tipDown = wantedTipDown;
-			tipChange = wantedTipDown ? 'down' : 'up';
+			remaining = poses;
 		}
 
 		const buttonChanges: TabletButtonChange[] = [];
@@ -279,14 +285,10 @@ export class TabletState {
 		}
 
 		if (remaining.length === 0) {
-			if (tipChange !== undefined || buttonChanges.length > 0) {
+			if (buttonChanges.length > 0) {
 				frames.push({
-					kind: 'motion',
-					motion: {
-						samples: [],
-						...(tipChange !== undefined ? { tip: tipChange } : {}),
-						buttons: buttonChanges,
-					},
+					kind: 'update',
+					update: { is: 'buttons', buttons: buttonChanges },
 				});
 			}
 			return frames;
@@ -302,10 +304,10 @@ export class TabletState {
 			const chunk = remaining.slice(offset, end);
 			chunk[0] = withZeroDt(chunk[0]);
 			frames.push({
-				kind: 'motion',
-				motion: {
-					samples: chunk,
-					...(isLast && tipChange !== undefined ? { tip: tipChange } : {}),
+				kind: 'update',
+				update: {
+					is: 'poses',
+					poses: chunk,
 					buttons: isLast ? buttonChanges : [],
 				},
 			});

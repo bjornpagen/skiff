@@ -2,7 +2,7 @@
 //!
 //! Every invariant enforced at the wire boundary holds by construction on these types.
 
-use super::uri::parse_rfc3986_uri;
+use super::uri::validate_http_url;
 use super::{ProtocolError, CAPABILITY_LEN, MAX_SELECTION_BYTES, SCHEMA_DIGEST, SCHEMA_DIGEST_LEN};
 use crate::keys::KeyUsage;
 use std::collections::HashSet;
@@ -136,28 +136,17 @@ fn is_valid_av1_codec(s: &str) -> bool {
         && matches!(&b[11..13], b"08" | b"10" | b"12")
 }
 
-/// Validated `http://` or `https://` RFC 3986 URI with a non-empty host (`<= 8192` chars).
+/// Validated `http://` or `https://` URL with a non-empty host (printable ASCII, `1..=8192` bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Link(String);
+pub struct Url(String);
 
-impl Link {
+impl Url {
     pub const MAX_LEN: usize = 8192;
 
-    pub fn parse(url: impl Into<String>) -> Result<Self, ProtocolError> {
-        let url = url.into();
-        if url.chars().count() > Self::MAX_LEN {
-            return Err(ProtocolError::InvalidLength("link.url"));
-        }
-        let Some(host) = parse_rfc3986_uri(&url) else {
-            return Err(ProtocolError::LinkUri);
-        };
-        if !url.starts_with("https://") && !url.starts_with("http://") {
-            return Err(ProtocolError::LinkScheme);
-        }
-        match host {
-            Some(h) if !h.is_empty() => Ok(Self(url)),
-            Some(_) | None => Err(ProtocolError::LinkWithoutHost),
-        }
+    pub fn parse(s: impl Into<String>) -> Result<Self, ProtocolError> {
+        let s = s.into();
+        validate_http_url(&s)?;
+        Ok(Self(s))
     }
 
     pub fn as_str(&self) -> &str {
@@ -167,6 +156,20 @@ impl Link {
     pub fn into_string(self) -> String {
         self.0
     }
+}
+
+/// Action targeting the viewer's native in-app web surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceAction {
+    Show(Url),
+    Dismiss,
+}
+
+/// Web target sent by `skiff open`: system browser (`External`) or in-app web surface (`Surface`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    External(Url),
+    Surface(SurfaceAction),
 }
 
 /// Diagnostic failure detail (`1..=1024` Unicode scalar values).
@@ -305,7 +308,7 @@ pub enum Opening {
     Join,
     Stats,
     Screenshot,
-    Open(Link),
+    Open(OpenTarget),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -331,7 +334,7 @@ pub enum Down {
     LaneAttached,
     Cursor(Cursor),
     Selection(Selection),
-    Link(Link),
+    OpenTarget(OpenTarget),
     Ended(Ended),
     Audio(AudioPacket),
     AudioStatus(AudioStatus),
@@ -622,13 +625,7 @@ impl AudioPacket {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AudioWish {
-    Off,
-    On,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MicWish {
+pub enum StreamWish {
     Off,
     On,
 }
@@ -645,7 +642,7 @@ pub enum AudioStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Up {
-    Pointer(PointerFrame),
+    Pointer(PointerEvent),
     KeyboardEnter(KeyboardEnter),
     Key(Key),
     Leave,
@@ -653,11 +650,10 @@ pub enum Up {
     TextDelete(TextDelete),
     Selection(Selection),
     Display(DisplayWish),
-    Watch(Watch),
-    Unwatch,
-    Took(Took),
-    Audio(AudioWish),
-    Mic(MicWish),
+    Watch(WatchState),
+    Took(u32),
+    Audio(StreamWish),
+    Mic(StreamWish),
     MicPacket(AudioPacket),
     Tablet(TabletFrame),
 }
@@ -681,61 +677,90 @@ pub enum TabletButton {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabletGesture {
+    DoubleTap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabletButtonChange {
     pub button: TabletButton,
     pub state: ButtonState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TabletTip {
-    Up,
-    Down,
+const MIN_TABLET_TILT_256: i16 = -23_040;
+const MAX_TABLET_TILT_256: i16 = 23_040;
+const MAX_TABLET_ROTATION_256: u32 = 92_159;
+const MAX_TABLET_DT_US: u32 = 100_000;
+
+#[derive(Clone, Copy)]
+enum PoseKind {
+    Hover,
+    Contact,
 }
 
-/// One high-rate (up to 240 Hz) stylus telemetry sample using native hardware/OS units.
+fn validate_tablet_pose_axes(
+    tilt_x_256: i16,
+    tilt_y_256: i16,
+    rotation_256: u32,
+    dt_us: u32,
+    kind: PoseKind,
+) -> Result<(), ProtocolError> {
+    if !(MIN_TABLET_TILT_256..=MAX_TABLET_TILT_256).contains(&tilt_x_256) {
+        return Err(ProtocolError::OutOfRange(match kind {
+            PoseKind::Hover => "hover_pose.tilt_x_256",
+            PoseKind::Contact => "contact_pose.tilt_x_256",
+        }));
+    }
+    if !(MIN_TABLET_TILT_256..=MAX_TABLET_TILT_256).contains(&tilt_y_256) {
+        return Err(ProtocolError::OutOfRange(match kind {
+            PoseKind::Hover => "hover_pose.tilt_y_256",
+            PoseKind::Contact => "contact_pose.tilt_y_256",
+        }));
+    }
+    if rotation_256 > MAX_TABLET_ROTATION_256 {
+        return Err(ProtocolError::OutOfRange(match kind {
+            PoseKind::Hover => "hover_pose.rotation_256",
+            PoseKind::Contact => "contact_pose.rotation_256",
+        }));
+    }
+    if dt_us > MAX_TABLET_DT_US {
+        return Err(ProtocolError::OutOfRange(match kind {
+            PoseKind::Hover => "hover_pose.dt_us",
+            PoseKind::Contact => "contact_pose.dt_us",
+        }));
+    }
+    Ok(())
+}
+
+/// Stylus hover telemetry pose (pressure is structurally absent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TabletSample {
+pub struct HoverPose {
     at: Point,
-    pressure: u16,
     distance: u16,
-    tilt_x_256: i32,
-    tilt_y_256: i32,
+    tilt_x_256: i16,
+    tilt_y_256: i16,
     rotation_256: u32,
     dt_us: u32,
 }
 
-impl TabletSample {
-    pub const MAX_PRESSURE: u16 = 65_535;
+impl HoverPose {
     pub const MAX_DISTANCE: u16 = 65_535;
-    pub const MIN_TILT_256: i32 = -23_040;
-    pub const MAX_TILT_256: i32 = 23_040;
-    pub const MAX_ROTATION_256: u32 = 92_159;
-    pub const MAX_DT_US: u32 = 100_000;
+    pub const MIN_TILT_256: i16 = MIN_TABLET_TILT_256;
+    pub const MAX_TILT_256: i16 = MAX_TABLET_TILT_256;
+    pub const MAX_ROTATION_256: u32 = MAX_TABLET_ROTATION_256;
+    pub const MAX_DT_US: u32 = MAX_TABLET_DT_US;
 
     pub fn new(
         at: Point,
-        pressure: u16,
         distance: u16,
-        tilt_x_256: i32,
-        tilt_y_256: i32,
+        tilt_x_256: i16,
+        tilt_y_256: i16,
         rotation_256: u32,
         dt_us: u32,
     ) -> Result<Self, ProtocolError> {
-        if !(Self::MIN_TILT_256..=Self::MAX_TILT_256).contains(&tilt_x_256) {
-            return Err(ProtocolError::OutOfRange("tablet_sample.tilt_x_256"));
-        }
-        if !(Self::MIN_TILT_256..=Self::MAX_TILT_256).contains(&tilt_y_256) {
-            return Err(ProtocolError::OutOfRange("tablet_sample.tilt_y_256"));
-        }
-        if rotation_256 > Self::MAX_ROTATION_256 {
-            return Err(ProtocolError::OutOfRange("tablet_sample.rotation_256"));
-        }
-        if dt_us > Self::MAX_DT_US {
-            return Err(ProtocolError::OutOfRange("tablet_sample.dt_us"));
-        }
+        validate_tablet_pose_axes(tilt_x_256, tilt_y_256, rotation_256, dt_us, PoseKind::Hover)?;
         Ok(Self {
             at,
-            pressure,
             distance,
             tilt_x_256,
             tilt_y_256,
@@ -744,26 +769,151 @@ impl TabletSample {
         })
     }
 
-    pub const fn at(self) -> Point {
+    pub const fn at(&self) -> Point {
         self.at
     }
-    pub const fn pressure(self) -> u16 {
-        self.pressure
-    }
-    pub const fn distance(self) -> u16 {
+    pub const fn distance(&self) -> u16 {
         self.distance
     }
-    pub const fn tilt_x_256(self) -> i32 {
+    pub const fn tilt_x_256(&self) -> i16 {
         self.tilt_x_256
     }
-    pub const fn tilt_y_256(self) -> i32 {
+    pub const fn tilt_y_256(&self) -> i16 {
         self.tilt_y_256
     }
-    pub const fn rotation_256(self) -> u32 {
+    pub const fn rotation_256(&self) -> u32 {
         self.rotation_256
     }
-    pub const fn dt_us(self) -> u32 {
+    pub const fn dt_us(&self) -> u32 {
         self.dt_us
+    }
+}
+
+/// Stylus surface-contact telemetry pose (hover distance is structurally absent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContactPose {
+    at: Point,
+    pressure: u16,
+    tilt_x_256: i16,
+    tilt_y_256: i16,
+    rotation_256: u32,
+    dt_us: u32,
+}
+
+impl ContactPose {
+    pub const MAX_PRESSURE: u16 = 65_535;
+    pub const MIN_TILT_256: i16 = MIN_TABLET_TILT_256;
+    pub const MAX_TILT_256: i16 = MAX_TABLET_TILT_256;
+    pub const MAX_ROTATION_256: u32 = MAX_TABLET_ROTATION_256;
+    pub const MAX_DT_US: u32 = MAX_TABLET_DT_US;
+
+    pub fn new(
+        at: Point,
+        pressure: u16,
+        tilt_x_256: i16,
+        tilt_y_256: i16,
+        rotation_256: u32,
+        dt_us: u32,
+    ) -> Result<Self, ProtocolError> {
+        validate_tablet_pose_axes(
+            tilt_x_256,
+            tilt_y_256,
+            rotation_256,
+            dt_us,
+            PoseKind::Contact,
+        )?;
+        Ok(Self {
+            at,
+            pressure,
+            tilt_x_256,
+            tilt_y_256,
+            rotation_256,
+            dt_us,
+        })
+    }
+
+    pub const fn at(&self) -> Point {
+        self.at
+    }
+    pub const fn pressure(&self) -> u16 {
+        self.pressure
+    }
+    pub const fn tilt_x_256(&self) -> i16 {
+        self.tilt_x_256
+    }
+    pub const fn tilt_y_256(&self) -> i16 {
+        self.tilt_y_256
+    }
+    pub const fn rotation_256(&self) -> u32 {
+        self.rotation_256
+    }
+    pub const fn dt_us(&self) -> u32 {
+        self.dt_us
+    }
+}
+
+/// One stylus telemetry pose: either hovering above the surface or touching it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabletPose {
+    Hover(HoverPose),
+    Contact(ContactPose),
+}
+
+impl TabletPose {
+    pub const fn at(&self) -> Point {
+        match self {
+            TabletPose::Hover(h) => h.at(),
+            TabletPose::Contact(c) => c.at(),
+        }
+    }
+
+    pub const fn is_contact(&self) -> bool {
+        match self {
+            TabletPose::Hover(_) => false,
+            TabletPose::Contact(_) => true,
+        }
+    }
+
+    pub const fn pressure(&self) -> u16 {
+        match self {
+            TabletPose::Hover(_) => 0,
+            TabletPose::Contact(c) => c.pressure(),
+        }
+    }
+
+    pub const fn distance(&self) -> u16 {
+        match self {
+            TabletPose::Hover(h) => h.distance(),
+            TabletPose::Contact(_) => 0,
+        }
+    }
+
+    pub const fn tilt_x_256(&self) -> i16 {
+        match self {
+            TabletPose::Hover(h) => h.tilt_x_256(),
+            TabletPose::Contact(c) => c.tilt_x_256(),
+        }
+    }
+
+    pub const fn tilt_y_256(&self) -> i16 {
+        match self {
+            TabletPose::Hover(h) => h.tilt_y_256(),
+            TabletPose::Contact(c) => c.tilt_y_256(),
+        }
+    }
+
+    pub const fn rotation_256(&self) -> u32 {
+        match self {
+            TabletPose::Hover(h) => h.rotation_256(),
+            TabletPose::Contact(c) => c.rotation_256(),
+        }
+    }
+
+    pub const fn dt_us(&self) -> u32 {
+        match self {
+            TabletPose::Hover(h) => h.dt_us(),
+            TabletPose::Contact(c) => c.dt_us(),
+        }
     }
 }
 
@@ -771,66 +921,109 @@ impl TabletSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabletProximityIn {
     pub tool: TabletTool,
-    pub pose: TabletSample,
+    pub pose: TabletPose,
 }
 
-/// Motion batch (`<= 64` samples), optional tip contact change, and/or unique barrel buttons (`<= 3`).
+fn validate_tablet_buttons(
+    buttons: &[TabletButtonChange],
+    min: usize,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if !(min..=TabletPoses::MAX_BUTTONS).contains(&buttons.len()) {
+        return Err(ProtocolError::InvalidLength(field));
+    }
+    let mut seen = 0u8;
+    for change in buttons {
+        let bit = 1u8 << (change.button as u8);
+        if seen & bit != 0 {
+            return Err(ProtocolError::TabletButtonsUnique);
+        }
+        seen |= bit;
+    }
+    Ok(())
+}
+
+/// Non-empty batch of `1..=64` stylus poses with `0..=3` unique barrel button changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabletMotion {
-    samples: Vec<TabletSample>,
-    tip: Option<TabletTip>,
+pub struct TabletPoses {
+    poses: Vec<TabletPose>,
     buttons: Vec<TabletButtonChange>,
 }
 
-impl TabletMotion {
-    pub const MAX_SAMPLES: usize = 64;
+impl TabletPoses {
+    pub const MIN_POSES: usize = 1;
+    pub const MAX_POSES: usize = 64;
     pub const MAX_BUTTONS: usize = 3;
 
     pub fn new(
-        samples: Vec<TabletSample>,
-        tip: Option<TabletTip>,
+        poses: Vec<TabletPose>,
         buttons: Vec<TabletButtonChange>,
     ) -> Result<Self, ProtocolError> {
-        if samples.len() > Self::MAX_SAMPLES {
-            return Err(ProtocolError::InvalidLength("tablet_motion.samples"));
+        if !(Self::MIN_POSES..=Self::MAX_POSES).contains(&poses.len()) {
+            return Err(ProtocolError::InvalidLength("tablet_poses.poses"));
         }
-        if buttons.len() > Self::MAX_BUTTONS {
-            return Err(ProtocolError::InvalidLength("tablet_motion.buttons"));
-        }
-        if samples.is_empty() && tip.is_none() && buttons.is_empty() {
-            return Err(ProtocolError::TabletMotionEmpty);
-        }
-        let mut seen = 0u8;
-        for change in &buttons {
-            let bit = 1u8 << (change.button as u8);
-            if seen & bit != 0 {
-                return Err(ProtocolError::TabletButtonsUnique);
-            }
-            seen |= bit;
-        }
-        Ok(Self {
-            samples,
-            tip,
-            buttons,
-        })
+        validate_tablet_buttons(&buttons, 0, "tablet_poses.buttons")?;
+        Ok(Self { poses, buttons })
     }
 
-    pub fn samples(&self) -> &[TabletSample] {
-        &self.samples
+    pub fn poses(&self) -> &[TabletPose] {
+        &self.poses
     }
-    pub const fn tip(&self) -> Option<TabletTip> {
-        self.tip
-    }
+
     pub fn buttons(&self) -> &[TabletButtonChange] {
         &self.buttons
+    }
+}
+
+/// Non-empty batch of `1..=3` unique barrel button changes without poses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabletButtons {
+    buttons: Vec<TabletButtonChange>,
+}
+
+impl TabletButtons {
+    pub const MIN_BUTTONS: usize = 1;
+    pub const MAX_BUTTONS: usize = 3;
+
+    pub fn new(buttons: Vec<TabletButtonChange>) -> Result<Self, ProtocolError> {
+        validate_tablet_buttons(&buttons, Self::MIN_BUTTONS, "tablet_buttons.buttons")?;
+        Ok(Self { buttons })
+    }
+
+    pub fn buttons(&self) -> &[TabletButtonChange] {
+        &self.buttons
+    }
+}
+
+/// Non-empty in-proximity tablet update: poses (plus optional buttons) or buttons only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabletUpdate {
+    Poses(TabletPoses),
+    Buttons(TabletButtons),
+}
+
+impl TabletUpdate {
+    pub fn poses(&self) -> &[TabletPose] {
+        match self {
+            TabletUpdate::Poses(p) => p.poses(),
+            TabletUpdate::Buttons(_) => &[],
+        }
+    }
+
+    pub fn buttons(&self) -> &[TabletButtonChange] {
+        match self {
+            TabletUpdate::Poses(p) => p.buttons(),
+            TabletUpdate::Buttons(b) => b.buttons(),
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TabletFrame {
     ProximityIn(TabletProximityIn),
-    Motion(TabletMotion),
+    Update(TabletUpdate),
     ProximityOut,
+    Gesture(TabletGesture),
 }
 
 /// Position in 1/256ths of a picture pixel (`0..=16_777_216`).
@@ -883,49 +1076,58 @@ pub struct ButtonChange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ScrollPhase {
+pub enum ScrollMovePhase {
     Began,
     Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollStop {
     Ended,
     Cancelled,
 }
 
-/// Continuous pixel-surface scroll (`-16_777_216..=16_777_216`; zero delta allowed only on
-/// `Ended` / `Cancelled`).
+/// Non-zero continuous scroll delta in 1/256ths of a picture pixel (`-16_777_216..=16_777_216`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ContinuousScroll {
+pub struct ScrollMove {
     dx: i32,
     dy: i32,
-    phase: Option<ScrollPhase>,
+    phase: Option<ScrollMovePhase>,
 }
 
-impl ContinuousScroll {
+impl ScrollMove {
     pub const MIN: i32 = -16_777_216;
     pub const MAX: i32 = 16_777_216;
 
-    pub fn new(dx: i32, dy: i32, phase: Option<ScrollPhase>) -> Result<Self, ProtocolError> {
+    pub fn new(dx: i32, dy: i32, phase: Option<ScrollMovePhase>) -> Result<Self, ProtocolError> {
         if !(Self::MIN..=Self::MAX).contains(&dx) {
-            return Err(ProtocolError::OutOfRange("continuous_scroll.dx"));
+            return Err(ProtocolError::OutOfRange("scroll_move.dx"));
         }
         if !(Self::MIN..=Self::MAX).contains(&dy) {
-            return Err(ProtocolError::OutOfRange("continuous_scroll.dy"));
+            return Err(ProtocolError::OutOfRange("scroll_move.dy"));
         }
-        let terminal = matches!(phase, Some(ScrollPhase::Ended | ScrollPhase::Cancelled));
-        if dx == 0 && dy == 0 && !terminal {
-            return Err(ProtocolError::ContinuousScrollEmpty);
+        if dx == 0 && dy == 0 {
+            return Err(ProtocolError::ScrollMoveEmpty);
         }
         Ok(Self { dx, dy, phase })
     }
 
-    pub const fn dx(self) -> i32 {
+    pub const fn dx(&self) -> i32 {
         self.dx
     }
-    pub const fn dy(self) -> i32 {
+    pub const fn dy(&self) -> i32 {
         self.dy
     }
-    pub const fn phase(self) -> Option<ScrollPhase> {
+    pub const fn phase(&self) -> Option<ScrollMovePhase> {
         self.phase
     }
+}
+
+/// Continuous pixel-surface scroll: either a non-zero movement or a zero-delta gesture stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContinuousScroll {
+    Move(ScrollMove),
+    Stop(ScrollStop),
 }
 
 /// Discrete mouse-wheel scroll in 1/120th detent units (`-120_000..=120_000`, non-zero).
@@ -952,10 +1154,10 @@ impl DiscreteScroll {
         Ok(Self { dx_120, dy_120 })
     }
 
-    pub const fn dx_120(self) -> i32 {
+    pub const fn dx_120(&self) -> i32 {
         self.dx_120
     }
-    pub const fn dy_120(self) -> i32 {
+    pub const fn dy_120(&self) -> i32 {
         self.dy_120
     }
 }
@@ -966,36 +1168,42 @@ pub enum Scroll {
     Discrete(DiscreteScroll),
 }
 
-/// Atomic pointer frame: carries at least one of motion, unique button changes (`<= 5`), or scroll.
+fn validate_pointer_buttons(
+    buttons: &[ButtonChange],
+    min: usize,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if !(min..=PointerMove::MAX_BUTTONS).contains(&buttons.len()) {
+        return Err(ProtocolError::InvalidLength(field));
+    }
+    let mut seen = 0u8;
+    for change in buttons {
+        let bit = 1u8 << (change.button as u8);
+        if seen & bit != 0 {
+            return Err(ProtocolError::PointerButtonsUnique);
+        }
+        seen |= bit;
+    }
+    Ok(())
+}
+
+/// Pointer motion with `0..=5` unique button changes and an optional scroll.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PointerFrame {
-    at: Option<Point>,
+pub struct PointerMove {
+    at: Point,
     buttons: Vec<ButtonChange>,
     scroll: Option<Scroll>,
 }
 
-impl PointerFrame {
+impl PointerMove {
     pub const MAX_BUTTONS: usize = 5;
 
     pub fn new(
-        at: Option<Point>,
+        at: Point,
         buttons: Vec<ButtonChange>,
         scroll: Option<Scroll>,
     ) -> Result<Self, ProtocolError> {
-        if buttons.len() > Self::MAX_BUTTONS {
-            return Err(ProtocolError::InvalidLength("pointer_frame.buttons"));
-        }
-        if at.is_none() && buttons.is_empty() && scroll.is_none() {
-            return Err(ProtocolError::PointerEmpty);
-        }
-        let mut seen = 0u8;
-        for change in &buttons {
-            let bit = 1u8 << (change.button as u8);
-            if seen & bit != 0 {
-                return Err(ProtocolError::PointerButtonsUnique);
-            }
-            seen |= bit;
-        }
+        validate_pointer_buttons(&buttons, 0, "pointer_move.buttons")?;
         Ok(Self {
             at,
             buttons,
@@ -1003,14 +1211,78 @@ impl PointerFrame {
         })
     }
 
-    pub const fn at(&self) -> Option<Point> {
+    pub const fn at(&self) -> Point {
         self.at
     }
     pub fn buttons(&self) -> &[ButtonChange] {
         &self.buttons
     }
-    pub const fn scroll(&self) -> Option<Scroll> {
-        self.scroll
+    pub fn scroll(&self) -> Option<&Scroll> {
+        self.scroll.as_ref()
+    }
+}
+
+/// Non-empty `1..=5` unique button changes with an optional scroll (no motion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerButtons {
+    buttons: Vec<ButtonChange>,
+    scroll: Option<Scroll>,
+}
+
+impl PointerButtons {
+    pub const MIN_BUTTONS: usize = 1;
+    pub const MAX_BUTTONS: usize = 5;
+
+    pub fn new(buttons: Vec<ButtonChange>, scroll: Option<Scroll>) -> Result<Self, ProtocolError> {
+        validate_pointer_buttons(&buttons, Self::MIN_BUTTONS, "pointer_buttons.buttons")?;
+        Ok(Self { buttons, scroll })
+    }
+
+    pub fn buttons(&self) -> &[ButtonChange] {
+        &self.buttons
+    }
+    pub fn scroll(&self) -> Option<&Scroll> {
+        self.scroll.as_ref()
+    }
+}
+
+/// Non-empty atomic pointer event (`wl_pointer.frame`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointerEvent {
+    Move(PointerMove),
+    Buttons(PointerButtons),
+    Scroll(Scroll),
+}
+
+impl PointerEvent {
+    pub const fn at(&self) -> Option<Point> {
+        match self {
+            PointerEvent::Move(m) => Some(m.at()),
+            PointerEvent::Buttons(_) | PointerEvent::Scroll(_) => None,
+        }
+    }
+
+    pub fn buttons(&self) -> &[ButtonChange] {
+        match self {
+            PointerEvent::Move(m) => m.buttons(),
+            PointerEvent::Buttons(b) => b.buttons(),
+            PointerEvent::Scroll(_) => &[],
+        }
+    }
+
+    pub fn scroll(&self) -> Option<&Scroll> {
+        match self {
+            PointerEvent::Move(m) => m.scroll(),
+            PointerEvent::Buttons(b) => b.scroll(),
+            PointerEvent::Scroll(s) => Some(s),
+        }
+    }
+
+    pub fn is_pure_motion(&self) -> bool {
+        match self {
+            PointerEvent::Move(m) => m.buttons().is_empty() && m.scroll().is_none(),
+            PointerEvent::Buttons(_) | PointerEvent::Scroll(_) => false,
+        }
     }
 }
 
@@ -1103,34 +1375,63 @@ impl TextCommit {
     }
 }
 
-/// Non-empty editing deletion (`before <= 1024`, `after <= 1024`, `before + after > 0`).
+/// Non-empty editing deletion around the insertion point (each count in `1..=1024`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TextDelete {
-    before: u32,
-    after: u32,
+pub enum TextDelete {
+    Before(u32),
+    After(u32),
+    Both { before: u32, after: u32 },
 }
 
 impl TextDelete {
+    pub const MIN_SIDE: u32 = 1;
     pub const MAX_SIDE: u32 = 1024;
 
-    pub fn new(before: u32, after: u32) -> Result<Self, ProtocolError> {
-        if before > Self::MAX_SIDE {
+    pub fn before(count: u32) -> Result<Self, ProtocolError> {
+        if !(Self::MIN_SIDE..=Self::MAX_SIDE).contains(&count) {
             return Err(ProtocolError::OutOfRange("text_delete.before"));
         }
-        if after > Self::MAX_SIDE {
-            return Err(ProtocolError::OutOfRange("text_delete.after"));
-        }
-        if before == 0 && after == 0 {
-            return Err(ProtocolError::TextDeleteEmpty);
-        }
-        Ok(Self { before, after })
+        Ok(Self::Before(count))
     }
 
-    pub const fn before(self) -> u32 {
-        self.before
+    pub fn after(count: u32) -> Result<Self, ProtocolError> {
+        if !(Self::MIN_SIDE..=Self::MAX_SIDE).contains(&count) {
+            return Err(ProtocolError::OutOfRange("text_delete.after"));
+        }
+        Ok(Self::After(count))
     }
-    pub const fn after(self) -> u32 {
-        self.after
+
+    pub fn both(before: u32, after: u32) -> Result<Self, ProtocolError> {
+        if !(Self::MIN_SIDE..=Self::MAX_SIDE).contains(&before) {
+            return Err(ProtocolError::OutOfRange("text_delete_range.before"));
+        }
+        if !(Self::MIN_SIDE..=Self::MAX_SIDE).contains(&after) {
+            return Err(ProtocolError::OutOfRange("text_delete_range.after"));
+        }
+        Ok(Self::Both { before, after })
+    }
+
+    pub fn new(before: u32, after: u32) -> Result<Self, ProtocolError> {
+        match (before, after) {
+            (0, 0) => Err(ProtocolError::OutOfRange("text_delete")),
+            (b, 0) => Self::before(b),
+            (0, a) => Self::after(a),
+            (b, a) => Self::both(b, a),
+        }
+    }
+
+    pub const fn before_count(&self) -> u32 {
+        match self {
+            TextDelete::Before(b) | TextDelete::Both { before: b, .. } => *b,
+            TextDelete::After(_) => 0,
+        }
+    }
+
+    pub const fn after_count(&self) -> u32 {
+        match self {
+            TextDelete::After(a) | TextDelete::Both { after: a, .. } => *a,
+            TextDelete::Before(_) => 0,
+        }
     }
 }
 
@@ -1183,13 +1484,9 @@ pub enum Holds {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Watch {
-    pub holds: Holds,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Took {
-    pub version: u32,
+pub enum WatchState {
+    Off,
+    Watching(Holds),
 }
 
 // ---------------------------------------------------------------------------

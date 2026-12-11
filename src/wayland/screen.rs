@@ -6,21 +6,13 @@
 //! gracefully to read-only `wl_output` size reporting on compositors without
 //! `zwlr_output_manager_v1`.
 
+pub use crate::backend::fit_display_size as fit;
+#[cfg(target_os = "linux")]
 use crate::protocol::DisplayWish;
 
 /// Default maximum display envelope advertised to AV1 level selection on virtual Wayland
 /// outputs (matches 4K landscape, iPad Pro portrait/landscape, and MacBook Pro Retina).
 pub const DEFAULT_MAX_SHAPE: (u32, u32) = (3840, 3840);
-
-/// Adapts any [`DisplayWish`] to `max` and 4:2:0 / AV1 alignment (`width % 8 == 0`,
-/// `height % 2 == 0`), never refusing for size.
-pub fn fit(wish: DisplayWish, max: (u32, u32)) -> (u32, u32) {
-    let max_w = (max.0 & !7).max(8);
-    let max_h = (max.1 & !1).max(2);
-    let w = (wish.width().min(max_w) & !7).max(8);
-    let h = (wish.height().min(max_h) & !1).max(2);
-    (w, h)
-}
 
 /// Converts `DisplayWish::scale_120()` (120 = 1.0x, 180 = 1.5x, 240 = 2.0x) to Wayland
 /// `wl_fixed` floating-point output scale.

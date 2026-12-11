@@ -1,5 +1,5 @@
 // Shared invariant validation for both wire decoding and encoding.
-// Every boundary rule from proto/skiff.proto and src/protocol/types.rs lives here once.
+// Every boundary rule from proto/skiff.proto lives here once.
 
 import {
 	CAPABILITY_LEN,
@@ -10,32 +10,36 @@ import {
 import type {
 	AudioPacket,
 	AudioSamples,
+	ButtonChange,
+	ContinuousScroll,
 	CursorImage,
 	DisplayWish,
 	Frame,
 	KeyboardEnter,
 	LaneOpening,
 	Open,
+	OpenTarget,
 	Point,
-	PointerFrame,
+	PointerEvent,
 	Representation,
 	Scroll,
 	Selection,
-	TabletMotion,
+	TabletButtonChange,
+	TabletPose,
 	TabletProximityIn,
-	TabletSample,
+	TabletUpdate,
 	TextCommit,
 	TextDelete,
 } from './types.ts';
-import { validateLinkUrl } from './uri.ts';
+import { validateUrl } from './uri.ts';
 
 const AV1_CODEC_RE = /^av01\.[0-2]\.[0-9]{2}[MH]\.(08|10|12)$/;
 const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 
 const MAX_U32 = 0xffff_ffff;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
-const MAX_DETAIL_LEN = 1024;
-const MAX_MIME_LEN = 255;
+const MAX_DETAIL_BYTES = 1024;
+const MAX_MIME_BYTES = 255;
 const MAX_CURSOR_SIDE = 512;
 const MAX_SELECTION_ITEMS = 32;
 const MAX_AUDIO_OPUS_BYTES = 4096;
@@ -44,6 +48,7 @@ const MAX_CONTINUOUS_DELTA = 16_777_216;
 const MAX_DISCRETE_DELTA = 120_000;
 const MAX_POINTER_BUTTONS = 5;
 const MAX_PRESSED_KEYS = 16;
+const MAX_LOCKED_KEYS = 2;
 const MAX_TEXT_COMMIT_BYTES = 4096;
 const MAX_TEXT_DELETE_SIDE = 1024;
 const MAX_DISPLAY_SIDE = 16_384;
@@ -54,26 +59,10 @@ const MAX_TABLET_DISTANCE = 65_535;
 const MAX_TABLET_TILT_256 = 23_040;
 const MAX_TABLET_ROTATION_256 = 92_159;
 const MAX_TABLET_DT_US = 100_000;
-const MAX_TABLET_SAMPLES = 64;
+const MAX_TABLET_POSES = 64;
 const MAX_TABLET_BUTTONS = 3;
 
-export { validateLinkUrl };
-
-/** Counts Unicode scalar values (code points), matching protovalidate string.*_len. */
-export function codePointLength(s: string): number {
-	let count = 0;
-	for (let i = 0; i < s.length; i++) {
-		const c = s.charCodeAt(i);
-		if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
-			const next = s.charCodeAt(i + 1);
-			if (next >= 0xdc00 && next <= 0xdfff) {
-				i++;
-			}
-		}
-		count++;
-	}
-	return count;
-}
+export { validateUrl };
 
 /** Computes UTF-8 byte length without allocating an encoded buffer. */
 export function utf8ByteLength(s: string): number {
@@ -138,8 +127,8 @@ export function validateCodec(codec: string): string {
 }
 
 export function validateDetail(detail: string, field: string): string {
-	const len = codePointLength(detail);
-	if (len === 0 || len > MAX_DETAIL_LEN) {
+	const len = utf8ByteLength(detail);
+	if (len === 0 || len > MAX_DETAIL_BYTES) {
 		throw new ProtocolError('INVALID_LENGTH', field);
 	}
 	return detail;
@@ -164,6 +153,20 @@ export function validateOpen(open: Open): Open {
 	validateCodec(open.codec);
 	validateSchemaDigest(open.schema);
 	return open;
+}
+
+export function validateOpenTarget(target: OpenTarget): OpenTarget {
+	switch (target.kind) {
+		case 'external':
+			validateUrl(target.url);
+			break;
+		case 'surface':
+			if (target.action.is === 'show') {
+				validateUrl(target.action.url);
+			}
+			break;
+	}
+	return target;
 }
 
 export function validateCursorImage(img: CursorImage): CursorImage {
@@ -194,7 +197,7 @@ export function validateCursorImage(img: CursorImage): CursorImage {
 }
 
 export function validateMime(mime: string): string {
-	if (codePointLength(mime) > MAX_MIME_LEN) {
+	if (utf8ByteLength(mime) > MAX_MIME_BYTES) {
 		throw new ProtocolError('INVALID_LENGTH', 'representation.mime');
 	}
 	if (!MIME_RE.test(mime)) {
@@ -289,26 +292,34 @@ export function validatePoint(pt: Point): Point {
 	return pt;
 }
 
+export function validateContinuousScroll(
+	cs: ContinuousScroll
+): ContinuousScroll {
+	if (cs.is === 'move') {
+		if (
+			!Number.isInteger(cs.dx) ||
+			cs.dx < -MAX_CONTINUOUS_DELTA ||
+			cs.dx > MAX_CONTINUOUS_DELTA
+		) {
+			throw new ProtocolError('OUT_OF_RANGE', 'scroll_move.dx');
+		}
+		if (
+			!Number.isInteger(cs.dy) ||
+			cs.dy < -MAX_CONTINUOUS_DELTA ||
+			cs.dy > MAX_CONTINUOUS_DELTA
+		) {
+			throw new ProtocolError('OUT_OF_RANGE', 'scroll_move.dy');
+		}
+		if (cs.dx === 0 && cs.dy === 0) {
+			throw new ProtocolError('SCROLL_MOVE_EMPTY', 'scroll_move');
+		}
+	}
+	return cs;
+}
+
 export function validateScroll(scroll: Scroll): Scroll {
 	if (scroll.kind === 'continuous') {
-		if (
-			!Number.isInteger(scroll.dx) ||
-			scroll.dx < -MAX_CONTINUOUS_DELTA ||
-			scroll.dx > MAX_CONTINUOUS_DELTA
-		) {
-			throw new ProtocolError('OUT_OF_RANGE', 'continuous_scroll.dx');
-		}
-		if (
-			!Number.isInteger(scroll.dy) ||
-			scroll.dy < -MAX_CONTINUOUS_DELTA ||
-			scroll.dy > MAX_CONTINUOUS_DELTA
-		) {
-			throw new ProtocolError('OUT_OF_RANGE', 'continuous_scroll.dy');
-		}
-		const terminal = scroll.phase === 'ended' || scroll.phase === 'cancelled';
-		if (scroll.dx === 0 && scroll.dy === 0 && !terminal) {
-			throw new ProtocolError('CONTINUOUS_SCROLL_EMPTY', 'continuous_scroll');
-		}
+		validateContinuousScroll(scroll.continuous);
 	} else {
 		if (
 			!Number.isInteger(scroll.dx120) ||
@@ -331,34 +342,39 @@ export function validateScroll(scroll: Scroll): Scroll {
 	return scroll;
 }
 
-export function validatePointerFrame(pf: PointerFrame): PointerFrame {
-	if (pf.buttons.length > MAX_POINTER_BUTTONS) {
-		throw new ProtocolError('INVALID_LENGTH', 'pointer_frame.buttons');
-	}
-	if (pf.at !== undefined) {
-		validatePoint(pf.at);
-	}
-	if (pf.scroll !== undefined) {
-		validateScroll(pf.scroll);
-	}
-	if (
-		pf.at === undefined &&
-		pf.buttons.length === 0 &&
-		pf.scroll === undefined
-	) {
-		throw new ProtocolError('POINTER_EMPTY', 'pointer_frame');
+function validatePointerButtons(
+	buttons: readonly ButtonChange[],
+	min: number,
+	field: string
+): void {
+	if (buttons.length < min || buttons.length > MAX_POINTER_BUTTONS) {
+		throw new ProtocolError('INVALID_LENGTH', field);
 	}
 	const seen = new Set<string>();
-	for (const change of pf.buttons) {
+	for (const change of buttons) {
 		if (seen.has(change.button)) {
-			throw new ProtocolError(
-				'POINTER_BUTTONS_UNIQUE',
-				'pointer_frame.buttons'
-			);
+			throw new ProtocolError('POINTER_BUTTONS_UNIQUE', field);
 		}
 		seen.add(change.button);
 	}
-	return pf;
+}
+
+export function validatePointerEvent(pe: PointerEvent): PointerEvent {
+	switch (pe.is) {
+		case 'move':
+			validatePoint(pe.at);
+			validatePointerButtons(pe.buttons, 0, 'pointer_move.buttons');
+			if (pe.scroll !== undefined) validateScroll(pe.scroll);
+			break;
+		case 'buttons':
+			validatePointerButtons(pe.buttons, 1, 'pointer_buttons.buttons');
+			if (pe.scroll !== undefined) validateScroll(pe.scroll);
+			break;
+		case 'scroll':
+			validateScroll(pe.scroll);
+			break;
+	}
+	return pe;
 }
 
 export function validateKeyboardEnter(ke: KeyboardEnter): KeyboardEnter {
@@ -371,6 +387,9 @@ export function validateKeyboardEnter(ke: KeyboardEnter): KeyboardEnter {
 			throw new ProtocolError('DUPLICATE_ITEM', 'keyboard_enter.pressed');
 		}
 		seenPressed.add(usage);
+	}
+	if (ke.locked.length > MAX_LOCKED_KEYS) {
+		throw new ProtocolError('INVALID_LENGTH', 'keyboard_enter.locked');
 	}
 	const seenLocked = new Set<string>();
 	for (const lock of ke.locked) {
@@ -394,22 +413,41 @@ export function validateTextCommit(tc: TextCommit): TextCommit {
 }
 
 export function validateTextDelete(td: TextDelete): TextDelete {
-	if (
-		!Number.isInteger(td.before) ||
-		td.before < 0 ||
-		td.before > MAX_TEXT_DELETE_SIDE
-	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'text_delete.before');
-	}
-	if (
-		!Number.isInteger(td.after) ||
-		td.after < 0 ||
-		td.after > MAX_TEXT_DELETE_SIDE
-	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'text_delete.after');
-	}
-	if (td.before === 0 && td.after === 0) {
-		throw new ProtocolError('TEXT_DELETE_EMPTY', 'text_delete');
+	switch (td.is) {
+		case 'before':
+			if (
+				!Number.isInteger(td.count) ||
+				td.count < 1 ||
+				td.count > MAX_TEXT_DELETE_SIDE
+			) {
+				throw new ProtocolError('OUT_OF_RANGE', 'text_delete.before');
+			}
+			break;
+		case 'after':
+			if (
+				!Number.isInteger(td.count) ||
+				td.count < 1 ||
+				td.count > MAX_TEXT_DELETE_SIDE
+			) {
+				throw new ProtocolError('OUT_OF_RANGE', 'text_delete.after');
+			}
+			break;
+		case 'both':
+			if (
+				!Number.isInteger(td.before) ||
+				td.before < 1 ||
+				td.before > MAX_TEXT_DELETE_SIDE
+			) {
+				throw new ProtocolError('OUT_OF_RANGE', 'text_delete_range.before');
+			}
+			if (
+				!Number.isInteger(td.after) ||
+				td.after < 1 ||
+				td.after > MAX_TEXT_DELETE_SIDE
+			) {
+				throw new ProtocolError('OUT_OF_RANGE', 'text_delete_range.after');
+			}
+			break;
 	}
 	return td;
 }
@@ -456,83 +494,93 @@ export function validateFrame(frame: Frame): Frame {
 	return frame;
 }
 
-export function validateTabletSample(sample: TabletSample): TabletSample {
-	validatePoint(sample.at);
-	if (
-		!Number.isInteger(sample.pressure) ||
-		sample.pressure < 0 ||
-		sample.pressure > MAX_TABLET_PRESSURE
+export function validateTabletPose(pose: TabletPose): TabletPose {
+	validatePoint(pose.at);
+	const prefix = pose.state === 'hover' ? 'hover_pose' : 'contact_pose';
+	if (pose.state === 'hover') {
+		if (
+			!Number.isInteger(pose.distance) ||
+			pose.distance < 0 ||
+			pose.distance > MAX_TABLET_DISTANCE
+		) {
+			throw new ProtocolError('OUT_OF_RANGE', 'hover_pose.distance');
+		}
+	} else if (
+		!Number.isInteger(pose.pressure) ||
+		pose.pressure < 0 ||
+		pose.pressure > MAX_TABLET_PRESSURE
 	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.pressure');
+		throw new ProtocolError('OUT_OF_RANGE', 'contact_pose.pressure');
 	}
 	if (
-		!Number.isInteger(sample.distance) ||
-		sample.distance < 0 ||
-		sample.distance > MAX_TABLET_DISTANCE
+		!Number.isInteger(pose.tiltX256) ||
+		pose.tiltX256 < -MAX_TABLET_TILT_256 ||
+		pose.tiltX256 > MAX_TABLET_TILT_256
 	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.distance');
+		throw new ProtocolError('OUT_OF_RANGE', `${prefix}.tilt_x_256`);
 	}
 	if (
-		!Number.isInteger(sample.tiltX256) ||
-		sample.tiltX256 < -MAX_TABLET_TILT_256 ||
-		sample.tiltX256 > MAX_TABLET_TILT_256
+		!Number.isInteger(pose.tiltY256) ||
+		pose.tiltY256 < -MAX_TABLET_TILT_256 ||
+		pose.tiltY256 > MAX_TABLET_TILT_256
 	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.tilt_x_256');
+		throw new ProtocolError('OUT_OF_RANGE', `${prefix}.tilt_y_256`);
 	}
 	if (
-		!Number.isInteger(sample.tiltY256) ||
-		sample.tiltY256 < -MAX_TABLET_TILT_256 ||
-		sample.tiltY256 > MAX_TABLET_TILT_256
+		!Number.isInteger(pose.rotation256) ||
+		pose.rotation256 < 0 ||
+		pose.rotation256 > MAX_TABLET_ROTATION_256
 	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.tilt_y_256');
+		throw new ProtocolError('OUT_OF_RANGE', `${prefix}.rotation_256`);
 	}
 	if (
-		!Number.isInteger(sample.rotation256) ||
-		sample.rotation256 < 0 ||
-		sample.rotation256 > MAX_TABLET_ROTATION_256
+		!Number.isInteger(pose.dtUs) ||
+		pose.dtUs < 0 ||
+		pose.dtUs > MAX_TABLET_DT_US
 	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.rotation_256');
+		throw new ProtocolError('OUT_OF_RANGE', `${prefix}.dt_us`);
 	}
-	if (
-		!Number.isInteger(sample.dtUs) ||
-		sample.dtUs < 0 ||
-		sample.dtUs > MAX_TABLET_DT_US
-	) {
-		throw new ProtocolError('OUT_OF_RANGE', 'tablet_sample.dt_us');
-	}
-	return sample;
+	return pose;
 }
 
 export function validateTabletProximityIn(
 	prox: TabletProximityIn
 ): TabletProximityIn {
-	validateTabletSample(prox.pose);
+	validateTabletPose(prox.pose);
 	return prox;
 }
 
-export function validateTabletMotion(motion: TabletMotion): TabletMotion {
-	if (motion.samples.length > MAX_TABLET_SAMPLES) {
-		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.samples');
-	}
-	if (motion.buttons.length > MAX_TABLET_BUTTONS) {
-		throw new ProtocolError('INVALID_LENGTH', 'tablet_motion.buttons');
-	}
-	for (const sample of motion.samples) {
-		validateTabletSample(sample);
-	}
-	if (
-		motion.samples.length === 0 &&
-		motion.tip === undefined &&
-		motion.buttons.length === 0
-	) {
-		throw new ProtocolError('TABLET_MOTION_EMPTY', 'tablet_motion');
+function validateTabletButtons(
+	buttons: readonly TabletButtonChange[],
+	min: number,
+	field: string
+): void {
+	if (buttons.length < min || buttons.length > MAX_TABLET_BUTTONS) {
+		throw new ProtocolError('INVALID_LENGTH', field);
 	}
 	const seen = new Set<string>();
-	for (const change of motion.buttons) {
+	for (const change of buttons) {
 		if (seen.has(change.button)) {
-			throw new ProtocolError('TABLET_BUTTONS_UNIQUE', 'tablet_motion.buttons');
+			throw new ProtocolError('TABLET_BUTTONS_UNIQUE', field);
 		}
 		seen.add(change.button);
 	}
-	return motion;
+}
+
+export function validateTabletUpdate(update: TabletUpdate): TabletUpdate {
+	switch (update.is) {
+		case 'poses':
+			if (update.poses.length < 1 || update.poses.length > MAX_TABLET_POSES) {
+				throw new ProtocolError('INVALID_LENGTH', 'tablet_poses.poses');
+			}
+			for (const pose of update.poses) {
+				validateTabletPose(pose);
+			}
+			validateTabletButtons(update.buttons, 0, 'tablet_poses.buttons');
+			break;
+		case 'buttons':
+			validateTabletButtons(update.buttons, 1, 'tablet_buttons.buttons');
+			break;
+	}
+	return update;
 }

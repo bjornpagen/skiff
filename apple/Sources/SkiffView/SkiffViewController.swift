@@ -40,6 +40,12 @@
         public func close() {
             screen.close()
         }
+
+        /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
+        /// on the active session.
+        public func pushClipboardText(_ text: String? = nil) {
+            screen.pushClipboardText(text)
+        }
     }
 
     /// SwiftUI wrapper for the single-lifetime `SkiffViewController`.
@@ -47,7 +53,7 @@
     /// Pass `session: SessionAttachment?`: when non-nil, attaches that session to the single
     /// `ScreenView`; when nil (reconnecting or stuck), detaches and keeps the last displayed
     /// frame dimmed natively on `AVSampleBufferDisplayLayer`. Pass `controller:` to support
-    /// synchronous background teardown before `endBackgroundTask`.
+    /// synchronous background teardown before `endBackgroundTask` and instant clipboard handoff.
     public struct SkiffScreen: UIViewControllerRepresentable {
         private let session: SessionAttachment?
         private let controller: SkiffScreenController?
@@ -62,9 +68,7 @@
 
         public func makeUIViewController(context: Context) -> SkiffViewController {
             let vc = SkiffViewController()
-            controller?.onDetach = { [weak vc] clearPicture in
-                vc?.detach(clearPicture: clearPicture)
-            }
+            bindController(to: vc)
             if let session {
                 vc.attach(session)
             }
@@ -72,9 +76,7 @@
         }
 
         public func updateUIViewController(_ vc: SkiffViewController, context: Context) {
-            controller?.onDetach = { [weak vc] clearPicture in
-                vc?.detach(clearPicture: clearPicture)
-            }
+            bindController(to: vc)
             if let session {
                 vc.attach(session)
             } else {
@@ -86,6 +88,15 @@
             _ vc: SkiffViewController, coordinator: Void
         ) {
             vc.close()
+        }
+
+        private func bindController(to vc: SkiffViewController) {
+            controller?.onDetach = { [weak vc] clearPicture in
+                vc?.detach(clearPicture: clearPicture)
+            }
+            controller?.onSyncClipboard = { [weak vc] text in
+                vc?.pushClipboardText(text)
+            }
         }
     }
 #endif

@@ -74,7 +74,10 @@ function assert(cond: boolean, msg: string): void {
 			nanPoint.x === 0 && nanPoint.y === 0,
 			'non-finite client coords map to (0,0)'
 		);
-		encodeUp({ kind: 'pointer', pointer: { at: mid, buttons: [] } });
+		encodeUp({
+			kind: 'pointer',
+			pointer: { is: 'move', at: mid, buttons: [] },
+		});
 	}
 }
 

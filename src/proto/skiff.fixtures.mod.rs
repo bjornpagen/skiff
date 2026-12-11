@@ -15,79 +15,9 @@ include!("fixtures.rs");
 pub mod __buffa {
     #[allow(unused_imports)]
     use super::*;
-    pub mod view {
-        #[allow(unused_imports)]
-        use super::*;
-        include!("fixtures.__view.rs");
-        pub mod oneof {
-            #[allow(unused_imports)]
-            use super::*;
-            include!("fixtures.__view_oneof.rs");
-        }
-    }
     pub mod oneof {
         #[allow(unused_imports)]
         use super::*;
         include!("fixtures.__oneof.rs");
     }
 }
-#[doc(inline)]
-pub use self::__buffa::view::KeyTableView;
-#[doc(inline)]
-pub use self::__buffa::view::KeyTableOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::KeyRowView;
-#[doc(inline)]
-pub use self::__buffa::view::KeyRowOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::WireCasesView;
-#[doc(inline)]
-pub use self::__buffa::view::WireCasesOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::WireMessageView;
-#[doc(inline)]
-pub use self::__buffa::view::WireMessageOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::WireCaseView;
-#[doc(inline)]
-pub use self::__buffa::view::WireCaseOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::Av1ClipView;
-#[doc(inline)]
-pub use self::__buffa::view::Av1ClipOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::Av1StreamView;
-#[doc(inline)]
-pub use self::__buffa::view::Av1StreamOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionTracesView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionTracesOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionTraceView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionTraceOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionStepView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionStepOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionEventView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionEventOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::LaneConnectedView;
-#[doc(inline)]
-pub use self::__buffa::view::LaneConnectedOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionCloseView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionCloseOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionActionView;
-#[doc(inline)]
-pub use self::__buffa::view::SessionActionOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::ConnectLaneView;
-#[doc(inline)]
-pub use self::__buffa::view::ConnectLaneOwnedView;

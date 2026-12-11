@@ -41,6 +41,9 @@ nonisolated enum Skiff_Fixtures_MessageKind: Int, SwiftProtobuf.Enum, Swift.Case
 
 }
 
+/// Tightened refusal vocabulary: empty PointerFrame, empty TabletMotion, empty TextDelete,
+/// and non-terminal zero-delta ContinuousScroll are now structurally unrepresentable or
+/// caught directly by MissingOneof / OutOfRange / InvalidLength.
 nonisolated enum Skiff_Fixtures_RefusalRule: Int, SwiftProtobuf.Enum, Swift.CaseIterable {
   case truncated = 1
   case overlongVarint = 2
@@ -58,18 +61,15 @@ nonisolated enum Skiff_Fixtures_RefusalRule: Int, SwiftProtobuf.Enum, Swift.Case
   case selectionUnique = 14
   case selectionTooLarge = 15
   case representationText = 16
-  case linkScheme = 17
-  case linkUri = 18
-  case linkWithoutHost = 19
-  case pointerEmpty = 20
-  case pointerButtonsUnique = 21
-  case continuousScrollEmpty = 22
-  case discreteScrollEmpty = 23
-  case textCommitNul = 24
-  case textDeleteEmpty = 25
-  case audioSamples = 26
-  case tabletMotionEmpty = 27
-  case tabletButtonsUnique = 28
+  case urlScheme = 17
+  case urlInvalid = 18
+  case urlWithoutHost = 19
+  case pointerButtonsUnique = 20
+  case scrollMoveEmpty = 21
+  case discreteScrollEmpty = 22
+  case textCommitNul = 23
+  case audioSamples = 24
+  case tabletButtonsUnique = 25
 
   init() {
     self = .truncated
@@ -676,12 +676,12 @@ nonisolated struct Skiff_Fixtures_SessionAction: Sendable {
     set {`is` = .selection(newValue)}
   }
 
-  var link: Skiff_Link {
+  var openTarget: Skiff_OpenTarget {
     get {
-      if case .link(let v)? = `is` {return v}
-      return Skiff_Link()
+      if case .openTarget(let v)? = `is` {return v}
+      return Skiff_OpenTarget()
     }
-    set {`is` = .link(newValue)}
+    set {`is` = .openTarget(newValue)}
   }
 
   var end: String {
@@ -704,7 +704,7 @@ nonisolated struct Skiff_Fixtures_SessionAction: Sendable {
     case micStatus(Skiff_AudioStatus)
     case cursor(Skiff_Cursor)
     case selection(Skiff_Selection)
-    case link(Skiff_Link)
+    case openTarget(Skiff_OpenTarget)
     case end(String)
 
   }
@@ -731,7 +731,7 @@ nonisolated extension Skiff_Fixtures_MessageKind: SwiftProtobuf._ProtoNameProvid
 }
 
 nonisolated extension Skiff_Fixtures_RefusalRule: SwiftProtobuf._ProtoNameProviding {
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}REFUSAL_RULE_TRUNCATED\0\u{1}REFUSAL_RULE_OVERLONG_VARINT\0\u{1}REFUSAL_RULE_OVER_MAX_MESSAGE\0\u{1}REFUSAL_RULE_WIRE_DECODE\0\u{1}REFUSAL_RULE_UNKNOWN_FIELD\0\u{1}REFUSAL_RULE_MISSING_ONEOF\0\u{1}REFUSAL_RULE_MISSING_REQUIRED\0\u{1}REFUSAL_RULE_OUT_OF_RANGE\0\u{1}REFUSAL_RULE_INVALID_LENGTH\0\u{1}REFUSAL_RULE_INVALID_PATTERN\0\u{1}REFUSAL_RULE_DUPLICATE_ITEM\0\u{1}REFUSAL_RULE_CURSOR_PIXELS\0\u{1}REFUSAL_RULE_CURSOR_HOT\0\u{1}REFUSAL_RULE_SELECTION_UNIQUE\0\u{1}REFUSAL_RULE_SELECTION_TOO_LARGE\0\u{1}REFUSAL_RULE_REPRESENTATION_TEXT\0\u{1}REFUSAL_RULE_LINK_SCHEME\0\u{1}REFUSAL_RULE_LINK_URI\0\u{1}REFUSAL_RULE_LINK_WITHOUT_HOST\0\u{1}REFUSAL_RULE_POINTER_EMPTY\0\u{1}REFUSAL_RULE_POINTER_BUTTONS_UNIQUE\0\u{1}REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY\0\u{1}REFUSAL_RULE_DISCRETE_SCROLL_EMPTY\0\u{1}REFUSAL_RULE_TEXT_COMMIT_NUL\0\u{1}REFUSAL_RULE_TEXT_DELETE_EMPTY\0\u{1}REFUSAL_RULE_AUDIO_SAMPLES\0\u{1}REFUSAL_RULE_TABLET_MOTION_EMPTY\0\u{1}REFUSAL_RULE_TABLET_BUTTONS_UNIQUE\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}REFUSAL_RULE_TRUNCATED\0\u{1}REFUSAL_RULE_OVERLONG_VARINT\0\u{1}REFUSAL_RULE_OVER_MAX_MESSAGE\0\u{1}REFUSAL_RULE_WIRE_DECODE\0\u{1}REFUSAL_RULE_UNKNOWN_FIELD\0\u{1}REFUSAL_RULE_MISSING_ONEOF\0\u{1}REFUSAL_RULE_MISSING_REQUIRED\0\u{1}REFUSAL_RULE_OUT_OF_RANGE\0\u{1}REFUSAL_RULE_INVALID_LENGTH\0\u{1}REFUSAL_RULE_INVALID_PATTERN\0\u{1}REFUSAL_RULE_DUPLICATE_ITEM\0\u{1}REFUSAL_RULE_CURSOR_PIXELS\0\u{1}REFUSAL_RULE_CURSOR_HOT\0\u{1}REFUSAL_RULE_SELECTION_UNIQUE\0\u{1}REFUSAL_RULE_SELECTION_TOO_LARGE\0\u{1}REFUSAL_RULE_REPRESENTATION_TEXT\0\u{1}REFUSAL_RULE_URL_SCHEME\0\u{1}REFUSAL_RULE_URL_INVALID\0\u{1}REFUSAL_RULE_URL_WITHOUT_HOST\0\u{1}REFUSAL_RULE_POINTER_BUTTONS_UNIQUE\0\u{1}REFUSAL_RULE_SCROLL_MOVE_EMPTY\0\u{1}REFUSAL_RULE_DISCRETE_SCROLL_EMPTY\0\u{1}REFUSAL_RULE_TEXT_COMMIT_NUL\0\u{1}REFUSAL_RULE_AUDIO_SAMPLES\0\u{1}REFUSAL_RULE_TABLET_BUTTONS_UNIQUE\0")
 }
 
 nonisolated extension Skiff_Fixtures_KeyTable: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
@@ -1460,7 +1460,7 @@ nonisolated extension Skiff_Fixtures_SessionClose: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".SessionAction"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}connect_lane\0\u{3}attach_lane\0\u{1}send\0\u{1}decode\0\u{1}play\0\u{3}audio_status\0\u{3}mic_status\0\u{1}cursor\0\u{1}selection\0\u{1}link\0\u{1}end\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}connect_lane\0\u{3}attach_lane\0\u{1}send\0\u{1}decode\0\u{1}play\0\u{3}audio_status\0\u{3}mic_status\0\u{1}cursor\0\u{1}selection\0\u{3}open_target\0\u{1}end\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1586,16 +1586,16 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         }
       }()
       case 10: try {
-        var v: Skiff_Link?
+        var v: Skiff_OpenTarget?
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .link(let m) = current {v = m}
+          if case .openTarget(let m) = current {v = m}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
           if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.`is` = .link(v)
+          self.`is` = .openTarget(v)
         }
       }()
       case 11: try {
@@ -1653,8 +1653,8 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
       guard case .selection(let v)? = self.`is` else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
     }()
-    case .link?: try {
-      guard case .link(let v)? = self.`is` else { preconditionFailure() }
+    case .openTarget?: try {
+      guard case .openTarget(let v)? = self.`is` else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
     }()
     case .end?: try {

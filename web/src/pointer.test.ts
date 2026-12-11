@@ -1,6 +1,6 @@
 // Property-based oracle tests for PointerState and ScrollAccumulator:
 //   node web/src/pointer.test.ts
-// Proves every emitted PointerFrame passes protobuf encodeUp AND satisfies the daemon's
+// Proves every emitted PointerEvent passes protobuf encodeUp AND satisfies the daemon's
 // synchronous InputState button-balance rules across 10,000 randomized runs.
 
 import { computeFit } from './client/fit.ts';
@@ -17,7 +17,11 @@ import {
 	V120_PER_LINE,
 	V120_PER_PAGE,
 } from './client/scroll.ts';
-import { encodeUp, type Button, type PointerFrame } from './wire/index.ts';
+import {
+	encodeUp,
+	type Button,
+	type PointerEvent as WirePointerEvent,
+} from './wire/index.ts';
 
 function assert(cond: boolean, msg: string): void {
 	if (!cond) throw new Error(msg);
@@ -59,7 +63,8 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 	// pointerdown LMB (buttons=1)
 	const f1 = ptr.reconcile(p0, 1);
 	assert(
-		f1?.buttons.length === 1 &&
+		f1?.is === 'move' &&
+			f1.buttons.length === 1 &&
 			f1.buttons[0].button === 'primary' &&
 			f1.buttons[0].state === 'pressed',
 		'LMB down pressed'
@@ -69,7 +74,8 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 	// pointermove with chorded RMB pressed (buttons=3)
 	const f2 = ptr.reconcile(p1, 3);
 	assert(
-		f2?.buttons.length === 1 &&
+		f2?.is === 'move' &&
+			f2.buttons.length === 1 &&
 			f2.buttons[0].button === 'secondary' &&
 			f2.buttons[0].state === 'pressed',
 		'chorded RMB pressed on move'
@@ -79,8 +85,8 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 	// pointermove with LMB released while RMB still held (buttons=2)
 	const f3 = ptr.reconcile(p1, 2);
 	assert(
-		f3?.at === undefined &&
-			f3?.buttons.length === 1 &&
+		f3?.is === 'buttons' &&
+			f3.buttons.length === 1 &&
 			f3.buttons[0].button === 'primary' &&
 			f3.buttons[0].state === 'released',
 		'chorded LMB released on move (fixes stuck LMB!)'
@@ -90,7 +96,8 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 	// pointerup RMB (buttons=0)
 	const f4 = ptr.reconcile(p1, 0);
 	assert(
-		f4?.buttons.length === 1 &&
+		f4?.is === 'buttons' &&
+			f4.buttons.length === 1 &&
 			f4.buttons[0].button === 'secondary' &&
 			f4.buttons[0].state === 'released',
 		'RMB released'
@@ -100,11 +107,15 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 
 	// Simultaneous button swap in one frame + lostpointercapture releaseAllHeld():
 	const f5 = ptr.reconcile(p0, 1 | 4);
-	assert(f5?.buttons.length === 2, 'simultaneous 2 presses');
+	assert(
+		f5?.is === 'move' && f5.buttons.length === 2,
+		'simultaneous 2 presses'
+	);
 	if (f5 !== undefined) encodeUp({ kind: 'pointer', pointer: f5 });
 	const f6 = ptr.releaseAllHeld();
 	assert(
-		f6?.buttons.length === 2 &&
+		f6?.is === 'buttons' &&
+			f6.buttons.length === 2 &&
 			f6.buttons.every((b) => b.state === 'released') &&
 			ptr.heldCount === 0,
 		'releaseAllHeld releases every held button cleanly'
@@ -142,9 +153,10 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 		assert(drained.length === 2, 'continuous and discrete drain independently');
 		assert(
 			drained[0].kind === 'continuous' &&
-				drained[0].dx === 0 &&
-				drained[0].dy === 512 &&
-				drained[0].phase === undefined,
+				drained[0].continuous.is === 'move' &&
+				drained[0].continuous.dx === 0 &&
+				drained[0].continuous.dy === 512 &&
+				drained[0].continuous.phase === undefined,
 			`unexpected continuous scroll: ${JSON.stringify(drained[0])}`
 		);
 		assert(
@@ -154,7 +166,7 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 			`unexpected discrete line scroll: ${JSON.stringify(drained[1])}`
 		);
 		for (const s of drained) {
-			encodeUp({ kind: 'pointer', pointer: { buttons: [], scroll: s } });
+			encodeUp({ kind: 'pointer', pointer: { is: 'scroll', scroll: s } });
 		}
 
 		// Sub-subpixel deltas accumulate cleanly across frames without dropping.
@@ -167,7 +179,10 @@ assert(bitOfDomButton(5) === 0, 'unknown button -> bit 0');
 		}
 		const small = acc.drain();
 		assert(
-			small.length === 1 && small[0].kind === 'continuous' && small[0].dy === 1,
+			small.length === 1 &&
+				small[0].kind === 'continuous' &&
+				small[0].continuous.is === 'move' &&
+				small[0].continuous.dy === 1,
 			`expected accumulated dy=1, got ${JSON.stringify(small)}`
 		);
 
@@ -218,9 +233,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 	const scrolls = new ScrollAccumulator();
 	const daemonHeld = new Set<Button>();
 
-	const applyFrame = (frame: PointerFrame, ctx: string) => {
+	const applyFrame = (frame: WirePointerEvent, ctx: string) => {
 		encodeUp({ kind: 'pointer', pointer: frame });
-		for (const change of frame.buttons) {
+		const buttons = frame.is === 'scroll' ? [] : frame.buttons;
+		for (const change of buttons) {
 			if (change.state === 'pressed') {
 				assert(!daemonHeld.has(change.button), `${ctx}: double-press`);
 				daemonHeld.add(change.button);

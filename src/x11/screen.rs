@@ -10,6 +10,8 @@
 
 #[cfg(target_os = "linux")]
 use super::connection::said;
+pub use crate::backend::fit_display_size as fit;
+#[cfg(target_os = "linux")]
 use crate::protocol::DisplayWish;
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
@@ -33,16 +35,6 @@ const CVT_RB_MIN_V_BLANK_LINES: u32 =
     CVT_RB_V_FRONT_PORCH + CVT_RB_V_SYNC + CVT_RB_MIN_V_BACK_PORCH;
 /// Minimum vertical blanking interval in microseconds per VESA CVT 1.1 Reduced Blanking.
 const CVT_RB_MIN_V_BLANK_US: f64 = 460.0;
-
-/// Adapts any [`DisplayWish`] to the X server's maximum framebuffer size `(max_w, max_h)`
-/// and 4:2:0 / AV1 alignment (`width % 8 == 0`, `height % 2 == 0`), never refusing for size.
-pub fn fit(wish: DisplayWish, max: (u32, u32)) -> (u32, u32) {
-    let max_w = (max.0 & !7).max(8);
-    let max_h = (max.1 & !1).max(2);
-    let w = (wish.width().min(max_w) & !7).max(8);
-    let h = (wish.height().min(max_h) & !1).max(2);
-    (w, h)
-}
 
 /// Computes physical screen dimensions `(mm_width, mm_height)` for pixel size `(w, h)` at
 /// `scale_120` (120 = 1.0x = 96 DPI, 240 = 2.0x = 192 DPI), clamped to `>= 1 mm`.

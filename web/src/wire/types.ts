@@ -16,6 +16,9 @@ export type AudioChannels = (typeof AUDIO_CHANNELS)[number];
 export const AUDIO_SAMPLES = [120, 240, 480, 960, 1920, 2880] as const;
 export type AudioSamples = (typeof AUDIO_SAMPLES)[number];
 
+export const STREAM_WISHES = ['off', 'on'] as const;
+export type StreamWish = (typeof STREAM_WISHES)[number];
+
 export const BUTTONS = [
 	'primary',
 	'secondary',
@@ -28,13 +31,11 @@ export type Button = (typeof BUTTONS)[number];
 export const BUTTON_STATES = ['released', 'pressed'] as const;
 export type ButtonState = (typeof BUTTON_STATES)[number];
 
-export const SCROLL_PHASES = [
-	'began',
-	'changed',
-	'ended',
-	'cancelled',
-] as const;
-export type ScrollPhase = (typeof SCROLL_PHASES)[number];
+export const SCROLL_MOVE_PHASES = ['began', 'changed'] as const;
+export type ScrollMovePhase = (typeof SCROLL_MOVE_PHASES)[number];
+
+export const SCROLL_STOPS = ['ended', 'cancelled'] as const;
+export type ScrollStop = (typeof SCROLL_STOPS)[number];
 
 export const LOCKS = ['caps', 'num'] as const;
 export type Lock = (typeof LOCKS)[number];
@@ -51,17 +52,25 @@ export type TabletTool = (typeof TABLET_TOOLS)[number];
 export const TABLET_BUTTONS = ['stylus', 'stylus2', 'stylus3'] as const;
 export type TabletButton = (typeof TABLET_BUTTONS)[number];
 
-export const TABLET_TIPS = ['up', 'down'] as const;
-export type TabletTip = (typeof TABLET_TIPS)[number];
+export const TABLET_GESTURES = ['double_tap'] as const;
+export type TabletGesture = (typeof TABLET_GESTURES)[number];
 
 // ---------------------------------------------------------------------------
 // Local control socket: Opening & Answer.
+
+export type SurfaceAction =
+	| { readonly is: 'show'; readonly url: string }
+	| { readonly is: 'dismiss' };
+
+export type OpenTarget =
+	| { readonly kind: 'external'; readonly url: string }
+	| { readonly kind: 'surface'; readonly action: SurfaceAction };
 
 export type Opening =
 	| { readonly kind: 'join' }
 	| { readonly kind: 'stats' }
 	| { readonly kind: 'screenshot' }
-	| { readonly kind: 'open'; readonly url: string };
+	| { readonly kind: 'open'; readonly target: OpenTarget };
 
 export type Answer =
 	| { readonly kind: 'statsJson'; readonly statsJson: string }
@@ -113,12 +122,6 @@ export interface AudioPacket {
 	readonly opus: Uint8Array;
 }
 
-export const AUDIO_WISHES = ['off', 'on'] as const;
-export type AudioWish = (typeof AUDIO_WISHES)[number];
-
-export const MIC_WISHES = ['off', 'on'] as const;
-export type MicWish = (typeof MIC_WISHES)[number];
-
 export type AudioStatus =
 	| { readonly kind: 'off' }
 	| { readonly kind: 'active' }
@@ -129,7 +132,7 @@ export type Down =
 	| { readonly kind: 'laneAttached' }
 	| { readonly kind: 'cursor'; readonly cursor: Cursor }
 	| { readonly kind: 'selection'; readonly selection: Selection }
-	| { readonly kind: 'link'; readonly url: string }
+	| { readonly kind: 'openTarget'; readonly target: OpenTarget }
 	| { readonly kind: 'ended'; readonly ended: Ended }
 	| { readonly kind: 'audio'; readonly audio: AudioPacket }
 	| { readonly kind: 'audioStatus'; readonly status: AudioStatus }
@@ -148,12 +151,22 @@ export interface ButtonChange {
 	readonly state: ButtonState;
 }
 
+export type ContinuousScroll =
+	| {
+			readonly is: 'move';
+			readonly dx: number;
+			readonly dy: number;
+			readonly phase?: ScrollMovePhase;
+	  }
+	| {
+			readonly is: 'stop';
+			readonly stop: ScrollStop;
+	  };
+
 export type Scroll =
 	| {
 			readonly kind: 'continuous';
-			readonly dx: number;
-			readonly dy: number;
-			readonly phase?: ScrollPhase;
+			readonly continuous: ContinuousScroll;
 	  }
 	| {
 			readonly kind: 'discrete';
@@ -161,11 +174,22 @@ export type Scroll =
 			readonly dy120: number;
 	  };
 
-export interface PointerFrame {
-	readonly at?: Point;
-	readonly buttons: readonly ButtonChange[];
-	readonly scroll?: Scroll;
-}
+export type PointerEvent =
+	| {
+			readonly is: 'move';
+			readonly at: Point;
+			readonly buttons: readonly ButtonChange[];
+			readonly scroll?: Scroll;
+	  }
+	| {
+			readonly is: 'buttons';
+			readonly buttons: readonly ButtonChange[];
+			readonly scroll?: Scroll;
+	  }
+	| {
+			readonly is: 'scroll';
+			readonly scroll: Scroll;
+	  };
 
 export interface KeyboardEnter {
 	readonly pressed: readonly KeyUsage[];
@@ -181,10 +205,10 @@ export interface TextCommit {
 	readonly text: string;
 }
 
-export interface TextDelete {
-	readonly before: number;
-	readonly after: number;
-}
+export type TextDelete =
+	| { readonly is: 'before'; readonly count: number }
+	| { readonly is: 'after'; readonly count: number }
+	| { readonly is: 'both'; readonly before: number; readonly after: number };
 
 export interface DisplayWish {
 	readonly width: number;
@@ -196,9 +220,9 @@ export type Holds =
 	| { readonly kind: 'nothing' }
 	| { readonly kind: 'through'; readonly version: number };
 
-export interface Watch {
-	readonly holds: Holds;
-}
+export type WatchState =
+	| { readonly is: 'off' }
+	| { readonly is: 'watching'; readonly holds: Holds };
 
 export interface Took {
 	readonly version: number;
@@ -209,37 +233,53 @@ export interface TabletButtonChange {
 	readonly state: ButtonState;
 }
 
-export interface TabletSample {
-	readonly at: Point;
-	readonly pressure: number;
-	readonly distance: number;
-	readonly tiltX256: number;
-	readonly tiltY256: number;
-	readonly rotation256: number;
-	readonly dtUs: number;
-}
+export type TabletPose =
+	| {
+			readonly state: 'hover';
+			readonly at: Point;
+			readonly distance: number;
+			readonly tiltX256: number;
+			readonly tiltY256: number;
+			readonly rotation256: number;
+			readonly dtUs: number;
+	  }
+	| {
+			readonly state: 'contact';
+			readonly at: Point;
+			readonly pressure: number;
+			readonly tiltX256: number;
+			readonly tiltY256: number;
+			readonly rotation256: number;
+			readonly dtUs: number;
+	  };
 
 export interface TabletProximityIn {
 	readonly tool: TabletTool;
-	readonly pose: TabletSample;
+	readonly pose: TabletPose;
 }
 
-export interface TabletMotion {
-	readonly samples: readonly TabletSample[];
-	readonly tip?: TabletTip;
-	readonly buttons: readonly TabletButtonChange[];
-}
+export type TabletUpdate =
+	| {
+			readonly is: 'poses';
+			readonly poses: readonly TabletPose[];
+			readonly buttons: readonly TabletButtonChange[];
+	  }
+	| {
+			readonly is: 'buttons';
+			readonly buttons: readonly TabletButtonChange[];
+	  };
 
 export type TabletFrame =
 	| {
 			readonly kind: 'proximityIn';
 			readonly proximityIn: TabletProximityIn;
 	  }
-	| { readonly kind: 'motion'; readonly motion: TabletMotion }
-	| { readonly kind: 'proximityOut' };
+	| { readonly kind: 'update'; readonly update: TabletUpdate }
+	| { readonly kind: 'proximityOut' }
+	| { readonly kind: 'gesture'; readonly gesture: TabletGesture };
 
 export type Up =
-	| { readonly kind: 'pointer'; readonly pointer: PointerFrame }
+	| { readonly kind: 'pointer'; readonly pointer: PointerEvent }
 	| { readonly kind: 'keyboardEnter'; readonly keyboardEnter: KeyboardEnter }
 	| { readonly kind: 'key'; readonly key: Key }
 	| { readonly kind: 'leave' }
@@ -247,11 +287,10 @@ export type Up =
 	| { readonly kind: 'textDelete'; readonly textDelete: TextDelete }
 	| { readonly kind: 'selection'; readonly selection: Selection }
 	| { readonly kind: 'display'; readonly display: DisplayWish }
-	| { readonly kind: 'watch'; readonly watch: Watch }
-	| { readonly kind: 'unwatch' }
+	| { readonly kind: 'watch'; readonly watch: WatchState }
 	| { readonly kind: 'took'; readonly took: Took }
-	| { readonly kind: 'audio'; readonly audio: AudioWish }
-	| { readonly kind: 'mic'; readonly mic: MicWish }
+	| { readonly kind: 'audio'; readonly audio: StreamWish }
+	| { readonly kind: 'mic'; readonly mic: StreamWish }
 	| { readonly kind: 'micPacket'; readonly micPacket: AudioPacket }
 	| { readonly kind: 'tablet'; readonly tablet: TabletFrame };
 

@@ -15,24 +15,37 @@
             symbol: "mic.slash", says: "Enable microphone", lit: false)
 
         @objc func toggleAudio() {
-            audioWanted.toggle()
-            audioPlayer.setMuted(!audioWanted)
-            if !audioWanted {
+            switch audioState {
+            case .muted:
+                audioState = .enabled
+                audioPlayer.setMuted(false)
+                tell([.wantsAudio(true)])
+            case .enabled:
+                audioState = .muted
+                audioPlayer.setMuted(true)
                 audioPlayer.stop()
+                tell([.wantsAudio(false)])
+            case .backgroundSilenced:
+                audioState = .muted
+                audioPlayer.setMuted(true)
+                audioPlayer.stop()
+            case .unavailable:
+                return
             }
-            tell([.wantsAudio(audioWanted)])
             updateAudioControls()
         }
 
         @objc func toggleMic() {
-            micWanted.toggle()
-            if micWanted {
+            switch micState {
+            case .off:
+                micState.transition(to: .requested)
                 say([.mic(.on)])
-            } else {
-                micPermissionTask?.cancel()
-                micPermissionTask = nil
+            case .requested, .awaitingPermission, .capturing:
+                micState.transition(to: .off)
                 micCapture.stop()
                 say([.mic(.off)])
+            case .unavailable:
+                return
             }
             updateAudioControls()
         }
@@ -40,94 +53,136 @@
         /// Immediately silences mic & audio when entering background so no hot microphone or
         /// audio stream persists during the 30 s unlocked background grace window.
         func silenceAudioForBackground() {
-            micPermissionTask?.cancel()
-            micPermissionTask = nil
-            if micWanted || micCapture.isRunning {
+            let hadMic = micState.isWanted || micCapture.isRunning
+            switch micState {
+            case .unavailable:
+                break
+            case .off, .requested, .awaitingPermission, .capturing:
+                micState.transition(to: .off)
+            }
+            if hadMic {
                 micCapture.stop()
-                micWanted = false
                 say([.mic(.off)])
             }
+
             audioPlayer.stop()
-            if audioWanted {
+            switch audioState {
+            case .enabled:
+                audioState = .backgroundSilenced
                 tell([.wantsAudio(false)])
+            case .unavailable(restoreOnReconnect: true):
+                tell([.wantsAudio(false)])
+            case .muted, .backgroundSilenced, .unavailable(restoreOnReconnect: false):
+                break
             }
             updateAudioControls()
         }
 
+        /// Resumes desktop audio when returning to foreground if it was enabled before
+        /// backgrounding.
+        func resumeAudioForForeground() {
+            switch audioState {
+            case .backgroundSilenced:
+                audioState = .enabled
+                audioPlayer.setMuted(false)
+                tell([.wantsAudio(true)])
+                updateAudioControls()
+            case .enabled:
+                audioPlayer.setMuted(false)
+                tell([.wantsAudio(true)])
+            case .unavailable(restoreOnReconnect: true):
+                tell([.wantsAudio(true)])
+            case .muted, .unavailable(restoreOnReconnect: false):
+                break
+            }
+        }
+
         func updateAudioStatus(_ status: AudioStatus, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
-            remoteAudioStatus = status
-            if case .unavailable = status {
+            switch status {
+            case .unavailable:
+                audioState = .unavailable(restoreOnReconnect: audioState.isControlLit)
                 audioPlayer.stop()
+            case .off, .active:
+                if case .unavailable(let restore) = audioState {
+                    if restore {
+                        audioState = sceneActivity == .background ? .backgroundSilenced : .enabled
+                        if audioState == .enabled {
+                            audioPlayer.setMuted(false)
+                        }
+                    } else {
+                        audioState = .muted
+                    }
+                }
             }
             updateAudioControls()
         }
 
         func updateMicStatus(_ status: AudioStatus, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
-            remoteMicStatus = status
-            switch status {
-            case .active where micWanted:
-                requestAndStartMicCapture(sessionID: sessionID)
-            case .off, .unavailable, .active:
-                micPermissionTask?.cancel()
-                micPermissionTask = nil
+            switch (micState, status) {
+            case (_, .unavailable):
+                micState.transition(to: .unavailable)
                 micCapture.stop()
-                if case .unavailable = status {
-                    micWanted = false
-                }
+            case (.unavailable, .off), (.unavailable, .active):
+                micState.transition(to: .off)
+                micCapture.stop()
+            case (.requested, .active):
+                requestAndStartMicCapture(sessionID: sessionID)
+            case (.requested, .off):
+                // Ignore stale initial `.off` status that crossed with our in-flight `Up.mic(.on)`.
+                break
+            case (.awaitingPermission, .active), (.capturing, .active):
+                break
+            case (.awaitingPermission, .off), (.capturing, .off):
+                micState.transition(to: .off)
+                micCapture.stop()
+            case (.off, .off), (.off, .active):
+                micCapture.stop()
             }
             updateAudioControls()
         }
 
         func updateAudioControls() {
-            audioControl.face = audioWanted ? Self.audioOnFace : Self.audioOffFace
-            if case .unavailable = remoteAudioStatus {
-                audioControl.isEnabled = false
-            } else {
-                audioControl.isEnabled = true
-            }
+            audioControl.face = audioState.isControlLit ? Self.audioOnFace : Self.audioOffFace
+            audioControl.isEnabled = audioState.isControlEnabled
 
-            let micLit = micWanted && remoteMicStatus == .active
-            micControl.face = micLit ? Self.micOnFace : Self.micOffFace
-            if case .unavailable = remoteMicStatus {
-                micControl.isEnabled = false
-            } else {
-                micControl.isEnabled = true
-            }
+            micControl.face = micState.isControlLit ? Self.micOnFace : Self.micOffFace
+            micControl.isEnabled = micState.isControlEnabled
         }
 
         private func requestAndStartMicCapture(sessionID: UInt64) {
-            guard !micCapture.isRunning else { return }
+            guard !micCapture.isRunning else {
+                micState.transition(to: .capturing(sessionID: sessionID))
+                return
+            }
             switch AVAudioApplication.shared.recordPermission {
             case .granted:
                 startMicCaptureDirect(sessionID: sessionID)
             case .denied:
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
-                updateAudioControls()
             case .undetermined:
-                micPermissionTask?.cancel()
-                micPermissionTask = Task { [weak self] in
+                let task = Task { [weak self] in
                     let granted = await AVAudioApplication.requestRecordPermission()
-                    guard !Task.isCancelled, let self else { return }
-                    guard case .open(let active) = self.running,
-                        active.id == sessionID,
-                        self.micWanted,
-                        self.remoteMicStatus == .active
+                    guard !Task.isCancelled, let self,
+                        case .awaitingPermission(let pendingID, _) = self.micState,
+                        pendingID == sessionID,
+                        case .open(let active) = self.running,
+                        active.id == sessionID
                     else { return }
                     if granted {
                         self.startMicCaptureDirect(sessionID: sessionID)
                     } else {
-                        self.micWanted = false
+                        self.micState.transition(to: .off)
                         self.say([.mic(.off)])
-                        self.updateAudioControls()
                     }
+                    self.updateAudioControls()
                 }
+                micState.transition(to: .awaitingPermission(sessionID: sessionID, task: task))
             @unknown default:
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
-                updateAudioControls()
             }
         }
 
@@ -143,10 +198,10 @@
                 try micCapture.start { packet in
                     inputs.yield(.say(.micPacket(packet)))
                 }
+                micState.transition(to: .capturing(sessionID: sessionID))
             } catch {
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
-                updateAudioControls()
             }
         }
     }

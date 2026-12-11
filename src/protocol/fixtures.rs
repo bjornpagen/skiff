@@ -125,21 +125,16 @@ fn error_rule(err: &ProtocolError) -> fpb::RefusalRule {
             fpb::RefusalRule::REFUSAL_RULE_SELECTION_TOO_LARGE
         }
         ProtocolError::RepresentationText => fpb::RefusalRule::REFUSAL_RULE_REPRESENTATION_TEXT,
-        ProtocolError::LinkScheme => fpb::RefusalRule::REFUSAL_RULE_LINK_SCHEME,
-        ProtocolError::LinkUri => fpb::RefusalRule::REFUSAL_RULE_LINK_URI,
-        ProtocolError::LinkWithoutHost => fpb::RefusalRule::REFUSAL_RULE_LINK_WITHOUT_HOST,
-        ProtocolError::PointerEmpty => fpb::RefusalRule::REFUSAL_RULE_POINTER_EMPTY,
+        ProtocolError::UrlScheme => fpb::RefusalRule::REFUSAL_RULE_URL_SCHEME,
+        ProtocolError::UrlInvalid => fpb::RefusalRule::REFUSAL_RULE_URL_INVALID,
+        ProtocolError::UrlWithoutHost => fpb::RefusalRule::REFUSAL_RULE_URL_WITHOUT_HOST,
         ProtocolError::PointerButtonsUnique => {
             fpb::RefusalRule::REFUSAL_RULE_POINTER_BUTTONS_UNIQUE
         }
-        ProtocolError::ContinuousScrollEmpty => {
-            fpb::RefusalRule::REFUSAL_RULE_CONTINUOUS_SCROLL_EMPTY
-        }
+        ProtocolError::ScrollMoveEmpty => fpb::RefusalRule::REFUSAL_RULE_SCROLL_MOVE_EMPTY,
         ProtocolError::DiscreteScrollEmpty => fpb::RefusalRule::REFUSAL_RULE_DISCRETE_SCROLL_EMPTY,
         ProtocolError::TextCommitNul => fpb::RefusalRule::REFUSAL_RULE_TEXT_COMMIT_NUL,
-        ProtocolError::TextDeleteEmpty => fpb::RefusalRule::REFUSAL_RULE_TEXT_DELETE_EMPTY,
         ProtocolError::AudioSamples(_) => fpb::RefusalRule::REFUSAL_RULE_AUDIO_SAMPLES,
-        ProtocolError::TabletMotionEmpty => fpb::RefusalRule::REFUSAL_RULE_TABLET_MOTION_EMPTY,
         ProtocolError::TabletButtonsUnique => fpb::RefusalRule::REFUSAL_RULE_TABLET_BUTTONS_UNIQUE,
     }
 }
@@ -266,8 +261,8 @@ fn assert_wire_suite_conformance(suite: &fpb::WireCases) {
         "expected rich refused suite, got {refused_count}"
     );
 
-    // Assert every single RefusalRule (1..=28) is exercised.
-    for raw in 1..=28 {
+    // Assert every single RefusalRule (1..=25) is exercised.
+    for raw in 1..=25 {
         let rule = buffa::Enumeration::from_i32(raw).expect("valid RefusalRule");
         assert!(
             rules_seen.contains(&rule),
@@ -298,7 +293,10 @@ fn streaming_framer_handles_arbitrary_chunking_and_eof() {
     let msgs = [
         Opening::Join.encode(),
         Opening::Stats.encode(),
-        Opening::Open(Link::parse("https://example.com/a?x=1").unwrap()).encode(),
+        Opening::Open(OpenTarget::External(
+            Url::parse("https://example.com/a?x=1").unwrap(),
+        ))
+        .encode(),
         vec![0xAB; 300],
     ];
     let mut stream = Vec::new();

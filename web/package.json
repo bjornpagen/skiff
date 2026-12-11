@@ -1,6 +1,3 @@
 {
-	"type": "module",
-	"browser": {
-		"./src/gen/buf/validate/validate_pb.js": "./src/wire/validate-stub.ts"
-	}
+	"type": "module"
 }

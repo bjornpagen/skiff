@@ -44,11 +44,11 @@ export declare type Opening = Message<"skiff.Opening"> & {
     case: "screenshot";
   } | {
     /**
-     * `skiff open`
+     * `skiff open [--surface|--dismiss] ...`
      *
-     * @generated from field: skiff.Link open = 4;
+     * @generated from field: skiff.OpenTarget open = 4;
      */
-    value: Link;
+    value: OpenTarget;
     case: "open";
   } | { case: undefined; value?: undefined };
 };
@@ -174,10 +174,10 @@ export declare type Down = Message<"skiff.Down"> & {
     case: "selection";
   } | {
     /**
-     * @generated from field: skiff.Link link = 5;
+     * @generated from field: skiff.OpenTarget open_target = 5;
      */
-    value: Link;
-    case: "link";
+    value: OpenTarget;
+    case: "openTarget";
   } | {
     /**
      * @generated from field: skiff.Ended ended = 6;
@@ -222,6 +222,8 @@ export declare const DownSchema: GenMessage<Down>;
  */
 export declare type Open = Message<"skiff.Open"> & {
   /**
+   * exactly 32 bytes
+   *
    * @generated from field: bytes capability = 1;
    */
   capability: Uint8Array;
@@ -235,6 +237,8 @@ export declare type Open = Message<"skiff.Open"> & {
 
   /**
    * SHA-256 of proto/skiff.proto: a viewer built from another schema ends without retrying.
+   *
+   * exactly 32 bytes
    *
    * @generated from field: bytes schema = 3;
    */
@@ -302,7 +306,7 @@ export declare const CursorHiddenSchema: GenMessage<CursorHidden>;
 /**
  * The desktop's cursor image in picture pixels: premultiplied BGRA8 (four bytes per pixel:
  * B, G, R, A — native to CoreGraphics 32BGRA, Wayland LE ARGB8888, and XFixes ARGB32),
- * row-major, and its hot spot inside the image.
+ * row-major, and its hot spot inside the image (width, height in 1..=512).
  *
  * @generated from message skiff.CursorImage
  */
@@ -342,7 +346,7 @@ export declare const CursorImageSchema: GenMessage<CursorImage>;
 /**
  * The clipboard, both ways: every representation offered by its owner, keyed by canonical
  * bare lowercase MIME type (type/subtype, no parameters). Sent whole when the clipboard
- * changes. Total payload across representations is capped at 16 MiB at the boundary.
+ * changes. 1..=32 unique representations; total payload capped at 16 MiB at the boundary.
  *
  * @generated from message skiff.Selection
  */
@@ -364,6 +368,8 @@ export declare const SelectionSchema: GenMessage<Selection>;
  */
 export declare type Representation = Message<"skiff.Representation"> & {
   /**
+   * bare lowercase type/subtype, <= 255 bytes
+   *
    * @generated from field: string mime = 1;
    */
   mime: string;
@@ -373,12 +379,16 @@ export declare type Representation = Message<"skiff.Representation"> & {
    */
   content: {
     /**
+     * iff mime starts with "text/", 1..=16 MiB
+     *
      * @generated from field: string text = 2;
      */
     value: string;
     case: "text";
   } | {
     /**
+     * iff mime does not start with "text/", 1..=16 MiB
+     *
      * @generated from field: bytes data = 3;
      */
     value: Uint8Array;
@@ -393,23 +403,93 @@ export declare type Representation = Message<"skiff.Representation"> & {
 export declare const RepresentationSchema: GenMessage<Representation>;
 
 /**
- * A web link the desktop opened (`skiff open`): the viewer opens it in the system's handler, never in itself.
- * Must be an http or https URI with a non-empty host (host checked at the boundary).
+ * A web target sent by the desktop (`skiff open`).
+ * External opens in the device's system browser; Surface controls the viewer's native in-app web surface.
  *
- * @generated from message skiff.Link
+ * @generated from message skiff.OpenTarget
  */
-export declare type Link = Message<"skiff.Link"> & {
+export declare type OpenTarget = Message<"skiff.OpenTarget"> & {
   /**
-   * @generated from field: string url = 1;
+   * @generated from oneof skiff.OpenTarget.kind
    */
-  url: string;
+  kind: {
+    /**
+     * @generated from field: skiff.Url external = 1;
+     */
+    value: Url;
+    case: "external";
+  } | {
+    /**
+     * @generated from field: skiff.SurfaceAction surface = 2;
+     */
+    value: SurfaceAction;
+    case: "surface";
+  } | { case: undefined; value?: undefined };
 };
 
 /**
- * Describes the message skiff.Link.
- * Use `create(LinkSchema)` to create a new message.
+ * Describes the message skiff.OpenTarget.
+ * Use `create(OpenTargetSchema)` to create a new message.
  */
-export declare const LinkSchema: GenMessage<Link>;
+export declare const OpenTargetSchema: GenMessage<OpenTarget>;
+
+/**
+ * @generated from message skiff.SurfaceAction
+ */
+export declare type SurfaceAction = Message<"skiff.SurfaceAction"> & {
+  /**
+   * @generated from oneof skiff.SurfaceAction.is
+   */
+  is: {
+    /**
+     * @generated from field: skiff.Url show = 1;
+     */
+    value: Url;
+    case: "show";
+  } | {
+    /**
+     * @generated from field: skiff.SurfaceDismiss dismiss = 2;
+     */
+    value: SurfaceDismiss;
+    case: "dismiss";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message skiff.SurfaceAction.
+ * Use `create(SurfaceActionSchema)` to create a new message.
+ */
+export declare const SurfaceActionSchema: GenMessage<SurfaceAction>;
+
+/**
+ * @generated from message skiff.SurfaceDismiss
+ */
+export declare type SurfaceDismiss = Message<"skiff.SurfaceDismiss"> & {
+};
+
+/**
+ * Describes the message skiff.SurfaceDismiss.
+ * Use `create(SurfaceDismissSchema)` to create a new message.
+ */
+export declare const SurfaceDismissSchema: GenMessage<SurfaceDismiss>;
+
+/**
+ * An http or https URL with a non-empty host (printable ASCII, 1..=8192 bytes).
+ *
+ * @generated from message skiff.Url
+ */
+export declare type Url = Message<"skiff.Url"> & {
+  /**
+   * @generated from field: string raw = 1;
+   */
+  raw: string;
+};
+
+/**
+ * Describes the message skiff.Url.
+ * Use `create(UrlSchema)` to create a new message.
+ */
+export declare const UrlSchema: GenMessage<Url>;
 
 /**
  * Why the daemon ended this session. The daemon flushes this message and closes the stream.
@@ -462,6 +542,8 @@ export declare const DisplacedSchema: GenMessage<Displaced>;
  */
 export declare type Refused = Message<"skiff.Refused"> & {
   /**
+   * 1..=1024 bytes
+   *
    * @generated from field: string detail = 1;
    */
   detail: string;
@@ -497,6 +579,8 @@ export declare type AudioPacket = Message<"skiff.AudioPacket"> & {
   channels: AudioChannels;
 
   /**
+   * 1..=4096 bytes
+   *
    * @generated from field: bytes opus = 4;
    */
   opus: Uint8Array;
@@ -509,86 +593,6 @@ export declare type AudioPacket = Message<"skiff.AudioPacket"> & {
 export declare const AudioPacketSchema: GenMessage<AudioPacket>;
 
 /**
- * @generated from message skiff.AudioOff
- */
-export declare type AudioOff = Message<"skiff.AudioOff"> & {
-};
-
-/**
- * Describes the message skiff.AudioOff.
- * Use `create(AudioOffSchema)` to create a new message.
- */
-export declare const AudioOffSchema: GenMessage<AudioOff>;
-
-/**
- * @generated from message skiff.AudioOn
- */
-export declare type AudioOn = Message<"skiff.AudioOn"> & {
-};
-
-/**
- * Describes the message skiff.AudioOn.
- * Use `create(AudioOnSchema)` to create a new message.
- */
-export declare const AudioOnSchema: GenMessage<AudioOn>;
-
-/**
- * @generated from message skiff.AudioWish
- */
-export declare type AudioWish = Message<"skiff.AudioWish"> & {
-  /**
-   * @generated from oneof skiff.AudioWish.is
-   */
-  is: {
-    /**
-     * @generated from field: skiff.AudioOff off = 1;
-     */
-    value: AudioOff;
-    case: "off";
-  } | {
-    /**
-     * @generated from field: skiff.AudioOn on = 2;
-     */
-    value: AudioOn;
-    case: "on";
-  } | { case: undefined; value?: undefined };
-};
-
-/**
- * Describes the message skiff.AudioWish.
- * Use `create(AudioWishSchema)` to create a new message.
- */
-export declare const AudioWishSchema: GenMessage<AudioWish>;
-
-/**
- * @generated from message skiff.MicWish
- */
-export declare type MicWish = Message<"skiff.MicWish"> & {
-  /**
-   * @generated from oneof skiff.MicWish.is
-   */
-  is: {
-    /**
-     * @generated from field: skiff.AudioOff off = 1;
-     */
-    value: AudioOff;
-    case: "off";
-  } | {
-    /**
-     * @generated from field: skiff.AudioOn on = 2;
-     */
-    value: AudioOn;
-    case: "on";
-  } | { case: undefined; value?: undefined };
-};
-
-/**
- * Describes the message skiff.MicWish.
- * Use `create(MicWishSchema)` to create a new message.
- */
-export declare const MicWishSchema: GenMessage<MicWish>;
-
-/**
  * @generated from message skiff.AudioStatus
  */
 export declare type AudioStatus = Message<"skiff.AudioStatus"> & {
@@ -597,15 +601,15 @@ export declare type AudioStatus = Message<"skiff.AudioStatus"> & {
    */
   is: {
     /**
-     * @generated from field: skiff.AudioOff off = 1;
+     * @generated from field: skiff.AudioInactive off = 1;
      */
-    value: AudioOff;
+    value: AudioInactive;
     case: "off";
   } | {
     /**
-     * @generated from field: skiff.AudioOn active = 2;
+     * @generated from field: skiff.AudioActive active = 2;
      */
-    value: AudioOn;
+    value: AudioActive;
     case: "active";
   } | {
     /**
@@ -623,6 +627,30 @@ export declare type AudioStatus = Message<"skiff.AudioStatus"> & {
 export declare const AudioStatusSchema: GenMessage<AudioStatus>;
 
 /**
+ * @generated from message skiff.AudioInactive
+ */
+export declare type AudioInactive = Message<"skiff.AudioInactive"> & {
+};
+
+/**
+ * Describes the message skiff.AudioInactive.
+ * Use `create(AudioInactiveSchema)` to create a new message.
+ */
+export declare const AudioInactiveSchema: GenMessage<AudioInactive>;
+
+/**
+ * @generated from message skiff.AudioActive
+ */
+export declare type AudioActive = Message<"skiff.AudioActive"> & {
+};
+
+/**
+ * Describes the message skiff.AudioActive.
+ * Use `create(AudioActiveSchema)` to create a new message.
+ */
+export declare const AudioActiveSchema: GenMessage<AudioActive>;
+
+/**
  * @generated from message skiff.Up
  */
 export declare type Up = Message<"skiff.Up"> & {
@@ -631,9 +659,9 @@ export declare type Up = Message<"skiff.Up"> & {
    */
   is: {
     /**
-     * @generated from field: skiff.PointerFrame pointer = 1;
+     * @generated from field: skiff.PointerEvent pointer = 1;
      */
-    value: PointerFrame;
+    value: PointerEvent;
     case: "pointer";
   } | {
     /**
@@ -679,43 +707,37 @@ export declare type Up = Message<"skiff.Up"> & {
     case: "display";
   } | {
     /**
-     * @generated from field: skiff.Watch watch = 9;
+     * @generated from field: skiff.WatchState watch = 9;
      */
-    value: Watch;
+    value: WatchState;
     case: "watch";
   } | {
     /**
-     * @generated from field: skiff.Unwatch unwatch = 10;
-     */
-    value: Unwatch;
-    case: "unwatch";
-  } | {
-    /**
-     * @generated from field: skiff.Took took = 11;
+     * @generated from field: skiff.Took took = 10;
      */
     value: Took;
     case: "took";
   } | {
     /**
-     * @generated from field: skiff.AudioWish audio = 12;
+     * @generated from field: skiff.StreamWish audio = 11;
      */
-    value: AudioWish;
+    value: StreamWish;
     case: "audio";
   } | {
     /**
-     * @generated from field: skiff.MicWish mic = 13;
+     * @generated from field: skiff.StreamWish mic = 12;
      */
-    value: MicWish;
+    value: StreamWish;
     case: "mic";
   } | {
     /**
-     * @generated from field: skiff.AudioPacket mic_packet = 14;
+     * @generated from field: skiff.AudioPacket mic_packet = 13;
      */
     value: AudioPacket;
     case: "micPacket";
   } | {
     /**
-     * @generated from field: skiff.TabletFrame tablet = 15;
+     * @generated from field: skiff.TabletFrame tablet = 14;
      */
     value: TabletFrame;
     case: "tablet";
@@ -750,11 +772,50 @@ export declare type TabletButtonChange = Message<"skiff.TabletButtonChange"> & {
 export declare const TabletButtonChangeSchema: GenMessage<TabletButtonChange>;
 
 /**
- * One high-rate (up to 240 Hz) stylus telemetry sample, batched inside TabletMotion.
- *
- * @generated from message skiff.TabletSample
+ * @generated from message skiff.HoverPose
  */
-export declare type TabletSample = Message<"skiff.TabletSample"> & {
+export declare type HoverPose = Message<"skiff.HoverPose"> & {
+  /**
+   * @generated from field: skiff.Point at = 1;
+   */
+  at?: Point | undefined;
+
+  /**
+   * @generated from field: uint32 distance = 2;
+   */
+  distance: number;
+
+  /**
+   * @generated from field: sint32 tilt_x_256 = 3;
+   */
+  tiltX256: number;
+
+  /**
+   * @generated from field: sint32 tilt_y_256 = 4;
+   */
+  tiltY256: number;
+
+  /**
+   * @generated from field: uint32 rotation_256 = 5;
+   */
+  rotation256: number;
+
+  /**
+   * @generated from field: uint32 dt_us = 6;
+   */
+  dtUs: number;
+};
+
+/**
+ * Describes the message skiff.HoverPose.
+ * Use `create(HoverPoseSchema)` to create a new message.
+ */
+export declare const HoverPoseSchema: GenMessage<HoverPose>;
+
+/**
+ * @generated from message skiff.ContactPose
+ */
+export declare type ContactPose = Message<"skiff.ContactPose"> & {
   /**
    * @generated from field: skiff.Point at = 1;
    */
@@ -766,42 +827,61 @@ export declare type TabletSample = Message<"skiff.TabletSample"> & {
   pressure: number;
 
   /**
-   * @generated from field: uint32 distance = 3;
-   */
-  distance: number;
-
-  /**
-   * @generated from field: sint32 tilt_x_256 = 4;
+   * @generated from field: sint32 tilt_x_256 = 3;
    */
   tiltX256: number;
 
   /**
-   * @generated from field: sint32 tilt_y_256 = 5;
+   * @generated from field: sint32 tilt_y_256 = 4;
    */
   tiltY256: number;
 
   /**
-   * @generated from field: uint32 rotation_256 = 6;
+   * @generated from field: uint32 rotation_256 = 5;
    */
   rotation256: number;
 
   /**
-   * Microseconds elapsed since the previous sample in the same batch (0 for the first sample).
-   *
-   * @generated from field: uint32 dt_us = 7;
+   * @generated from field: uint32 dt_us = 6;
    */
   dtUs: number;
 };
 
 /**
- * Describes the message skiff.TabletSample.
- * Use `create(TabletSampleSchema)` to create a new message.
+ * Describes the message skiff.ContactPose.
+ * Use `create(ContactPoseSchema)` to create a new message.
  */
-export declare const TabletSampleSchema: GenMessage<TabletSample>;
+export declare const ContactPoseSchema: GenMessage<ContactPose>;
 
 /**
- * Stylus entered digitizer proximity with its initial hover or contact pose.
- *
+ * @generated from message skiff.TabletPose
+ */
+export declare type TabletPose = Message<"skiff.TabletPose"> & {
+  /**
+   * @generated from oneof skiff.TabletPose.state
+   */
+  state: {
+    /**
+     * @generated from field: skiff.HoverPose hover = 1;
+     */
+    value: HoverPose;
+    case: "hover";
+  } | {
+    /**
+     * @generated from field: skiff.ContactPose contact = 2;
+     */
+    value: ContactPose;
+    case: "contact";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message skiff.TabletPose.
+ * Use `create(TabletPoseSchema)` to create a new message.
+ */
+export declare const TabletPoseSchema: GenMessage<TabletPose>;
+
+/**
  * @generated from message skiff.TabletProximityIn
  */
 export declare type TabletProximityIn = Message<"skiff.TabletProximityIn"> & {
@@ -811,9 +891,9 @@ export declare type TabletProximityIn = Message<"skiff.TabletProximityIn"> & {
   tool: TabletTool;
 
   /**
-   * @generated from field: skiff.TabletSample pose = 2;
+   * @generated from field: skiff.TabletPose pose = 2;
    */
-  pose?: TabletSample | undefined;
+  pose?: TabletPose | undefined;
 };
 
 /**
@@ -823,39 +903,79 @@ export declare type TabletProximityIn = Message<"skiff.TabletProximityIn"> & {
 export declare const TabletProximityInSchema: GenMessage<TabletProximityIn>;
 
 /**
- * Motion, tip contact change, and/or barrel button changes while in proximity.
- * Applied in order: intermediate samples (0..N-1), final sample + tip transition + button changes.
+ * Non-empty in-proximity update: 1..=64 poses (with 0..=3 unique buttons) OR 1..=3 unique buttons.
  *
- * @generated from message skiff.TabletMotion
+ * @generated from message skiff.TabletUpdate
  */
-export declare type TabletMotion = Message<"skiff.TabletMotion"> & {
+export declare type TabletUpdate = Message<"skiff.TabletUpdate"> & {
   /**
-   * @generated from field: repeated skiff.TabletSample samples = 1;
+   * @generated from oneof skiff.TabletUpdate.is
    */
-  samples: TabletSample[];
+  is: {
+    /**
+     * @generated from field: skiff.TabletPoses poses = 1;
+     */
+    value: TabletPoses;
+    case: "poses";
+  } | {
+    /**
+     * @generated from field: skiff.TabletButtons buttons = 2;
+     */
+    value: TabletButtons;
+    case: "buttons";
+  } | { case: undefined; value?: undefined };
+};
 
+/**
+ * Describes the message skiff.TabletUpdate.
+ * Use `create(TabletUpdateSchema)` to create a new message.
+ */
+export declare const TabletUpdateSchema: GenMessage<TabletUpdate>;
+
+/**
+ * @generated from message skiff.TabletPoses
+ */
+export declare type TabletPoses = Message<"skiff.TabletPoses"> & {
   /**
-   * optional: only set when tip contact state changes
+   * 1..=64
    *
-   * @generated from field: skiff.TabletTip tip = 2;
+   * @generated from field: repeated skiff.TabletPose poses = 1;
    */
-  tip: TabletTip;
+  poses: TabletPose[];
 
   /**
-   * @generated from field: repeated skiff.TabletButtonChange buttons = 3;
+   * 0..=3 unique
+   *
+   * @generated from field: repeated skiff.TabletButtonChange buttons = 2;
    */
   buttons: TabletButtonChange[];
 };
 
 /**
- * Describes the message skiff.TabletMotion.
- * Use `create(TabletMotionSchema)` to create a new message.
+ * Describes the message skiff.TabletPoses.
+ * Use `create(TabletPosesSchema)` to create a new message.
  */
-export declare const TabletMotionSchema: GenMessage<TabletMotion>;
+export declare const TabletPosesSchema: GenMessage<TabletPoses>;
 
 /**
- * Stylus left digitizer proximity (releases tip and any held barrel buttons cleanly).
- *
+ * @generated from message skiff.TabletButtons
+ */
+export declare type TabletButtons = Message<"skiff.TabletButtons"> & {
+  /**
+   * 1..=3 unique
+   *
+   * @generated from field: repeated skiff.TabletButtonChange buttons = 1;
+   */
+  buttons: TabletButtonChange[];
+};
+
+/**
+ * Describes the message skiff.TabletButtons.
+ * Use `create(TabletButtonsSchema)` to create a new message.
+ */
+export declare const TabletButtonsSchema: GenMessage<TabletButtons>;
+
+/**
  * @generated from message skiff.TabletProximityOut
  */
 export declare type TabletProximityOut = Message<"skiff.TabletProximityOut"> & {
@@ -882,16 +1002,24 @@ export declare type TabletFrame = Message<"skiff.TabletFrame"> & {
     case: "proximityIn";
   } | {
     /**
-     * @generated from field: skiff.TabletMotion motion = 2;
+     * @generated from field: skiff.TabletUpdate update = 2;
      */
-    value: TabletMotion;
-    case: "motion";
+    value: TabletUpdate;
+    case: "update";
   } | {
     /**
      * @generated from field: skiff.TabletProximityOut proximity_out = 3;
      */
     value: TabletProximityOut;
     case: "proximityOut";
+  } | {
+    /**
+     * raw stylus gesture (valid in or out of proximity)
+     *
+     * @generated from field: skiff.TabletGesture gesture = 4;
+     */
+    value: TabletGesture;
+    case: "gesture";
   } | { case: undefined; value?: undefined };
 };
 
@@ -902,26 +1030,57 @@ export declare type TabletFrame = Message<"skiff.TabletFrame"> & {
 export declare const TabletFrameSchema: GenMessage<TabletFrame>;
 
 /**
- * What the pointer did at one moment (wl_pointer.frame), applied in field order:
- * motion, then button state changes, then scroll.
- *
- * @generated from message skiff.PointerFrame
+ * @generated from message skiff.PointerEvent
  */
-export declare type PointerFrame = Message<"skiff.PointerFrame"> & {
+export declare type PointerEvent = Message<"skiff.PointerEvent"> & {
   /**
-   * absent: no motion
-   *
+   * @generated from oneof skiff.PointerEvent.is
+   */
+  is: {
+    /**
+     * @generated from field: skiff.PointerMove move = 1;
+     */
+    value: PointerMove;
+    case: "move";
+  } | {
+    /**
+     * @generated from field: skiff.PointerButtons buttons = 2;
+     */
+    value: PointerButtons;
+    case: "buttons";
+  } | {
+    /**
+     * @generated from field: skiff.Scroll scroll = 3;
+     */
+    value: Scroll;
+    case: "scroll";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message skiff.PointerEvent.
+ * Use `create(PointerEventSchema)` to create a new message.
+ */
+export declare const PointerEventSchema: GenMessage<PointerEvent>;
+
+/**
+ * @generated from message skiff.PointerMove
+ */
+export declare type PointerMove = Message<"skiff.PointerMove"> & {
+  /**
    * @generated from field: skiff.Point at = 1;
    */
   at?: Point | undefined;
 
   /**
+   * 0..=5 unique
+   *
    * @generated from field: repeated skiff.ButtonChange buttons = 2;
    */
   buttons: ButtonChange[];
 
   /**
-   * absent: no scroll
+   * optional
    *
    * @generated from field: skiff.Scroll scroll = 3;
    */
@@ -929,14 +1088,39 @@ export declare type PointerFrame = Message<"skiff.PointerFrame"> & {
 };
 
 /**
- * Describes the message skiff.PointerFrame.
- * Use `create(PointerFrameSchema)` to create a new message.
+ * Describes the message skiff.PointerMove.
+ * Use `create(PointerMoveSchema)` to create a new message.
  */
-export declare const PointerFrameSchema: GenMessage<PointerFrame>;
+export declare const PointerMoveSchema: GenMessage<PointerMove>;
+
+/**
+ * @generated from message skiff.PointerButtons
+ */
+export declare type PointerButtons = Message<"skiff.PointerButtons"> & {
+  /**
+   * 1..=5 unique
+   *
+   * @generated from field: repeated skiff.ButtonChange buttons = 1;
+   */
+  buttons: ButtonChange[];
+
+  /**
+   * optional
+   *
+   * @generated from field: skiff.Scroll scroll = 2;
+   */
+  scroll?: Scroll | undefined;
+};
+
+/**
+ * Describes the message skiff.PointerButtons.
+ * Use `create(PointerButtonsSchema)` to create a new message.
+ */
+export declare const PointerButtonsSchema: GenMessage<PointerButtons>;
 
 /**
  * Position in 1/256ths of a picture pixel (Wayland wl_fixed_t precision, picture-pixel space).
- * The desktop clamps to its current display bounds if a resize raced in flight.
+ * Range: 0..=16777216.
  *
  * @generated from message skiff.Point
  */
@@ -981,8 +1165,7 @@ export declare const ButtonChangeSchema: GenMessage<ButtonChange>;
 
 /**
  * Scroll input, distinguishing continuous pixel surfaces (trackpad, touch) from discrete
- * mouse wheels. Positive values scroll content down and right (the viewer applies its
- * platform's natural-scrolling direction before sending).
+ * mouse wheels. Positive values scroll content down and right.
  *
  * @generated from message skiff.Scroll
  */
@@ -1012,14 +1195,41 @@ export declare type Scroll = Message<"skiff.Scroll"> & {
 export declare const ScrollSchema: GenMessage<Scroll>;
 
 /**
- * Continuous scroll in 1/256ths of a picture pixel (wl_fixed_t precision).
- * When the viewer's platform reports gesture phases (Quartz/UIKit trackpad & touch),
- * `phase` is set; ENDED and CANCELLED may carry zero delta (Wayland wl_pointer.axis_stop,
- * Quartz kCGScrollPhaseEnded/Cancelled). Browser WheelEvents leave `phase` unset.
+ * Continuous scroll: either a non-zero movement or a zero-delta gesture stop.
  *
  * @generated from message skiff.ContinuousScroll
  */
 export declare type ContinuousScroll = Message<"skiff.ContinuousScroll"> & {
+  /**
+   * @generated from oneof skiff.ContinuousScroll.is
+   */
+  is: {
+    /**
+     * @generated from field: skiff.ScrollMove move = 1;
+     */
+    value: ScrollMove;
+    case: "move";
+  } | {
+    /**
+     * @generated from field: skiff.ScrollStop stop = 2;
+     */
+    value: ScrollStop;
+    case: "stop";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message skiff.ContinuousScroll.
+ * Use `create(ContinuousScrollSchema)` to create a new message.
+ */
+export declare const ContinuousScrollSchema: GenMessage<ContinuousScroll>;
+
+/**
+ * Non-zero delta in 1/256ths of a picture pixel (-16777216..=16777216; dx != 0 || dy != 0).
+ *
+ * @generated from message skiff.ScrollMove
+ */
+export declare type ScrollMove = Message<"skiff.ScrollMove"> & {
   /**
    * @generated from field: sint32 dx = 1;
    */
@@ -1031,22 +1241,21 @@ export declare type ContinuousScroll = Message<"skiff.ContinuousScroll"> & {
   dy: number;
 
   /**
-   * optional
+   * optional: absent for unphased browser WheelEvent
    *
-   * @generated from field: skiff.ScrollPhase phase = 3;
+   * @generated from field: skiff.ScrollMovePhase phase = 3;
    */
-  phase: ScrollPhase;
+  phase: ScrollMovePhase;
 };
 
 /**
- * Describes the message skiff.ContinuousScroll.
- * Use `create(ContinuousScrollSchema)` to create a new message.
+ * Describes the message skiff.ScrollMove.
+ * Use `create(ScrollMoveSchema)` to create a new message.
  */
-export declare const ContinuousScrollSchema: GenMessage<ContinuousScroll>;
+export declare const ScrollMoveSchema: GenMessage<ScrollMove>;
 
 /**
- * Discrete wheel scroll in 1/120ths of a logical wheel detent (Wayland wl_pointer.axis_value120,
- * libei ei_scroll.scroll_discrete, Linux REL_WHEEL_HI_RES).
+ * Non-zero discrete wheel scroll in 1/120ths of a logical wheel detent (-120000..=120000).
  *
  * @generated from message skiff.DiscreteScroll
  */
@@ -1069,18 +1278,19 @@ export declare type DiscreteScroll = Message<"skiff.DiscreteScroll"> & {
 export declare const DiscreteScrollSchema: GenMessage<DiscreteScroll>;
 
 /**
- * The viewer gained keyboard focus (wl_keyboard.enter): keys already held and lock states on.
- * Sent before the first Key after session start or after Leave.
- *
  * @generated from message skiff.KeyboardEnter
  */
 export declare type KeyboardEnter = Message<"skiff.KeyboardEnter"> & {
   /**
+   * 0..=16 unique
+   *
    * @generated from field: repeated skiff.KeyUsage pressed = 1;
    */
   pressed: KeyUsage[];
 
   /**
+   * 0..=2 unique
+   *
    * @generated from field: repeated skiff.Lock locked = 2;
    */
   locked: Lock[];
@@ -1093,8 +1303,6 @@ export declare type KeyboardEnter = Message<"skiff.KeyboardEnter"> & {
 export declare const KeyboardEnterSchema: GenMessage<KeyboardEnter>;
 
 /**
- * A physical key event (wl_keyboard.key shape, USB HID usage name). The desktop's keymap decides what it types.
- *
  * @generated from message skiff.Key
  */
 export declare type Key = Message<"skiff.Key"> & {
@@ -1116,8 +1324,6 @@ export declare type Key = Message<"skiff.Key"> & {
 export declare const KeySchema: GenMessage<Key>;
 
 /**
- * The viewer lost focus (wl_keyboard.leave + pointer leave): every held key and button is released.
- *
  * @generated from message skiff.Leave
  */
 export declare type Leave = Message<"skiff.Leave"> & {
@@ -1130,8 +1336,7 @@ export declare type Leave = Message<"skiff.Leave"> & {
 export declare const LeaveSchema: GenMessage<Leave>;
 
 /**
- * Settled text that is not a physical key (on-screen keyboard, dictation, keyboard extensions).
- * Never carries pre-edit/composing text or NUL bytes.
+ * Settled UTF-8 text (1..=4096 bytes, no NUL bytes).
  *
  * @generated from message skiff.TextCommit
  */
@@ -1149,11 +1354,45 @@ export declare type TextCommit = Message<"skiff.TextCommit"> & {
 export declare const TextCommitSchema: GenMessage<TextCommit>;
 
 /**
- * Editing steps (characters/code points) to delete before and after the insertion point.
+ * Non-empty deletion around the insertion point (each count 1..=1024).
  *
  * @generated from message skiff.TextDelete
  */
 export declare type TextDelete = Message<"skiff.TextDelete"> & {
+  /**
+   * @generated from oneof skiff.TextDelete.is
+   */
+  is: {
+    /**
+     * @generated from field: uint32 before = 1;
+     */
+    value: number;
+    case: "before";
+  } | {
+    /**
+     * @generated from field: uint32 after = 2;
+     */
+    value: number;
+    case: "after";
+  } | {
+    /**
+     * @generated from field: skiff.TextDeleteRange both = 3;
+     */
+    value: TextDeleteRange;
+    case: "both";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message skiff.TextDelete.
+ * Use `create(TextDeleteSchema)` to create a new message.
+ */
+export declare const TextDeleteSchema: GenMessage<TextDelete>;
+
+/**
+ * @generated from message skiff.TextDeleteRange
+ */
+export declare type TextDeleteRange = Message<"skiff.TextDeleteRange"> & {
   /**
    * @generated from field: uint32 before = 1;
    */
@@ -1166,31 +1405,32 @@ export declare type TextDelete = Message<"skiff.TextDelete"> & {
 };
 
 /**
- * Describes the message skiff.TextDelete.
- * Use `create(TextDeleteSchema)` to create a new message.
+ * Describes the message skiff.TextDeleteRange.
+ * Use `create(TextDeleteRangeSchema)` to create a new message.
  */
-export declare const TextDeleteSchema: GenMessage<TextDelete>;
+export declare const TextDeleteRangeSchema: GenMessage<TextDeleteRange>;
 
 /**
- * The display geometry the viewer wishes for: its window's physical device pixels and backing
- * scale factor in 1/120ths (Wayland wp_fractional_scale_v1 unit: 120 = 1x, 240 = 2x, 360 = 3x).
- * Always a wish, never refused for size or alignment: each desktop takes the nearest it can
- * produce, and the decoded keyframe's size is the truth.
- *
  * @generated from message skiff.DisplayWish
  */
 export declare type DisplayWish = Message<"skiff.DisplayWish"> & {
   /**
+   * 1..=16384
+   *
    * @generated from field: uint32 width = 1;
    */
   width: number;
 
   /**
+   * 1..=16384
+   *
    * @generated from field: uint32 height = 2;
    */
   height: number;
 
   /**
+   * 30..=1200
+   *
    * @generated from field: uint32 scale_120 = 3;
    */
   scale120: number;
@@ -1203,35 +1443,44 @@ export declare type DisplayWish = Message<"skiff.DisplayWish"> & {
 export declare const DisplayWishSchema: GenMessage<DisplayWish>;
 
 /**
- * The picture is wanted, the viewer holding what it says. A viewer whose decoder was lost
- * sends Watch(HoldsNothing) without reopening the lane.
- *
- * @generated from message skiff.Watch
+ * @generated from message skiff.WatchState
  */
-export declare type Watch = Message<"skiff.Watch"> & {
+export declare type WatchState = Message<"skiff.WatchState"> & {
   /**
-   * @generated from field: skiff.Holds holds = 1;
+   * @generated from oneof skiff.WatchState.is
    */
-  holds?: Holds | undefined;
+  is: {
+    /**
+     * @generated from field: skiff.Unwatched off = 1;
+     */
+    value: Unwatched;
+    case: "off";
+  } | {
+    /**
+     * @generated from field: skiff.Holds watching = 2;
+     */
+    value: Holds;
+    case: "watching";
+  } | { case: undefined; value?: undefined };
 };
 
 /**
- * Describes the message skiff.Watch.
- * Use `create(WatchSchema)` to create a new message.
+ * Describes the message skiff.WatchState.
+ * Use `create(WatchStateSchema)` to create a new message.
  */
-export declare const WatchSchema: GenMessage<Watch>;
+export declare const WatchStateSchema: GenMessage<WatchState>;
 
 /**
- * @generated from message skiff.Unwatch
+ * @generated from message skiff.Unwatched
  */
-export declare type Unwatch = Message<"skiff.Unwatch"> & {
+export declare type Unwatched = Message<"skiff.Unwatched"> & {
 };
 
 /**
- * Describes the message skiff.Unwatch.
- * Use `create(UnwatchSchema)` to create a new message.
+ * Describes the message skiff.Unwatched.
+ * Use `create(UnwatchedSchema)` to create a new message.
  */
-export declare const UnwatchSchema: GenMessage<Unwatch>;
+export declare const UnwatchedSchema: GenMessage<Unwatched>;
 
 /**
  * @generated from message skiff.Holds
@@ -1248,8 +1497,6 @@ export declare type Holds = Message<"skiff.Holds"> & {
     case: "nothing";
   } | {
     /**
-     * version of the newest frame decoded cleanly
-     *
      * @generated from field: uint32 through = 2;
      */
     value: number;
@@ -1276,9 +1523,6 @@ export declare type HoldsNothing = Message<"skiff.HoldsNothing"> & {
 export declare const HoldsNothingSchema: GenMessage<HoldsNothing>;
 
 /**
- * The viewer is done with this frame version: decoded and handed on, or discarded while
- * waiting for a recovery keyframe after Watch(HoldsNothing).
- *
  * @generated from message skiff.Took
  */
 export declare type Took = Message<"skiff.Took"> & {
@@ -1299,6 +1543,8 @@ export declare const TookSchema: GenMessage<Took>;
  */
 export declare type LaneOpening = Message<"skiff.LaneOpening"> & {
   /**
+   * exactly 32 bytes
+   *
    * @generated from field: bytes capability = 1;
    */
   capability: Uint8Array;
@@ -1330,14 +1576,12 @@ export declare type Frame = Message<"skiff.Frame"> & {
   coding: Coding;
 
   /**
-   * Capture to lane send in microseconds.
-   *
    * @generated from field: uint32 pipe_us = 3;
    */
   pipeUs: number;
 
   /**
-   * One AV1 temporal unit (starts with temporal delimiter OBU).
+   * non-empty AV1 temporal unit
    *
    * @generated from field: bytes av1 = 4;
    */
@@ -1439,40 +1683,30 @@ export declare type RelayEnded = Message<"skiff.RelayEnded"> & {
    */
   why: {
     /**
-     * ssh has no master connection to ride: open the door first
-     *
      * @generated from field: skiff.NoDoor no_door = 1;
      */
     value: NoDoor;
     case: "noDoor";
   } | {
     /**
-     * ssh failed to start or exited
-     *
      * @generated from field: skiff.Failure ssh = 2;
      */
     value: Failure;
     case: "ssh";
   } | {
     /**
-     * the control stream ended unexpectedly without Ended
-     *
      * @generated from field: skiff.Failure control_ended = 3;
      */
     value: Failure;
     case: "controlEnded";
   } | {
     /**
-     * the lane socket refused or failed during LaneOpening write
-     *
      * @generated from field: skiff.Failure lane_refused = 4;
      */
     value: Failure;
     case: "laneRefused";
   } | {
     /**
-     * framing or envelope violation on the relay's inspected fields
-     *
      * @generated from field: skiff.Failure malformed = 5;
      */
     value: Failure;
@@ -1503,6 +1737,8 @@ export declare const NoDoorSchema: GenMessage<NoDoor>;
  */
 export declare type Failure = Message<"skiff.Failure"> & {
   /**
+   * 1..=1024 bytes
+   *
    * @generated from field: string detail = 1;
    */
   detail: string;
@@ -1555,15 +1791,26 @@ export enum AudioChannels {
 export declare const AudioChannelsSchema: GenEnum<AudioChannels>;
 
 /**
- * Stylus / graphics tablet input (Apple Pencil Pro, Wacom, browser PointerEvent pen).
- * Uses native hardware/OS units shared across Wayland wp_tablet_tool_v2, Linux evdev/libinput,
- * and macOS Quartz NXTabletPointData:
- * - Position: `Point` in 1/256th picture pixels (wl_fixed_t).
- * - Pressure: 0..65535 (wp_tablet_tool_v2.pressure and NXTabletPointData.pressure).
- * - Distance: 0 (contact) .. 65535 (max hover height; UIKit zOffset * 65535, Wayland distance).
- * - Tilt: -90..+90 deg in 1/256th deg (-23040..23040, wl_fixed_t deg; +X right, +Y down).
- * - Rotation (barrel roll): [0, 360) deg clockwise in 1/256th deg (0..92159, wl_fixed_t deg).
- *
+ * @generated from enum skiff.StreamWish
+ */
+export enum StreamWish {
+  /**
+   * @generated from enum value: STREAM_WISH_OFF = 1;
+   */
+  OFF = 1,
+
+  /**
+   * @generated from enum value: STREAM_WISH_ON = 2;
+   */
+  ON = 2,
+}
+
+/**
+ * Describes the enum skiff.StreamWish.
+ */
+export declare const StreamWishSchema: GenEnum<StreamWish>;
+
+/**
  * @generated from enum skiff.TabletTool
  */
 export enum TabletTool {
@@ -1615,24 +1862,21 @@ export enum TabletButton {
 export declare const TabletButtonSchema: GenEnum<TabletButton>;
 
 /**
- * @generated from enum skiff.TabletTip
+ * @generated from enum skiff.TabletGesture
  */
-export enum TabletTip {
+export enum TabletGesture {
   /**
-   * @generated from enum value: TABLET_TIP_UP = 0;
+   * Raw stylus double-tap (e.g. Apple Pencil Double-Tap)
+   *
+   * @generated from enum value: TABLET_GESTURE_DOUBLE_TAP = 1;
    */
-  UP = 0,
-
-  /**
-   * @generated from enum value: TABLET_TIP_DOWN = 1;
-   */
-  DOWN = 1,
+  DOUBLE_TAP = 1,
 }
 
 /**
- * Describes the enum skiff.TabletTip.
+ * Describes the enum skiff.TabletGesture.
  */
-export declare const TabletTipSchema: GenEnum<TabletTip>;
+export declare const TabletGestureSchema: GenEnum<TabletGesture>;
 
 /**
  * USB HID button usage page (0x09) numbers: what the pointer hardware reports.
@@ -1694,34 +1938,44 @@ export enum ButtonState {
 export declare const ButtonStateSchema: GenEnum<ButtonState>;
 
 /**
- * @generated from enum skiff.ScrollPhase
+ * @generated from enum skiff.ScrollMovePhase
  */
-export enum ScrollPhase {
+export enum ScrollMovePhase {
   /**
-   * @generated from enum value: SCROLL_PHASE_BEGAN = 1;
+   * @generated from enum value: SCROLL_MOVE_PHASE_BEGAN = 1;
    */
   BEGAN = 1,
 
   /**
-   * @generated from enum value: SCROLL_PHASE_CHANGED = 2;
+   * @generated from enum value: SCROLL_MOVE_PHASE_CHANGED = 2;
    */
   CHANGED = 2,
-
-  /**
-   * @generated from enum value: SCROLL_PHASE_ENDED = 3;
-   */
-  ENDED = 3,
-
-  /**
-   * @generated from enum value: SCROLL_PHASE_CANCELLED = 4;
-   */
-  CANCELLED = 4,
 }
 
 /**
- * Describes the enum skiff.ScrollPhase.
+ * Describes the enum skiff.ScrollMovePhase.
  */
-export declare const ScrollPhaseSchema: GenEnum<ScrollPhase>;
+export declare const ScrollMovePhaseSchema: GenEnum<ScrollMovePhase>;
+
+/**
+ * @generated from enum skiff.ScrollStop
+ */
+export enum ScrollStop {
+  /**
+   * @generated from enum value: SCROLL_STOP_ENDED = 1;
+   */
+  ENDED = 1,
+
+  /**
+   * @generated from enum value: SCROLL_STOP_CANCELLED = 2;
+   */
+  CANCELLED = 2,
+}
+
+/**
+ * Describes the enum skiff.ScrollStop.
+ */
+export declare const ScrollStopSchema: GenEnum<ScrollStop>;
 
 /**
  * @generated from enum skiff.Lock
@@ -1744,8 +1998,6 @@ export enum Lock {
 export declare const LockSchema: GenEnum<Lock>;
 
 /**
- * wl_keyboard.key_state values (version 10): REPEATED is viewer-driven key repeat.
- *
  * @generated from enum skiff.KeyState
  */
 export enum KeyState {
@@ -1793,11 +2045,8 @@ export declare const CodingSchema: GenEnum<Coding>;
 /**
  * ---------------------------------------------------------------------------
  * USB HID Keyboard/Keypad usage page (0x07), matching UIKey.keyCode directly.
- * Exactly the 144 usages in 0x04..0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
- * (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1) that have both a W3C KeyboardEvent.code
- * and a Linux evdev code (a superset of every macOS Quartz virtual key code on page 0x07;
- * zero duplicate DOM, evdev, or Mac codes).
- * Named after W3C KeyboardEvent.code in UPPER_SNAKE_CASE under KEY_USAGE_.
+ * Exactly the 144 usages in 0x04..=0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
+ * (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1).
  *
  * @generated from enum skiff.KeyUsage
  */

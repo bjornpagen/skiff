@@ -1,5 +1,5 @@
 // DOM pointer, pen/stylus, and wheel capture mapped through Fit into 1/256th picture pixels,
-// PointerFrames (with full W3C buttons bitmask reconciliation), and TabletFrames.
+// PointerEvents (with full W3C buttons bitmask reconciliation), and TabletFrames.
 
 import type { Point } from '../wire/types.ts';
 import type { ClientHost } from './app.ts';

@@ -4,13 +4,14 @@ import type { RefusalRule } from '../wire/errors.ts';
 import type {
 	AudioPacket,
 	AudioStatus,
-	AudioWish,
 	Cursor,
 	Down,
 	Frame,
 	LaneOpening,
+	OpenTarget,
 	RelayEnded,
 	Selection,
+	StreamWish,
 	Up,
 } from '../wire/types.ts';
 import type { Expecting } from './expecting.ts';
@@ -63,7 +64,7 @@ export type SessionState =
 export interface SessionContext {
 	readonly state: SessionState;
 	readonly wantsVideo: boolean;
-	readonly wantsAudio: AudioWish;
+	readonly wantsAudio: StreamWish;
 	readonly expectedSchema: Uint8Array;
 }
 
@@ -86,7 +87,7 @@ export type SessionEvent =
 	| { readonly kind: 'decoderFailed'; readonly detail: string }
 	| { readonly kind: 'say'; readonly up: Up }
 	| { readonly kind: 'wantsVideo'; readonly on: boolean }
-	| { readonly kind: 'wantsAudio'; readonly wish: AudioWish }
+	| { readonly kind: 'wantsAudio'; readonly wish: StreamWish }
 	| { readonly kind: 'close' };
 
 export type SessionAction =
@@ -99,7 +100,7 @@ export type SessionAction =
 	| { readonly kind: 'micStatus'; readonly status: AudioStatus }
 	| { readonly kind: 'cursor'; readonly cursor: Cursor }
 	| { readonly kind: 'selection'; readonly selection: Selection }
-	| { readonly kind: 'link'; readonly url: string }
+	| { readonly kind: 'openTarget'; readonly target: OpenTarget }
 	| { readonly kind: 'end'; readonly end: End };
 
 /** Stable machine-readable tag matching `apple/Fixtures/sessions.binpb`. */

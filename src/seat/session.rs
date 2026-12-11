@@ -3,7 +3,7 @@
 use super::link::Link;
 use super::sink::ControlSink;
 use super::token::SeatToken;
-use crate::protocol::{AudioWish, Capability, Down, Ended, Failure, MicWish};
+use crate::protocol::{Capability, Down, Ended, Failure, StreamWish};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -16,8 +16,8 @@ pub struct Session {
     pub cancel: oneshot::Sender<()>,
     pub capability: Capability,
     pub link: Link,
-    pub audio: AudioWish,
-    pub mic: MicWish,
+    pub audio: StreamWish,
+    pub mic: StreamWish,
 }
 
 impl Session {
@@ -33,8 +33,8 @@ impl Session {
             cancel,
             capability,
             link: Link::new(),
-            audio: AudioWish::Off,
-            mic: MicWish::Off,
+            audio: StreamWish::Off,
+            mic: StreamWish::Off,
         }
     }
 
@@ -60,8 +60,8 @@ impl Session {
 
     pub fn stats(&self, now: Instant) -> serde_json::Value {
         serde_json::json!({
-            "audio": self.audio == AudioWish::On,
-            "mic": self.mic == MicWish::On,
+            "audio": self.audio == StreamWish::On,
+            "mic": self.mic == StreamWish::On,
             "link": self.link.stats(now),
         })
     }

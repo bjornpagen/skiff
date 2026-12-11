@@ -9,22 +9,11 @@
 //! - Suppresses self-selection echoes cleanly and pushes desktop copies to
 //!   [`crate::backend::DesktopSink::set_selection`].
 
-use crate::protocol::{
-    MimeType, Representation, RepresentationPayload, Selection, MAX_SELECTION_BYTES,
-};
-use std::collections::HashSet;
-
-/// Maps a Wayland MIME type string to its canonical bare lowercase [`MimeType`].
-pub fn canonical_mime(mime: &str) -> Option<MimeType> {
-    match mime {
-        "UTF8_STRING" | "text/plain;charset=utf-8" | "text/plain;charset=UTF-8" => {
-            return MimeType::parse("text/plain").ok();
-        }
-        _ => {}
-    }
-    let bare = mime.split(';').next()?.trim().to_ascii_lowercase();
-    MimeType::parse(bare).ok()
-}
+use crate::backend::filter_clipboard_offers;
+pub use crate::backend::{build_selection, canonical_mime};
+#[cfg(target_os = "linux")]
+use crate::protocol::MAX_SELECTION_BYTES;
+use crate::protocol::{MimeType, RepresentationPayload, Selection};
 
 fn plain_text_priority(mime: &str) -> u8 {
     match mime {
@@ -38,47 +27,10 @@ fn plain_text_priority(mime: &str) -> u8 {
 /// Filters and deduplicates offered Wayland MIME strings into `(wire_mime, canonical_mime)`
 /// pairs to receive from the clipboard offer.
 pub fn filter_mime_offers(offered: &[String]) -> Vec<(String, MimeType)> {
-    let mut best_plain: Option<(u8, String)> = None;
-    let mut has_png = false;
-    let mut candidates: Vec<(String, MimeType)> = Vec::new();
-
-    for wire in offered {
-        let Some(mime) = canonical_mime(wire) else {
-            continue;
-        };
-        if mime.as_str() == "text/plain" {
-            let prio = plain_text_priority(wire);
-            if best_plain.as_ref().is_none_or(|(best, _)| prio > *best) {
-                best_plain = Some((prio, wire.clone()));
-            }
-            continue;
-        }
-        if mime.as_str() == "image/png" {
-            has_png = true;
-        }
-        candidates.push((wire.clone(), mime));
-    }
-
-    let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some((_, wire)) = best_plain {
-        let plain = MimeType::parse("text/plain").unwrap();
-        seen.insert(plain.as_str().to_string());
-        out.push((wire, plain));
-    }
-
-    for (wire, mime) in candidates {
-        if has_png && matches!(mime.as_str(), "image/bmp" | "image/tiff") {
-            continue;
-        }
-        if out.len() >= Selection::MAX_ITEMS {
-            break;
-        }
-        if seen.insert(mime.as_str().to_string()) {
-            out.push((wire, mime));
-        }
-    }
-    out
+    filter_clipboard_offers(
+        offered.iter().map(|wire| (wire.clone(), wire.as_str())),
+        plain_text_priority,
+    )
 }
 
 /// Returns the ordered list of Wayland MIME strings to advertise on a data source for `selection`.
@@ -111,36 +63,6 @@ pub fn lookup_selection_bytes<'a>(
         RepresentationPayload::Text(s) => s.as_bytes(),
         RepresentationPayload::Bytes(b) => b.as_slice(),
     })
-}
-
-/// Converts fetched `(MimeType, raw_bytes)` entries into a validated [`Selection`].
-pub fn build_selection(items: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
-    let mut reps = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total = 0usize;
-
-    for (mime, bytes) in items {
-        if bytes.is_empty() || !seen.insert(mime.as_str().to_string()) {
-            continue;
-        }
-        if total.saturating_add(bytes.len()) > MAX_SELECTION_BYTES {
-            continue;
-        }
-        let rep = if mime.is_text() {
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            Representation::text(mime, text).ok()?
-        } else {
-            Representation::bytes(mime, bytes).ok()?
-        };
-        total += rep.byte_len();
-        reps.push(rep);
-        if reps.len() >= Selection::MAX_ITEMS {
-            break;
-        }
-    }
-    Selection::new(reps).ok()
 }
 
 #[cfg(target_os = "linux")]

@@ -104,14 +104,64 @@ impl ::buffa::Enumeration for AudioChannels {
         &[Self::AUDIO_CHANNELS_MONO, Self::AUDIO_CHANNELS_STEREO]
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum StreamWish {
+    STREAM_WISH_OFF = 1i32,
+    STREAM_WISH_ON = 2i32,
+}
+impl StreamWish {
+    ///Idiomatic alias for [`Self::STREAM_WISH_OFF`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Off: Self = Self::STREAM_WISH_OFF;
+    ///Idiomatic alias for [`Self::STREAM_WISH_ON`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const On: Self = Self::STREAM_WISH_ON;
+}
+impl ::core::default::Default for StreamWish {
+    fn default() -> Self {
+        Self::STREAM_WISH_OFF
+    }
+}
+impl ::buffa::Enumeration for StreamWish {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            1i32 => ::core::option::Option::Some(Self::STREAM_WISH_OFF),
+            2i32 => ::core::option::Option::Some(Self::STREAM_WISH_ON),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::STREAM_WISH_OFF => "STREAM_WISH_OFF",
+            Self::STREAM_WISH_ON => "STREAM_WISH_ON",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "STREAM_WISH_OFF" => ::core::option::Option::Some(Self::STREAM_WISH_OFF),
+            "STREAM_WISH_ON" => ::core::option::Option::Some(Self::STREAM_WISH_ON),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[Self::STREAM_WISH_OFF, Self::STREAM_WISH_ON]
+    }
+}
+/// ---------------------------------------------------------------------------
 /// Stylus / graphics tablet input (Apple Pencil Pro, Wacom, browser PointerEvent pen).
-/// Uses native hardware/OS units shared across Wayland wp_tablet_tool_v2, Linux evdev/libinput,
-/// and macOS Quartz NXTabletPointData:
+/// Hover and Contact are separate arms so hovering-with-pressure and touching-with-distance
+/// are unrepresentable by construction.
 /// - Position: `Point` in 1/256th picture pixels (wl_fixed_t).
-/// - Pressure: 0..65535 (wp_tablet_tool_v2.pressure and NXTabletPointData.pressure).
-/// - Distance: 0 (contact) .. 65535 (max hover height; UIKit zOffset * 65535, Wayland distance).
-/// - Tilt: -90..+90 deg in 1/256th deg (-23040..23040, wl_fixed_t deg; +X right, +Y down).
-/// - Rotation (barrel roll): \[0, 360) deg clockwise in 1/256th deg (0..92159, wl_fixed_t deg).
+/// - Pressure: 0..65535 (Contact only).
+/// - Distance: 0..65535 (Hover only; UIKit zOffset * 65535).
+/// - Tilt: -90..+90 deg in 1/256th deg (-23040..23040, +X right, +Y down).
+/// - Rotation (barrel roll): \[0, 360) deg clockwise in 1/256th deg (0..92159).
+/// - dt_us: microseconds since previous pose in the same batch (0..100000).
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
@@ -233,28 +283,24 @@ impl ::buffa::Enumeration for TabletButton {
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
-pub enum TabletTip {
-    TABLET_TIP_UP = 0i32,
-    TABLET_TIP_DOWN = 1i32,
+pub enum TabletGesture {
+    /// Raw stylus double-tap (e.g. Apple Pencil Double-Tap)
+    TABLET_GESTURE_DOUBLE_TAP = 1i32,
 }
-impl TabletTip {
-    ///Idiomatic alias for [`Self::TABLET_TIP_UP`]; `Debug` prints the variant name.
+impl TabletGesture {
+    ///Idiomatic alias for [`Self::TABLET_GESTURE_DOUBLE_TAP`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const Up: Self = Self::TABLET_TIP_UP;
-    ///Idiomatic alias for [`Self::TABLET_TIP_DOWN`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const Down: Self = Self::TABLET_TIP_DOWN;
+    pub const DoubleTap: Self = Self::TABLET_GESTURE_DOUBLE_TAP;
 }
-impl ::core::default::Default for TabletTip {
+impl ::core::default::Default for TabletGesture {
     fn default() -> Self {
-        Self::TABLET_TIP_UP
+        Self::TABLET_GESTURE_DOUBLE_TAP
     }
 }
-impl ::buffa::Enumeration for TabletTip {
+impl ::buffa::Enumeration for TabletGesture {
     fn from_i32(value: i32) -> ::core::option::Option<Self> {
         match value {
-            0i32 => ::core::option::Option::Some(Self::TABLET_TIP_UP),
-            1i32 => ::core::option::Option::Some(Self::TABLET_TIP_DOWN),
+            1i32 => ::core::option::Option::Some(Self::TABLET_GESTURE_DOUBLE_TAP),
             _ => ::core::option::Option::None,
         }
     }
@@ -263,19 +309,19 @@ impl ::buffa::Enumeration for TabletTip {
     }
     fn proto_name(&self) -> &'static str {
         match self {
-            Self::TABLET_TIP_UP => "TABLET_TIP_UP",
-            Self::TABLET_TIP_DOWN => "TABLET_TIP_DOWN",
+            Self::TABLET_GESTURE_DOUBLE_TAP => "TABLET_GESTURE_DOUBLE_TAP",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
         match name {
-            "TABLET_TIP_UP" => ::core::option::Option::Some(Self::TABLET_TIP_UP),
-            "TABLET_TIP_DOWN" => ::core::option::Option::Some(Self::TABLET_TIP_DOWN),
+            "TABLET_GESTURE_DOUBLE_TAP" => {
+                ::core::option::Option::Some(Self::TABLET_GESTURE_DOUBLE_TAP)
+            }
             _ => ::core::option::Option::None,
         }
     }
     fn values() -> &'static [Self] {
-        &[Self::TABLET_TIP_UP, Self::TABLET_TIP_DOWN]
+        &[Self::TABLET_GESTURE_DOUBLE_TAP]
     }
 }
 /// USB HID button usage page (0x09) numbers: what the pointer hardware reports.
@@ -410,38 +456,28 @@ impl ::buffa::Enumeration for ButtonState {
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
-pub enum ScrollPhase {
-    SCROLL_PHASE_BEGAN = 1i32,
-    SCROLL_PHASE_CHANGED = 2i32,
-    SCROLL_PHASE_ENDED = 3i32,
-    SCROLL_PHASE_CANCELLED = 4i32,
+pub enum ScrollMovePhase {
+    SCROLL_MOVE_PHASE_BEGAN = 1i32,
+    SCROLL_MOVE_PHASE_CHANGED = 2i32,
 }
-impl ScrollPhase {
-    ///Idiomatic alias for [`Self::SCROLL_PHASE_BEGAN`]; `Debug` prints the variant name.
+impl ScrollMovePhase {
+    ///Idiomatic alias for [`Self::SCROLL_MOVE_PHASE_BEGAN`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const Began: Self = Self::SCROLL_PHASE_BEGAN;
-    ///Idiomatic alias for [`Self::SCROLL_PHASE_CHANGED`]; `Debug` prints the variant name.
+    pub const Began: Self = Self::SCROLL_MOVE_PHASE_BEGAN;
+    ///Idiomatic alias for [`Self::SCROLL_MOVE_PHASE_CHANGED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
-    pub const Changed: Self = Self::SCROLL_PHASE_CHANGED;
-    ///Idiomatic alias for [`Self::SCROLL_PHASE_ENDED`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const Ended: Self = Self::SCROLL_PHASE_ENDED;
-    ///Idiomatic alias for [`Self::SCROLL_PHASE_CANCELLED`]; `Debug` prints the variant name.
-    #[allow(non_upper_case_globals)]
-    pub const Cancelled: Self = Self::SCROLL_PHASE_CANCELLED;
+    pub const Changed: Self = Self::SCROLL_MOVE_PHASE_CHANGED;
 }
-impl ::core::default::Default for ScrollPhase {
+impl ::core::default::Default for ScrollMovePhase {
     fn default() -> Self {
-        Self::SCROLL_PHASE_BEGAN
+        Self::SCROLL_MOVE_PHASE_BEGAN
     }
 }
-impl ::buffa::Enumeration for ScrollPhase {
+impl ::buffa::Enumeration for ScrollMovePhase {
     fn from_i32(value: i32) -> ::core::option::Option<Self> {
         match value {
-            1i32 => ::core::option::Option::Some(Self::SCROLL_PHASE_BEGAN),
-            2i32 => ::core::option::Option::Some(Self::SCROLL_PHASE_CHANGED),
-            3i32 => ::core::option::Option::Some(Self::SCROLL_PHASE_ENDED),
-            4i32 => ::core::option::Option::Some(Self::SCROLL_PHASE_CANCELLED),
+            1i32 => ::core::option::Option::Some(Self::SCROLL_MOVE_PHASE_BEGAN),
+            2i32 => ::core::option::Option::Some(Self::SCROLL_MOVE_PHASE_CHANGED),
             _ => ::core::option::Option::None,
         }
     }
@@ -450,36 +486,73 @@ impl ::buffa::Enumeration for ScrollPhase {
     }
     fn proto_name(&self) -> &'static str {
         match self {
-            Self::SCROLL_PHASE_BEGAN => "SCROLL_PHASE_BEGAN",
-            Self::SCROLL_PHASE_CHANGED => "SCROLL_PHASE_CHANGED",
-            Self::SCROLL_PHASE_ENDED => "SCROLL_PHASE_ENDED",
-            Self::SCROLL_PHASE_CANCELLED => "SCROLL_PHASE_CANCELLED",
+            Self::SCROLL_MOVE_PHASE_BEGAN => "SCROLL_MOVE_PHASE_BEGAN",
+            Self::SCROLL_MOVE_PHASE_CHANGED => "SCROLL_MOVE_PHASE_CHANGED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
         match name {
-            "SCROLL_PHASE_BEGAN" => {
-                ::core::option::Option::Some(Self::SCROLL_PHASE_BEGAN)
+            "SCROLL_MOVE_PHASE_BEGAN" => {
+                ::core::option::Option::Some(Self::SCROLL_MOVE_PHASE_BEGAN)
             }
-            "SCROLL_PHASE_CHANGED" => {
-                ::core::option::Option::Some(Self::SCROLL_PHASE_CHANGED)
-            }
-            "SCROLL_PHASE_ENDED" => {
-                ::core::option::Option::Some(Self::SCROLL_PHASE_ENDED)
-            }
-            "SCROLL_PHASE_CANCELLED" => {
-                ::core::option::Option::Some(Self::SCROLL_PHASE_CANCELLED)
+            "SCROLL_MOVE_PHASE_CHANGED" => {
+                ::core::option::Option::Some(Self::SCROLL_MOVE_PHASE_CHANGED)
             }
             _ => ::core::option::Option::None,
         }
     }
     fn values() -> &'static [Self] {
-        &[
-            Self::SCROLL_PHASE_BEGAN,
-            Self::SCROLL_PHASE_CHANGED,
-            Self::SCROLL_PHASE_ENDED,
-            Self::SCROLL_PHASE_CANCELLED,
-        ]
+        &[Self::SCROLL_MOVE_PHASE_BEGAN, Self::SCROLL_MOVE_PHASE_CHANGED]
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum ScrollStop {
+    SCROLL_STOP_ENDED = 1i32,
+    SCROLL_STOP_CANCELLED = 2i32,
+}
+impl ScrollStop {
+    ///Idiomatic alias for [`Self::SCROLL_STOP_ENDED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Ended: Self = Self::SCROLL_STOP_ENDED;
+    ///Idiomatic alias for [`Self::SCROLL_STOP_CANCELLED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Cancelled: Self = Self::SCROLL_STOP_CANCELLED;
+}
+impl ::core::default::Default for ScrollStop {
+    fn default() -> Self {
+        Self::SCROLL_STOP_ENDED
+    }
+}
+impl ::buffa::Enumeration for ScrollStop {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            1i32 => ::core::option::Option::Some(Self::SCROLL_STOP_ENDED),
+            2i32 => ::core::option::Option::Some(Self::SCROLL_STOP_CANCELLED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::SCROLL_STOP_ENDED => "SCROLL_STOP_ENDED",
+            Self::SCROLL_STOP_CANCELLED => "SCROLL_STOP_CANCELLED",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "SCROLL_STOP_ENDED" => ::core::option::Option::Some(Self::SCROLL_STOP_ENDED),
+            "SCROLL_STOP_CANCELLED" => {
+                ::core::option::Option::Some(Self::SCROLL_STOP_CANCELLED)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[Self::SCROLL_STOP_ENDED, Self::SCROLL_STOP_CANCELLED]
     }
 }
 #[allow(non_camel_case_types)]
@@ -530,7 +603,6 @@ impl ::buffa::Enumeration for Lock {
         &[Self::LOCK_CAPS, Self::LOCK_NUM]
     }
 }
-/// wl_keyboard.key_state values (version 10): REPEATED is viewer-driven key repeat.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
@@ -640,11 +712,8 @@ impl ::buffa::Enumeration for Coding {
 }
 /// ---------------------------------------------------------------------------
 /// USB HID Keyboard/Keypad usage page (0x07), matching UIKey.keyCode directly.
-/// Exactly the 144 usages in 0x04..0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
-/// (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1) that have both a W3C KeyboardEvent.code
-/// and a Linux evdev code (a superset of every macOS Quartz virtual key code on page 0x07;
-/// zero duplicate DOM, evdev, or Mac codes).
-/// Named after W3C KeyboardEvent.code in UPPER_SNAKE_CASE under KEY_USAGE_.
+/// Exactly the 144 usages in 0x04..=0xE7 from Chromium's ui/events/keycodes/dom/dom_code_data.inc
+/// (commit 863ae6f44a6d93d0aaa3674b0554f4a9298d5fd1).
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
@@ -2157,8 +2226,6 @@ pub mod opening {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::opening::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::opening::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Join {
@@ -2591,8 +2658,6 @@ pub mod answer {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::answer::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::answer::Is as IsView;
 }
 /// ---------------------------------------------------------------------------
 /// The control stream, daemon to viewer. Open is first, always, and only once.
@@ -2668,7 +2733,7 @@ impl ::buffa::Message for Down {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
-                __buffa::oneof::down::Is::Link(x) => {
+                __buffa::oneof::down::Is::OpenTarget(x) => {
                     let __slot = __cache.reserve();
                     let inner = x.compute_size(__cache);
                     __cache.set(__slot, inner);
@@ -2754,7 +2819,7 @@ impl ::buffa::Message for Down {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::down::Is::Link(x) => {
+                __buffa::oneof::down::Is::OpenTarget(x) => {
                     ::buffa::types::put_len_delimited_header(
                         5u32,
                         u64::from(__cache.consume_next()),
@@ -2895,7 +2960,7 @@ impl ::buffa::Message for Down {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 if let ::core::option::Option::Some(
-                    __buffa::oneof::down::Is::Link(ref mut existing),
+                    __buffa::oneof::down::Is::OpenTarget(ref mut existing),
                 ) = self.is
                 {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
@@ -2903,7 +2968,7 @@ impl ::buffa::Message for Down {
                     let mut val = ::core::default::Default::default();
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
-                        __buffa::oneof::down::Is::Link(
+                        __buffa::oneof::down::Is::OpenTarget(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -3015,11 +3080,11 @@ pub mod down {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::down::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::down::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Open {
+    /// exactly 32 bytes
+    ///
     /// Field 1: `capability`
     pub capability: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
     /// WebCodecs codec string of the stream's maximum profile/level: av01.\<profile\>.\<level\>\<tier\>.\<depth\>.
@@ -3027,6 +3092,8 @@ pub struct Open {
     /// Field 2: `codec`
     pub codec: ::core::option::Option<::buffa::alloc::string::String>,
     /// SHA-256 of proto/skiff.proto: a viewer built from another schema ends without retrying.
+    ///
+    /// exactly 32 bytes
     ///
     /// Field 3: `schema`
     pub schema: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
@@ -3442,8 +3509,6 @@ pub mod cursor {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::cursor::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::cursor::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct CursorHidden {
@@ -3527,7 +3592,7 @@ impl ::buffa::ExtensionSet for CursorHidden {
 }
 /// The desktop's cursor image in picture pixels: premultiplied BGRA8 (four bytes per pixel:
 /// B, G, R, A — native to CoreGraphics 32BGRA, Wayland LE ARGB8888, and XFixes ARGB32),
-/// row-major, and its hot spot inside the image.
+/// row-major, and its hot spot inside the image (width, height in 1..=512).
 #[derive(Clone, PartialEq, Default)]
 pub struct CursorImage {
     /// Field 1: `width`
@@ -3744,7 +3809,7 @@ impl ::buffa::ExtensionSet for CursorImage {
 }
 /// The clipboard, both ways: every representation offered by its owner, keyed by canonical
 /// bare lowercase MIME type (type/subtype, no parameters). Sent whole when the clipboard
-/// changes. Total payload across representations is capped at 16 MiB at the boundary.
+/// changes. 1..=32 unique representations; total payload capped at 16 MiB at the boundary.
 #[derive(Clone, PartialEq, Default)]
 pub struct Selection {
     /// Field 1: `representations`
@@ -3860,6 +3925,8 @@ impl ::buffa::ExtensionSet for Selection {
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Representation {
+    /// bare lowercase type/subtype, \<= 255 bytes
+    ///
     /// Field 1: `mime`
     pub mime: ::core::option::Option<::buffa::alloc::string::String>,
     pub content: ::core::option::Option<__buffa::oneof::representation::Content>,
@@ -4021,47 +4088,370 @@ pub mod representation {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::representation::Content;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::representation::Content as ContentView;
 }
-/// A web link the desktop opened (`skiff open`): the viewer opens it in the system's handler, never in itself.
-/// Must be an http or https URI with a non-empty host (host checked at the boundary).
+/// A web target sent by the desktop (`skiff open`).
+/// External opens in the device's system browser; Surface controls the viewer's native in-app web surface.
 #[derive(Clone, PartialEq, Default)]
-pub struct Link {
-    /// Field 1: `url`
-    pub url: ::core::option::Option<::buffa::alloc::string::String>,
+pub struct OpenTarget {
+    pub kind: ::core::option::Option<__buffa::oneof::open_target::Kind>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for Link {
+impl ::core::fmt::Debug for OpenTarget {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Link").field("url", &self.url).finish()
+        f.debug_struct("OpenTarget").field("kind", &self.kind).finish()
     }
 }
-impl Link {
+impl OpenTarget {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.Link";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.OpenTarget";
 }
-impl Link {
-    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
-    #[inline]
-    ///Sets [`Self::url`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_url(mut self, value: impl Into<::buffa::alloc::string::String>) -> Self {
-        self.url = Some(value.into());
-        self
+::buffa::impl_default_instance!(OpenTarget);
+impl ::buffa::MessageName for OpenTarget {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "OpenTarget";
+    const FULL_NAME: &'static str = "skiff.OpenTarget";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.OpenTarget";
+}
+impl ::buffa::Message for OpenTarget {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::open_target::Kind::External(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::open_target::Kind::Surface(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::open_target::Kind::External(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::open_target::Kind::Surface(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::open_target::Kind::External(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::open_target::Kind::External(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::open_target::Kind::Surface(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::open_target::Kind::Surface(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.kind = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
     }
 }
-::buffa::impl_default_instance!(Link);
-impl ::buffa::MessageName for Link {
-    const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "Link";
-    const FULL_NAME: &'static str = "skiff.Link";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.Link";
+impl ::buffa::ExtensionSet for OpenTarget {
+    const PROTO_FQN: &'static str = "skiff.OpenTarget";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
-impl ::buffa::Message for Link {
+pub mod open_target {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::open_target::Kind;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct SurfaceAction {
+    pub is: ::core::option::Option<__buffa::oneof::surface_action::Is>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for SurfaceAction {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("SurfaceAction").field("is", &self.is).finish()
+    }
+}
+impl SurfaceAction {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceAction";
+}
+::buffa::impl_default_instance!(SurfaceAction);
+impl ::buffa::MessageName for SurfaceAction {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "SurfaceAction";
+    const FULL_NAME: &'static str = "skiff.SurfaceAction";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceAction";
+}
+impl ::buffa::Message for SurfaceAction {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::surface_action::Is::Show(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::surface_action::Is::Dismiss(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::surface_action::Is::Show(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::surface_action::Is::Dismiss(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::surface_action::Is::Show(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::surface_action::Is::Show(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::surface_action::Is::Dismiss(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::surface_action::Is::Dismiss(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.is = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for SurfaceAction {
+    const PROTO_FQN: &'static str = "skiff.SurfaceAction";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod surface_action {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::surface_action::Is;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct SurfaceDismiss {
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for SurfaceDismiss {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("SurfaceDismiss").finish()
+    }
+}
+impl SurfaceDismiss {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceDismiss";
+}
+::buffa::impl_default_instance!(SurfaceDismiss);
+impl ::buffa::MessageName for SurfaceDismiss {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "SurfaceDismiss";
+    const FULL_NAME: &'static str = "skiff.SurfaceDismiss";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.SurfaceDismiss";
+}
+impl ::buffa::Message for SurfaceDismiss {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -4074,7 +4464,99 @@ impl ::buffa::Message for Link {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if let Some(ref v) = self.url {
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for SurfaceDismiss {
+    const PROTO_FQN: &'static str = "skiff.SurfaceDismiss";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// An http or https URL with a non-empty host (printable ASCII, 1..=8192 bytes).
+#[derive(Clone, PartialEq, Default)]
+pub struct Url {
+    /// Field 1: `raw`
+    pub raw: ::core::option::Option<::buffa::alloc::string::String>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Url {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Url").field("raw", &self.raw).finish()
+    }
+}
+impl Url {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.Url";
+}
+impl Url {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::raw`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_raw(mut self, value: impl Into<::buffa::alloc::string::String>) -> Self {
+        self.raw = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(Url);
+impl ::buffa::MessageName for Url {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "Url";
+    const FULL_NAME: &'static str = "skiff.Url";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.Url";
+}
+impl ::buffa::Message for Url {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.raw {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -4087,7 +4569,7 @@ impl ::buffa::Message for Link {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if let Some(ref v) = self.url {
+        if let Some(ref v) = self.raw {
             ::buffa::types::put_string_field(1u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
@@ -4109,7 +4591,7 @@ impl ::buffa::Message for Link {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 ::buffa::types::merge_string(
-                    self.url.get_or_insert_with(::buffa::alloc::string::String::new),
+                    self.raw.get_or_insert_with(::buffa::alloc::string::String::new),
                     buf,
                 )?;
             }
@@ -4121,12 +4603,12 @@ impl ::buffa::Message for Link {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.url = ::core::option::Option::None;
+        self.raw = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for Link {
-    const PROTO_FQN: &'static str = "skiff.Link";
+impl ::buffa::ExtensionSet for Url {
+    const PROTO_FQN: &'static str = "skiff.Url";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -4302,8 +4784,6 @@ pub mod ended {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::ended::Why;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::ended::Why as WhyView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Displaced {
@@ -4387,6 +4867,8 @@ impl ::buffa::ExtensionSet for Displaced {
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Refused {
+    /// 1..=1024 bytes
+    ///
     /// Field 1: `detail`
     pub detail: ::core::option::Option<::buffa::alloc::string::String>,
     #[doc(hidden)]
@@ -4507,6 +4989,8 @@ pub struct AudioPacket {
     pub samples: ::core::option::Option<u32>,
     /// Field 3: `channels`
     pub channels: ::core::option::Option<AudioChannels>,
+    /// 1..=4096 bytes
+    ///
     /// Field 4: `opus`
     pub opus: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
     #[doc(hidden)]
@@ -4696,506 +5180,6 @@ impl ::buffa::ExtensionSet for AudioPacket {
     fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
         &mut self.__buffa_unknown_fields
     }
-}
-#[derive(Clone, PartialEq, Default)]
-pub struct AudioOff {
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for AudioOff {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("AudioOff").finish()
-    }
-}
-impl AudioOff {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioOff";
-}
-::buffa::impl_default_instance!(AudioOff);
-impl ::buffa::MessageName for AudioOff {
-    const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "AudioOff";
-    const FULL_NAME: &'static str = "skiff.AudioOff";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioOff";
-}
-impl ::buffa::Message for AudioOff {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        _cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for AudioOff {
-    const PROTO_FQN: &'static str = "skiff.AudioOff";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-#[derive(Clone, PartialEq, Default)]
-pub struct AudioOn {
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for AudioOn {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("AudioOn").finish()
-    }
-}
-impl AudioOn {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioOn";
-}
-::buffa::impl_default_instance!(AudioOn);
-impl ::buffa::MessageName for AudioOn {
-    const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "AudioOn";
-    const FULL_NAME: &'static str = "skiff.AudioOn";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioOn";
-}
-impl ::buffa::Message for AudioOn {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        _cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for AudioOn {
-    const PROTO_FQN: &'static str = "skiff.AudioOn";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-#[derive(Clone, PartialEq, Default)]
-pub struct AudioWish {
-    pub is: ::core::option::Option<__buffa::oneof::audio_wish::Is>,
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for AudioWish {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("AudioWish").field("is", &self.is).finish()
-    }
-}
-impl AudioWish {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioWish";
-}
-::buffa::impl_default_instance!(AudioWish);
-impl ::buffa::MessageName for AudioWish {
-    const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "AudioWish";
-    const FULL_NAME: &'static str = "skiff.AudioWish";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioWish";
-}
-impl ::buffa::Message for AudioWish {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        if let ::core::option::Option::Some(ref v) = self.is {
-            match v {
-                __buffa::oneof::audio_wish::Is::Off(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-                __buffa::oneof::audio_wish::Is::On(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-            }
-        }
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        __cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        if let ::core::option::Option::Some(ref v) = self.is {
-            match v {
-                __buffa::oneof::audio_wish::Is::Off(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        1u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-                __buffa::oneof::audio_wish::Is::On(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        2u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-            }
-        }
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::audio_wish::Is::Off(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::audio_wish::Is::Off(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::audio_wish::Is::On(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::audio_wish::Is::On(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.is = ::core::option::Option::None;
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for AudioWish {
-    const PROTO_FQN: &'static str = "skiff.AudioWish";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-pub mod audio_wish {
-    #[allow(unused_imports)]
-    use super::*;
-    #[doc(inline)]
-    pub use super::__buffa::oneof::audio_wish::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::audio_wish::Is as IsView;
-}
-#[derive(Clone, PartialEq, Default)]
-pub struct MicWish {
-    pub is: ::core::option::Option<__buffa::oneof::mic_wish::Is>,
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for MicWish {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("MicWish").field("is", &self.is).finish()
-    }
-}
-impl MicWish {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.MicWish";
-}
-::buffa::impl_default_instance!(MicWish);
-impl ::buffa::MessageName for MicWish {
-    const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "MicWish";
-    const FULL_NAME: &'static str = "skiff.MicWish";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.MicWish";
-}
-impl ::buffa::Message for MicWish {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        if let ::core::option::Option::Some(ref v) = self.is {
-            match v {
-                __buffa::oneof::mic_wish::Is::Off(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-                __buffa::oneof::mic_wish::Is::On(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-            }
-        }
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        __cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        if let ::core::option::Option::Some(ref v) = self.is {
-            match v {
-                __buffa::oneof::mic_wish::Is::Off(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        1u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-                __buffa::oneof::mic_wish::Is::On(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        2u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-            }
-        }
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::mic_wish::Is::Off(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::mic_wish::Is::Off(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::mic_wish::Is::On(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::mic_wish::Is::On(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.is = ::core::option::Option::None;
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for MicWish {
-    const PROTO_FQN: &'static str = "skiff.MicWish";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-pub mod mic_wish {
-    #[allow(unused_imports)]
-    use super::*;
-    #[doc(inline)]
-    pub use super::__buffa::oneof::mic_wish::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::mic_wish::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct AudioStatus {
@@ -5400,8 +5384,166 @@ pub mod audio_status {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::audio_status::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::audio_status::Is as IsView;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct AudioInactive {
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AudioInactive {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AudioInactive").finish()
+    }
+}
+impl AudioInactive {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioInactive";
+}
+::buffa::impl_default_instance!(AudioInactive);
+impl ::buffa::MessageName for AudioInactive {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "AudioInactive";
+    const FULL_NAME: &'static str = "skiff.AudioInactive";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioInactive";
+}
+impl ::buffa::Message for AudioInactive {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AudioInactive {
+    const PROTO_FQN: &'static str = "skiff.AudioInactive";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct AudioActive {
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AudioActive {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AudioActive").finish()
+    }
+}
+impl AudioActive {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioActive";
+}
+::buffa::impl_default_instance!(AudioActive);
+impl ::buffa::MessageName for AudioActive {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "AudioActive";
+    const FULL_NAME: &'static str = "skiff.AudioActive";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.AudioActive";
+}
+impl ::buffa::Message for AudioActive {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AudioActive {
+    const PROTO_FQN: &'static str = "skiff.AudioActive";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// ---------------------------------------------------------------------------
 /// The control stream, viewer to daemon. A viewer sends nothing before reading Open.
@@ -5517,14 +5659,6 @@ impl ::buffa::Message for Up {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
-                __buffa::oneof::up::Is::Unwatch(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
                 __buffa::oneof::up::Is::Took(x) => {
                     let __slot = __cache.reserve();
                     let inner = x.compute_size(__cache);
@@ -5534,20 +5668,10 @@ impl ::buffa::Message for Up {
                             + inner as u64;
                 }
                 __buffa::oneof::up::Is::Audio(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
+                    size += 1u64 + ::buffa::types::int32_encoded_len(x.to_i32()) as u64;
                 }
                 __buffa::oneof::up::Is::Mic(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
+                    size += 1u64 + ::buffa::types::int32_encoded_len(x.to_i32()) as u64;
                 }
                 __buffa::oneof::up::Is::MicPacket(x) => {
                     let __slot = __cache.reserve();
@@ -5651,7 +5775,7 @@ impl ::buffa::Message for Up {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::up::Is::Unwatch(x) => {
+                __buffa::oneof::up::Is::Took(x) => {
                     ::buffa::types::put_len_delimited_header(
                         10u32,
                         u64::from(__cache.consume_next()),
@@ -5659,23 +5783,13 @@ impl ::buffa::Message for Up {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::up::Is::Took(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        11u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
                 __buffa::oneof::up::Is::Audio(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        12u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
+                    ::buffa::types::put_int32_field(11u32, x.to_i32(), buf);
                 }
                 __buffa::oneof::up::Is::Mic(x) => {
+                    ::buffa::types::put_int32_field(12u32, x.to_i32(), buf);
+                }
+                __buffa::oneof::up::Is::MicPacket(x) => {
                     ::buffa::types::put_len_delimited_header(
                         13u32,
                         u64::from(__cache.consume_next()),
@@ -5683,17 +5797,9 @@ impl ::buffa::Message for Up {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::up::Is::MicPacket(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        14u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
                 __buffa::oneof::up::Is::Tablet(x) => {
                     ::buffa::types::put_len_delimited_header(
-                        15u32,
+                        14u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -5898,26 +6004,6 @@ impl ::buffa::Message for Up {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 if let ::core::option::Option::Some(
-                    __buffa::oneof::up::Is::Unwatch(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::up::Is::Unwatch(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            11u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
                     __buffa::oneof::up::Is::Took(ref mut existing),
                 ) = self.is
                 {
@@ -5932,45 +6018,49 @@ impl ::buffa::Message for Up {
                     );
                 }
             }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                let __raw = ::buffa::types::decode_int32(buf)?;
+                if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
+                    __raw,
+                ) {
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::up::Is::Audio(__v),
+                    );
+                } else {
+                    ctx.register_unknown_field()?;
+                    self.__buffa_unknown_fields
+                        .push(::buffa::UnknownField {
+                            number: 11u32,
+                            data: ::buffa::UnknownFieldData::Varint(__raw as u64),
+                        });
+                }
+            }
             12u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
+                    ::buffa::encoding::WireType::Varint,
                 )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::up::Is::Audio(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                let __raw = ::buffa::types::decode_int32(buf)?;
+                if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
+                    __raw,
+                ) {
                     self.is = ::core::option::Option::Some(
-                        __buffa::oneof::up::Is::Audio(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
+                        __buffa::oneof::up::Is::Mic(__v),
                     );
+                } else {
+                    ctx.register_unknown_field()?;
+                    self.__buffa_unknown_fields
+                        .push(::buffa::UnknownField {
+                            number: 12u32,
+                            data: ::buffa::UnknownFieldData::Varint(__raw as u64),
+                        });
                 }
             }
             13u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::up::Is::Mic(ref mut existing),
-                ) = self.is
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.is = ::core::option::Option::Some(
-                        __buffa::oneof::up::Is::Mic(::buffa::alloc::boxed::Box::new(val)),
-                    );
-                }
-            }
-            14u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
@@ -5990,7 +6080,7 @@ impl ::buffa::Message for Up {
                     );
                 }
             }
-            15u32 => {
+            14u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
@@ -6036,8 +6126,6 @@ pub mod up {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::up::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::up::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct TabletButtonChange {
@@ -6194,33 +6282,27 @@ impl ::buffa::ExtensionSet for TabletButtonChange {
         &mut self.__buffa_unknown_fields
     }
 }
-/// One high-rate (up to 240 Hz) stylus telemetry sample, batched inside TabletMotion.
 #[derive(Clone, PartialEq, Default)]
-pub struct TabletSample {
+pub struct HoverPose {
     /// Field 1: `at`
     pub at: ::buffa::MessageField<Point, ::buffa::Inline<Point>>,
-    /// Field 2: `pressure`
-    pub pressure: ::core::option::Option<u32>,
-    /// Field 3: `distance`
+    /// Field 2: `distance`
     pub distance: ::core::option::Option<u32>,
-    /// Field 4: `tilt_x_256`
+    /// Field 3: `tilt_x_256`
     pub tilt_x_256: ::core::option::Option<i32>,
-    /// Field 5: `tilt_y_256`
+    /// Field 4: `tilt_y_256`
     pub tilt_y_256: ::core::option::Option<i32>,
-    /// Field 6: `rotation_256`
+    /// Field 5: `rotation_256`
     pub rotation_256: ::core::option::Option<u32>,
-    /// Microseconds elapsed since the previous sample in the same batch (0 for the first sample).
-    ///
-    /// Field 7: `dt_us`
+    /// Field 6: `dt_us`
     pub dt_us: ::core::option::Option<u32>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for TabletSample {
+impl ::core::fmt::Debug for HoverPose {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("TabletSample")
+        f.debug_struct("HoverPose")
             .field("at", &self.at)
-            .field("pressure", &self.pressure)
             .field("distance", &self.distance)
             .field("tilt_x_256", &self.tilt_x_256)
             .field("tilt_y_256", &self.tilt_y_256)
@@ -6229,21 +6311,14 @@ impl ::core::fmt::Debug for TabletSample {
             .finish()
     }
 }
-impl TabletSample {
+impl HoverPose {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletSample";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.HoverPose";
 }
-impl TabletSample {
-    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
-    #[inline]
-    ///Sets [`Self::pressure`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_pressure(mut self, value: u32) -> Self {
-        self.pressure = Some(value);
-        self
-    }
+impl HoverPose {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::distance`] to `Some(value)`, consuming and returning `self`.
@@ -6280,14 +6355,258 @@ impl TabletSample {
         self
     }
 }
-::buffa::impl_default_instance!(TabletSample);
-impl ::buffa::MessageName for TabletSample {
+::buffa::impl_default_instance!(HoverPose);
+impl ::buffa::MessageName for HoverPose {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "TabletSample";
-    const FULL_NAME: &'static str = "skiff.TabletSample";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletSample";
+    const NAME: &'static str = "HoverPose";
+    const FULL_NAME: &'static str = "skiff.HoverPose";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.HoverPose";
 }
-impl ::buffa::Message for TabletSample {
+impl ::buffa::Message for HoverPose {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.at.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.at.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if let Some(v) = self.distance {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
+        }
+        if let Some(v) = self.tilt_x_256 {
+            size += 1u64 + ::buffa::types::sint32_encoded_len(v) as u64;
+        }
+        if let Some(v) = self.tilt_y_256 {
+            size += 1u64 + ::buffa::types::sint32_encoded_len(v) as u64;
+        }
+        if let Some(v) = self.rotation_256 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
+        }
+        if let Some(v) = self.dt_us {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.at.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.at.write_to(__cache, buf);
+        }
+        if let Some(v) = self.distance {
+            ::buffa::types::put_uint32_field(2u32, v, buf);
+        }
+        if let Some(v) = self.tilt_x_256 {
+            ::buffa::types::put_sint32_field(3u32, v, buf);
+        }
+        if let Some(v) = self.tilt_y_256 {
+            ::buffa::types::put_sint32_field(4u32, v, buf);
+        }
+        if let Some(v) = self.rotation_256 {
+            ::buffa::types::put_uint32_field(5u32, v, buf);
+        }
+        if let Some(v) = self.dt_us {
+            ::buffa::types::put_uint32_field(6u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.at.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.distance = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.tilt_x_256 = ::core::option::Option::Some(
+                    ::buffa::types::decode_sint32(buf)?,
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.tilt_y_256 = ::core::option::Option::Some(
+                    ::buffa::types::decode_sint32(buf)?,
+                );
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.rotation_256 = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint32(buf)?,
+                );
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.dt_us = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint32(buf)?,
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.at = ::buffa::MessageField::none();
+        self.distance = ::core::option::Option::None;
+        self.tilt_x_256 = ::core::option::Option::None;
+        self.tilt_y_256 = ::core::option::Option::None;
+        self.rotation_256 = ::core::option::Option::None;
+        self.dt_us = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for HoverPose {
+    const PROTO_FQN: &'static str = "skiff.HoverPose";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct ContactPose {
+    /// Field 1: `at`
+    pub at: ::buffa::MessageField<Point, ::buffa::Inline<Point>>,
+    /// Field 2: `pressure`
+    pub pressure: ::core::option::Option<u32>,
+    /// Field 3: `tilt_x_256`
+    pub tilt_x_256: ::core::option::Option<i32>,
+    /// Field 4: `tilt_y_256`
+    pub tilt_y_256: ::core::option::Option<i32>,
+    /// Field 5: `rotation_256`
+    pub rotation_256: ::core::option::Option<u32>,
+    /// Field 6: `dt_us`
+    pub dt_us: ::core::option::Option<u32>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ContactPose {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ContactPose")
+            .field("at", &self.at)
+            .field("pressure", &self.pressure)
+            .field("tilt_x_256", &self.tilt_x_256)
+            .field("tilt_y_256", &self.tilt_y_256)
+            .field("rotation_256", &self.rotation_256)
+            .field("dt_us", &self.dt_us)
+            .finish()
+    }
+}
+impl ContactPose {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.ContactPose";
+}
+impl ContactPose {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::pressure`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_pressure(mut self, value: u32) -> Self {
+        self.pressure = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::tilt_x_256`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_tilt_x_256(mut self, value: i32) -> Self {
+        self.tilt_x_256 = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::tilt_y_256`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_tilt_y_256(mut self, value: i32) -> Self {
+        self.tilt_y_256 = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::rotation_256`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_rotation_256(mut self, value: u32) -> Self {
+        self.rotation_256 = Some(value);
+        self
+    }
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::dt_us`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_dt_us(mut self, value: u32) -> Self {
+        self.dt_us = Some(value);
+        self
+    }
+}
+::buffa::impl_default_instance!(ContactPose);
+impl ::buffa::MessageName for ContactPose {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "ContactPose";
+    const FULL_NAME: &'static str = "skiff.ContactPose";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.ContactPose";
+}
+impl ::buffa::Message for ContactPose {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -6309,9 +6628,6 @@ impl ::buffa::Message for TabletSample {
                     + inner_size as u64;
         }
         if let Some(v) = self.pressure {
-            size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
-        }
-        if let Some(v) = self.distance {
             size += 1u64 + ::buffa::types::uint32_encoded_len(v) as u64;
         }
         if let Some(v) = self.tilt_x_256 {
@@ -6347,20 +6663,17 @@ impl ::buffa::Message for TabletSample {
         if let Some(v) = self.pressure {
             ::buffa::types::put_uint32_field(2u32, v, buf);
         }
-        if let Some(v) = self.distance {
-            ::buffa::types::put_uint32_field(3u32, v, buf);
-        }
         if let Some(v) = self.tilt_x_256 {
-            ::buffa::types::put_sint32_field(4u32, v, buf);
+            ::buffa::types::put_sint32_field(3u32, v, buf);
         }
         if let Some(v) = self.tilt_y_256 {
-            ::buffa::types::put_sint32_field(5u32, v, buf);
+            ::buffa::types::put_sint32_field(4u32, v, buf);
         }
         if let Some(v) = self.rotation_256 {
-            ::buffa::types::put_uint32_field(6u32, v, buf);
+            ::buffa::types::put_uint32_field(5u32, v, buf);
         }
         if let Some(v) = self.dt_us {
-            ::buffa::types::put_uint32_field(7u32, v, buf);
+            ::buffa::types::put_uint32_field(6u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -6400,20 +6713,11 @@ impl ::buffa::Message for TabletSample {
                     tag,
                     ::buffa::encoding::WireType::Varint,
                 )?;
-                self.distance = ::core::option::Option::Some(
-                    ::buffa::types::decode_uint32(buf)?,
-                );
-            }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
                 self.tilt_x_256 = ::core::option::Option::Some(
                     ::buffa::types::decode_sint32(buf)?,
                 );
             }
-            5u32 => {
+            4u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::Varint,
@@ -6422,7 +6726,7 @@ impl ::buffa::Message for TabletSample {
                     ::buffa::types::decode_sint32(buf)?,
                 );
             }
-            6u32 => {
+            5u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::Varint,
@@ -6431,7 +6735,7 @@ impl ::buffa::Message for TabletSample {
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
-            7u32 => {
+            6u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::Varint,
@@ -6450,7 +6754,6 @@ impl ::buffa::Message for TabletSample {
     fn clear(&mut self) {
         self.at = ::buffa::MessageField::none();
         self.pressure = ::core::option::Option::None;
-        self.distance = ::core::option::Option::None;
         self.tilt_x_256 = ::core::option::Option::None;
         self.tilt_y_256 = ::core::option::Option::None;
         self.rotation_256 = ::core::option::Option::None;
@@ -6458,8 +6761,8 @@ impl ::buffa::Message for TabletSample {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for TabletSample {
-    const PROTO_FQN: &'static str = "skiff.TabletSample";
+impl ::buffa::ExtensionSet for ContactPose {
+    const PROTO_FQN: &'static str = "skiff.ContactPose";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -6467,13 +6770,180 @@ impl ::buffa::ExtensionSet for TabletSample {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Stylus entered digitizer proximity with its initial hover or contact pose.
+#[derive(Clone, PartialEq, Default)]
+pub struct TabletPose {
+    pub state: ::core::option::Option<__buffa::oneof::tablet_pose::State>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for TabletPose {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("TabletPose").field("state", &self.state).finish()
+    }
+}
+impl TabletPose {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletPose";
+}
+::buffa::impl_default_instance!(TabletPose);
+impl ::buffa::MessageName for TabletPose {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "TabletPose";
+    const FULL_NAME: &'static str = "skiff.TabletPose";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletPose";
+}
+impl ::buffa::Message for TabletPose {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.state {
+            match v {
+                __buffa::oneof::tablet_pose::State::Hover(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::tablet_pose::State::Contact(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.state {
+            match v {
+                __buffa::oneof::tablet_pose::State::Hover(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::tablet_pose::State::Contact(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::tablet_pose::State::Hover(ref mut existing),
+                ) = self.state
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.state = ::core::option::Option::Some(
+                        __buffa::oneof::tablet_pose::State::Hover(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::tablet_pose::State::Contact(ref mut existing),
+                ) = self.state
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.state = ::core::option::Option::Some(
+                        __buffa::oneof::tablet_pose::State::Contact(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.state = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for TabletPose {
+    const PROTO_FQN: &'static str = "skiff.TabletPose";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod tablet_pose {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::tablet_pose::State;
+}
 #[derive(Clone, PartialEq, Default)]
 pub struct TabletProximityIn {
     /// Field 1: `tool`
     pub tool: ::core::option::Option<TabletTool>,
     /// Field 2: `pose`
-    pub pose: ::buffa::MessageField<TabletSample, ::buffa::Inline<TabletSample>>,
+    pub pose: ::buffa::MessageField<TabletPose, ::buffa::Inline<TabletPose>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -6618,54 +7088,33 @@ impl ::buffa::ExtensionSet for TabletProximityIn {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Motion, tip contact change, and/or barrel button changes while in proximity.
-/// Applied in order: intermediate samples (0..N-1), final sample + tip transition + button changes.
+/// Non-empty in-proximity update: 1..=64 poses (with 0..=3 unique buttons) OR 1..=3 unique buttons.
 #[derive(Clone, PartialEq, Default)]
-pub struct TabletMotion {
-    /// Field 1: `samples`
-    pub samples: ::buffa::alloc::vec::Vec<TabletSample>,
-    /// optional: only set when tip contact state changes
-    ///
-    /// Field 2: `tip`
-    pub tip: ::core::option::Option<TabletTip>,
-    /// Field 3: `buttons`
-    pub buttons: ::buffa::alloc::vec::Vec<TabletButtonChange>,
+pub struct TabletUpdate {
+    pub is: ::core::option::Option<__buffa::oneof::tablet_update::Is>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for TabletMotion {
+impl ::core::fmt::Debug for TabletUpdate {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("TabletMotion")
-            .field("samples", &self.samples)
-            .field("tip", &self.tip)
-            .field("buttons", &self.buttons)
-            .finish()
+        f.debug_struct("TabletUpdate").field("is", &self.is).finish()
     }
 }
-impl TabletMotion {
+impl TabletUpdate {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletMotion";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletUpdate";
 }
-impl TabletMotion {
-    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
-    #[inline]
-    ///Sets [`Self::tip`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_tip(mut self, value: impl Into<TabletTip>) -> Self {
-        self.tip = Some(value.into());
-        self
-    }
-}
-::buffa::impl_default_instance!(TabletMotion);
-impl ::buffa::MessageName for TabletMotion {
+::buffa::impl_default_instance!(TabletUpdate);
+impl ::buffa::MessageName for TabletUpdate {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "TabletMotion";
-    const FULL_NAME: &'static str = "skiff.TabletMotion";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletMotion";
+    const NAME: &'static str = "TabletUpdate";
+    const FULL_NAME: &'static str = "skiff.TabletUpdate";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletUpdate";
 }
-impl ::buffa::Message for TabletMotion {
+impl ::buffa::Message for TabletUpdate {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -6678,16 +7127,191 @@ impl ::buffa::Message for TabletMotion {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        for v in &self.samples {
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::tablet_update::Is::Poses(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::tablet_update::Is::Buttons(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::tablet_update::Is::Poses(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::tablet_update::Is::Buttons(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::tablet_update::Is::Poses(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::tablet_update::Is::Poses(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::tablet_update::Is::Buttons(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::tablet_update::Is::Buttons(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.is = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for TabletUpdate {
+    const PROTO_FQN: &'static str = "skiff.TabletUpdate";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod tablet_update {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::tablet_update::Is;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct TabletPoses {
+    /// 1..=64
+    ///
+    /// Field 1: `poses`
+    pub poses: ::buffa::alloc::vec::Vec<TabletPose>,
+    /// 0..=3 unique
+    ///
+    /// Field 2: `buttons`
+    pub buttons: ::buffa::alloc::vec::Vec<TabletButtonChange>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for TabletPoses {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("TabletPoses")
+            .field("poses", &self.poses)
+            .field("buttons", &self.buttons)
+            .finish()
+    }
+}
+impl TabletPoses {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletPoses";
+}
+::buffa::impl_default_instance!(TabletPoses);
+impl ::buffa::MessageName for TabletPoses {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "TabletPoses";
+    const FULL_NAME: &'static str = "skiff.TabletPoses";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletPoses";
+}
+impl ::buffa::Message for TabletPoses {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        for v in &self.poses {
             let __slot = __cache.reserve();
             let inner_size = v.compute_size(__cache);
             __cache.set(__slot, inner_size);
             size
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
-        }
-        if let Some(ref v) = self.tip {
-            size += 1u64 + ::buffa::types::int32_encoded_len(v.to_i32()) as u64;
         }
         for v in &self.buttons {
             let __slot = __cache.reserve();
@@ -6707,7 +7331,7 @@ impl ::buffa::Message for TabletMotion {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        for v in &self.samples {
+        for v in &self.poses {
             ::buffa::types::put_len_delimited_header(
                 1u32,
                 u64::from(__cache.consume_next()),
@@ -6715,12 +7339,9 @@ impl ::buffa::Message for TabletMotion {
             );
             v.write_to(__cache, buf);
         }
-        if let Some(ref v) = self.tip {
-            ::buffa::types::put_int32_field(2u32, v.to_i32(), buf);
-        }
         for v in &self.buttons {
             ::buffa::types::put_len_delimited_header(
-                3u32,
+                2u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -6749,28 +7370,9 @@ impl ::buffa::Message for TabletMotion {
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
-                self.samples.push(elem);
+                self.poses.push(elem);
             }
             2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                let __raw = ::buffa::types::decode_int32(buf)?;
-                if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
-                    __raw,
-                ) {
-                    self.tip = ::core::option::Option::Some(__v);
-                } else {
-                    ctx.register_unknown_field()?;
-                    self.__buffa_unknown_fields
-                        .push(::buffa::UnknownField {
-                            number: 2u32,
-                            data: ::buffa::UnknownFieldData::Varint(__raw as u64),
-                        });
-                }
-            }
-            3u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
@@ -6790,14 +7392,13 @@ impl ::buffa::Message for TabletMotion {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.samples.clear();
-        self.tip = ::core::option::Option::None;
+        self.poses.clear();
         self.buttons.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for TabletMotion {
-    const PROTO_FQN: &'static str = "skiff.TabletMotion";
+impl ::buffa::ExtensionSet for TabletPoses {
+    const PROTO_FQN: &'static str = "skiff.TabletPoses";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -6805,7 +7406,119 @@ impl ::buffa::ExtensionSet for TabletMotion {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Stylus left digitizer proximity (releases tip and any held barrel buttons cleanly).
+#[derive(Clone, PartialEq, Default)]
+pub struct TabletButtons {
+    /// 1..=3 unique
+    ///
+    /// Field 1: `buttons`
+    pub buttons: ::buffa::alloc::vec::Vec<TabletButtonChange>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for TabletButtons {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("TabletButtons").field("buttons", &self.buttons).finish()
+    }
+}
+impl TabletButtons {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletButtons";
+}
+::buffa::impl_default_instance!(TabletButtons);
+impl ::buffa::MessageName for TabletButtons {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "TabletButtons";
+    const FULL_NAME: &'static str = "skiff.TabletButtons";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TabletButtons";
+}
+impl ::buffa::Message for TabletButtons {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        for v in &self.buttons {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        for v in &self.buttons {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.buttons.push(elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.buttons.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for TabletButtons {
+    const PROTO_FQN: &'static str = "skiff.TabletButtons";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
 #[derive(Clone, PartialEq, Default)]
 pub struct TabletProximityOut {
     #[doc(hidden)]
@@ -6934,7 +7647,7 @@ impl ::buffa::Message for TabletFrame {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
-                __buffa::oneof::tablet_frame::Event::Motion(x) => {
+                __buffa::oneof::tablet_frame::Event::Update(x) => {
                     let __slot = __cache.reserve();
                     let inner = x.compute_size(__cache);
                     __cache.set(__slot, inner);
@@ -6949,6 +7662,9 @@ impl ::buffa::Message for TabletFrame {
                     size
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
+                }
+                __buffa::oneof::tablet_frame::Event::Gesture(x) => {
+                    size += 1u64 + ::buffa::types::int32_encoded_len(x.to_i32()) as u64;
                 }
             }
         }
@@ -6972,7 +7688,7 @@ impl ::buffa::Message for TabletFrame {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::tablet_frame::Event::Motion(x) => {
+                __buffa::oneof::tablet_frame::Event::Update(x) => {
                     ::buffa::types::put_len_delimited_header(
                         2u32,
                         u64::from(__cache.consume_next()),
@@ -6987,6 +7703,9 @@ impl ::buffa::Message for TabletFrame {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::tablet_frame::Event::Gesture(x) => {
+                    ::buffa::types::put_int32_field(4u32, x.to_i32(), buf);
                 }
             }
         }
@@ -7029,7 +7748,7 @@ impl ::buffa::Message for TabletFrame {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 if let ::core::option::Option::Some(
-                    __buffa::oneof::tablet_frame::Event::Motion(ref mut existing),
+                    __buffa::oneof::tablet_frame::Event::Update(ref mut existing),
                 ) = self.event
                 {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
@@ -7037,7 +7756,7 @@ impl ::buffa::Message for TabletFrame {
                     let mut val = ::core::default::Default::default();
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.event = ::core::option::Option::Some(
-                        __buffa::oneof::tablet_frame::Event::Motion(
+                        __buffa::oneof::tablet_frame::Event::Update(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -7061,6 +7780,27 @@ impl ::buffa::Message for TabletFrame {
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
+                }
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                let __raw = ::buffa::types::decode_int32(buf)?;
+                if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
+                    __raw,
+                ) {
+                    self.event = ::core::option::Option::Some(
+                        __buffa::oneof::tablet_frame::Event::Gesture(__v),
+                    );
+                } else {
+                    ctx.register_unknown_field()?;
+                    self.__buffa_unknown_fields
+                        .push(::buffa::UnknownField {
+                            number: 4u32,
+                            data: ::buffa::UnknownFieldData::Varint(__raw as u64),
+                        });
                 }
             }
             _ => {
@@ -7089,50 +7829,253 @@ pub mod tablet_frame {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::tablet_frame::Event;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::tablet_frame::Event as EventView;
 }
-/// What the pointer did at one moment (wl_pointer.frame), applied in field order:
-/// motion, then button state changes, then scroll.
+/// ---------------------------------------------------------------------------
+/// Pointer events (wl_pointer.frame): non-empty by construction.
+/// Applied in field order: motion (at), button changes, scroll.
 #[derive(Clone, PartialEq, Default)]
-pub struct PointerFrame {
-    /// absent: no motion
+pub struct PointerEvent {
+    pub is: ::core::option::Option<__buffa::oneof::pointer_event::Is>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for PointerEvent {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("PointerEvent").field("is", &self.is).finish()
+    }
+}
+impl PointerEvent {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
     ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerEvent";
+}
+::buffa::impl_default_instance!(PointerEvent);
+impl ::buffa::MessageName for PointerEvent {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "PointerEvent";
+    const FULL_NAME: &'static str = "skiff.PointerEvent";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerEvent";
+}
+impl ::buffa::Message for PointerEvent {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::pointer_event::Is::Move(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::pointer_event::Is::Buttons(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::pointer_event::Is::Scroll(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::pointer_event::Is::Move(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::pointer_event::Is::Buttons(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::pointer_event::Is::Scroll(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::pointer_event::Is::Move(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::pointer_event::Is::Move(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::pointer_event::Is::Buttons(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::pointer_event::Is::Buttons(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::pointer_event::Is::Scroll(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::pointer_event::Is::Scroll(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.is = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for PointerEvent {
+    const PROTO_FQN: &'static str = "skiff.PointerEvent";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod pointer_event {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::pointer_event::Is;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct PointerMove {
     /// Field 1: `at`
     pub at: ::buffa::MessageField<Point, ::buffa::Inline<Point>>,
+    /// 0..=5 unique
+    ///
     /// Field 2: `buttons`
     pub buttons: ::buffa::alloc::vec::Vec<ButtonChange>,
-    /// absent: no scroll
+    /// optional
     ///
     /// Field 3: `scroll`
     pub scroll: ::buffa::MessageField<Scroll, ::buffa::Inline<Scroll>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for PointerFrame {
+impl ::core::fmt::Debug for PointerMove {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("PointerFrame")
+        f.debug_struct("PointerMove")
             .field("at", &self.at)
             .field("buttons", &self.buttons)
             .field("scroll", &self.scroll)
             .finish()
     }
 }
-impl PointerFrame {
+impl PointerMove {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerFrame";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerMove";
 }
-::buffa::impl_default_instance!(PointerFrame);
-impl ::buffa::MessageName for PointerFrame {
+::buffa::impl_default_instance!(PointerMove);
+impl ::buffa::MessageName for PointerMove {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "PointerFrame";
-    const FULL_NAME: &'static str = "skiff.PointerFrame";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerFrame";
+    const NAME: &'static str = "PointerMove";
+    const FULL_NAME: &'static str = "skiff.PointerMove";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerMove";
 }
-impl ::buffa::Message for PointerFrame {
+impl ::buffa::Message for PointerMove {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -7264,8 +8207,156 @@ impl ::buffa::Message for PointerFrame {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for PointerFrame {
-    const PROTO_FQN: &'static str = "skiff.PointerFrame";
+impl ::buffa::ExtensionSet for PointerMove {
+    const PROTO_FQN: &'static str = "skiff.PointerMove";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct PointerButtons {
+    /// 1..=5 unique
+    ///
+    /// Field 1: `buttons`
+    pub buttons: ::buffa::alloc::vec::Vec<ButtonChange>,
+    /// optional
+    ///
+    /// Field 2: `scroll`
+    pub scroll: ::buffa::MessageField<Scroll, ::buffa::Inline<Scroll>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for PointerButtons {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("PointerButtons")
+            .field("buttons", &self.buttons)
+            .field("scroll", &self.scroll)
+            .finish()
+    }
+}
+impl PointerButtons {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerButtons";
+}
+::buffa::impl_default_instance!(PointerButtons);
+impl ::buffa::MessageName for PointerButtons {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "PointerButtons";
+    const FULL_NAME: &'static str = "skiff.PointerButtons";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.PointerButtons";
+}
+impl ::buffa::Message for PointerButtons {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        for v in &self.buttons {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.scroll.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.scroll.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        for v in &self.buttons {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.scroll.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.scroll.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.buttons.push(elem);
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.scroll.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.buttons.clear();
+        self.scroll = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for PointerButtons {
+    const PROTO_FQN: &'static str = "skiff.PointerButtons";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -7274,7 +8365,7 @@ impl ::buffa::ExtensionSet for PointerFrame {
     }
 }
 /// Position in 1/256ths of a picture pixel (Wayland wl_fixed_t precision, picture-pixel space).
-/// The desktop clamps to its current display bounds if a resize raced in flight.
+/// Range: 0..=16777216.
 #[derive(Clone, PartialEq, Default)]
 pub struct Point {
     /// Field 1: `x`
@@ -7563,8 +8654,7 @@ impl ::buffa::ExtensionSet for ButtonChange {
     }
 }
 /// Scroll input, distinguishing continuous pixel surfaces (trackpad, touch) from discrete
-/// mouse wheels. Positive values scroll content down and right (the viewer applies its
-/// platform's natural-scrolling direction before sending).
+/// mouse wheels. Positive values scroll content down and right.
 #[derive(Clone, PartialEq, Default)]
 pub struct Scroll {
     pub kind: ::core::option::Option<__buffa::oneof::scroll::Kind>,
@@ -7732,33 +8822,17 @@ pub mod scroll {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::scroll::Kind;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::scroll::Kind as KindView;
 }
-/// Continuous scroll in 1/256ths of a picture pixel (wl_fixed_t precision).
-/// When the viewer's platform reports gesture phases (Quartz/UIKit trackpad & touch),
-/// `phase` is set; ENDED and CANCELLED may carry zero delta (Wayland wl_pointer.axis_stop,
-/// Quartz kCGScrollPhaseEnded/Cancelled). Browser WheelEvents leave `phase` unset.
+/// Continuous scroll: either a non-zero movement or a zero-delta gesture stop.
 #[derive(Clone, PartialEq, Default)]
 pub struct ContinuousScroll {
-    /// Field 1: `dx`
-    pub dx: ::core::option::Option<i32>,
-    /// Field 2: `dy`
-    pub dy: ::core::option::Option<i32>,
-    /// optional
-    ///
-    /// Field 3: `phase`
-    pub phase: ::core::option::Option<ScrollPhase>,
+    pub is: ::core::option::Option<__buffa::oneof::continuous_scroll::Is>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for ContinuousScroll {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ContinuousScroll")
-            .field("dx", &self.dx)
-            .field("dy", &self.dy)
-            .field("phase", &self.phase)
-            .finish()
+        f.debug_struct("ContinuousScroll").field("is", &self.is).finish()
     }
 }
 impl ContinuousScroll {
@@ -7768,7 +8842,178 @@ impl ContinuousScroll {
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.ContinuousScroll";
 }
-impl ContinuousScroll {
+::buffa::impl_default_instance!(ContinuousScroll);
+impl ::buffa::MessageName for ContinuousScroll {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "ContinuousScroll";
+    const FULL_NAME: &'static str = "skiff.ContinuousScroll";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.ContinuousScroll";
+}
+impl ::buffa::Message for ContinuousScroll {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::continuous_scroll::Is::Move(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::continuous_scroll::Is::Stop(x) => {
+                    size += 1u64 + ::buffa::types::int32_encoded_len(x.to_i32()) as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::continuous_scroll::Is::Move(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::continuous_scroll::Is::Stop(x) => {
+                    ::buffa::types::put_int32_field(2u32, x.to_i32(), buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::continuous_scroll::Is::Move(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::continuous_scroll::Is::Move(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                let __raw = ::buffa::types::decode_int32(buf)?;
+                if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
+                    __raw,
+                ) {
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::continuous_scroll::Is::Stop(__v),
+                    );
+                } else {
+                    ctx.register_unknown_field()?;
+                    self.__buffa_unknown_fields
+                        .push(::buffa::UnknownField {
+                            number: 2u32,
+                            data: ::buffa::UnknownFieldData::Varint(__raw as u64),
+                        });
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.is = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for ContinuousScroll {
+    const PROTO_FQN: &'static str = "skiff.ContinuousScroll";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod continuous_scroll {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::continuous_scroll::Is;
+}
+/// Non-zero delta in 1/256ths of a picture pixel (-16777216..=16777216; dx != 0 || dy != 0).
+#[derive(Clone, PartialEq, Default)]
+pub struct ScrollMove {
+    /// Field 1: `dx`
+    pub dx: ::core::option::Option<i32>,
+    /// Field 2: `dy`
+    pub dy: ::core::option::Option<i32>,
+    /// optional: absent for unphased browser WheelEvent
+    ///
+    /// Field 3: `phase`
+    pub phase: ::core::option::Option<ScrollMovePhase>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ScrollMove {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ScrollMove")
+            .field("dx", &self.dx)
+            .field("dy", &self.dy)
+            .field("phase", &self.phase)
+            .finish()
+    }
+}
+impl ScrollMove {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.ScrollMove";
+}
+impl ScrollMove {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::dx`] to `Some(value)`, consuming and returning `self`.
@@ -7786,19 +9031,19 @@ impl ContinuousScroll {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::phase`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_phase(mut self, value: impl Into<ScrollPhase>) -> Self {
+    pub fn with_phase(mut self, value: impl Into<ScrollMovePhase>) -> Self {
         self.phase = Some(value.into());
         self
     }
 }
-::buffa::impl_default_instance!(ContinuousScroll);
-impl ::buffa::MessageName for ContinuousScroll {
+::buffa::impl_default_instance!(ScrollMove);
+impl ::buffa::MessageName for ScrollMove {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "ContinuousScroll";
-    const FULL_NAME: &'static str = "skiff.ContinuousScroll";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.ContinuousScroll";
+    const NAME: &'static str = "ScrollMove";
+    const FULL_NAME: &'static str = "skiff.ScrollMove";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.ScrollMove";
 }
-impl ::buffa::Message for ContinuousScroll {
+impl ::buffa::Message for ScrollMove {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -7903,8 +9148,8 @@ impl ::buffa::Message for ContinuousScroll {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for ContinuousScroll {
-    const PROTO_FQN: &'static str = "skiff.ContinuousScroll";
+impl ::buffa::ExtensionSet for ScrollMove {
+    const PROTO_FQN: &'static str = "skiff.ScrollMove";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -7912,8 +9157,7 @@ impl ::buffa::ExtensionSet for ContinuousScroll {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Discrete wheel scroll in 1/120ths of a logical wheel detent (Wayland wl_pointer.axis_value120,
-/// libei ei_scroll.scroll_discrete, Linux REL_WHEEL_HI_RES).
+/// Non-zero discrete wheel scroll in 1/120ths of a logical wheel detent (-120000..=120000).
 #[derive(Clone, PartialEq, Default)]
 pub struct DiscreteScroll {
     /// Field 1: `dx_120`
@@ -8049,12 +9293,16 @@ impl ::buffa::ExtensionSet for DiscreteScroll {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The viewer gained keyboard focus (wl_keyboard.enter): keys already held and lock states on.
-/// Sent before the first Key after session start or after Leave.
+/// ---------------------------------------------------------------------------
+/// Keyboard & non-physical text entry.
 #[derive(Clone, PartialEq, Default)]
 pub struct KeyboardEnter {
+    /// 0..=16 unique
+    ///
     /// Field 1: `pressed`
     pub pressed: ::buffa::alloc::vec::Vec<KeyUsage>,
+    /// 0..=2 unique
+    ///
     /// Field 2: `locked`
     pub locked: ::buffa::alloc::vec::Vec<Lock>,
     #[doc(hidden)]
@@ -8286,7 +9534,6 @@ impl ::buffa::ExtensionSet for KeyboardEnter {
         &mut self.__buffa_unknown_fields
     }
 }
-/// A physical key event (wl_keyboard.key shape, USB HID usage name). The desktop's keymap decides what it types.
 #[derive(Clone, PartialEq, Default)]
 pub struct Key {
     /// Field 1: `usage`
@@ -8442,7 +9689,6 @@ impl ::buffa::ExtensionSet for Key {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The viewer lost focus (wl_keyboard.leave + pointer leave): every held key and button is released.
 #[derive(Clone, PartialEq, Default)]
 pub struct Leave {
     #[doc(hidden)]
@@ -8523,8 +9769,7 @@ impl ::buffa::ExtensionSet for Leave {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Settled text that is not a physical key (on-screen keyboard, dictation, keyboard extensions).
-/// Never carries pre-edit/composing text or NUL bytes.
+/// Settled UTF-8 text (1..=4096 bytes, no NUL bytes).
 #[derive(Clone, PartialEq, Default)]
 pub struct TextCommit {
     /// Field 1: `text`
@@ -8636,22 +9881,16 @@ impl ::buffa::ExtensionSet for TextCommit {
         &mut self.__buffa_unknown_fields
     }
 }
-/// Editing steps (characters/code points) to delete before and after the insertion point.
+/// Non-empty deletion around the insertion point (each count 1..=1024).
 #[derive(Clone, PartialEq, Default)]
 pub struct TextDelete {
-    /// Field 1: `before`
-    pub before: ::core::option::Option<u32>,
-    /// Field 2: `after`
-    pub after: ::core::option::Option<u32>,
+    pub is: ::core::option::Option<__buffa::oneof::text_delete::Is>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for TextDelete {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("TextDelete")
-            .field("before", &self.before)
-            .field("after", &self.after)
-            .finish()
+        f.debug_struct("TextDelete").field("is", &self.is).finish()
     }
 }
 impl TextDelete {
@@ -8661,7 +9900,179 @@ impl TextDelete {
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TextDelete";
 }
-impl TextDelete {
+::buffa::impl_default_instance!(TextDelete);
+impl ::buffa::MessageName for TextDelete {
+    const PACKAGE: &'static str = "skiff";
+    const NAME: &'static str = "TextDelete";
+    const FULL_NAME: &'static str = "skiff.TextDelete";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TextDelete";
+}
+impl ::buffa::Message for TextDelete {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::text_delete::Is::Before(v) => {
+                    size += 1u64 + ::buffa::types::uint32_encoded_len(*v) as u64;
+                }
+                __buffa::oneof::text_delete::Is::After(v) => {
+                    size += 1u64 + ::buffa::types::uint32_encoded_len(*v) as u64;
+                }
+                __buffa::oneof::text_delete::Is::Both(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::text_delete::Is::Before(x) => {
+                    ::buffa::types::put_uint32_field(1u32, *x, buf);
+                }
+                __buffa::oneof::text_delete::Is::After(x) => {
+                    ::buffa::types::put_uint32_field(2u32, *x, buf);
+                }
+                __buffa::oneof::text_delete::Is::Both(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.is = ::core::option::Option::Some(
+                    __buffa::oneof::text_delete::Is::Before(
+                        ::buffa::types::decode_uint32(buf)?,
+                    ),
+                );
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.is = ::core::option::Option::Some(
+                    __buffa::oneof::text_delete::Is::After(
+                        ::buffa::types::decode_uint32(buf)?,
+                    ),
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::text_delete::Is::Both(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::text_delete::Is::Both(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.is = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for TextDelete {
+    const PROTO_FQN: &'static str = "skiff.TextDelete";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod text_delete {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::text_delete::Is;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct TextDeleteRange {
+    /// Field 1: `before`
+    pub before: ::core::option::Option<u32>,
+    /// Field 2: `after`
+    pub after: ::core::option::Option<u32>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for TextDeleteRange {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("TextDeleteRange")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .finish()
+    }
+}
+impl TextDeleteRange {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.TextDeleteRange";
+}
+impl TextDeleteRange {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::before`] to `Some(value)`, consuming and returning `self`.
@@ -8677,14 +10088,14 @@ impl TextDelete {
         self
     }
 }
-::buffa::impl_default_instance!(TextDelete);
-impl ::buffa::MessageName for TextDelete {
+::buffa::impl_default_instance!(TextDeleteRange);
+impl ::buffa::MessageName for TextDeleteRange {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "TextDelete";
-    const FULL_NAME: &'static str = "skiff.TextDelete";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TextDelete";
+    const NAME: &'static str = "TextDeleteRange";
+    const FULL_NAME: &'static str = "skiff.TextDeleteRange";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.TextDeleteRange";
 }
-impl ::buffa::Message for TextDelete {
+impl ::buffa::Message for TextDeleteRange {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -8763,8 +10174,8 @@ impl ::buffa::Message for TextDelete {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for TextDelete {
-    const PROTO_FQN: &'static str = "skiff.TextDelete";
+impl ::buffa::ExtensionSet for TextDeleteRange {
+    const PROTO_FQN: &'static str = "skiff.TextDeleteRange";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -8772,16 +10183,20 @@ impl ::buffa::ExtensionSet for TextDelete {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The display geometry the viewer wishes for: its window's physical device pixels and backing
-/// scale factor in 1/120ths (Wayland wp_fractional_scale_v1 unit: 120 = 1x, 240 = 2x, 360 = 3x).
-/// Always a wish, never refused for size or alignment: each desktop takes the nearest it can
-/// produce, and the decoded keyframe's size is the truth.
+/// ---------------------------------------------------------------------------
+/// Display geometry, video watch state, and 1-frame lane.
 #[derive(Clone, PartialEq, Default)]
 pub struct DisplayWish {
+    /// 1..=16384
+    ///
     /// Field 1: `width`
     pub width: ::core::option::Option<u32>,
+    /// 1..=16384
+    ///
     /// Field 2: `height`
     pub height: ::core::option::Option<u32>,
+    /// 30..=1200
+    ///
     /// Field 3: `scale_120`
     pub scale_120: ::core::option::Option<u32>,
     #[doc(hidden)]
@@ -8937,35 +10352,32 @@ impl ::buffa::ExtensionSet for DisplayWish {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The picture is wanted, the viewer holding what it says. A viewer whose decoder was lost
-/// sends Watch(HoldsNothing) without reopening the lane.
 #[derive(Clone, PartialEq, Default)]
-pub struct Watch {
-    /// Field 1: `holds`
-    pub holds: ::buffa::MessageField<Holds, ::buffa::Inline<Holds>>,
+pub struct WatchState {
+    pub is: ::core::option::Option<__buffa::oneof::watch_state::Is>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for Watch {
+impl ::core::fmt::Debug for WatchState {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Watch").field("holds", &self.holds).finish()
+        f.debug_struct("WatchState").field("is", &self.is).finish()
     }
 }
-impl Watch {
+impl WatchState {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.Watch";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.WatchState";
 }
-::buffa::impl_default_instance!(Watch);
-impl ::buffa::MessageName for Watch {
+::buffa::impl_default_instance!(WatchState);
+impl ::buffa::MessageName for WatchState {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "Watch";
-    const FULL_NAME: &'static str = "skiff.Watch";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.Watch";
+    const NAME: &'static str = "WatchState";
+    const FULL_NAME: &'static str = "skiff.WatchState";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.WatchState";
 }
-impl ::buffa::Message for Watch {
+impl ::buffa::Message for WatchState {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -8978,13 +10390,25 @@ impl ::buffa::Message for Watch {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if self.holds.is_set() {
-            let __slot = __cache.reserve();
-            let inner_size = self.holds.compute_size(__cache);
-            __cache.set(__slot, inner_size);
-            size
-                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
-                    + inner_size as u64;
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::watch_state::Is::Off(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::watch_state::Is::Watching(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
@@ -8996,13 +10420,25 @@ impl ::buffa::Message for Watch {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if self.holds.is_set() {
-            ::buffa::types::put_len_delimited_header(
-                1u32,
-                u64::from(__cache.consume_next()),
-                buf,
-            );
-            self.holds.write_to(__cache, buf);
+        if let ::core::option::Option::Some(ref v) = self.is {
+            match v {
+                __buffa::oneof::watch_state::Is::Off(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::watch_state::Is::Watching(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -9022,11 +10458,40 @@ impl ::buffa::Message for Watch {
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
-                ::buffa::Message::merge_length_delimited(
-                    self.holds.get_or_insert_default(),
-                    buf,
-                    ctx,
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::watch_state::Is::Off(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::watch_state::Is::Off(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
                 )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::watch_state::Is::Watching(ref mut existing),
+                ) = self.is
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.is = ::core::option::Option::Some(
+                        __buffa::oneof::watch_state::Is::Watching(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -9036,12 +10501,12 @@ impl ::buffa::Message for Watch {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.holds = ::buffa::MessageField::none();
+        self.is = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for Watch {
-    const PROTO_FQN: &'static str = "skiff.Watch";
+impl ::buffa::ExtensionSet for WatchState {
+    const PROTO_FQN: &'static str = "skiff.WatchState";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -9049,31 +10514,37 @@ impl ::buffa::ExtensionSet for Watch {
         &mut self.__buffa_unknown_fields
     }
 }
+pub mod watch_state {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::watch_state::Is;
+}
 #[derive(Clone, PartialEq, Default)]
-pub struct Unwatch {
+pub struct Unwatched {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for Unwatch {
+impl ::core::fmt::Debug for Unwatched {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Unwatch").finish()
+        f.debug_struct("Unwatched").finish()
     }
 }
-impl Unwatch {
+impl Unwatched {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.Unwatch";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.Unwatched";
 }
-::buffa::impl_default_instance!(Unwatch);
-impl ::buffa::MessageName for Unwatch {
+::buffa::impl_default_instance!(Unwatched);
+impl ::buffa::MessageName for Unwatched {
     const PACKAGE: &'static str = "skiff";
-    const NAME: &'static str = "Unwatch";
-    const FULL_NAME: &'static str = "skiff.Unwatch";
-    const TYPE_URL: &'static str = "type.googleapis.com/skiff.Unwatch";
+    const NAME: &'static str = "Unwatched";
+    const FULL_NAME: &'static str = "skiff.Unwatched";
+    const TYPE_URL: &'static str = "type.googleapis.com/skiff.Unwatched";
 }
-impl ::buffa::Message for Unwatch {
+impl ::buffa::Message for Unwatched {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -9120,8 +10591,8 @@ impl ::buffa::Message for Unwatch {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for Unwatch {
-    const PROTO_FQN: &'static str = "skiff.Unwatch";
+impl ::buffa::ExtensionSet for Unwatched {
+    const PROTO_FQN: &'static str = "skiff.Unwatched";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -9277,8 +10748,6 @@ pub mod holds {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::holds::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::holds::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct HoldsNothing {
@@ -9360,8 +10829,6 @@ impl ::buffa::ExtensionSet for HoldsNothing {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The viewer is done with this frame version: decoded and handed on, or discarded while
-/// waiting for a recovery keyframe after Watch(HoldsNothing).
 #[derive(Clone, PartialEq, Default)]
 pub struct Took {
     /// Field 1: `version`
@@ -9469,10 +10936,10 @@ impl ::buffa::ExtensionSet for Took {
         &mut self.__buffa_unknown_fields
     }
 }
-/// ---------------------------------------------------------------------------
-/// The lane: one opening from the viewer, then video frames from the daemon, one way.
 #[derive(Clone, PartialEq, Default)]
 pub struct LaneOpening {
+    /// exactly 32 bytes
+    ///
     /// Field 1: `capability`
     pub capability: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
     /// Field 2: `holds`
@@ -9621,11 +11088,9 @@ pub struct Frame {
     pub version: ::core::option::Option<u32>,
     /// Field 2: `coding`
     pub coding: ::core::option::Option<Coding>,
-    /// Capture to lane send in microseconds.
-    ///
     /// Field 3: `pipe_us`
     pub pipe_us: ::core::option::Option<u32>,
-    /// One AV1 temporal unit (starts with temporal delimiter OBU).
+    /// non-empty AV1 temporal unit
     ///
     /// Field 4: `av1`
     pub av1: ::core::option::Option<::buffa::alloc::vec::Vec<u8>>,
@@ -9986,8 +11451,6 @@ pub mod from_page {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::from_page::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::from_page::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct ToPage {
@@ -10228,8 +11691,6 @@ pub mod to_page {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::to_page::Is;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::to_page::Is as IsView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct LaneEnded {
@@ -10586,8 +12047,6 @@ pub mod relay_ended {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::relay_ended::Why;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::relay_ended::Why as WhyView;
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct NoDoor {
@@ -10671,6 +12130,8 @@ impl ::buffa::ExtensionSet for NoDoor {
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Failure {
+    /// 1..=1024 bytes
+    ///
     /// Field 1: `detail`
     pub detail: ::core::option::Option<::buffa::alloc::string::String>,
     #[doc(hidden)]

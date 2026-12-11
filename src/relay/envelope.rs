@@ -16,7 +16,9 @@ use std::ops::RangeInclusive;
 const TO_PAGE_DOWN_TAG: u8 = (1 << 3) | 2;
 const TO_PAGE_FRAME_TAG: u8 = (2 << 3) | 2;
 
-const UP_FIELD_TOOK: u32 = 11;
+const UP_FIELD_TOOK: u32 = 10;
+const UP_FIELD_AUDIO: u32 = 11;
+const UP_FIELD_MIC: u32 = 12;
 const DOWN_FIELD_OPEN: u32 = 1;
 const DOWN_FIELD_ENDED: u32 = 6;
 
@@ -42,12 +44,7 @@ pub fn parse_from_page(bytes: &[u8]) -> Result<PageFrame<'_>, ProtocolError> {
     let (field, payload) = read_single_len_field(bytes, "from_page.is", 1..=2)?;
     match field {
         1 => {
-            let (up_field, up_payload) = read_single_len_field(payload, "up.is", 1..=15)?;
-            let took = match up_field {
-                UP_FIELD_TOOK => Some(inspect_took(up_payload)?),
-                1..=10 | 12..=15 => None,
-                0 | 16.. => return Err(ProtocolError::UnknownField),
-            };
+            let took = inspect_up_envelope(payload)?;
             Ok(PageFrame::Up { raw: payload, took })
         }
         2 => {
@@ -58,6 +55,56 @@ pub fn parse_from_page(bytes: &[u8]) -> Result<PageFrame<'_>, ProtocolError> {
         }
         0 | 3.. => Err(ProtocolError::UnknownField),
     }
+}
+
+/// Validates the outer `Up` oneof envelope without copying inner payloads, returning
+/// `Some(version)` when the message is `Up::Took`.
+fn inspect_up_envelope(bytes: &[u8]) -> Result<Option<u32>, ProtocolError> {
+    const UP_FIELDS: RangeInclusive<u32> = 1..=14;
+    if bytes.len() > MAX_MESSAGE {
+        return Err(ProtocolError::OverMaxMessage {
+            len: bytes.len() as u64,
+        });
+    }
+    if bytes.is_empty() {
+        return Err(ProtocolError::MissingOneof("up.is"));
+    }
+    let (field, wire_type, rest) = read_tag(bytes)?;
+    if !UP_FIELDS.contains(&field) {
+        return Err(ProtocolError::UnknownField);
+    }
+    let (took, trailing) = match field {
+        UP_FIELD_AUDIO | UP_FIELD_MIC => {
+            require_wire_type(wire_type, 0)?;
+            let (v, trailing) = read_varint(rest)?;
+            match v {
+                1 | 2 => {}
+                0 | 3.. => return Err(ProtocolError::UnknownField),
+            }
+            (None, trailing)
+        }
+        UP_FIELD_TOOK => {
+            require_wire_type(wire_type, 2)?;
+            let (payload, trailing) = read_len_bytes(rest)?;
+            (Some(inspect_took(payload)?), trailing)
+        }
+        1..=9 | 13..=14 => {
+            require_wire_type(wire_type, 2)?;
+            let (_payload, trailing) = read_len_bytes(rest)?;
+            (None, trailing)
+        }
+        0 | 15.. => return Err(ProtocolError::UnknownField),
+    };
+    if !trailing.is_empty() {
+        let (next_field, _, _) = read_tag(trailing)?;
+        if !UP_FIELDS.contains(&next_field) {
+            return Err(ProtocolError::UnknownField);
+        }
+        return Err(ProtocolError::WireDecode(
+            "multiple fields in oneof envelope".into(),
+        ));
+    }
+    Ok(took)
 }
 
 /// Inspects a framed `Down` payload from the control stream without copying its body.

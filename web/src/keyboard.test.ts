@@ -378,15 +378,34 @@ for (const u of KEY_USAGES) {
 	const ups = kb.textCommit(`a\0b${emoji}`);
 	for (const u of ups) encodeUp(u);
 	assert(kb.textDelete(0, 0).length === 0, 'zero delete skipped');
-	const del = kb.textDelete(5000, 3);
+	const delBoth = kb.textDelete(5000, 3);
 	assert(
-		del.length === 1 &&
-			del[0].kind === 'textDelete' &&
-			del[0].textDelete.before === 1024 &&
-			del[0].textDelete.after === 3,
-		'delete clamped to 1024'
+		delBoth.length === 1 &&
+			delBoth[0].kind === 'textDelete' &&
+			delBoth[0].textDelete.is === 'both' &&
+			delBoth[0].textDelete.before === 1024 &&
+			delBoth[0].textDelete.after === 3,
+		'both-sided delete clamped to 1024'
 	);
-	encodeUp(del[0]);
+	encodeUp(delBoth[0]);
+	const delBefore = kb.textDelete(4, 0);
+	assert(
+		delBefore.length === 1 &&
+			delBefore[0].kind === 'textDelete' &&
+			delBefore[0].textDelete.is === 'before' &&
+			delBefore[0].textDelete.count === 4,
+		'before-only delete'
+	);
+	encodeUp(delBefore[0]);
+	const delAfter = kb.textDelete(0, 2);
+	assert(
+		delAfter.length === 1 &&
+			delAfter[0].kind === 'textDelete' &&
+			delAfter[0].textDelete.is === 'after' &&
+			delAfter[0].textDelete.count === 2,
+		'after-only delete'
+	);
+	encodeUp(delAfter[0]);
 }
 
 // ---------------------------------------------------------------------------

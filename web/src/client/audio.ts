@@ -1,5 +1,5 @@
 // Desktop 48 kHz Opus audio playback controller.
-// Sets up the AudioContext + AudioWorklet + direct worker MessageChannel, syncs AudioWish
+// Sets up the AudioContext + AudioWorklet + direct worker MessageChannel, syncs StreamWish
 // with browser autoplay unlock and the toolbar speaker toggle, and reflects AudioStatus.
 
 import {
@@ -7,7 +7,7 @@ import {
 	type PlayerControlMsg,
 	type PlayerOptions,
 } from '../audio-format.ts';
-import type { AudioStatus, AudioWish } from '../wire/types.ts';
+import type { AudioStatus, StreamWish } from '../wire/types.ts';
 import { button, type ClientHost } from './app.ts';
 
 type PlayerState =
@@ -27,15 +27,15 @@ export interface AudioController {
 	onStatus(status: AudioStatus): void;
 	/** Resets remote status on session end while preserving the user's mute preference. */
 	onClosed(): void;
-	/** Current effective AudioWish to send on initial worker init. */
-	initialWish(): AudioWish;
+	/** Current effective StreamWish to send on initial worker init. */
+	initialWish(): StreamWish;
 }
 
 export function createAudio(host: ClientHost): AudioController {
 	const btn = button('audio-btn');
 	let player: PlayerState = { s: 'idle' };
-	let desired: AudioWish = 'on';
-	let sentWish: AudioWish = 'off';
+	let desired: StreamWish = 'on';
+	let sentWish: StreamWish = 'off';
 	let remoteStatus: AudioStatus = { kind: 'off' };
 
 	function resetWorklet(): void {
@@ -45,7 +45,7 @@ export function createAudio(host: ClientHost): AudioController {
 	}
 
 	function syncWish(): void {
-		const effective: AudioWish =
+		const effective: StreamWish =
 			desired === 'on' && player.s === 'ready' && player.ac.state === 'running'
 				? 'on'
 				: 'off';

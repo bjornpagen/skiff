@@ -1,0 +1,1459 @@
+// In-app WKWebView surface for local HTML briefings & artifacts alongside the desktop.
+//
+// Keeps a small bounded history (up to 8 deduplicated URLs) and an LRU cache of up to 4 live
+// WKWebView instances so collapsing to the floating Liquid-Glass pill or switching between
+// recent briefs preserves scroll offset, DOM state, and unsent <textarea> notes without
+// reloading. Injects a lightweight WKUserScript clipboard bridge so "Copy notes" pushes
+// text straight to the remote desktop with zero iOS paste prompt.
+import SwiftUI
+import UIKit
+import WebKit
+
+/// How the in-app web surface is presented alongside the single-lifetime `SkiffScreen`.
+enum SurfacePresentation: Equatable, Sendable {
+    /// Completely hidden; desktop stays full-screen.
+    case hidden
+    /// Unobtrusive floating Liquid-Glass pill at top-trailing edge; desktop stays full-screen
+    /// while cached `WKWebView` instances stay warm in memory.
+    case collapsed
+    /// Side-by-side split pane (landscape / wide container): desktop on the left, web surface
+    /// on the right occupying `fraction` of the container width (`0.32...0.68`).
+    case split(fraction: CGFloat)
+    /// Floating overlay drawer (~88% of bounds); desktop stays full-screen underneath with
+    /// zero RandR resize.
+    case sheet
+}
+
+/// Preferred open presentation remembered across collapse/restore cycles.
+enum SurfaceExpandedStyle: Equatable, Sendable {
+    case split(fraction: CGFloat)
+    case sheet
+}
+
+/// Effective presentation resolved for a concrete container geometry.
+enum SurfaceEffectiveMode: Equatable, Sendable {
+    case hidden
+    case collapsed
+    case split(committed: CGFloat, visual: CGFloat)
+    case sheet
+}
+
+/// Pure geometry calculations for placing the desktop and web surface.
+struct SurfaceLayout: Equatable, Sendable {
+    static let coordinateSpaceName = "skiff.desk.root"
+    static let minSplitFraction: CGFloat = 0.32
+    static let maxSplitFraction: CGFloat = 0.68
+    static let defaultSplitFraction: CGFloat = 0.48
+    static let minWidthForSplit: CGFloat = 680
+    static let splitDividerHitWidth: CGFloat = 20
+    static let sheetWidthFraction: CGFloat = 0.88
+    static let sheetHeightFraction: CGFloat = 0.88
+
+    let containerSize: CGSize
+    let mode: SurfaceEffectiveMode
+
+    static func canSplit(in size: CGSize) -> Bool {
+        size.width > size.height && size.width >= minWidthForSplit
+    }
+
+    static func clampSplitFraction(_ fraction: CGFloat) -> CGFloat {
+        guard fraction.isFinite else { return defaultSplitFraction }
+        return min(maxSplitFraction, max(minSplitFraction, fraction))
+    }
+
+    init(
+        presentation: SurfacePresentation,
+        containerSize: CGSize,
+        activeDragFraction: CGFloat? = nil
+    ) {
+        self.containerSize = containerSize
+        switch presentation {
+        case .hidden:
+            self.mode = .hidden
+        case .collapsed:
+            self.mode = .collapsed
+        case .sheet:
+            self.mode = .sheet
+        case .split(let rawFraction):
+            if Self.canSplit(in: containerSize) {
+                let committed = Self.clampSplitFraction(rawFraction)
+                let visual = activeDragFraction.map(Self.clampSplitFraction) ?? committed
+                self.mode = .split(committed: committed, visual: visual)
+            } else {
+                // Portrait or narrow multitasking window: degrade gracefully to overlay sheet
+                // without clobbering the user's split preference for landscape.
+                self.mode = .sheet
+            }
+        }
+    }
+
+    var canToggleSplit: Bool {
+        Self.canSplit(in: containerSize)
+    }
+
+    /// Committed desktop width passed to `SkiffScreen`.
+    ///
+    /// Uses the committed split fraction (not the live drag fraction) so dragging the divider
+    /// tracks at 120 Hz without spamming intermediate RandR `DisplayWish` resizes, and stays
+    /// full-screen in `.hidden`, `.collapsed`, and `.sheet`.
+    var desktopWidth: CGFloat {
+        guard containerSize.width > 0 else { return 0 }
+        switch mode {
+        case .hidden, .collapsed, .sheet:
+            return containerSize.width
+        case .split(let committed, _):
+            let drawer = round(containerSize.width * committed)
+            return max(1, containerSize.width - drawer)
+        }
+    }
+
+    /// Visual width of the split drawer pane (tracks finger live during divider drags).
+    var splitDrawerWidth: CGFloat {
+        guard containerSize.width > 0 else { return 0 }
+        switch mode {
+        case .split(_, let visual):
+            return max(240, min(containerSize.width - 160, round(containerSize.width * visual)))
+        case .hidden, .collapsed, .sheet:
+            return 0
+        }
+    }
+}
+
+/// Navigation routing policy separating local loopback surfaces from external Safari links.
+enum SurfaceURLPolicy {
+    /// Returns `true` for loopback / `.localhost` hosts meant to stay inside the in-app surface.
+    static func isLocalSurfaceHost(_ host: String?) -> Bool {
+        guard let raw = host?.lowercased(), !raw.isEmpty else { return false }
+        if raw == "localhost" || raw == "127.0.0.1" || raw == "::1" || raw == "[::1]" {
+            return true
+        }
+        return raw.hasSuffix(".localhost")
+    }
+
+    /// Returns `true` when an activated link or popup should hand off to Safari / iOS.
+    static func shouldOpenExternally(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
+            return false
+        }
+        if scheme == "http" || scheme == "https" {
+            return !isLocalSurfaceHost(url.host())
+        }
+        return true
+    }
+}
+
+/// Zero-prompt clipboard bridge injected at `.atDocumentStart` into every `SurfaceWebSlot`.
+///
+/// Intercepts `navigator.clipboard.writeText(...)` as well as `copy` events (covering
+/// `document.execCommand("copy")` on hidden `<textarea>` elements, custom `clipboardData.setData`,
+/// and standard user selection copies) and forwards plain text directly to Swift via
+/// `window.webkit.messageHandlers.skiffCopy`.
+enum SurfaceClipboardBridge {
+    static let messageHandlerName = "skiffCopy"
+
+    static let userScriptSource: String = #"""
+    (() => {
+      if (window.__skiffClipboardBridgeInstalled) return;
+      window.__skiffClipboardBridgeInstalled = true;
+
+      let lastText = null;
+      let lastAt = 0;
+
+      function postCopy(text) {
+        if (typeof text !== "string" || text.length === 0) return;
+        const now = Date.now();
+        if (text === lastText && now - lastAt < 300) return;
+        lastText = text;
+        lastAt = now;
+        try {
+          const handler =
+            window.webkit &&
+            window.webkit.messageHandlers &&
+            window.webkit.messageHandlers.skiffCopy;
+          if (handler) handler.postMessage(text);
+        } catch (_) {}
+      }
+
+      function wrapWriteText(orig) {
+        if (typeof orig !== "function" || orig.__skiffWrapped) return orig;
+        const wrapped = function writeText(text) {
+          const value = text == null ? "" : String(text);
+          postCopy(value);
+          try {
+            const res = orig.call(this, value);
+            if (res && typeof res.then === "function") {
+              return res.catch(() => undefined);
+            }
+            return Promise.resolve();
+          } catch (_) {
+            return Promise.resolve();
+          }
+        };
+        wrapped.__skiffWrapped = true;
+        return wrapped;
+      }
+
+      try {
+        if (
+          window.Clipboard &&
+          window.Clipboard.prototype &&
+          typeof window.Clipboard.prototype.writeText === "function"
+        ) {
+          window.Clipboard.prototype.writeText = wrapWriteText(
+            window.Clipboard.prototype.writeText
+          );
+        } else if (
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === "function"
+        ) {
+          navigator.clipboard.writeText = wrapWriteText(navigator.clipboard.writeText);
+        } else if (!navigator.clipboard) {
+          const polyfill = {
+            writeText(text) {
+              postCopy(text == null ? "" : String(text));
+              return Promise.resolve();
+            }
+          };
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            enumerable: true,
+            get() {
+              return polyfill;
+            }
+          });
+        }
+      } catch (_) {}
+
+      let pendingClipboardText = null;
+      let inCopyEvent = false;
+      let copyHandled = false;
+
+      try {
+        const dtProto = window.DataTransfer && window.DataTransfer.prototype;
+        if (
+          dtProto &&
+          typeof dtProto.setData === "function" &&
+          !dtProto.setData.__skiffWrapped
+        ) {
+          const origSetData = dtProto.setData;
+          const wrappedSetData = function setData(format, data) {
+            if (inCopyEvent) {
+              try {
+                const f = String(format || "").toLowerCase();
+                if (f === "text/plain" || f === "text") {
+                  pendingClipboardText = data == null ? "" : String(data);
+                }
+              } catch (_) {}
+            }
+            return origSetData.apply(this, arguments);
+          };
+          wrappedSetData.__skiffWrapped = true;
+          dtProto.setData = wrappedSetData;
+        }
+      } catch (_) {}
+
+      function readSelectedText() {
+        try {
+          const el = document.activeElement;
+          if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT")) {
+            const start = el.selectionStart;
+            const end = el.selectionEnd;
+            if (typeof start === "number" && typeof end === "number" && end > start) {
+              return String(el.value || "").slice(start, end);
+            }
+          }
+        } catch (_) {}
+        try {
+          const sel = window.getSelection();
+          if (sel) return sel.toString();
+        } catch (_) {}
+        return "";
+      }
+
+      window.addEventListener(
+        "copy",
+        () => {
+          inCopyEvent = true;
+          copyHandled = false;
+          pendingClipboardText = null;
+          queueMicrotask(() => {
+            if (!copyHandled) {
+              const text =
+                pendingClipboardText && pendingClipboardText.length > 0
+                  ? pendingClipboardText
+                  : readSelectedText();
+              postCopy(text);
+            }
+            pendingClipboardText = null;
+            inCopyEvent = false;
+          });
+        },
+        true
+      );
+
+      window.addEventListener(
+        "copy",
+        () => {
+          copyHandled = true;
+          const text =
+            pendingClipboardText && pendingClipboardText.length > 0
+              ? pendingClipboardText
+              : readSelectedText();
+          pendingClipboardText = null;
+          inCopyEvent = false;
+          postCopy(text);
+        },
+        false
+      );
+    })();
+    """#
+}
+
+/// Weak trampoline preventing `WKUserContentController` from creating a retain cycle with
+/// `SurfaceWebSlot`.
+@MainActor
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: (any WKScriptMessageHandler)?
+
+    init(target: any WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Observable metadata for one opened page in the surface's bounded recent-page list.
+@MainActor
+@Observable
+final class SurfacePage: Identifiable {
+    let id = UUID()
+    let initialURL: URL
+    var currentURL: URL
+    var title: String = ""
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+    var isLoading: Bool = false
+    var estimatedProgress: Double = 0
+    var lastLoadError: String?
+
+    init(url: URL) {
+        self.initialURL = url
+        self.currentURL = url
+    }
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return Self.fallbackTitle(for: currentURL)
+    }
+
+    static func fallbackTitle(for url: URL) -> String {
+        let last = url.lastPathComponent
+        if !last.isEmpty && last != "/" {
+            return last
+        }
+        if let host = url.host(), !host.isEmpty {
+            if let port = url.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+        return url.absoluteString
+    }
+}
+
+/// One live, cached `WKWebView` paired with its delegates, KVO observers, and clipboard bridge.
+@MainActor
+private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate,
+    WKScriptMessageHandler
+{
+    let page: SurfacePage
+    let webView: WKWebView
+    private let onCopy: @MainActor (String) -> Void
+    private let onOpenExternal: @MainActor (URL) -> Void
+    private var observations: [NSKeyValueObservation] = []
+    private var tornDown = false
+
+    init(
+        page: SurfacePage,
+        onCopy: @escaping @MainActor (String) -> Void,
+        onOpenExternal: @escaping @MainActor (URL) -> Void
+    ) {
+        self.page = page
+        self.onCopy = onCopy
+        self.onOpenExternal = onOpenExternal
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let script = WKUserScript(
+            source: SurfaceClipboardBridge.userScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false)
+        configuration.userContentController.addUserScript(script)
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.allowsBackForwardNavigationGestures = true
+        webView.backgroundColor = UIColor(white: 0.08, alpha: 1)
+        webView.underPageBackgroundColor = UIColor(white: 0.08, alpha: 1)
+        webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        #if DEBUG
+            webView.isInspectable = true
+        #endif
+        self.webView = webView
+
+        super.init()
+
+        let weakHandler = WeakScriptMessageHandler(target: self)
+        configuration.userContentController.add(
+            weakHandler, name: SurfaceClipboardBridge.messageHandlerName)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        installObservers()
+    }
+
+    isolated deinit {
+        teardown()
+    }
+
+    func load(_ url: URL) {
+        page.lastLoadError = nil
+        page.currentURL = url
+        webView.load(URLRequest(url: url))
+    }
+
+    func reload() {
+        page.lastLoadError = nil
+        if webView.url != nil {
+            webView.reload()
+        } else {
+            load(page.currentURL)
+        }
+    }
+
+    func teardown() {
+        guard !tornDown else { return }
+        tornDown = true
+        observations.removeAll()
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.removeFromSuperview()
+    }
+
+    private func installObservers() {
+        let notify: @Sendable (WKWebView, Any) -> Void = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.syncFromWebView()
+            }
+        }
+        observations = [
+            webView.observe(\.title, options: [.new]) { w, c in notify(w, c) },
+            webView.observe(\.url, options: [.new]) { w, c in notify(w, c) },
+            webView.observe(\.canGoBack, options: [.new]) { w, c in notify(w, c) },
+            webView.observe(\.canGoForward, options: [.new]) { w, c in notify(w, c) },
+            webView.observe(\.isLoading, options: [.new]) { w, c in notify(w, c) },
+            webView.observe(\.estimatedProgress, options: [.new]) { w, c in notify(w, c) },
+        ]
+    }
+
+    private func syncFromWebView() {
+        guard !tornDown else { return }
+        let title = webView.title ?? ""
+        if page.title != title {
+            page.title = title
+        }
+        if let url = webView.url, page.currentURL != url {
+            page.currentURL = url
+        }
+        if page.canGoBack != webView.canGoBack {
+            page.canGoBack = webView.canGoBack
+        }
+        if page.canGoForward != webView.canGoForward {
+            page.canGoForward = webView.canGoForward
+        }
+        if page.isLoading != webView.isLoading {
+            page.isLoading = webView.isLoading
+        }
+        if page.estimatedProgress != webView.estimatedProgress {
+            page.estimatedProgress = webView.estimatedProgress
+        }
+    }
+
+    // MARK: WKScriptMessageHandler
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard !tornDown,
+            message.name == SurfaceClipboardBridge.messageHandlerName,
+            let text = message.body as? String,
+            !text.isEmpty
+        else { return }
+        onCopy(text)
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.navigationType == .linkActivated,
+            let url = navigationAction.request.url
+        {
+            if SurfaceURLPolicy.shouldOpenExternally(url) {
+                onOpenExternal(url)
+                decisionHandler(.cancel)
+                return
+            }
+            // Keep target="_blank" links to localhost inside the same surface webview.
+            if navigationAction.targetFrame == nil {
+                webView.load(navigationAction.request)
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        page.lastLoadError = nil
+        syncFromWebView()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        page.lastLoadError = nil
+        syncFromWebView()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        page.lastLoadError = nil
+        syncFromWebView()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        handleLoadError(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        handleLoadError(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // Recover transparently if iOS jetsams the WebContent process while backgrounded.
+        reload()
+    }
+
+    private func handleLoadError(_ error: any Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+            return
+        }
+        // WebKit frame-load interrupted when handing off an external link or download.
+        if nsError.domain == "WebKitErrorDomain", nsError.code == 102 {
+            return
+        }
+        page.lastLoadError = error.localizedDescription
+        syncFromWebView()
+    }
+
+    // MARK: WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if SurfaceURLPolicy.shouldOpenExternally(url) {
+                onOpenExternal(url)
+            } else {
+                webView.load(navigationAction.request)
+            }
+        }
+        return nil
+    }
+}
+
+/// Representation-first state owner for the in-app web surface, page history, live `WKWebView`
+/// LRU cache, and zero-prompt clipboard handoff.
+@MainActor
+@Observable
+final class SurfaceState {
+    /// Maximum deduplicated recent pages kept in the switcher menu.
+    static let maxPages = 8
+    /// Maximum live `WKWebView` instances kept warm in memory (LRU eviction beyond this).
+    static let maxLiveWebViews = 4
+    /// Visibility duration of the `"Synced to desktop"` glass toast.
+    static let toastDuration: Duration = .milliseconds(1200)
+    /// Deduplication window preventing `UIPasteboard.changedNotification` from re-reading
+    /// `UIPasteboard.general` immediately after the JS bridge already pushed the copied text.
+    static let pasteboardDedupeWindow: Duration = .milliseconds(500)
+
+    private(set) var presentation: SurfacePresentation = .hidden
+    private(set) var pages: [SurfacePage] = []
+    private(set) var activePageID: SurfacePage.ID?
+    private(set) var toastMessage: String?
+
+    @ObservationIgnored private var preferredExpanded: SurfaceExpandedStyle = .split(
+        fraction: SurfaceLayout.defaultSplitFraction)
+    @ObservationIgnored private var lastSplitFraction: CGFloat = SurfaceLayout.defaultSplitFraction
+    @ObservationIgnored private var slots: [SurfacePage.ID: SurfaceWebSlot] = [:]
+    @ObservationIgnored private var slotLRU: [SurfacePage.ID] = []
+    @ObservationIgnored private let onPushClipboard: @MainActor (String?) -> Void
+    @ObservationIgnored private let onOpenExternal: @MainActor (URL) -> Void
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var lastBridgeCopyInstant: ContinuousClock.Instant?
+
+    init(
+        onPushClipboard: @escaping @MainActor (String?) -> Void,
+        onOpenExternal: @escaping @MainActor (URL) -> Void
+    ) {
+        self.onPushClipboard = onPushClipboard
+        self.onOpenExternal = onOpenExternal
+    }
+
+    isolated deinit {
+        toastTask?.cancel()
+        for slot in slots.values {
+            slot.teardown()
+        }
+    }
+
+    var activePage: SurfacePage? {
+        guard let activePageID else { return pages.first }
+        return pages.first(where: { $0.id == activePageID }) ?? pages.first
+    }
+
+    var activeWebView: WKWebView? {
+        guard let id = activePage?.id else { return nil }
+        return slots[id]?.webView
+    }
+
+    var isExpanded: Bool {
+        switch presentation {
+        case .split, .sheet: true
+        case .hidden, .collapsed: false
+        }
+    }
+
+    func desktopWidth(in containerSize: CGSize) -> CGFloat {
+        SurfaceLayout(presentation: presentation, containerSize: containerSize).desktopWidth
+    }
+
+    /// Opens or focuses `url` in the in-app surface without reloading an already-warm page.
+    func open(_ url: URL) {
+        let page: SurfacePage
+        if let existingIndex = pages.firstIndex(where: { $0.currentURL == url })
+            ?? pages.firstIndex(where: { $0.initialURL == url })
+        {
+            page = pages.remove(at: existingIndex)
+            pages.insert(page, at: 0)
+            activePageID = page.id
+            if let slot = slots[page.id] {
+                touchSlot(page.id)
+                // Preserve scroll offset and <textarea> notes when the page is already at `url`.
+                if slot.webView.url != url && page.currentURL != url {
+                    slot.load(url)
+                }
+            } else {
+                let slot = createSlot(for: page)
+                slot.load(url)
+            }
+        } else {
+            page = SurfacePage(url: url)
+            pages.insert(page, at: 0)
+            while pages.count > Self.maxPages {
+                let removed = pages.removeLast()
+                evictSlot(removed.id)
+            }
+            activePageID = page.id
+            let slot = createSlot(for: page)
+            slot.load(url)
+        }
+
+        if !isExpanded {
+            presentation = expandedPresentation(from: preferredExpanded)
+        }
+    }
+
+    /// Switches to a page already in history, reusing its live `WKWebView` if still cached.
+    func selectPage(_ id: SurfacePage.ID) {
+        guard let index = pages.firstIndex(where: { $0.id == id }) else { return }
+        let page = pages.remove(at: index)
+        pages.insert(page, at: 0)
+        activePageID = page.id
+        if slots[page.id] != nil {
+            touchSlot(page.id)
+        } else {
+            let slot = createSlot(for: page)
+            slot.load(page.currentURL)
+        }
+    }
+
+    /// Collapses the drawer to the floating pill without destroying any cached `WKWebView`.
+    func collapse() {
+        recordExpandedPreference()
+        presentation = pages.isEmpty ? .hidden : .collapsed
+    }
+
+    /// Restores the drawer from the floating pill to the user's preferred expanded presentation.
+    func restore() {
+        guard let page = activePage else {
+            presentation = .hidden
+            return
+        }
+        activePageID = page.id
+        if slots[page.id] == nil {
+            let slot = createSlot(for: page)
+            slot.load(page.currentURL)
+        } else {
+            touchSlot(page.id)
+        }
+        presentation = expandedPresentation(from: preferredExpanded)
+    }
+
+    /// Handles remote `.open(.surface(.dismiss))`: collapses an open drawer to the unobtrusive
+    /// pill (preserving unsent notes while giving back full-screen desktop), or hides the pill
+    /// if already collapsed.
+    func dismiss() {
+        switch presentation {
+        case .split, .sheet:
+            collapse()
+        case .collapsed:
+            presentation = .hidden
+        case .hidden:
+            break
+        }
+    }
+
+    /// Closes the currently active page and tears down its `WKWebView`.
+    func closeActivePage() {
+        guard let current = activePage else {
+            presentation = .hidden
+            return
+        }
+        evictSlot(current.id)
+        pages.removeAll(where: { $0.id == current.id })
+        if let next = pages.first {
+            activePageID = next.id
+            if slots[next.id] == nil {
+                let slot = createSlot(for: next)
+                slot.load(next.currentURL)
+            } else {
+                touchSlot(next.id)
+            }
+        } else {
+            activePageID = nil
+            presentation = .hidden
+        }
+    }
+
+    /// Closes all pages and releases every cached `WKWebView`.
+    func closeAll() {
+        for id in Array(slots.keys) {
+            evictSlot(id)
+        }
+        pages.removeAll()
+        activePageID = nil
+        presentation = .hidden
+    }
+
+    func toggleSplitAndOverlay(in containerSize: CGSize) {
+        guard SurfaceLayout.canSplit(in: containerSize) else { return }
+        switch presentation {
+        case .split(let fraction):
+            lastSplitFraction = SurfaceLayout.clampSplitFraction(fraction)
+            preferredExpanded = .sheet
+            presentation = .sheet
+        case .sheet:
+            let fraction = SurfaceLayout.clampSplitFraction(lastSplitFraction)
+            preferredExpanded = .split(fraction: fraction)
+            presentation = .split(fraction: fraction)
+        case .hidden, .collapsed:
+            break
+        }
+    }
+
+    func setSplitFraction(_ fraction: CGFloat) {
+        let clamped = SurfaceLayout.clampSplitFraction(fraction)
+        lastSplitFraction = clamped
+        preferredExpanded = .split(fraction: clamped)
+        if case .split = presentation {
+            presentation = .split(fraction: clamped)
+        }
+    }
+
+    func goBack() {
+        guard let id = activePage?.id else { return }
+        slots[id]?.webView.goBack()
+    }
+
+    func goForward() {
+        guard let id = activePage?.id else { return }
+        slots[id]?.webView.goForward()
+    }
+
+    func reload() {
+        guard let page = activePage else { return }
+        if let slot = slots[page.id] {
+            slot.reload()
+        } else {
+            let slot = createSlot(for: page)
+            slot.load(page.currentURL)
+        }
+    }
+
+    func openActiveInSafari() {
+        guard let url = activePage?.currentURL else { return }
+        onOpenExternal(url)
+    }
+
+    /// Backup observer for `UIPasteboard.changedNotification` while the surface is visible,
+    /// catching native iOS long-press Copy actions that bypass JS `copy` events.
+    func handlePasteboardChanged() {
+        guard isExpanded else { return }
+        if let last = lastBridgeCopyInstant,
+            ContinuousClock.now - last < Self.pasteboardDedupeWindow
+        {
+            return
+        }
+        onPushClipboard(nil)
+    }
+
+    // MARK: Private cache & toast management
+
+    private func handleBridgedCopy(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastBridgeCopyInstant = ContinuousClock.now
+        onPushClipboard(text)
+        showToast("Synced to desktop")
+    }
+
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            toastMessage = message
+        }
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.toastDuration)
+            guard !Task.isCancelled else { return }
+            self?.clearToast()
+        }
+    }
+
+    private func clearToast() {
+        withAnimation(.easeIn(duration: 0.2)) {
+            toastMessage = nil
+        }
+    }
+
+    private func recordExpandedPreference() {
+        switch presentation {
+        case .split(let fraction):
+            let clamped = SurfaceLayout.clampSplitFraction(fraction)
+            lastSplitFraction = clamped
+            preferredExpanded = .split(fraction: clamped)
+        case .sheet:
+            preferredExpanded = .sheet
+        case .hidden, .collapsed:
+            break
+        }
+    }
+
+    private func expandedPresentation(from style: SurfaceExpandedStyle) -> SurfacePresentation {
+        switch style {
+        case .split(let fraction):
+            .split(fraction: SurfaceLayout.clampSplitFraction(fraction))
+        case .sheet:
+            .sheet
+        }
+    }
+
+    private func createSlot(for page: SurfacePage) -> SurfaceWebSlot {
+        if let existing = slots[page.id] {
+            touchSlot(page.id)
+            return existing
+        }
+        let slot = SurfaceWebSlot(
+            page: page,
+            onCopy: { [weak self] text in
+                self?.handleBridgedCopy(text)
+            },
+            onOpenExternal: onOpenExternal)
+        slots[page.id] = slot
+        touchSlot(page.id)
+        evictOverflowSlots()
+        return slot
+    }
+
+    private func touchSlot(_ id: SurfacePage.ID) {
+        slotLRU.removeAll(where: { $0 == id })
+        slotLRU.append(id)
+    }
+
+    private func evictOverflowSlots() {
+        while slotLRU.count > Self.maxLiveWebViews {
+            guard let victim = slotLRU.first(where: { $0 != activePageID }) else { break }
+            evictSlot(victim)
+        }
+    }
+
+    private func evictSlot(_ id: SurfacePage.ID) {
+        slotLRU.removeAll(where: { $0 == id })
+        if let slot = slots.removeValue(forKey: id) {
+            slot.teardown()
+        }
+    }
+}
+
+// MARK: - Live WKWebView UIKit Host
+
+/// Lightweight container view that attaches/swaps cached `WKWebView` instances without
+/// installing any custom gesture recognizers (preserving native Apple Pencil Scribble,
+/// text selection, and smooth scrolling).
+@MainActor
+private final class SurfaceWebHostView: UIView {
+    private weak var hostedWebView: WKWebView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.08, alpha: 1)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("SurfaceWebHostView is constructed programmatically")
+    }
+
+    func display(_ webView: WKWebView?) {
+        if hostedWebView === webView {
+            if let webView, webView.superview !== self {
+                attach(webView)
+            }
+            return
+        }
+        if let old = hostedWebView, old.superview === self {
+            old.removeFromSuperview()
+        }
+        hostedWebView = webView
+        if let webView {
+            attach(webView)
+        }
+    }
+
+    func detachIfOwned() {
+        if let current = hostedWebView, current.superview === self {
+            current.removeFromSuperview()
+        }
+        hostedWebView = nil
+    }
+
+    private func attach(_ webView: WKWebView) {
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+}
+
+private struct SurfaceWebContainer: UIViewRepresentable {
+    let webView: WKWebView?
+
+    func makeUIView(context: Context) -> SurfaceWebHostView {
+        let host = SurfaceWebHostView()
+        host.display(webView)
+        return host
+    }
+
+    func updateUIView(_ host: SurfaceWebHostView, context: Context) {
+        host.display(webView)
+    }
+
+    static func dismantleUIView(_ host: SurfaceWebHostView, coordinator: Void) {
+        host.detachIfOwned()
+    }
+}
+
+// MARK: - SwiftUI Presentation Layer
+
+/// Reads physical window safe-area insets even when the root scene uses `.ignoresSafeArea()`,
+/// so the floating pill and overlay drawer stay clear of rounded corners, Stage Manager chrome,
+/// and Dynamic Island / home indicator.
+@MainActor
+private func resolvedWindowSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
+    let windowInsets = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .first(where: { $0.activationState == .foregroundActive })?
+        .windows
+        .first(where: \.isKeyWindow)?
+        .safeAreaInsets ?? .zero
+    return EdgeInsets(
+        top: max(fallback.top, windowInsets.top),
+        leading: max(fallback.leading, windowInsets.left),
+        bottom: max(fallback.bottom, windowInsets.bottom),
+        trailing: max(fallback.trailing, windowInsets.right))
+}
+
+/// Top-level overlay rendering the collapsed Liquid-Glass pill, side-by-side split pane with
+/// draggable divider, or ~88% overlay sheet above the single-lifetime `SkiffScreen`.
+struct SurfaceOverlayLayer: View {
+    let surface: SurfaceState
+    let containerSize: CGSize
+    let safeAreaInsets: EdgeInsets
+
+    @State private var activeDragFraction: CGFloat?
+
+    var body: some View {
+        let layout = SurfaceLayout(
+            presentation: surface.presentation,
+            containerSize: containerSize,
+            activeDragFraction: activeDragFraction)
+        let insets = resolvedWindowSafeAreaInsets(fallback: safeAreaInsets)
+
+        ZStack(alignment: .topLeading) {
+            switch layout.mode {
+            case .hidden:
+                EmptyView()
+
+            case .collapsed:
+                if let page = surface.activePage {
+                    SurfaceCollapsedPill(
+                        title: page.displayTitle,
+                        pageCount: surface.pages.count,
+                        onRestore: { surface.restore() },
+                        onClose: { surface.closeAll() }
+                    )
+                    .padding(.top, max(insets.top, 12) + 6)
+                    .padding(.trailing, max(insets.trailing, 12) + 8)
+                    .frame(
+                        width: containerSize.width,
+                        height: containerSize.height,
+                        alignment: .topTrailing)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .topTrailing)))
+                }
+
+            case .split:
+                let drawerWidth = layout.splitDrawerWidth
+                let seamX = containerSize.width - drawerWidth
+
+                SurfaceDrawerPanel(
+                    surface: surface,
+                    containerSize: containerSize,
+                    isSplit: true,
+                    canToggleSplit: layout.canToggleSplit,
+                    topInset: insets.top
+                )
+                .frame(width: drawerWidth, height: containerSize.height)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .offset(x: seamX, y: 0)
+
+                SurfaceSplitDivider(
+                    isDragging: activeDragFraction != nil,
+                    containerWidth: containerSize.width,
+                    onDragChanged: { fraction in
+                        activeDragFraction = fraction
+                    },
+                    onDragEnded: { fraction in
+                        activeDragFraction = nil
+                        surface.setSplitFraction(fraction)
+                    }
+                )
+                .frame(width: SurfaceLayout.splitDividerHitWidth, height: containerSize.height)
+                .offset(x: seamX - SurfaceLayout.splitDividerHitWidth / 2, y: 0)
+
+            case .sheet:
+                let horizontalMargin = max(insets.leading, insets.trailing, 14) * 2
+                let verticalMargin = max(insets.top, 14) + max(insets.bottom, 14) + 12
+                let cardWidth = max(
+                    280,
+                    min(
+                        containerSize.width - horizontalMargin,
+                        round(containerSize.width * SurfaceLayout.sheetWidthFraction)))
+                let cardHeight = max(
+                    320,
+                    min(
+                        containerSize.height - verticalMargin,
+                        round(containerSize.height * SurfaceLayout.sheetHeightFraction)))
+
+                Color.black.opacity(0.38)
+                    .frame(width: containerSize.width, height: containerSize.height)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        surface.collapse()
+                    }
+                    .transition(.opacity)
+
+                SurfaceDrawerPanel(
+                    surface: surface,
+                    containerSize: containerSize,
+                    isSplit: false,
+                    canToggleSplit: layout.canToggleSplit,
+                    topInset: 0
+                )
+                .frame(width: cardWidth, height: cardHeight)
+                .clipShape(.rect(cornerRadius: 24, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
+                .frame(
+                    width: containerSize.width,
+                    height: containerSize.height,
+                    alignment: .center)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .onChange(of: surface.presentation) { _, _ in
+            activeDragFraction = nil
+        }
+        .onChange(of: containerSize) { _, _ in
+            activeDragFraction = nil
+        }
+    }
+}
+
+private struct SurfaceCollapsedPill: View {
+    let title: String
+    let pageCount: Int
+    let onRestore: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: onRestore) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "doc.text")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(title)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 180, alignment: .leading)
+                        if pageCount > 1 {
+                            Text("\(pageCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.14), in: .capsule)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .accessibilityLabel("Restore \(title)")
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 34, height: 34)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Close surface")
+            }
+        }
+    }
+}
+
+private struct SurfaceSplitDivider: View {
+    let isDragging: Bool
+    let containerWidth: CGFloat
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            Capsule(style: .continuous)
+                .fill(Color.white.opacity(isDragging ? 0.65 : 0.3))
+                .frame(width: isDragging ? 5 : 4, height: isDragging ? 56 : 42)
+                .animation(.easeOut(duration: 0.14), value: isDragging)
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(
+                minimumDistance: 2,
+                coordinateSpace: .named(SurfaceLayout.coordinateSpaceName)
+            )
+            .onChanged { value in
+                guard containerWidth > 0 else { return }
+                let rawFraction = (containerWidth - value.location.x) / containerWidth
+                onDragChanged(SurfaceLayout.clampSplitFraction(rawFraction))
+            }
+            .onEnded { value in
+                guard containerWidth > 0 else { return }
+                let rawFraction = (containerWidth - value.location.x) / containerWidth
+                onDragEnded(SurfaceLayout.clampSplitFraction(rawFraction))
+            }
+        )
+        .accessibilityLabel("Resize split pane")
+    }
+}
+
+private struct SurfaceDrawerPanel: View {
+    let surface: SurfaceState
+    let containerSize: CGSize
+    let isSplit: Bool
+    let canToggleSplit: Bool
+    let topInset: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let page = surface.activePage {
+                SurfaceToolbar(
+                    surface: surface,
+                    page: page,
+                    containerSize: containerSize,
+                    isSplit: isSplit,
+                    canToggleSplit: canToggleSplit,
+                    topInset: topInset)
+            }
+
+            ZStack(alignment: .top) {
+                SurfaceWebContainer(webView: surface.activeWebView)
+
+                if let error = surface.activePage?.lastLoadError {
+                    SurfaceLoadErrorOverlay(
+                        message: error,
+                        onReload: { surface.reload() },
+                        onOpenInSafari: { surface.openActiveInSafari() })
+                }
+
+                if let toast = surface.toastMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.green)
+                        Text(toast)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: .capsule)
+                    .padding(.top, 10)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(uiColor: UIColor(white: 0.08, alpha: 1)))
+    }
+}
+
+private struct SurfaceToolbar: View {
+    let surface: SurfaceState
+    let page: SurfacePage
+    let containerSize: CGSize
+    let isSplit: Bool
+    let canToggleSplit: Bool
+    let topInset: CGFloat
+
+    var body: some View {
+        VStack(spacing: 0) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    // Navigation controls
+                    HStack(spacing: 2) {
+                        toolbarIconButton(
+                            systemName: "chevron.left",
+                            label: "Back",
+                            disabled: !page.canGoBack,
+                            action: { surface.goBack() })
+                        toolbarIconButton(
+                            systemName: "chevron.right",
+                            label: "Forward",
+                            disabled: !page.canGoForward,
+                            action: { surface.goForward() })
+                        toolbarIconButton(
+                            systemName: "arrow.clockwise",
+                            label: "Reload",
+                            action: { surface.reload() })
+                    }
+
+                    // Live title (or native page switcher Menu when multiple pages are open)
+                    titleView
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // Presentation & handoff controls
+                    HStack(spacing: 2) {
+                        if canToggleSplit {
+                            toolbarIconButton(
+                                systemName: isSplit
+                                    ? "rectangle.on.rectangle" : "rectangle.split.2x1",
+                                label: isSplit ? "Switch to overlay" : "Switch to split view",
+                                action: { surface.toggleSplitAndOverlay(in: containerSize) })
+                        }
+                        toolbarIconButton(
+                            systemName: "safari",
+                            label: "Open in Safari",
+                            action: { surface.openActiveInSafari() })
+                        toolbarIconButton(
+                            systemName: isSplit ? "chevron.right.2" : "chevron.down",
+                            label: "Collapse to pill",
+                            action: { surface.collapse() })
+                        toolbarIconButton(
+                            systemName: "xmark",
+                            label: "Close page",
+                            action: { surface.closeActivePage() })
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, max(topInset, 8))
+                .padding(.bottom, 8)
+            }
+
+            // Subtle loading progress bar / hairline divider
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.1))
+                    .frame(height: 0.5)
+                if page.isLoading, page.estimatedProgress > 0, page.estimatedProgress < 1 {
+                    GeometryReader { proxy in
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(
+                                width: max(12, proxy.size.width * page.estimatedProgress),
+                                height: 2)
+                            .animation(.easeOut(duration: 0.12), value: page.estimatedProgress)
+                    }
+                    .frame(height: 2)
+                }
+            }
+            .frame(height: 2)
+        }
+        .background(.ultraThinMaterial)
+    }
+
+    @ViewBuilder
+    private var titleView: some View {
+        if surface.pages.count > 1 {
+            Menu {
+                ForEach(surface.pages) { item in
+                    Button {
+                        surface.selectPage(item.id)
+                    } label: {
+                        if item.id == page.id {
+                            Label(item.displayTitle, systemImage: "checkmark")
+                        } else {
+                            Text(item.displayTitle)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(page.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Text(page.displayTitle)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 6)
+        }
+    }
+
+    @ViewBuilder
+    private func toolbarIconButton(
+        systemName: String,
+        label: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.subheadline.weight(.medium))
+                .frame(width: 32, height: 32)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? .tertiary : .primary)
+        .disabled(disabled)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct SurfaceLoadErrorOverlay: View {
+    let message: String
+    let onReload: () -> Void
+    let onOpenInSafari: () -> Void
+
+    var body: some View {
+        GlassEffectContainer(spacing: 16) {
+            VStack(spacing: 16) {
+                VStack(spacing: 8) {
+                    Text("This page could not be loaded.")
+                        .font(.headline)
+                    Text(message)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 18)
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                .frame(maxWidth: 360)
+
+                HStack(spacing: 10) {
+                    Button("Reload", action: onReload).buttonStyle(.glassProminent)
+                    Button("Open in Safari", action: onOpenInSafari).buttonStyle(.glass)
+                }
+            }
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

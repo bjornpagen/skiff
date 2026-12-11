@@ -2,8 +2,8 @@
 //!
 //! Every message crossing a socket or WebSocket is decoded once here into domain types
 //! whose invariants hold by construction: unknown fields (including unknown closed-enum
-//! tags) are rejected recursively at every nesting level, and every `protovalidate` rule
-//! plus boundary cap (16 MiB total `Selection` payload, non-empty `Link` host, canonical
+//! tags) are rejected recursively at every nesting level, and every boundary invariant
+//! (16 MiB total `Selection` payload, strict `http://`/`https://` `Url`, canonical
 //! <= 5-byte varint length prefix bounded by per-message limits and [`MAX_MESSAGE`]) is
 //! enforced at decode time.
 
@@ -83,29 +83,23 @@ pub enum ProtocolError {
     SelectionTooLarge { total: usize },
     /// `Representation` payload kind did not match `mime.starts_with("text/")`.
     RepresentationText,
-    /// `Link.url` scheme was neither `http://` nor `https://`.
-    LinkScheme,
-    /// `Link.url` was not a valid RFC 3986 URI.
-    LinkUri,
-    /// `Link.url` had an empty host.
-    LinkWithoutHost,
-    /// `PointerFrame` carried no motion, no buttons, and no scroll.
-    PointerEmpty,
-    /// `PointerFrame.buttons` listed the same button more than once.
+    /// `Url.raw` scheme was neither lowercase `http://` nor `https://`.
+    UrlScheme,
+    /// `Url.raw` was not a valid printable-ASCII HTTP/HTTPS URL.
+    UrlInvalid,
+    /// `Url.raw` had an empty host.
+    UrlWithoutHost,
+    /// `PointerMove.buttons` or `PointerButtons.buttons` listed the same button more than once.
     PointerButtonsUnique,
-    /// `ContinuousScroll` had `(0, 0)` delta without `Ended` or `Cancelled` phase.
-    ContinuousScrollEmpty,
+    /// `ScrollMove` had `(0, 0)` delta.
+    ScrollMoveEmpty,
     /// `DiscreteScroll` had `(0, 0)` delta.
     DiscreteScrollEmpty,
     /// `TextCommit.text` contained a NUL (`\0`) byte.
     TextCommitNul,
-    /// `TextDelete` deleted 0 units (`before == 0 && after == 0`).
-    TextDeleteEmpty,
     /// `AudioPacket.samples` was not one of `[120, 240, 480, 960, 1920, 2880]`.
     AudioSamples(u32),
-    /// `TabletMotion` carried no samples, no tip change, and no buttons.
-    TabletMotionEmpty,
-    /// `TabletMotion.buttons` listed the same tablet button more than once.
+    /// `TabletPoses.buttons` or `TabletButtons.buttons` listed the same tablet button more than once.
     TabletButtonsUnique,
 }
 
@@ -140,21 +134,18 @@ impl std::fmt::Display for ProtocolError {
                     "text/ MIME must carry UTF-8 text; other MIME must carry bytes"
                 )
             }
-            ProtocolError::LinkScheme => write!(f, "link scheme must be http:// or https://"),
-            ProtocolError::LinkUri => write!(f, "link is not a valid RFC 3986 URI"),
-            ProtocolError::LinkWithoutHost => write!(f, "link must have a non-empty host"),
-            ProtocolError::PointerEmpty => write!(f, "pointer frame changes nothing"),
-            ProtocolError::PointerButtonsUnique => write!(f, "duplicate button in pointer frame"),
-            ProtocolError::ContinuousScrollEmpty => {
-                write!(f, "non-terminal continuous scroll must move")
+            ProtocolError::UrlScheme => write!(f, "url scheme must be http:// or https://"),
+            ProtocolError::UrlInvalid => write!(f, "url is not a valid http/https URL"),
+            ProtocolError::UrlWithoutHost => write!(f, "url must have a non-empty host"),
+            ProtocolError::PointerButtonsUnique => {
+                write!(f, "duplicate button in pointer event")
             }
+            ProtocolError::ScrollMoveEmpty => write!(f, "continuous scroll move must be non-zero"),
             ProtocolError::DiscreteScrollEmpty => write!(f, "discrete scroll must move"),
             ProtocolError::TextCommitNul => write!(f, "committed text contains NUL"),
-            ProtocolError::TextDeleteEmpty => write!(f, "text delete must delete at least 1 unit"),
             ProtocolError::AudioSamples(s) => write!(f, "unsupported 48 kHz Opus samples: {s}"),
-            ProtocolError::TabletMotionEmpty => write!(f, "tablet motion changes nothing"),
             ProtocolError::TabletButtonsUnique => {
-                write!(f, "duplicate button in tablet motion")
+                write!(f, "duplicate button in tablet update")
             }
         }
     }

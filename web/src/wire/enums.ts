@@ -10,9 +10,11 @@ import type {
 	Coding,
 	KeyState,
 	Lock,
-	ScrollPhase,
+	ScrollMovePhase,
+	ScrollStop,
+	StreamWish,
 	TabletButton,
-	TabletTip,
+	TabletGesture,
 	TabletTool,
 	Told,
 } from './types.ts';
@@ -223,6 +225,30 @@ export function encodeAudioChannels(v: AudioChannels): pb.AudioChannels {
 	}
 }
 
+const STREAM_WISH_FROM_PB: Readonly<Record<pb.StreamWish, StreamWish>> = {
+	[pb.StreamWish.OFF]: 'off',
+	[pb.StreamWish.ON]: 'on',
+};
+
+export function decodeStreamWish(raw: pb.StreamWish): StreamWish {
+	if (!Object.hasOwn(STREAM_WISH_FROM_PB, raw)) {
+		throw new ProtocolError(
+			'UNKNOWN_FIELD',
+			`unknown StreamWish ${String(raw)}`
+		);
+	}
+	return STREAM_WISH_FROM_PB[raw];
+}
+
+export function encodeStreamWish(v: StreamWish): pb.StreamWish {
+	switch (v) {
+		case 'off':
+			return pb.StreamWish.OFF;
+		case 'on':
+			return pb.StreamWish.ON;
+	}
+}
+
 const BUTTON_FROM_PB: Readonly<Record<pb.Button, Button>> = {
 	[pb.Button.PRIMARY]: 'primary',
 	[pb.Button.SECONDARY]: 'secondary',
@@ -277,33 +303,55 @@ export function encodeButtonState(v: ButtonState): pb.ButtonState {
 	}
 }
 
-const SCROLL_PHASE_FROM_PB: Readonly<Record<pb.ScrollPhase, ScrollPhase>> = {
-	[pb.ScrollPhase.BEGAN]: 'began',
-	[pb.ScrollPhase.CHANGED]: 'changed',
-	[pb.ScrollPhase.ENDED]: 'ended',
-	[pb.ScrollPhase.CANCELLED]: 'cancelled',
+const SCROLL_MOVE_PHASE_FROM_PB: Readonly<
+	Record<pb.ScrollMovePhase, ScrollMovePhase>
+> = {
+	[pb.ScrollMovePhase.BEGAN]: 'began',
+	[pb.ScrollMovePhase.CHANGED]: 'changed',
 };
 
-export function decodeScrollPhase(raw: pb.ScrollPhase): ScrollPhase {
-	if (!Object.hasOwn(SCROLL_PHASE_FROM_PB, raw)) {
+export function decodeScrollMovePhase(
+	raw: pb.ScrollMovePhase
+): ScrollMovePhase {
+	if (!Object.hasOwn(SCROLL_MOVE_PHASE_FROM_PB, raw)) {
 		throw new ProtocolError(
 			'UNKNOWN_FIELD',
-			`unknown ScrollPhase ${String(raw)}`
+			`unknown ScrollMovePhase ${String(raw)}`
 		);
 	}
-	return SCROLL_PHASE_FROM_PB[raw];
+	return SCROLL_MOVE_PHASE_FROM_PB[raw];
 }
 
-export function encodeScrollPhase(v: ScrollPhase): pb.ScrollPhase {
+export function encodeScrollMovePhase(v: ScrollMovePhase): pb.ScrollMovePhase {
 	switch (v) {
 		case 'began':
-			return pb.ScrollPhase.BEGAN;
+			return pb.ScrollMovePhase.BEGAN;
 		case 'changed':
-			return pb.ScrollPhase.CHANGED;
+			return pb.ScrollMovePhase.CHANGED;
+	}
+}
+
+const SCROLL_STOP_FROM_PB: Readonly<Record<pb.ScrollStop, ScrollStop>> = {
+	[pb.ScrollStop.ENDED]: 'ended',
+	[pb.ScrollStop.CANCELLED]: 'cancelled',
+};
+
+export function decodeScrollStop(raw: pb.ScrollStop): ScrollStop {
+	if (!Object.hasOwn(SCROLL_STOP_FROM_PB, raw)) {
+		throw new ProtocolError(
+			'UNKNOWN_FIELD',
+			`unknown ScrollStop ${String(raw)}`
+		);
+	}
+	return SCROLL_STOP_FROM_PB[raw];
+}
+
+export function encodeScrollStop(v: ScrollStop): pb.ScrollStop {
+	switch (v) {
 		case 'ended':
-			return pb.ScrollPhase.ENDED;
+			return pb.ScrollStop.ENDED;
 		case 'cancelled':
-			return pb.ScrollPhase.CANCELLED;
+			return pb.ScrollStop.CANCELLED;
 	}
 }
 
@@ -424,26 +472,27 @@ export function encodeTabletButton(v: TabletButton): pb.TabletButton {
 	}
 }
 
-const TABLET_TIP_FROM_PB: Readonly<Record<pb.TabletTip, TabletTip>> = {
-	[pb.TabletTip.UP]: 'up',
-	[pb.TabletTip.DOWN]: 'down',
+const TABLET_GESTURE_FROM_PB: Readonly<
+	Record<pb.TabletGesture, TabletGesture>
+> = {
+	[pb.TabletGesture.DOUBLE_TAP]: 'double_tap',
 };
 
-export function decodeTabletTip(raw: pb.TabletTip): TabletTip {
-	if (!Object.hasOwn(TABLET_TIP_FROM_PB, raw)) {
+export function decodeTabletGesture(raw: pb.TabletGesture): TabletGesture {
+	if (!Object.hasOwn(TABLET_GESTURE_FROM_PB, raw)) {
 		throw new ProtocolError(
 			'UNKNOWN_FIELD',
-			`unknown TabletTip ${String(raw)}`
+			`unknown TabletGesture ${String(raw)}`
 		);
 	}
-	return TABLET_TIP_FROM_PB[raw];
+	return TABLET_GESTURE_FROM_PB[raw];
 }
 
-export function encodeTabletTip(v: TabletTip): pb.TabletTip {
-	switch (v) {
-		case 'up':
-			return pb.TabletTip.UP;
-		case 'down':
-			return pb.TabletTip.DOWN;
-	}
+const TABLET_GESTURE_TO_PB: Readonly<Record<TabletGesture, pb.TabletGesture>> =
+	{
+		double_tap: pb.TabletGesture.DOUBLE_TAP,
+	};
+
+export function encodeTabletGesture(v: TabletGesture): pb.TabletGesture {
+	return TABLET_GESTURE_TO_PB[v];
 }

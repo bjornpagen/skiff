@@ -3,16 +3,10 @@
 
 #[cfg(target_os = "linux")]
 use super::connection::sent;
-use crate::protocol::{Button, ContinuousScroll, DiscreteScroll, Point, Scroll, ScrollPhase};
+use crate::backend::DetentAccumulator;
+use crate::protocol::{Button, Point};
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
-
-/// Desktop pixels per logical wheel notch for converting continuous pixel scroll into
-/// v120 scroll units (120 units per notch).
-pub const PX_PER_NOTCH: i64 = 180;
-
-/// Exact denominator for `(delta_1_256_px * 120) / (256 * PX_PER_NOTCH)`.
-const CONTINUOUS_DENOM: i64 = 256 * PX_PER_NOTCH;
 
 /// Maximum XI1 device ID representable in the 7-bit `deviceid` field of XTest `FakeInput`
 /// (bit 7 is reserved for `MORE_EVENTS`).
@@ -40,64 +34,11 @@ pub const fn x11_button(button: Button) -> u8 {
     }
 }
 
-/// Overflow-free `i64` fractional remainder accumulator converting continuous 1/256 px
-/// scroll deltas into v120 scroll increments, passing discrete v120 deltas straight
-/// through with zero conversion loss.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScrollAccumulator {
-    rem_x: i64,
-    rem_y: i64,
-}
-
-impl ScrollAccumulator {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn reset(&mut self) {
-        self.rem_x = 0;
-        self.rem_y = 0;
-    }
-
-    #[cfg(test)]
-    pub fn remainders(&self) -> (i64, i64) {
-        (self.rem_x, self.rem_y)
-    }
-
-    /// Consumes a [`Scroll`] event and returns `(horizontal_v120, vertical_v120)` if non-zero.
-    pub fn step(&mut self, scroll: Scroll) -> Option<(i32, i32)> {
-        match scroll {
-            Scroll::Discrete(d) => self.step_discrete(d),
-            Scroll::Continuous(c) => self.step_continuous(c),
-        }
-    }
-
-    fn step_discrete(&mut self, d: DiscreteScroll) -> Option<(i32, i32)> {
-        let (dx, dy) = (d.dx_120(), d.dy_120());
-        (dx != 0 || dy != 0).then_some((dx, dy))
-    }
-
-    fn step_continuous(&mut self, c: ContinuousScroll) -> Option<(i32, i32)> {
-        let num_x = self.rem_x + i64::from(c.dx()) * 120;
-        let num_y = self.rem_y + i64::from(c.dy()) * 120;
-        let vx = num_x / CONTINUOUS_DENOM;
-        let vy = num_y / CONTINUOUS_DENOM;
-        self.rem_x = num_x % CONTINUOUS_DENOM;
-        self.rem_y = num_y % CONTINUOUS_DENOM;
-
-        if matches!(c.phase(), Some(ScrollPhase::Ended | ScrollPhase::Cancelled)) {
-            self.reset();
-        }
-        (vx != 0 || vy != 0).then_some((vx as i32, vy as i32))
-    }
-}
-
 /// Fallback accumulator converting v120 deltas into X11 core wheel button clicks
 /// (`4` = up, `5` = down, `6` = left, `7` = right) with fractional detent remainder tracking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiscreteWheelAccumulator {
-    rem_x: i32,
-    rem_y: i32,
+    acc: DetentAccumulator,
 }
 
 impl DiscreteWheelAccumulator {
@@ -106,26 +47,19 @@ impl DiscreteWheelAccumulator {
     }
 
     pub fn reset(&mut self) {
-        self.rem_x = 0;
-        self.rem_y = 0;
+        self.acc.reset();
     }
 
     /// Accumulates `(hx_v120, vy_v120)` and returns the X11 button clicks `(button_num, count)`
     /// to synthesize via XTEST (`4`=up, `5`=down, `6`=left, `7`=right).
     pub fn step(&mut self, hx_v120: i32, vy_v120: i32) -> Vec<(u8, u32)> {
         let mut clicks = Vec::with_capacity(2);
-        let total_y = self.rem_y.saturating_add(vy_v120);
-        let steps_y = total_y / 120;
-        self.rem_y = total_y % 120;
+        let (steps_x, steps_y) = self.acc.step(hx_v120, vy_v120, 120);
         if steps_y > 0 {
             clicks.push((5, steps_y.unsigned_abs()));
         } else if steps_y < 0 {
             clicks.push((4, steps_y.unsigned_abs()));
         }
-
-        let total_x = self.rem_x.saturating_add(hx_v120);
-        let steps_x = total_x / 120;
-        self.rem_x = total_x % 120;
         if steps_x > 0 {
             clicks.push((7, steps_x.unsigned_abs()));
         } else if steps_x < 0 {

@@ -14,6 +14,17 @@ extension Button {
     }
 }
 
+/// Platform gesture phase reported by trackpad/touch continuous scroll recognizers.
+///
+/// Maps onto the wire protocol's `ContinuousScroll.move(ScrollMove(phase: .began/.changed))`
+/// and `ContinuousScroll.stop(.ended/.cancelled)`.
+public enum ScrollGesturePhase: Equatable, Hashable, Sendable {
+    case began
+    case changed
+    case ended
+    case cancelled
+}
+
 /// Unified pointer model for all 5 viewer input paths:
 /// indirect mouse/trackpad buttons, hover, continuous & discrete scroll,
 /// direct finger gestures, and Apple Pencil.
@@ -52,9 +63,9 @@ public struct Pointer: Sendable {
     /// Moves the pointer to `place`, emitting a frame only when the 1/256th-pixel position changes.
     public mutating func move(to place: Place, on surface: Surface, of desk: Desk) -> [Up] {
         guard let at = movedPoint(for: place, on: surface, of: desk),
-            let frame = try? PointerFrame(at: at)
+            let event = Self.makeEvent(at: at)
         else { return [] }
-        return [.pointer(frame)]
+        return [.pointer(event)]
     }
 
     /// Updates indirect mouse/trackpad location and held button set atomically.
@@ -66,8 +77,8 @@ public struct Pointer: Sendable {
     ) -> [Up] {
         let at = movedPoint(for: place, on: surface, of: desk)
         let changes = reconcileButtons(to: target)
-        guard let frame = try? PointerFrame(at: at, buttons: changes) else { return [] }
-        return [.pointer(frame)]
+        guard let event = Self.makeEvent(at: at, buttons: changes) else { return [] }
+        return [.pointer(event)]
     }
 
     /// Performs a complete click (press frame followed by release frame) at `place`.
@@ -92,18 +103,18 @@ public struct Pointer: Sendable {
         var ups: [Up] = []
         if heldButtons.contains(button) {
             heldButtons.remove(button)
-            if let releaseFrame = try? PointerFrame(
+            if let releaseEvent = Self.makeEvent(
                 buttons: [ButtonChange(button: button, state: .released)])
             {
-                ups.append(.pointer(releaseFrame))
+                ups.append(.pointer(releaseEvent))
             }
         }
         let at = movedPoint(for: place, on: surface, of: desk)
         heldButtons.insert(button)
-        if let pressFrame = try? PointerFrame(
+        if let pressEvent = Self.makeEvent(
             at: at, buttons: [ButtonChange(button: button, state: .pressed)])
         {
-            ups.append(.pointer(pressFrame))
+            ups.append(.pointer(pressEvent))
         }
         return ups
     }
@@ -120,8 +131,8 @@ public struct Pointer: Sendable {
         if heldButtons.remove(button) != nil {
             changes.append(ButtonChange(button: button, state: .released))
         }
-        guard let frame = try? PointerFrame(at: at, buttons: changes) else { return [] }
-        return [.pointer(frame)]
+        guard let event = Self.makeEvent(at: at, buttons: changes) else { return [] }
+        return [.pointer(event)]
     }
 
     /// Starts a direct-touch drag: presses `button` at the translation-corrected `start` anchor,
@@ -159,7 +170,7 @@ public struct Pointer: Sendable {
     public mutating func continuousScroll(
         dx: Double,
         dy: Double,
-        phase: ScrollPhase?,
+        phase: ScrollGesturePhase?,
         at place: Place?,
         on surface: Surface,
         of desk: Desk
@@ -180,9 +191,9 @@ public struct Pointer: Sendable {
         }
 
         let intX = Int32(
-            max(Double(ContinuousScroll.min), min(Double(ContinuousScroll.max), scaledX.rounded(.towardZero))))
+            max(Double(ScrollMove.min), min(Double(ScrollMove.max), scaledX.rounded(.towardZero))))
         let intY = Int32(
-            max(Double(ContinuousScroll.min), min(Double(ContinuousScroll.max), scaledY.rounded(.towardZero))))
+            max(Double(ScrollMove.min), min(Double(ScrollMove.max), scaledY.rounded(.towardZero))))
 
         if isTerminal {
             scrollRemainderX = 0
@@ -192,37 +203,59 @@ public struct Pointer: Sendable {
             scrollRemainderY = scaledY - Double(intY)
         }
 
-        let effectivePhase: ScrollPhase?
+        let hasDelta = intX != 0 || intY != 0
+
+        if isTerminal {
+            let stop: ScrollStop = phase == .ended ? .ended : .cancelled
+            let wasPendingBegan = pendingContinuousScrollBegan
+            pendingContinuousScrollBegan = false
+            if wasPendingBegan && !hasDelta {
+                guard let at, let event = Self.makeEvent(at: at) else { return [] }
+                return [.pointer(event)]
+            }
+            var ups: [Up] = []
+            if hasDelta,
+                let move = try? ScrollMove(
+                    dx: intX, dy: intY, phase: wasPendingBegan ? .began : .changed),
+                let moveEvent = Self.makeEvent(at: at, scroll: .continuous(.move(move)))
+            {
+                ups.append(.pointer(moveEvent))
+                ups.append(.pointer(.scroll(.continuous(.stop(stop)))))
+                return ups
+            }
+            if let stopEvent = Self.makeEvent(at: at, scroll: .continuous(.stop(stop))) {
+                ups.append(.pointer(stopEvent))
+            }
+            return ups
+        }
+
+        let movePhase: ScrollMovePhase?
         if phase == .began {
-            if intX == 0 && intY == 0 {
+            if !hasDelta {
                 pendingContinuousScrollBegan = true
-                guard let at, let frame = try? PointerFrame(at: at) else { return [] }
-                return [.pointer(frame)]
+                guard let at, let event = Self.makeEvent(at: at) else { return [] }
+                return [.pointer(event)]
             }
             pendingContinuousScrollBegan = false
-            effectivePhase = .began
-        } else if isTerminal {
-            if pendingContinuousScrollBegan {
-                pendingContinuousScrollBegan = false
-                guard let at, let frame = try? PointerFrame(at: at) else { return [] }
-                return [.pointer(frame)]
-            }
-            effectivePhase = phase
+            movePhase = .began
         } else if pendingContinuousScrollBegan {
-            if intX == 0 && intY == 0 {
-                guard let at, let frame = try? PointerFrame(at: at) else { return [] }
-                return [.pointer(frame)]
+            if !hasDelta {
+                guard let at, let event = Self.makeEvent(at: at) else { return [] }
+                return [.pointer(event)]
             }
             pendingContinuousScrollBegan = false
-            effectivePhase = .began
+            movePhase = .began
         } else {
-            effectivePhase = phase
+            movePhase = phase == .changed ? .changed : nil
         }
 
         let scroll: Scroll? =
-            (try? ContinuousScroll(dx: intX, dy: intY, phase: effectivePhase)).map(Scroll.continuous)
-        guard let frame = try? PointerFrame(at: at, scroll: scroll) else { return [] }
-        return [.pointer(frame)]
+            hasDelta
+            ? (try? ScrollMove(dx: intX, dy: intY, phase: movePhase))
+                .map { Scroll.continuous(.move($0)) }
+            : nil
+        guard let event = Self.makeEvent(at: at, scroll: scroll) else { return [] }
+        return [.pointer(event)]
     }
 
     /// Emits a discrete wheel scroll (`DiscreteScroll` in 1/120th detent units).
@@ -238,8 +271,8 @@ public struct Pointer: Sendable {
         let clampedY = max(DiscreteScroll.min, min(DiscreteScroll.max, dy120))
         let scroll: Scroll? =
             (try? DiscreteScroll(dx120: clampedX, dy120: clampedY)).map(Scroll.discrete)
-        guard let frame = try? PointerFrame(at: at, scroll: scroll) else { return [] }
-        return [.pointer(frame)]
+        guard let event = Self.makeEvent(at: at, scroll: scroll) else { return [] }
+        return [.pointer(event)]
     }
 
     /// Accumulates fractional point deltas from discrete mouse wheels into exact 1/120th detent
@@ -277,8 +310,8 @@ public struct Pointer: Sendable {
         discreteRemainderX = 0
         discreteRemainderY = 0
         let changes = reconcileButtons(to: [])
-        guard let frame = try? PointerFrame(buttons: changes) else { return [] }
-        return [.pointer(frame)]
+        guard let event = Self.makeEvent(buttons: changes) else { return [] }
+        return [.pointer(event)]
     }
 
     /// Resets all pointer state on focus loss and emits `Up.leave`.
@@ -294,6 +327,23 @@ public struct Pointer: Sendable {
     }
 
     // MARK: Private helpers
+
+    private static func makeEvent(
+        at: Point? = nil,
+        buttons: [ButtonChange] = [],
+        scroll: Scroll? = nil
+    ) -> PointerEvent? {
+        if let at {
+            return (try? PointerMove(at: at, buttons: buttons, scroll: scroll)).map(PointerEvent.move)
+        }
+        if !buttons.isEmpty {
+            return (try? PointerButtons(buttons: buttons, scroll: scroll)).map(PointerEvent.buttons)
+        }
+        if let scroll {
+            return .scroll(scroll)
+        }
+        return nil
+    }
 
     private mutating func movedPoint(for place: Place, on surface: Surface, of desk: Desk) -> Point? {
         let next = Self.point(for: place, on: surface, of: desk)

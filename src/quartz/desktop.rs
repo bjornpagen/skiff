@@ -14,13 +14,14 @@
 
 use super::ffi::*;
 use super::DisplayGeometry;
+pub use crate::backend::{
+    build_selection as build_pasteboard_selection, canonical_mime as canonicalize_mime,
+};
 use crate::backend::{ClipboardSink, DesktopSink};
 use crate::protocol::{
-    Cursor, CursorImage, MimeType, Representation, RepresentationPayload, Selection,
-    MAX_SELECTION_BYTES,
+    Cursor, CursorImage, MimeType, RepresentationPayload, Selection, MAX_SELECTION_BYTES,
 };
 use parking_lot::Mutex;
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -84,82 +85,6 @@ pub fn mime_to_uti(mime: &MimeType) -> Option<&'static str> {
         "application/json" => Some("public.json"),
         _ => None,
     }
-}
-
-/// Canonicalizes a raw MIME header/tag string (stripping `;parameters`, trimming, lowercasing).
-pub fn canonicalize_mime(raw: &str) -> Option<MimeType> {
-    let bare = raw.split(';').next()?.trim().to_ascii_lowercase();
-    MimeType::parse(bare).ok()
-}
-
-/// Priority ordering when selecting representations within the 16 MiB / 32-item wire caps.
-fn mime_priority(mime: &str) -> u8 {
-    match mime {
-        "text/plain" => 0,
-        "text/html" => 1,
-        "image/png" => 2,
-        "image/jpeg" => 3,
-        _ => 4,
-    }
-}
-
-/// Builds a validated [`Selection`] from raw `(MimeType, bytes)` entries, deduplicating by
-/// canonical MIME type, dropping uncompressed `image/tiff` / `image/bmp` when a compressed
-/// PNG/JPEG representation exists, verifying UTF-8 for `text/*`, and enforcing wire caps.
-pub fn build_pasteboard_selection(candidates: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
-    let mut reps = Vec::new();
-    let mut seen = HashSet::new();
-
-    for (mime, bytes) in candidates {
-        if bytes.is_empty() || !seen.insert(mime.as_str().to_string()) {
-            continue;
-        }
-        let rep = if mime.is_text() {
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            let Ok(r) = Representation::text(mime, text) else {
-                continue;
-            };
-            r
-        } else {
-            let Ok(r) = Representation::bytes(mime, bytes) else {
-                continue;
-            };
-            r
-        };
-        reps.push(rep);
-    }
-
-    let has_compressed_image = reps
-        .iter()
-        .any(|r| matches!(r.mime().as_str(), "image/png" | "image/jpeg"));
-    if has_compressed_image {
-        reps.retain(|r| {
-            !matches!(
-                r.mime().as_str(),
-                "image/tiff" | "image/bmp" | "image/x-ms-bmp"
-            )
-        });
-    }
-
-    reps.sort_by_key(|r| mime_priority(r.mime().as_str()));
-
-    let mut chosen = Vec::new();
-    let mut total = 0usize;
-    for rep in reps {
-        if chosen.len() >= Selection::MAX_ITEMS {
-            break;
-        }
-        let next_total = total.saturating_add(rep.byte_len());
-        if next_total > MAX_SELECTION_BYTES {
-            continue;
-        }
-        total = next_total;
-        chosen.push(rep);
-    }
-
-    Selection::new(chosen).ok()
 }
 
 const CLIPBOARD_OWN_TIMEOUT: Duration = Duration::from_millis(250);

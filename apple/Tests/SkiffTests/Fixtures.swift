@@ -157,8 +157,8 @@ enum SessionTracesEncoder {
             appendBytesField(8, unwrapOneofSubmessage(Down.cursor(cursor).encode()), into: &out)
         case .selection(let selection):
             appendBytesField(9, unwrapOneofSubmessage(Down.selection(selection).encode()), into: &out)
-        case .link(let link):
-            appendBytesField(10, unwrapOneofSubmessage(Down.link(link).encode()), into: &out)
+        case .openTarget(let target):
+            appendBytesField(10, unwrapOneofSubmessage(Down.openTarget(target).encode()), into: &out)
         case .end(let end):
             appendStringField(11, end.code, into: &out)
         }

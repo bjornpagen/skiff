@@ -61,18 +61,6 @@
             applyBoostedPace()
         }
 
-        func syncPaceFromActivity() {
-            guard canBoostPace else {
-                suspendPace()
-                return
-            }
-            if cadence.isBoosted {
-                applyBoostedPace()
-            } else {
-                paceLink?.isPaused = true
-            }
-        }
-
         func suspendPace() {
             cooldownTimer?.invalidate()
             cooldownTimer = nil
@@ -241,10 +229,7 @@
             sceneActivity = .foregroundActive
             takeKeys()
             see()
-            if audioWanted {
-                audioPlayer.setMuted(false)
-                tell([.wantsAudio(true)])
-            }
+            resumeAudioForForeground()
             if case .shown = sight {
                 presenter.restoreIfNeeded()
                 boostPace()

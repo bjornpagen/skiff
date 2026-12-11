@@ -1,7 +1,7 @@
 // Stateful wrapper around the pure viewer Session state machine.
 
 import { SCHEMA_DIGEST } from '../wire/errors.ts';
-import type { AudioWish } from '../wire/types.ts';
+import type { StreamWish } from '../wire/types.ts';
 import type {
 	SessionAction,
 	SessionContext,
@@ -41,7 +41,7 @@ export { stepSession, type StepResult } from './transitions.ts';
 
 export interface SessionInit {
 	readonly wantsVideo: boolean;
-	readonly wantsAudio: AudioWish;
+	readonly wantsAudio: StreamWish;
 	readonly expectedSchema?: Uint8Array;
 }
 
@@ -74,7 +74,7 @@ export class Session {
 		return this.#ctx.wantsVideo;
 	}
 
-	get wantsAudio(): AudioWish {
+	get wantsAudio(): StreamWish {
 		return this.#ctx.wantsAudio;
 	}
 

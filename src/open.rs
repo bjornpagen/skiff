@@ -1,25 +1,30 @@
-//! `skiff open <link>`: validates an `http://` or `https://` web link using
-//! [`crate::protocol::Link::parse`] (normalizing its scheme to lowercase) and sends
-//! `Opening::Open` to the daemon so the seated viewer opens it in its system browser.
+//! `skiff open`: validates an `http://` or `https://` URL using [`crate::protocol::Url::parse`]
+//! (normalizing its scheme to lowercase) and sends `Opening::Open(OpenTarget)` to the daemon so
+//! the seated viewer opens it in its system browser (`External`) or native in-app web surface
+//! (`Surface::Show` / `Surface::Dismiss`).
 
-/// A validated web link wrapping [`crate::protocol::Link`].
+use crate::protocol::{OpenTarget, Opening, SurfaceAction};
+use std::ffi::OsStr;
+use std::path::Path;
+
+/// A validated web URL wrapping [`crate::protocol::Url`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Link(crate::protocol::Link);
+pub struct Url(crate::protocol::Url);
 
-/// Why `skiff open` refuses an argument.
+/// Why `skiff open` refuses a URL argument.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     Scheme(String),
-    NoLink,
+    Invalid,
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refused::Scheme(s) => write!(f, "a {s}: link: only http and https links are opened"),
-            Refused::NoLink => write!(
+            Refused::Scheme(s) => write!(f, "a {s}: URL: only http and https URLs are opened"),
+            Refused::Invalid => write!(
                 f,
-                "not a link: an http or https link has a valid RFC 3986 URI with a host"
+                "not a valid URL: an http or https URL must be printable ASCII with a valid host"
             ),
         }
     }
@@ -36,47 +41,65 @@ fn split_scheme(text: &str) -> Option<(&str, &str)> {
     ok.then_some((scheme, rest))
 }
 
-impl Link {
-    /// Parses `bytes` as an `http://` or `https://` RFC 3986 link (case-insensitive scheme,
-    /// normalized to lowercase and validated strictly by [`crate::protocol::Link::parse`]).
-    pub fn parse(bytes: &[u8]) -> Result<Link, Refused> {
-        let text = std::str::from_utf8(bytes).map_err(|_| Refused::NoLink)?;
-        let (scheme, rest) = split_scheme(text).ok_or(Refused::NoLink)?;
+impl Url {
+    /// Parses `bytes` as an `http://` or `https://` URL (case-insensitive scheme,
+    /// normalized to lowercase and validated strictly by [`crate::protocol::Url::parse`]).
+    pub fn parse(bytes: &[u8]) -> Result<Url, Refused> {
+        let text = std::str::from_utf8(bytes).map_err(|_| Refused::Invalid)?;
+        let (scheme, rest) = split_scheme(text).ok_or(Refused::Invalid)?;
         if !WEB.iter().any(|w| w.eq_ignore_ascii_case(scheme)) {
             return Err(Refused::Scheme(scheme.into()));
         }
         let normalized = format!("{}:{rest}", scheme.to_ascii_lowercase());
-        let proto = crate::protocol::Link::parse(normalized).map_err(|_| Refused::NoLink)?;
-        Ok(Link(proto))
+        let proto = crate::protocol::Url::parse(normalized).map_err(|_| Refused::Invalid)?;
+        Ok(Url(proto))
     }
 
-    /// Consumes this validated CLI link into [`crate::protocol::Link`].
-    pub fn into_protocol(self) -> crate::protocol::Link {
+    /// Consumes this validated CLI URL into [`crate::protocol::Url`].
+    pub fn into_protocol(self) -> crate::protocol::Url {
         self.0
     }
 }
 
-impl std::fmt::Display for Link {
+impl std::fmt::Display for Url {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the link {}", self.0.as_str())
+        write!(f, "the URL {}", self.0.as_str())
     }
 }
 
-/// Runs `skiff open <link>` against `$RUNTIME/control`: exits 0 if delivered to the seated
-/// viewer, 1 if nobody is attached or daemon unreachable, 2 if link is refused.
-pub fn run(arg: &std::ffi::OsStr, control: &std::path::Path) -> ! {
+/// CLI open invocation mode parsed by `skiff open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    External(&'a OsStr),
+    SurfaceShow(&'a OsStr),
+    SurfaceDismiss,
+}
+
+/// Validates a CLI [`Target`] into a protocol [`OpenTarget`].
+pub fn build_target(target: Target<'_>) -> Result<OpenTarget, (String, Refused)> {
     use std::os::unix::ffi::OsStrExt;
-    let parsed = match Link::parse(arg.as_bytes()) {
-        Ok(link) => link,
-        Err(why) => {
-            eprintln!("skiff open: {}: {why}", arg.to_string_lossy());
+    match target {
+        Target::External(arg) => Url::parse(arg.as_bytes())
+            .map(|u| OpenTarget::External(u.into_protocol()))
+            .map_err(|why| (arg.to_string_lossy().into_owned(), why)),
+        Target::SurfaceShow(arg) => Url::parse(arg.as_bytes())
+            .map(|u| OpenTarget::Surface(SurfaceAction::Show(u.into_protocol())))
+            .map_err(|why| (arg.to_string_lossy().into_owned(), why)),
+        Target::SurfaceDismiss => Ok(OpenTarget::Surface(SurfaceAction::Dismiss)),
+    }
+}
+
+/// Runs `skiff open` against `$RUNTIME/control`: exits 0 if delivered to the seated
+/// viewer, 1 if nobody is attached or daemon unreachable, 2 if the URL is refused.
+pub fn run(target: Target<'_>, control: &Path) -> ! {
+    let open_target = match build_target(target) {
+        Ok(t) => t,
+        Err((arg, why)) => {
+            eprintln!("skiff open: {arg}: {why}");
             std::process::exit(2)
         }
     };
-    crate::session::query::run(
-        crate::protocol::Opening::Open(parsed.into_protocol()),
-        control,
-    )
+    crate::session::query::run(Opening::Open(open_target), control)
 }
 
 #[cfg(test)]
@@ -85,7 +108,7 @@ mod tests {
     use crate::xorshift::Xorshift;
 
     #[test]
-    fn only_a_web_link_is_a_link_and_scheme_normalizes_for_protocol() {
+    fn only_a_web_url_is_accepted_and_scheme_normalizes_for_protocol() {
         let mut rng = Xorshift::new(0x6a09_e667_f3bc_c908);
         let schemes = [
             "http",
@@ -108,29 +131,53 @@ mod tests {
                 0 => "",
                 1.. => "//",
             };
-            let link = format!("{s}:{slashes}{h}{p}");
+            let url = format!("{s}:{slashes}{h}{p}");
             let web = WEB.iter().any(|w| w.eq_ignore_ascii_case(s));
-            let clean = !link.chars().any(|c| c.is_whitespace() || c.is_control());
+            let clean = !url.chars().any(|c| c.is_whitespace() || c.is_control());
             let want_ok = web && slashes == "//" && !h.is_empty() && clean;
-            let got = Link::parse(link.as_bytes());
+            let got = Url::parse(url.as_bytes());
             match (web, want_ok) {
                 (true, true) => {
-                    let proto = got.expect(&link).into_protocol();
+                    let proto = got.expect(&url).into_protocol();
                     assert!(
                         proto.as_str().starts_with("http://")
                             || proto.as_str().starts_with("https://")
                     );
                 }
-                (true, false) => assert_eq!(got, Err(Refused::NoLink), "{link}"),
-                (false, _) => assert_eq!(got, Err(Refused::Scheme(s.into())), "{link}"),
+                (true, false) => assert_eq!(got, Err(Refused::Invalid), "{url}"),
+                (false, _) => assert_eq!(got, Err(Refused::Scheme(s.into())), "{url}"),
             }
         }
-        assert_eq!(Link::parse(b"https://h/\xff"), Err(Refused::NoLink));
-        // RFC 3986 validation reused from protocol::Link catches bad percent-encoding & port-only hosts.
+        assert_eq!(Url::parse(b"https://h/\xff"), Err(Refused::Invalid));
         assert_eq!(
-            Link::parse(b"https://example.com/%ZZ"),
-            Err(Refused::NoLink)
+            Url::parse(b"https://example.com/%ZZ"),
+            Err(Refused::Invalid)
         );
-        assert_eq!(Link::parse(b"http://:8080/path"), Err(Refused::NoLink));
+        assert_eq!(Url::parse(b"http://:8080/path"), Err(Refused::Invalid));
+        assert_eq!(
+            Url::parse(b"http://example.com:65536/path"),
+            Err(Refused::Invalid)
+        );
+    }
+
+    #[test]
+    fn build_target_maps_external_surface_show_and_dismiss() {
+        assert_eq!(
+            build_target(Target::External(OsStr::new("HTTPS://example.com/a"))),
+            Ok(OpenTarget::External(
+                crate::protocol::Url::parse("https://example.com/a").unwrap()
+            ))
+        );
+        assert_eq!(
+            build_target(Target::SurfaceShow(OsStr::new("http://localhost:3000"))),
+            Ok(OpenTarget::Surface(SurfaceAction::Show(
+                crate::protocol::Url::parse("http://localhost:3000").unwrap()
+            )))
+        );
+        assert_eq!(
+            build_target(Target::SurfaceDismiss),
+            Ok(OpenTarget::Surface(SurfaceAction::Dismiss))
+        );
+        assert!(build_target(Target::SurfaceShow(OsStr::new("ftp://example.com"))).is_err());
     }
 }

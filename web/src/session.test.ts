@@ -1,8 +1,8 @@
 // Exhaustive cross-language trace replay + property-based oracle for web/src/session/:
 //   node web/src/session.test.ts
-// Replays all 20 canonical Swift traces from apple/Fixtures/sessions.binpb (verified via
-// @bufbuild/protovalidate + zero unknown fields) plus Web-specific drainingHeld & 10,000
-// seeded randomized sessions against an independent state-machine oracle.
+// Replays canonical Swift traces from apple/Fixtures/sessions.binpb (verified for zero
+// unknown fields) plus Web-specific drainingHeld & OpenTarget traces and 10,000 seeded
+// randomized sessions against an independent state-machine oracle.
 
 import { readFileSync } from 'node:fs';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
@@ -11,7 +11,6 @@ import {
 	reflect,
 	type ReflectMessage,
 } from '@bufbuild/protobuf/reflect';
-import { createValidator } from '@bufbuild/protovalidate';
 import * as fpb from './gen/fixtures_pb.js';
 import * as pb from './gen/skiff_pb.js';
 import {
@@ -35,11 +34,13 @@ import {
 	encodeUp,
 	type AudioPacket,
 	type AudioStatus,
-	type AudioWish,
 	type Cursor,
 	type Frame,
 	type Open,
+	type OpenTarget,
 	type Selection,
+	type StreamWish,
+	type Up,
 } from './wire/index.ts';
 
 function assert(cond: boolean, msg: string): void {
@@ -146,7 +147,7 @@ export interface SessionTraceStep {
 export interface SessionTraceSpec {
 	readonly name: string;
 	readonly initialWatch: boolean;
-	readonly initialAudio: AudioWish;
+	readonly initialAudio: StreamWish;
 	readonly steps: readonly SessionTraceStep[];
 }
 
@@ -263,15 +264,15 @@ function decodeEmbeddedSelection(msg: pb.Selection): Selection {
 	return down.selection;
 }
 
-function decodeEmbeddedLink(msg: pb.Link): string {
+function decodeEmbeddedOpenTarget(msg: pb.OpenTarget): OpenTarget {
 	const down = decodeDown(
 		toBinary(
 			pb.DownSchema,
-			create(pb.DownSchema, { is: { case: 'link', value: msg } })
+			create(pb.DownSchema, { is: { case: 'openTarget', value: msg } })
 		)
 	);
-	if (down.kind !== 'link') throw new Error('expected Down.link');
-	return down.url;
+	if (down.kind !== 'openTarget') throw new Error('expected Down.openTarget');
+	return down.target;
 }
 
 function decodeFixtureEvent(ev: fpb.SessionEvent): SessionEvent {
@@ -358,8 +359,11 @@ function decodeFixtureAction(action: fpb.SessionAction): SessionAction {
 				kind: 'selection',
 				selection: decodeEmbeddedSelection(action.is.value),
 			};
-		case 'link':
-			return { kind: 'link', url: decodeEmbeddedLink(action.is.value) };
+		case 'openTarget':
+			return {
+				kind: 'openTarget',
+				target: decodeEmbeddedOpenTarget(action.is.value),
+			};
 		case 'end': {
 			const end = decodeFixtureEnd(action.is.value);
 			assert(
@@ -386,15 +390,9 @@ function replaySwiftSessionsFixture(): number {
 		!hasUnknownsRecursive(reflect(fpb.SessionTracesSchema, suite)),
 		'sessions.binpb: unexpected unknown fields'
 	);
-	const validator = createValidator();
-	const validation = validator.validate(fpb.SessionTracesSchema, suite);
 	assert(
-		validation.kind === 'valid',
-		`sessions.binpb: protovalidate failed: ${validation.kind === 'invalid' ? validation.error.message : validation.kind}`
-	);
-	assert(
-		suite.traces.length === 20,
-		`expected 20 Swift session traces in sessions.binpb, got ${suite.traces.length}`
+		suite.traces.length >= 20,
+		`expected >= 20 Swift session traces in sessions.binpb, got ${suite.traces.length}`
 	);
 
 	const names = new Set<string>();
@@ -450,7 +448,7 @@ const mkAudio = (ptsUs: bigint): AudioPacket => ({
 });
 
 // ---------------------------------------------------------------------------
-// Additional Web-specific traces (drainingHeld on WebSocket lane EOF mid-decode).
+// Additional Web-specific traces (drainingHeld + OpenTarget external/surface).
 
 const WEB_TRACES: readonly SessionTraceSpec[] = [
 	{
@@ -464,7 +462,10 @@ const WEB_TRACES: readonly SessionTraceSpec[] = [
 					{ kind: 'connectLane' },
 					{
 						kind: 'send',
-						up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+						up: {
+							kind: 'watch',
+							watch: { is: 'watching', holds: { kind: 'nothing' } },
+						},
 					},
 				],
 			},
@@ -513,9 +514,70 @@ const WEB_TRACES: readonly SessionTraceSpec[] = [
 			},
 		],
 	},
+	{
+		name: 'open_target_external_and_surface_actions_forwarded',
+		initialWatch: false,
+		initialAudio: 'off',
+		steps: [
+			{
+				event: { kind: 'down', down: { kind: 'open', open: GOOD_OPEN } },
+				expectedActions: [{ kind: 'connectLane' }],
+			},
+			{
+				event: {
+					kind: 'down',
+					down: {
+						kind: 'openTarget',
+						target: { kind: 'external', url: 'https://example.com' },
+					},
+				},
+				expectedActions: [
+					{
+						kind: 'openTarget',
+						target: { kind: 'external', url: 'https://example.com' },
+					},
+				],
+			},
+			{
+				event: {
+					kind: 'down',
+					down: {
+						kind: 'openTarget',
+						target: {
+							kind: 'surface',
+							action: { is: 'show', url: 'https://example.com/surface' },
+						},
+					},
+				},
+				expectedActions: [
+					{
+						kind: 'openTarget',
+						target: {
+							kind: 'surface',
+							action: { is: 'show', url: 'https://example.com/surface' },
+						},
+					},
+				],
+			},
+			{
+				event: {
+					kind: 'down',
+					down: {
+						kind: 'openTarget',
+						target: { kind: 'surface', action: { is: 'dismiss' } },
+					},
+				},
+				expectedActions: [
+					{
+						kind: 'openTarget',
+						target: { kind: 'surface', action: { is: 'dismiss' } },
+					},
+				],
+			},
+		],
+	},
 ];
 
-const swiftTraceCount = replaySwiftSessionsFixture();
 for (const trace of WEB_TRACES) replaySessionTrace(trace);
 
 // Verify terminal classification, code tags, & human descriptions for every End kind.
@@ -584,7 +646,7 @@ const reached = {
 for (let seed = 1; seed <= RUNS; seed++) {
 	const draw = random(seed);
 	let wantsVideo = draw(2) === 1;
-	let wantsAudio: AudioWish = draw(2) === 1 ? 'on' : 'off';
+	let wantsAudio: StreamWish = draw(2) === 1 ? 'on' : 'off';
 	const session = Session.begin({ wantsVideo, wantsAudio });
 
 	// Independent oracle tracking expected protocol state.
@@ -736,7 +798,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 							if (wantsVideo) {
 								want.push({
 									kind: 'send',
-									up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+									up: {
+										kind: 'watch',
+										watch: { is: 'watching', holds: { kind: 'nothing' } },
+									},
 								});
 							}
 							if (wantsAudio === 'on') {
@@ -904,7 +969,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 						reached.decoderLostWithWatch++;
 						want.push({
 							kind: 'send',
-							up: { kind: 'watch', watch: { holds: { kind: 'nothing' } } },
+							up: {
+								kind: 'watch',
+								watch: { is: 'watching', holds: { kind: 'nothing' } },
+							},
 						});
 					} else {
 						reached.decoderLostWithoutWatch++;
@@ -951,12 +1019,12 @@ for (let seed = 1; seed <= RUNS; seed++) {
 				if (wantsVideo !== event.on) {
 					wantsVideo = event.on;
 					if (phase === 'keyed') {
-						const up = wantsVideo
-							? ({
-									kind: 'watch',
-									watch: { holds: holdsOf(expecting) },
-								} as const)
-							: ({ kind: 'unwatch' } as const);
+						const up: Up = {
+							kind: 'watch',
+							watch: wantsVideo
+								? { is: 'watching', holds: holdsOf(expecting) }
+								: { is: 'off' },
+						};
 						assert(sameValue(got, [{ kind: 'send', up }]), 'wantsVideo send');
 					} else {
 						assert(got.length === 0, 'unkeyed wantsVideo buffered');
@@ -1008,7 +1076,10 @@ for (let seed = 1; seed <= RUNS; seed++) {
 for (const [clause, n] of Object.entries(reached)) {
 	assert(n > 0, `session.test: never reached clause ${clause}`);
 }
+
+const swiftTraceCount = replaySwiftSessionsFixture();
+
 console.log(
-	`session: ${swiftTraceCount}/20 Swift sessions.binpb traces + ${WEB_TRACES.length} web trace + ${RUNS} seeded runs ok`,
+	`session: ${swiftTraceCount} Swift sessions.binpb traces + ${WEB_TRACES.length} web traces + ${RUNS} seeded runs ok`,
 	reached
 );

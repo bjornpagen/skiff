@@ -1,12 +1,12 @@
 // Pure pointer held-button and position state machine.
 // Reconciles the full W3C PointerEvent.buttons bitmask so chorded clicks (e.g. LMB+RMB)
-// never leave buttons stuck, and guarantees no double-press, spurious release, or empty frame.
+// never leave buttons stuck, and guarantees no double-press, spurious release, or empty event.
 
 import type {
 	Button,
 	ButtonChange,
 	Point,
-	PointerFrame,
+	PointerEvent as WirePointerEvent,
 	Scroll,
 } from '../wire/types.ts';
 
@@ -72,7 +72,7 @@ export class PointerState {
 	}
 
 	/** Reconciles position and the full W3C `buttons` bitmask against locally held buttons. */
-	reconcile(at: Point, buttonsMask: number): PointerFrame | undefined {
+	reconcile(at: Point, buttonsMask: number): WirePointerEvent | undefined {
 		const moved = !samePoint(this.#lastAt, at);
 		this.#lastAt = at;
 		const buttons: ButtonChange[] = [];
@@ -86,65 +86,58 @@ export class PointerState {
 				buttons.push({ button: btn, state: 'released' });
 			}
 		}
-		if (!moved && buttons.length === 0) return undefined;
-		return {
-			...(moved ? { at } : {}),
-			buttons,
-		};
+		if (moved) return { is: 'move', at, buttons };
+		if (buttons.length > 0) return { is: 'buttons', buttons };
+		return undefined;
 	}
 
 	/** Releases every currently held button (used on lostpointercapture / pointercancel). */
-	releaseAllHeld(): PointerFrame | undefined {
+	releaseAllHeld(): WirePointerEvent | undefined {
 		if (this.#held.size === 0) return undefined;
 		const buttons: ButtonChange[] = [];
 		for (const btn of this.#held) {
 			buttons.push({ button: btn, state: 'released' });
 		}
 		this.#held.clear();
-		return { buttons };
+		return { is: 'buttons', buttons };
 	}
 
-	move(at: Point): PointerFrame | undefined {
+	move(at: Point): WirePointerEvent | undefined {
 		if (samePoint(this.#lastAt, at)) return undefined;
 		this.#lastAt = at;
-		return { at, buttons: [] };
+		return { is: 'move', at, buttons: [] };
 	}
 
-	press(at: Point, button: Button): PointerFrame | undefined {
+	press(at: Point, button: Button): WirePointerEvent | undefined {
 		const moved = !samePoint(this.#lastAt, at);
 		this.#lastAt = at;
 		if (this.#held.has(button)) {
-			return moved ? { at, buttons: [] } : undefined;
+			return moved ? { is: 'move', at, buttons: [] } : undefined;
 		}
 		this.#held.add(button);
-		return {
-			...(moved ? { at } : {}),
-			buttons: [{ button, state: 'pressed' }],
-		};
+		const buttons: ButtonChange[] = [{ button, state: 'pressed' }];
+		return moved ? { is: 'move', at, buttons } : { is: 'buttons', buttons };
 	}
 
-	release(at: Point, button: Button): PointerFrame | undefined {
+	release(at: Point, button: Button): WirePointerEvent | undefined {
 		const moved = !samePoint(this.#lastAt, at);
 		this.#lastAt = at;
 		if (!this.#held.has(button)) {
-			return moved ? { at, buttons: [] } : undefined;
+			return moved ? { is: 'move', at, buttons: [] } : undefined;
 		}
 		this.#held.delete(button);
-		return {
-			...(moved ? { at } : {}),
-			buttons: [{ button, state: 'released' }],
-		};
+		const buttons: ButtonChange[] = [{ button, state: 'released' }];
+		return moved ? { is: 'move', at, buttons } : { is: 'buttons', buttons };
 	}
 
-	scroll(at: Point | undefined, scroll: Scroll): PointerFrame {
+	scroll(at: Point | undefined, scroll: Scroll): WirePointerEvent {
 		const nextAt =
 			at !== undefined && !samePoint(this.#lastAt, at) ? at : undefined;
 		if (at !== undefined) this.#lastAt = at;
-		return {
-			...(nextAt !== undefined ? { at: nextAt } : {}),
-			buttons: [],
-			scroll,
-		};
+		if (nextAt !== undefined) {
+			return { is: 'move', at: nextAt, buttons: [], scroll };
+		}
+		return { is: 'scroll', scroll };
 	}
 
 	/** Clears local held buttons and last position (paired with sending Up.leave or session reset). */

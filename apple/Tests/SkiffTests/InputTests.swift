@@ -24,6 +24,7 @@ private struct ReferenceDaemonInputState {
     var tabletTipDown = false
     var tabletHeldButtons: Set<TabletButton> = []
     var tabletSampleCount = 0
+    var tabletGestureCount = 0
 
     mutating func apply(_ ups: [Up]) throws {
         for up in ups {
@@ -50,9 +51,22 @@ private struct ReferenceDaemonInputState {
                     heldKeys.remove(key.usage)
                 }
 
-            case .pointer(let frame):
-                if let at = frame.at { lastPoint = at }
-                for change in frame.buttons {
+            case .pointer(let event):
+                let at: Point?
+                let buttons: [ButtonChange]
+                switch event {
+                case .move(let m):
+                    at = m.at
+                    buttons = m.buttons
+                case .buttons(let b):
+                    at = nil
+                    buttons = b.buttons
+                case .scroll:
+                    at = nil
+                    buttons = []
+                }
+                if let at { lastPoint = at }
+                for change in buttons {
                     switch change.state {
                     case .pressed:
                         #expect(!heldButtons.contains(change.button), "double press of \(change.button)")
@@ -72,7 +86,7 @@ private struct ReferenceDaemonInputState {
                 commits.append(tc.text)
 
             case .textDelete(let td):
-                deletes.append((td.before, td.after))
+                deletes.append((td.beforeCount, td.afterCount))
 
             case .tablet(let frame):
                 switch frame {
@@ -81,25 +95,25 @@ private struct ReferenceDaemonInputState {
                     #expect(proxIn.pose.dtUs == 0, "ProximityIn pose must have dtUs == 0")
                     tabletInProximity = true
                     tabletTool = proxIn.tool
-                    tabletTipDown = false
+                    tabletTipDown = proxIn.pose.isContact
                     tabletHeldButtons.removeAll()
-                case .motion(let motion):
-                    #expect(tabletInProximity, "TabletMotion while away")
-                    if let first = motion.samples.first {
-                        #expect(first.dtUs == 0, "First sample in TabletMotion must have dtUs == 0")
-                    }
-                    tabletSampleCount += motion.samples.count
-                    if let tip = motion.tip {
-                        switch tip {
-                        case .down:
-                            #expect(!tabletTipDown, "double tip down")
-                            tabletTipDown = true
-                        case .up:
-                            #expect(tabletTipDown, "tip up while not down")
-                            tabletTipDown = false
+                case .update(let update):
+                    #expect(tabletInProximity, "TabletUpdate while away")
+                    let buttonChanges: [TabletButtonChange]
+                    switch update {
+                    case .poses(let p):
+                        if let first = p.poses.first {
+                            #expect(first.dtUs == 0, "First pose in TabletPoses must have dtUs == 0")
                         }
+                        tabletSampleCount += p.poses.count
+                        if let last = p.poses.last {
+                            tabletTipDown = last.isContact
+                        }
+                        buttonChanges = p.buttons
+                    case .buttons(let b):
+                        buttonChanges = b.buttons
                     }
-                    for change in motion.buttons {
+                    for change in buttonChanges {
                         switch change.state {
                         case .pressed:
                             #expect(
@@ -119,9 +133,11 @@ private struct ReferenceDaemonInputState {
                     tabletTool = nil
                     tabletTipDown = false
                     tabletHeldButtons.removeAll()
+                case .gesture:
+                    tabletGestureCount += 1
                 }
 
-            case .selection, .display, .watch, .unwatch, .took, .audio, .mic, .micPacket:
+            case .selection, .display, .watch, .took, .audio, .mic, .micPacket:
                 break
             }
         }
@@ -292,18 +308,16 @@ private struct ReferenceDaemonInputState {
                         .primary, from: anchor, to: place, on: fit.surface, of: desk)
                     try daemon.apply(began)
                     // Verify press landed at the exact translation-corrected anchor!
-                    if case .pointer(let pressFrame) = began.first(where: {
-                        if case .pointer(let pf) = $0,
-                            pf.buttons.contains(where: { $0.button == .primary && $0.state == .pressed })
+                    if case .pointer(.move(let pressMove)) = began.first(where: {
+                        if case .pointer(.move(let pm)) = $0,
+                            pm.buttons.contains(where: { $0.button == .primary && $0.state == .pressed })
                         {
                             return true
                         }
                         return false
                     }) {
                         let expectedAnchor = Pointer.point(for: anchor, on: fit.surface, of: desk)
-                        if let at = pressFrame.at {
-                            #expect(at == expectedAnchor)
-                        }
+                        #expect(pressMove.at == expectedAnchor)
                     }
                     try daemon.apply(pointer.release(.primary, at: place, on: fit.surface, of: desk))
                     dragCount += 1
@@ -313,7 +327,7 @@ private struct ReferenceDaemonInputState {
                     try daemon.apply(pointer.pencilEnded(at: place, on: fit.surface, of: desk))
                     pencilCount += 1
                 case 5:
-                    let phase: ScrollPhase? = rng.pick([nil, .began, .changed, .ended, .cancelled])
+                    let phase: ScrollGesturePhase? = rng.pick([nil, .began, .changed, .ended, .cancelled])
                     let dx = (phase == .ended || phase == .cancelled) ? 0.0 : rng.double(-40, 40)
                     let dy = (phase == .ended || phase == .cancelled) ? 0.0 : rng.double(-40, 40)
                     let ups = pointer.continuousScroll(
@@ -413,12 +427,14 @@ private struct ReferenceDaemonInputState {
         #expect(
             rightUps == [
                 .pointer(
-                    try PointerFrame(
-                        at: Pointer.point(for: rightAt, on: fit.surface, of: desk),
-                        buttons: [ButtonChange(button: .secondary, state: .pressed)])),
+                    .move(
+                        try PointerMove(
+                            at: Pointer.point(for: rightAt, on: fit.surface, of: desk),
+                            buttons: [ButtonChange(button: .secondary, state: .pressed)]))),
                 .pointer(
-                    try PointerFrame(
-                        buttons: [ButtonChange(button: .secondary, state: .released)])),
+                    .buttons(
+                        try PointerButtons(
+                            buttons: [ButtonChange(button: .secondary, state: .released)]))),
             ])
         try daemon.apply(rightUps)
         #expect(daemon.heldButtons.isEmpty)
@@ -430,12 +446,14 @@ private struct ReferenceDaemonInputState {
         #expect(
             middleUps == [
                 .pointer(
-                    try PointerFrame(
-                        at: Pointer.point(for: middleAt, on: fit.surface, of: desk),
-                        buttons: [ButtonChange(button: .tertiary, state: .pressed)])),
+                    .move(
+                        try PointerMove(
+                            at: Pointer.point(for: middleAt, on: fit.surface, of: desk),
+                            buttons: [ButtonChange(button: .tertiary, state: .pressed)]))),
                 .pointer(
-                    try PointerFrame(
-                        buttons: [ButtonChange(button: .tertiary, state: .released)])),
+                    .buttons(
+                        try PointerButtons(
+                            buttons: [ButtonChange(button: .tertiary, state: .released)]))),
             ])
         try daemon.apply(middleUps)
         #expect(daemon.heldButtons.isEmpty)
@@ -484,7 +502,7 @@ private struct ReferenceDaemonInputState {
                 dx: 0, dy: 2.0, ended: i == 9, at: nil, on: fit.surface, of: desk)
             try daemon.apply(ups)
             for up in ups {
-                if case .pointer(let pf) = up, case .discrete(let ds) = pf.scroll {
+                if case .pointer(.scroll(.discrete(let ds))) = up {
                     totalDy120 += ds.dy120
                 }
             }
@@ -507,37 +525,27 @@ private struct ReferenceDaemonInputState {
         let moved = pointer.continuousScroll(
             dx: 0, dy: 4.0, phase: .changed, at: nil, on: fit.surface, of: desk)
         try daemon.apply(moved)
-        guard case .pointer(let pf1)? = moved.first,
-            case .continuous(let cs1)? = pf1.scroll
-        else {
-            Issue.record("expected continuous scroll frame")
+        guard case .pointer(.scroll(.continuous(.move(let sm1))))? = moved.first else {
+            Issue.record("expected continuous scroll move event")
             return
         }
-        #expect(cs1.phase == .began)
-        #expect(cs1.dy > 0)
+        #expect(sm1.phase == .began)
+        #expect(sm1.dy > 0)
 
-        // Subsequent .changed keeps .changed, and .ended with 0 delta finishes cleanly.
+        // Subsequent .changed keeps .changed, and .ended with 0 delta emits .stop(.ended).
         let moved2 = pointer.continuousScroll(
             dx: 0, dy: 2.0, phase: .changed, at: nil, on: fit.surface, of: desk)
         try daemon.apply(moved2)
-        guard case .pointer(let pf2)? = moved2.first,
-            case .continuous(let cs2)? = pf2.scroll
-        else {
-            Issue.record("expected second continuous scroll frame")
+        guard case .pointer(.scroll(.continuous(.move(let sm2))))? = moved2.first else {
+            Issue.record("expected second continuous scroll move event")
             return
         }
-        #expect(cs2.phase == .changed)
+        #expect(sm2.phase == .changed)
 
         let ended = pointer.continuousScroll(
             dx: 0, dy: 0, phase: .ended, at: nil, on: fit.surface, of: desk)
         try daemon.apply(ended)
-        guard case .pointer(let pf3)? = ended.first,
-            case .continuous(let cs3)? = pf3.scroll
-        else {
-            Issue.record("expected ended scroll frame")
-            return
-        }
-        #expect(cs3.phase == .ended)
+        #expect(ended == [.pointer(.scroll(.continuous(.stop(.ended))))])
 
         // If a gesture begins with (0,0) and ends with (0,0) without ever moving, emit nothing.
         #expect(
@@ -869,7 +877,7 @@ private struct ReferenceDaemonInputState {
         #expect(Tablet.quantizeUnit(0.5) == 32_768)
         #expect(Tablet.quantizeUnit(1.0) == 65_535)
         #expect(Tablet.quantizeDeltaUs(seconds: 1.0 / 240.0) == 4_167)
-        #expect(Tablet.quantizeDeltaUs(seconds: 5.0) == TabletSample.maxDtUs)
+        #expect(Tablet.quantizeDeltaUs(seconds: 5.0) == HoverPose.maxDtUs)
     }
 
     @Test func applePencilProHoverStroke240HzBatchingSqueezeDoubleTapAndCancel() throws {
@@ -886,40 +894,49 @@ private struct ReferenceDaemonInputState {
             roll: Double = 0.25,
             dtUs: UInt32 = 0,
             tipDown: Bool = false
-        ) throws -> TabletSample {
-            Tablet.sampleFromPencil(
-                at: try Place(x: x, y: y),
-                force: force,
-                maximumPossibleForce: 4.0,
-                zOffset: zOffset,
-                altitudeAngle: .pi / 3,
-                azimuthX: 1,
-                azimuthY: 0,
-                rollAngle: roll,
-                dtUs: dtUs,
-                tipDown: tipDown,
-                on: fit.surface,
-                of: desk)
+        ) throws -> TabletPose {
+            try #require(
+                Tablet.poseFromPencil(
+                    at: try Place(x: x, y: y),
+                    force: force,
+                    maximumPossibleForce: 4.0,
+                    zOffset: zOffset,
+                    altitudeAngle: .pi / 3,
+                    azimuthX: 1,
+                    azimuthY: 0,
+                    rollAngle: roll,
+                    dtUs: dtUs,
+                    tipDown: tipDown,
+                    on: fit.surface,
+                    of: desk))
         }
 
-        // 1. Hover enters proximity with preferred .pen tool and zOffset > 0, pressure == 0.
+        // 1. Hover enters proximity with preferred .pen tool and HoverPose (distance > 0).
         let h1 = try makePose(x: 100, y: 200, zOffset: 0.75, tipDown: false)
-        #expect(h1.pressure == 0 && h1.distance > 0)
-        try daemon.apply(tablet.hover(sample: h1))
+        guard case .hover(let h1Pose) = h1 else {
+            Issue.record("expected .hover pose")
+            return
+        }
+        #expect(h1Pose.distance > 0)
+        try daemon.apply(tablet.hoverEntered(pose: h1))
         #expect(tablet.isInProximity && !tablet.isTipDown)
         #expect(daemon.tabletInProximity && daemon.tabletTool == .pen && !daemon.tabletTipDown)
 
-        // 2. Touch begins -> tip down with distance == 0; hoverEnded during contact MUST NOT break stroke!
+        // 2. Touch begins -> ContactPose (pressure > 0); hoverExited during contact MUST NOT break stroke!
         let c1 = try makePose(x: 100, y: 200, force: 1.5, zOffset: 0.3, dtUs: 0, tipDown: true)
-        #expect(c1.distance == 0 && c1.pressure > 0)
-        try daemon.apply(tablet.touchBegan(samples: [c1]))
+        guard case .contact(let c1Pose) = c1 else {
+            Issue.record("expected .contact pose")
+            return
+        }
+        #expect(c1Pose.pressure > 0)
+        try daemon.apply(tablet.touchBegan(poses: [c1]))
         #expect(tablet.isTipDown && daemon.tabletTipDown)
-        #expect(tablet.hoverEnded().isEmpty)
+        #expect(tablet.hoverExited().isEmpty)
         #expect(daemon.tabletInProximity && daemon.tabletTipDown)
 
-        // 3. 240 Hz batch of 150 coalesced samples splits cleanly into 64 + 64 + 22 chunks
-        //    with dtUs == 0 on the first sample of every chunk!
-        var burst: [TabletSample] = []
+        // 3. 240 Hz batch of 150 coalesced poses splits cleanly into 64 + 64 + 22 chunks
+        //    with dtUs == 0 on the first pose of every chunk!
+        var burst: [TabletPose] = []
         for i in 0..<150 {
             burst.append(
                 try makePose(
@@ -929,41 +946,43 @@ private struct ReferenceDaemonInputState {
                     dtUs: i == 0 ? 0 : 4_167,
                     tipDown: true))
         }
-        let burstUps = tablet.touchMoved(samples: burst)
+        let burstUps = tablet.touchMoved(poses: burst)
         #expect(burstUps.count == 3)
         try daemon.apply(burstUps)
 
-        // 4. Touch ends -> lifts tip but stays in proximity so lifting into hover never flickers.
+        // 4. Touch ends -> lifts tip via .hover while staying in proximity so lifting never flickers.
         let endPose = try makePose(x: 260, y: 280, force: 0.2, dtUs: 4_167, tipDown: true)
-        try daemon.apply(tablet.touchEnded(samples: [endPose]))
+        try daemon.apply(tablet.touchEnded(poses: [endPose]))
         #expect(tablet.isInProximity && !tablet.isTipDown)
         #expect(daemon.tabletInProximity && !daemon.tabletTipDown)
 
         // 5. Squeeze began -> presses .stylus; Squeeze ended -> releases .stylus.
         let h2 = try makePose(x: 270, y: 285, zOffset: 0.4, tipDown: false)
-        try daemon.apply(tablet.squeeze(phase: .began, hoverSample: h2))
+        try daemon.apply(tablet.squeezeBegan(hoverPose: h2))
         #expect(daemon.tabletHeldButtons == [.stylus])
-        try daemon.apply(tablet.squeeze(phase: .ended, hoverSample: h2))
+        try daemon.apply(tablet.squeezeEnded(hoverPose: h2))
         #expect(daemon.tabletHeldButtons.isEmpty)
 
-        // 6. Double-Tap toggles .pen -> .eraser seamlessly (proximityOut + proximityIn(.eraser)).
-        let (tapUps1, tool1) = tablet.doubleTap(hoverSample: h2)
-        #expect(tool1 == .eraser)
-        #expect(tapUps1.count == 2)
-        try daemon.apply(tapUps1)
-        #expect(daemon.tabletInProximity && daemon.tabletTool == .eraser)
+        // 6. Double-Tap sends raw gesture(.doubleTap) in proximity without mutating local tool!
+        let tapUpsIn = tablet.doubleTap()
+        #expect(tapUpsIn == [.tablet(.gesture(.doubleTap))])
+        try daemon.apply(tapUpsIn)
+        #expect(daemon.tabletInProximity && daemon.tabletTool == .pen)
+        #expect(daemon.tabletGestureCount == 1)
 
-        // 7. Double-Tap while away updates preferredTool for next proximity enter.
-        try daemon.apply(tablet.hoverEnded())
+        // 7. Double-Tap while away ALSO sends raw gesture(.doubleTap) cleanly.
+        try daemon.apply(tablet.hoverExited())
         #expect(!tablet.isInProximity && !daemon.tabletInProximity)
-        let (tapUpsAway, tool2) = tablet.doubleTap(hoverSample: nil)
-        #expect(tapUpsAway.isEmpty && tool2 == .pen)
-        try daemon.apply(tablet.hover(sample: h1))
+        let tapUpsAway = tablet.doubleTap()
+        #expect(tapUpsAway == [.tablet(.gesture(.doubleTap))])
+        try daemon.apply(tapUpsAway)
+        #expect(daemon.tabletGestureCount == 2)
+        try daemon.apply(tablet.hoverEntered(pose: h1))
         #expect(daemon.tabletTool == .pen)
 
-        // 8. Leave while drawing + squeezing cleanly releases tip, button, and proximityOut.
-        try daemon.apply(tablet.touchBegan(samples: [c1]))
-        try daemon.apply(tablet.squeeze(phase: .began, hoverSample: nil))
+        // 8. Leave while drawing + squeezing cleanly lifts tip, releases button, and proximityOut.
+        try daemon.apply(tablet.touchBegan(poses: [c1]))
+        try daemon.apply(tablet.squeezeBegan())
         #expect(daemon.tabletTipDown && daemon.tabletHeldButtons == [.stylus])
         try daemon.apply(tablet.leave())
         #expect(!tablet.isInProximity && !daemon.tabletInProximity)
@@ -981,42 +1000,48 @@ private struct ReferenceDaemonInputState {
 
             for _ in 0..<40 {
                 let place = try Place(x: rng.double(0, 1194), y: rng.double(0, 834))
-                let sample = Tablet.sampleFromPencil(
-                    at: place,
-                    force: rng.double(0, 4),
-                    maximumPossibleForce: 4.0,
-                    zOffset: rng.double(0, 1),
-                    altitudeAngle: rng.double(0, .pi / 2),
-                    azimuthX: rng.double(-1, 1),
-                    azimuthY: rng.double(-1, 1),
-                    rollAngle: rng.double(-6.28, 12.56),
-                    dtUs: UInt32(rng.below(10_000)),
-                    tipDown: rng.once(in: 2),
-                    on: fit.surface,
-                    of: desk)
+                let pose = try #require(
+                    Tablet.poseFromPencil(
+                        at: place,
+                        force: rng.double(0, 4),
+                        maximumPossibleForce: 4.0,
+                        zOffset: rng.double(0, 1),
+                        altitudeAngle: rng.double(0, .pi / 2),
+                        azimuthX: rng.double(-1, 1),
+                        azimuthY: rng.double(-1, 1),
+                        rollAngle: rng.double(-6.28, 12.56),
+                        dtUs: UInt32(rng.below(10_000)),
+                        tipDown: rng.once(in: 2),
+                        on: fit.surface,
+                        of: desk))
 
-                switch rng.below(9) {
+                switch rng.below(11) {
                 case 0:
-                    try daemon.apply(tablet.hover(sample: sample))
+                    try daemon.apply(tablet.hoverEntered(pose: pose))
                 case 1:
-                    try daemon.apply(tablet.hoverEnded())
-                case 2:
                     let count = rng.range(1, 5)
-                    try daemon.apply(tablet.touchBegan(samples: Array(repeating: sample, count: count)))
+                    try daemon.apply(tablet.hoverMoved(poses: Array(repeating: pose, count: count)))
+                case 2:
+                    try daemon.apply(tablet.hoverExited())
                 case 3:
-                    let count = rng.range(1, 70)
-                    try daemon.apply(tablet.touchMoved(samples: Array(repeating: sample, count: count)))
+                    let count = rng.range(1, 5)
+                    try daemon.apply(tablet.touchBegan(poses: Array(repeating: pose, count: count)))
                 case 4:
-                    try daemon.apply(tablet.touchEnded(samples: rng.once(in: 2) ? [sample] : []))
+                    let count = rng.range(1, 70)
+                    try daemon.apply(tablet.touchMoved(poses: Array(repeating: pose, count: count)))
                 case 5:
-                    try daemon.apply(tablet.touchCancelled())
+                    try daemon.apply(tablet.touchEstimatedUpdate(pose: pose))
                 case 6:
-                    let phase: Tablet.SqueezePhase = rng.pick([.began, .changed, .ended, .cancelled])
-                    try daemon.apply(
-                        tablet.squeeze(phase: phase, hoverSample: rng.once(in: 2) ? sample : nil))
+                    try daemon.apply(tablet.touchEnded(poses: rng.once(in: 2) ? [pose] : []))
                 case 7:
-                    let (ups, _) = tablet.doubleTap(hoverSample: rng.once(in: 2) ? sample : nil)
-                    try daemon.apply(ups)
+                    try daemon.apply(tablet.touchCancelled())
+                case 8:
+                    try daemon.apply(
+                        rng.once(in: 2)
+                            ? tablet.squeezeBegan(hoverPose: rng.once(in: 2) ? pose : nil)
+                            : tablet.squeezeEnded(hoverPose: rng.once(in: 2) ? pose : nil))
+                case 9:
+                    try daemon.apply(tablet.doubleTap())
                 default:
                     try daemon.apply(tablet.leave())
                 }

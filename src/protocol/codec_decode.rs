@@ -1,15 +1,17 @@
 //! Strict protobuf-to-domain decoding (`TryFrom`) enforcing zero unknown fields (including
-//! closed-enum unknowns) recursively and every `protovalidate` + boundary invariant.
+//! closed-enum unknowns) recursively and every boundary invariant.
 
 use super::{
-    Answer, AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Button, ButtonChange,
-    ButtonState, Capability, Codec, Coding, ContinuousScroll, Cursor, CursorImage, DiscreteScroll,
-    DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage,
-    KeyboardEnter, LaneOpening, Link, Lock, MicWish, MimeType, Open, Opening, Png, Point,
-    PointerFrame, ProtocolError, RelayEnded, Representation, RepresentationPayload, SchemaDigest,
-    Scroll, ScrollPhase, Selection, StatsJson, TabletButton, TabletButtonChange, TabletFrame,
-    TabletMotion, TabletProximityIn, TabletSample, TabletTip, TabletTool, TextCommit, TextDelete,
-    ToPage, Told, Took, Up, Watch, MAX_MESSAGE,
+    Answer, AudioChannels, AudioPacket, AudioSamples, AudioStatus, Button, ButtonChange,
+    ButtonState, Capability, Codec, Coding, ContactPose, ContinuousScroll, Cursor, CursorImage,
+    DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose, Key,
+    KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MimeType, Open, OpenTarget, Opening, Png,
+    Point, PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded, Representation,
+    RepresentationPayload, SchemaDigest, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
+    Selection, StatsJson, StreamWish, SurfaceAction, TabletButton, TabletButtonChange,
+    TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses, TabletProximityIn,
+    TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url, WatchState,
+    MAX_MESSAGE,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
@@ -72,6 +74,13 @@ fn decode_audio_channels(v: pb::AudioChannels) -> AudioChannels {
     }
 }
 
+fn decode_stream_wish(v: pb::StreamWish) -> StreamWish {
+    match v {
+        pb::StreamWish::STREAM_WISH_OFF => StreamWish::Off,
+        pb::StreamWish::STREAM_WISH_ON => StreamWish::On,
+    }
+}
+
 fn decode_button(v: pb::Button) -> Button {
     match v {
         pb::Button::BUTTON_PRIMARY => Button::Primary,
@@ -89,12 +98,17 @@ fn decode_button_state(v: pb::ButtonState) -> ButtonState {
     }
 }
 
-fn decode_scroll_phase(v: pb::ScrollPhase) -> ScrollPhase {
+fn decode_scroll_move_phase(v: pb::ScrollMovePhase) -> ScrollMovePhase {
     match v {
-        pb::ScrollPhase::SCROLL_PHASE_BEGAN => ScrollPhase::Began,
-        pb::ScrollPhase::SCROLL_PHASE_CHANGED => ScrollPhase::Changed,
-        pb::ScrollPhase::SCROLL_PHASE_ENDED => ScrollPhase::Ended,
-        pb::ScrollPhase::SCROLL_PHASE_CANCELLED => ScrollPhase::Cancelled,
+        pb::ScrollMovePhase::SCROLL_MOVE_PHASE_BEGAN => ScrollMovePhase::Began,
+        pb::ScrollMovePhase::SCROLL_MOVE_PHASE_CHANGED => ScrollMovePhase::Changed,
+    }
+}
+
+fn decode_scroll_stop(v: pb::ScrollStop) -> ScrollStop {
+    match v {
+        pb::ScrollStop::SCROLL_STOP_ENDED => ScrollStop::Ended,
+        pb::ScrollStop::SCROLL_STOP_CANCELLED => ScrollStop::Cancelled,
     }
 }
 
@@ -135,10 +149,9 @@ fn decode_tablet_button(v: pb::TabletButton) -> TabletButton {
     }
 }
 
-fn decode_tablet_tip(v: pb::TabletTip) -> TabletTip {
+fn decode_tablet_gesture(v: pb::TabletGesture) -> TabletGesture {
     match v {
-        pb::TabletTip::TABLET_TIP_UP => TabletTip::Up,
-        pb::TabletTip::TABLET_TIP_DOWN => TabletTip::Down,
+        pb::TabletGesture::TABLET_GESTURE_DOUBLE_TAP => TabletGesture::DoubleTap,
     }
 }
 
@@ -158,43 +171,75 @@ fn decode_tablet_button_change(
     })
 }
 
-fn decode_tablet_sample(m: pb::TabletSample) -> Result<TabletSample, ProtocolError> {
+fn decode_hover_pose(m: pb::HoverPose) -> Result<HoverPose, ProtocolError> {
     check_unknown(&m)?;
     let at =
         m.at.into_option()
-            .ok_or(ProtocolError::MissingRequired("tablet_sample.at"))?;
+            .ok_or(ProtocolError::MissingRequired("hover_pose.at"))?;
+    let at = decode_point(at)?;
+    let distance = m
+        .distance
+        .ok_or(ProtocolError::MissingRequired("hover_pose.distance"))?;
+    let tilt_x_256 = m
+        .tilt_x_256
+        .ok_or(ProtocolError::MissingRequired("hover_pose.tilt_x_256"))?;
+    let tilt_y_256 = m
+        .tilt_y_256
+        .ok_or(ProtocolError::MissingRequired("hover_pose.tilt_y_256"))?;
+    let rotation_256 = m
+        .rotation_256
+        .ok_or(ProtocolError::MissingRequired("hover_pose.rotation_256"))?;
+    let dt_us = m
+        .dt_us
+        .ok_or(ProtocolError::MissingRequired("hover_pose.dt_us"))?;
+    let distance =
+        u16::try_from(distance).map_err(|_| ProtocolError::OutOfRange("hover_pose.distance"))?;
+    let tilt_x_256 = i16::try_from(tilt_x_256)
+        .map_err(|_| ProtocolError::OutOfRange("hover_pose.tilt_x_256"))?;
+    let tilt_y_256 = i16::try_from(tilt_y_256)
+        .map_err(|_| ProtocolError::OutOfRange("hover_pose.tilt_y_256"))?;
+    HoverPose::new(at, distance, tilt_x_256, tilt_y_256, rotation_256, dt_us)
+}
+
+fn decode_contact_pose(m: pb::ContactPose) -> Result<ContactPose, ProtocolError> {
+    check_unknown(&m)?;
+    let at =
+        m.at.into_option()
+            .ok_or(ProtocolError::MissingRequired("contact_pose.at"))?;
     let at = decode_point(at)?;
     let pressure = m
         .pressure
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.pressure"))?;
-    let distance = m
-        .distance
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.distance"))?;
+        .ok_or(ProtocolError::MissingRequired("contact_pose.pressure"))?;
     let tilt_x_256 = m
         .tilt_x_256
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.tilt_x_256"))?;
+        .ok_or(ProtocolError::MissingRequired("contact_pose.tilt_x_256"))?;
     let tilt_y_256 = m
         .tilt_y_256
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.tilt_y_256"))?;
+        .ok_or(ProtocolError::MissingRequired("contact_pose.tilt_y_256"))?;
     let rotation_256 = m
         .rotation_256
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.rotation_256"))?;
+        .ok_or(ProtocolError::MissingRequired("contact_pose.rotation_256"))?;
     let dt_us = m
         .dt_us
-        .ok_or(ProtocolError::MissingRequired("tablet_sample.dt_us"))?;
+        .ok_or(ProtocolError::MissingRequired("contact_pose.dt_us"))?;
     let pressure =
-        u16::try_from(pressure).map_err(|_| ProtocolError::OutOfRange("tablet_sample.pressure"))?;
-    let distance =
-        u16::try_from(distance).map_err(|_| ProtocolError::OutOfRange("tablet_sample.distance"))?;
-    TabletSample::new(
-        at,
-        pressure,
-        distance,
-        tilt_x_256,
-        tilt_y_256,
-        rotation_256,
-        dt_us,
-    )
+        u16::try_from(pressure).map_err(|_| ProtocolError::OutOfRange("contact_pose.pressure"))?;
+    let tilt_x_256 = i16::try_from(tilt_x_256)
+        .map_err(|_| ProtocolError::OutOfRange("contact_pose.tilt_x_256"))?;
+    let tilt_y_256 = i16::try_from(tilt_y_256)
+        .map_err(|_| ProtocolError::OutOfRange("contact_pose.tilt_y_256"))?;
+    ContactPose::new(at, pressure, tilt_x_256, tilt_y_256, rotation_256, dt_us)
+}
+
+fn decode_tablet_pose(m: pb::TabletPose) -> Result<TabletPose, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .state
+        .ok_or(ProtocolError::MissingOneof("tablet_pose.state"))?
+    {
+        oneof::tablet_pose::State::Hover(h) => Ok(TabletPose::Hover(decode_hover_pose(*h)?)),
+        oneof::tablet_pose::State::Contact(c) => Ok(TabletPose::Contact(decode_contact_pose(*c)?)),
+    }
 }
 
 fn decode_tablet_proximity_in(
@@ -210,30 +255,55 @@ fn decode_tablet_proximity_in(
         .ok_or(ProtocolError::MissingRequired("tablet_proximity_in.pose"))?;
     Ok(TabletProximityIn {
         tool: decode_tablet_tool(tool),
-        pose: decode_tablet_sample(pose)?,
+        pose: decode_tablet_pose(pose)?,
     })
 }
 
-fn decode_tablet_motion(m: pb::TabletMotion) -> Result<TabletMotion, ProtocolError> {
+fn decode_tablet_poses(m: pb::TabletPoses) -> Result<TabletPoses, ProtocolError> {
     check_unknown(&m)?;
-    if m.samples.len() > TabletMotion::MAX_SAMPLES {
-        return Err(ProtocolError::InvalidLength("tablet_motion.samples"));
+    if !(TabletPoses::MIN_POSES..=TabletPoses::MAX_POSES).contains(&m.poses.len()) {
+        return Err(ProtocolError::InvalidLength("tablet_poses.poses"));
     }
-    if m.buttons.len() > TabletMotion::MAX_BUTTONS {
-        return Err(ProtocolError::InvalidLength("tablet_motion.buttons"));
+    if m.buttons.len() > TabletPoses::MAX_BUTTONS {
+        return Err(ProtocolError::InvalidLength("tablet_poses.buttons"));
     }
-    let samples = m
-        .samples
+    let poses = m
+        .poses
         .into_iter()
-        .map(decode_tablet_sample)
+        .map(decode_tablet_pose)
         .collect::<Result<Vec<_>, _>>()?;
-    let tip = m.tip.map(decode_tablet_tip);
     let buttons = m
         .buttons
         .into_iter()
         .map(decode_tablet_button_change)
         .collect::<Result<Vec<_>, _>>()?;
-    TabletMotion::new(samples, tip, buttons)
+    TabletPoses::new(poses, buttons)
+}
+
+fn decode_tablet_buttons(m: pb::TabletButtons) -> Result<TabletButtons, ProtocolError> {
+    check_unknown(&m)?;
+    if !(TabletButtons::MIN_BUTTONS..=TabletButtons::MAX_BUTTONS).contains(&m.buttons.len()) {
+        return Err(ProtocolError::InvalidLength("tablet_buttons.buttons"));
+    }
+    let buttons = m
+        .buttons
+        .into_iter()
+        .map(decode_tablet_button_change)
+        .collect::<Result<Vec<_>, _>>()?;
+    TabletButtons::new(buttons)
+}
+
+fn decode_tablet_update(m: pb::TabletUpdate) -> Result<TabletUpdate, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .is
+        .ok_or(ProtocolError::MissingOneof("tablet_update.is"))?
+    {
+        oneof::tablet_update::Is::Poses(p) => Ok(TabletUpdate::Poses(decode_tablet_poses(*p)?)),
+        oneof::tablet_update::Is::Buttons(b) => {
+            Ok(TabletUpdate::Buttons(decode_tablet_buttons(*b)?))
+        }
+    }
 }
 
 fn decode_tablet_frame(m: pb::TabletFrame) -> Result<TabletFrame, ProtocolError> {
@@ -245,12 +315,13 @@ fn decode_tablet_frame(m: pb::TabletFrame) -> Result<TabletFrame, ProtocolError>
         oneof::tablet_frame::Event::ProximityIn(p) => {
             Ok(TabletFrame::ProximityIn(decode_tablet_proximity_in(*p)?))
         }
-        oneof::tablet_frame::Event::Motion(motion) => {
-            Ok(TabletFrame::Motion(decode_tablet_motion(*motion)?))
-        }
+        oneof::tablet_frame::Event::Update(u) => Ok(TabletFrame::Update(decode_tablet_update(*u)?)),
         oneof::tablet_frame::Event::ProximityOut(po) => {
             check_unknown(po.as_ref())?;
             Ok(TabletFrame::ProximityOut)
+        }
+        oneof::tablet_frame::Event::Gesture(g) => {
+            Ok(TabletFrame::Gesture(decode_tablet_gesture(g)))
         }
     }
 }
@@ -285,10 +356,35 @@ fn scrub_pb_to_page(m: &mut pb::ToPage) {
     }
 }
 
-fn decode_link(m: pb::Link) -> Result<Link, ProtocolError> {
+fn decode_url(m: pb::Url) -> Result<Url, ProtocolError> {
     check_unknown(&m)?;
-    let url = m.url.ok_or(ProtocolError::MissingRequired("link.url"))?;
-    Link::parse(url)
+    let raw = m.raw.ok_or(ProtocolError::MissingRequired("url.raw"))?;
+    Url::parse(raw)
+}
+
+fn decode_surface_action(m: pb::SurfaceAction) -> Result<SurfaceAction, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .is
+        .ok_or(ProtocolError::MissingOneof("surface_action.is"))?
+    {
+        oneof::surface_action::Is::Show(u) => Ok(SurfaceAction::Show(decode_url(*u)?)),
+        oneof::surface_action::Is::Dismiss(d) => {
+            check_unknown(d.as_ref())?;
+            Ok(SurfaceAction::Dismiss)
+        }
+    }
+}
+
+fn decode_open_target(m: pb::OpenTarget) -> Result<OpenTarget, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .kind
+        .ok_or(ProtocolError::MissingOneof("open_target.kind"))?
+    {
+        oneof::open_target::Kind::External(u) => Ok(OpenTarget::External(decode_url(*u)?)),
+        oneof::open_target::Kind::Surface(s) => Ok(OpenTarget::Surface(decode_surface_action(*s)?)),
+    }
 }
 
 fn decode_failure(m: pb::Failure) -> Result<Failure, ProtocolError> {
@@ -421,34 +517,6 @@ fn decode_audio_packet(m: pb::AudioPacket) -> Result<AudioPacket, ProtocolError>
     AudioPacket::new(pts_us, samples, decode_audio_channels(channels_raw), opus)
 }
 
-fn decode_audio_wish(m: pb::AudioWish) -> Result<AudioWish, ProtocolError> {
-    check_unknown(&m)?;
-    match m.is.ok_or(ProtocolError::MissingOneof("audio_wish.is"))? {
-        oneof::audio_wish::Is::Off(o) => {
-            check_unknown(o.as_ref())?;
-            Ok(AudioWish::Off)
-        }
-        oneof::audio_wish::Is::On(o) => {
-            check_unknown(o.as_ref())?;
-            Ok(AudioWish::On)
-        }
-    }
-}
-
-fn decode_mic_wish(m: pb::MicWish) -> Result<MicWish, ProtocolError> {
-    check_unknown(&m)?;
-    match m.is.ok_or(ProtocolError::MissingOneof("mic_wish.is"))? {
-        oneof::mic_wish::Is::Off(o) => {
-            check_unknown(o.as_ref())?;
-            Ok(MicWish::Off)
-        }
-        oneof::mic_wish::Is::On(o) => {
-            check_unknown(o.as_ref())?;
-            Ok(MicWish::On)
-        }
-    }
-}
-
 fn decode_audio_status(m: pb::AudioStatus) -> Result<AudioStatus, ProtocolError> {
     check_unknown(&m)?;
     match m.is.ok_or(ProtocolError::MissingOneof("audio_status.is"))? {
@@ -487,14 +555,29 @@ fn decode_button_change(m: pb::ButtonChange) -> Result<ButtonChange, ProtocolErr
     })
 }
 
-fn decode_continuous_scroll(m: pb::ContinuousScroll) -> Result<ContinuousScroll, ProtocolError> {
+fn decode_scroll_move(m: pb::ScrollMove) -> Result<ScrollMove, ProtocolError> {
     check_unknown(&m)?;
     let dx =
-        m.dx.ok_or(ProtocolError::MissingRequired("continuous_scroll.dx"))?;
+        m.dx.ok_or(ProtocolError::MissingRequired("scroll_move.dx"))?;
     let dy =
-        m.dy.ok_or(ProtocolError::MissingRequired("continuous_scroll.dy"))?;
-    let phase = m.phase.map(decode_scroll_phase);
-    ContinuousScroll::new(dx, dy, phase)
+        m.dy.ok_or(ProtocolError::MissingRequired("scroll_move.dy"))?;
+    let phase = m.phase.map(decode_scroll_move_phase);
+    ScrollMove::new(dx, dy, phase)
+}
+
+fn decode_continuous_scroll(m: pb::ContinuousScroll) -> Result<ContinuousScroll, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .is
+        .ok_or(ProtocolError::MissingOneof("continuous_scroll.is"))?
+    {
+        oneof::continuous_scroll::Is::Move(mv) => {
+            Ok(ContinuousScroll::Move(decode_scroll_move(*mv)?))
+        }
+        oneof::continuous_scroll::Is::Stop(st) => {
+            Ok(ContinuousScroll::Stop(decode_scroll_stop(st)))
+        }
+    }
 }
 
 fn decode_discrete_scroll(m: pb::DiscreteScroll) -> Result<DiscreteScroll, ProtocolError> {
@@ -516,19 +599,50 @@ fn decode_scroll(m: pb::Scroll) -> Result<Scroll, ProtocolError> {
     }
 }
 
-fn decode_pointer_frame(m: pb::PointerFrame) -> Result<PointerFrame, ProtocolError> {
+fn decode_pointer_move(m: pb::PointerMove) -> Result<PointerMove, ProtocolError> {
     check_unknown(&m)?;
-    if m.buttons.len() > PointerFrame::MAX_BUTTONS {
-        return Err(ProtocolError::InvalidLength("pointer_frame.buttons"));
+    if m.buttons.len() > PointerMove::MAX_BUTTONS {
+        return Err(ProtocolError::InvalidLength("pointer_move.buttons"));
     }
-    let at = m.at.into_option().map(decode_point).transpose()?;
+    let at =
+        m.at.into_option()
+            .ok_or(ProtocolError::MissingRequired("pointer_move.at"))?;
+    let at = decode_point(at)?;
     let buttons = m
         .buttons
         .into_iter()
         .map(decode_button_change)
         .collect::<Result<Vec<_>, _>>()?;
     let scroll = m.scroll.into_option().map(decode_scroll).transpose()?;
-    PointerFrame::new(at, buttons, scroll)
+    PointerMove::new(at, buttons, scroll)
+}
+
+fn decode_pointer_buttons(m: pb::PointerButtons) -> Result<PointerButtons, ProtocolError> {
+    check_unknown(&m)?;
+    if !(PointerButtons::MIN_BUTTONS..=PointerButtons::MAX_BUTTONS).contains(&m.buttons.len()) {
+        return Err(ProtocolError::InvalidLength("pointer_buttons.buttons"));
+    }
+    let buttons = m
+        .buttons
+        .into_iter()
+        .map(decode_button_change)
+        .collect::<Result<Vec<_>, _>>()?;
+    let scroll = m.scroll.into_option().map(decode_scroll).transpose()?;
+    PointerButtons::new(buttons, scroll)
+}
+
+fn decode_pointer_event(m: pb::PointerEvent) -> Result<PointerEvent, ProtocolError> {
+    check_unknown(&m)?;
+    match m
+        .is
+        .ok_or(ProtocolError::MissingOneof("pointer_event.is"))?
+    {
+        oneof::pointer_event::Is::Move(mv) => Ok(PointerEvent::Move(decode_pointer_move(*mv)?)),
+        oneof::pointer_event::Is::Buttons(b) => {
+            Ok(PointerEvent::Buttons(decode_pointer_buttons(*b)?))
+        }
+        oneof::pointer_event::Is::Scroll(s) => Ok(PointerEvent::Scroll(decode_scroll(*s)?)),
+    }
 }
 
 fn decode_keyboard_enter(m: pb::KeyboardEnter) -> Result<KeyboardEnter, ProtocolError> {
@@ -562,13 +676,20 @@ fn decode_text_commit(m: pb::TextCommit) -> Result<TextCommit, ProtocolError> {
 
 fn decode_text_delete(m: pb::TextDelete) -> Result<TextDelete, ProtocolError> {
     check_unknown(&m)?;
-    let before = m
-        .before
-        .ok_or(ProtocolError::MissingRequired("text_delete.before"))?;
-    let after = m
-        .after
-        .ok_or(ProtocolError::MissingRequired("text_delete.after"))?;
-    TextDelete::new(before, after)
+    match m.is.ok_or(ProtocolError::MissingOneof("text_delete.is"))? {
+        oneof::text_delete::Is::Before(b) => TextDelete::before(b),
+        oneof::text_delete::Is::After(a) => TextDelete::after(a),
+        oneof::text_delete::Is::Both(range) => {
+            check_unknown(range.as_ref())?;
+            let before = range
+                .before
+                .ok_or(ProtocolError::MissingRequired("text_delete_range.before"))?;
+            let after = range
+                .after
+                .ok_or(ProtocolError::MissingRequired("text_delete_range.after"))?;
+            TextDelete::both(before, after)
+        }
+    }
 }
 
 fn decode_display_wish(m: pb::DisplayWish) -> Result<DisplayWish, ProtocolError> {
@@ -596,23 +717,21 @@ fn decode_holds(m: pb::Holds) -> Result<Holds, ProtocolError> {
     }
 }
 
-fn decode_watch(m: pb::Watch) -> Result<Watch, ProtocolError> {
+fn decode_watch_state(m: pb::WatchState) -> Result<WatchState, ProtocolError> {
     check_unknown(&m)?;
-    let holds = m
-        .holds
-        .into_option()
-        .ok_or(ProtocolError::MissingRequired("watch.holds"))?;
-    Ok(Watch {
-        holds: decode_holds(holds)?,
-    })
+    match m.is.ok_or(ProtocolError::MissingOneof("watch_state.is"))? {
+        oneof::watch_state::Is::Off(o) => {
+            check_unknown(o.as_ref())?;
+            Ok(WatchState::Off)
+        }
+        oneof::watch_state::Is::Watching(h) => Ok(WatchState::Watching(decode_holds(*h)?)),
+    }
 }
 
-fn decode_took(m: pb::Took) -> Result<Took, ProtocolError> {
+fn decode_took(m: pb::Took) -> Result<u32, ProtocolError> {
     check_unknown(&m)?;
-    let version = m
-        .version
-        .ok_or(ProtocolError::MissingRequired("took.version"))?;
-    Ok(Took { version })
+    m.version
+        .ok_or(ProtocolError::MissingRequired("took.version"))
 }
 
 fn decode_relay_ended(m: pb::RelayEnded) -> Result<RelayEnded, ProtocolError> {
@@ -652,7 +771,7 @@ impl TryFrom<pb::Opening> for Opening {
                 check_unknown(s.as_ref())?;
                 Ok(Opening::Screenshot)
             }
-            oneof::opening::Is::Open(l) => Ok(Opening::Open(decode_link(*l)?)),
+            oneof::opening::Is::Open(t) => Ok(Opening::Open(decode_open_target(*t)?)),
         }
     }
 }
@@ -687,7 +806,7 @@ impl TryFrom<pb::Down> for Down {
             }
             oneof::down::Is::Cursor(c) => Ok(Down::Cursor(decode_cursor(*c)?)),
             oneof::down::Is::Selection(s) => Ok(Down::Selection(decode_selection(*s)?)),
-            oneof::down::Is::Link(l) => Ok(Down::Link(decode_link(*l)?)),
+            oneof::down::Is::OpenTarget(t) => Ok(Down::OpenTarget(decode_open_target(*t)?)),
             oneof::down::Is::Ended(e) => Ok(Down::Ended(decode_ended(*e)?)),
             oneof::down::Is::Audio(a) => Ok(Down::Audio(decode_audio_packet(*a)?)),
             oneof::down::Is::AudioStatus(s) => Ok(Down::AudioStatus(decode_audio_status(*s)?)),
@@ -702,7 +821,7 @@ impl TryFrom<pb::Up> for Up {
     fn try_from(m: pb::Up) -> Result<Self, Self::Error> {
         check_unknown(&m)?;
         match m.is.ok_or(ProtocolError::MissingOneof("up.is"))? {
-            oneof::up::Is::Pointer(p) => Ok(Up::Pointer(decode_pointer_frame(*p)?)),
+            oneof::up::Is::Pointer(p) => Ok(Up::Pointer(decode_pointer_event(*p)?)),
             oneof::up::Is::KeyboardEnter(ke) => Ok(Up::KeyboardEnter(decode_keyboard_enter(*ke)?)),
             oneof::up::Is::Key(k) => Ok(Up::Key(decode_key(*k)?)),
             oneof::up::Is::Leave(l) => {
@@ -713,14 +832,10 @@ impl TryFrom<pb::Up> for Up {
             oneof::up::Is::TextDelete(td) => Ok(Up::TextDelete(decode_text_delete(*td)?)),
             oneof::up::Is::Selection(s) => Ok(Up::Selection(decode_selection(*s)?)),
             oneof::up::Is::Display(d) => Ok(Up::Display(decode_display_wish(*d)?)),
-            oneof::up::Is::Watch(w) => Ok(Up::Watch(decode_watch(*w)?)),
-            oneof::up::Is::Unwatch(u) => {
-                check_unknown(u.as_ref())?;
-                Ok(Up::Unwatch)
-            }
+            oneof::up::Is::Watch(w) => Ok(Up::Watch(decode_watch_state(*w)?)),
             oneof::up::Is::Took(t) => Ok(Up::Took(decode_took(*t)?)),
-            oneof::up::Is::Audio(a) => Ok(Up::Audio(decode_audio_wish(*a)?)),
-            oneof::up::Is::Mic(mw) => Ok(Up::Mic(decode_mic_wish(*mw)?)),
+            oneof::up::Is::Audio(w) => Ok(Up::Audio(decode_stream_wish(w))),
+            oneof::up::Is::Mic(w) => Ok(Up::Mic(decode_stream_wish(w))),
             oneof::up::Is::MicPacket(p) => Ok(Up::MicPacket(decode_audio_packet(*p)?)),
             oneof::up::Is::Tablet(t) => Ok(Up::Tablet(decode_tablet_frame(*t)?)),
         }

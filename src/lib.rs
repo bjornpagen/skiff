@@ -87,8 +87,17 @@ fn utf8_args(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
-/// Splits `skiff open` arguments into daemon-control flags (`--runtime`) and the single
-/// positional `LINK` target, supporting flags either before or after `LINK` as well as `--`.
+const OPEN_USAGE: &str = "usage: skiff open [--runtime DIR] [--surface] URL | --dismiss";
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenRequest {
+    External(OsString),
+    SurfaceShow(OsString),
+    SurfaceDismiss,
+}
+
+/// Splits `skiff open` arguments into flags (`--runtime`, `--surface`, `--dismiss`) and at most
+/// one positional `URL` target, supporting flags either before or after `URL` as well as `--`.
 fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>), String> {
     let mut flag_args = Vec::new();
     let mut target: Option<OsString> = None;
@@ -123,7 +132,7 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
             }
         } else {
             if target.is_some() {
-                return Err("usage: skiff open [--runtime DIR] LINK".into());
+                return Err(OPEN_USAGE.into());
             }
             target = Some(arg.clone());
         }
@@ -131,6 +140,31 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
     }
 
     Ok((flag_args, target))
+}
+
+fn resolve_open_request(
+    flags: &mut std::collections::HashMap<&'static str, Given>,
+    target: Option<OsString>,
+) -> Result<OpenRequest, String> {
+    let surface = match flags.remove("surface") {
+        None => false,
+        Some(Given::Alone) => true,
+        Some(other) => return Err(format!("--surface {other}: takes no value")),
+    };
+    let dismiss = match flags.remove("dismiss") {
+        None => false,
+        Some(Given::Alone) => true,
+        Some(other) => return Err(format!("--dismiss {other}: takes no value")),
+    };
+    match (surface, dismiss, target) {
+        (true, true, _) => Err("--surface and --dismiss cannot be used together".into()),
+        (false, true, Some(_)) => Err("--dismiss does not take a URL".into()),
+        (false, true, None) => Ok(OpenRequest::SurfaceDismiss),
+        (true, false, Some(url)) => Ok(OpenRequest::SurfaceShow(url)),
+        (true, false, None) => Err("--surface requires a URL".into()),
+        (false, false, Some(url)) => Ok(OpenRequest::External(url)),
+        (false, false, None) => Err(OPEN_USAGE.into()),
+    }
 }
 
 /// Entrypoint for the `skiff` binary.
@@ -166,12 +200,22 @@ pub fn run(args: impl IntoIterator<Item = OsString>) {
                 eprintln!("skiff open: {e}");
                 std::process::exit(2)
             });
-            let (control_path, _) = control(&flag_args, &[]);
-            let Some(target) = target else {
-                eprintln!("skiff open: usage: skiff open [--runtime DIR] LINK");
+            let (control_path, mut flags) = control(&flag_args, &["surface", "dismiss"]);
+            let req = resolve_open_request(&mut flags, target).unwrap_or_else(|e| {
+                eprintln!("skiff open: {e}");
                 std::process::exit(2)
-            };
-            open::run(&target, &control_path)
+            });
+            match req {
+                OpenRequest::External(url) => {
+                    open::run(open::Target::External(&url), &control_path)
+                }
+                OpenRequest::SurfaceShow(url) => {
+                    open::run(open::Target::SurfaceShow(&url), &control_path)
+                }
+                OpenRequest::SurfaceDismiss => {
+                    open::run(open::Target::SurfaceDismiss, &control_path)
+                }
+            }
         }
         Some((Command::Relay, rest)) => {
             let rest = utf8_args(rest);
@@ -475,12 +519,77 @@ mod tests {
         );
         assert!(split_open_args(&os(&["https://a.example", "https://b.example"])).is_err());
 
-        // Non-UTF-8 link target passes through to `open::run` without panicking.
+        // Non-UTF-8 URL target passes through to `open::run` without panicking.
         use std::os::unix::ffi::OsStringExt;
         let bad_link = OsString::from_vec(b"https://example.com/\xff".to_vec());
         let (flags, target) =
             split_open_args(std::slice::from_ref(&bad_link)).expect("target preserved");
         assert!(flags.is_empty());
         assert_eq!(target, Some(bad_link));
+    }
+
+    fn parse_open(items: &[&str]) -> Result<(std::path::PathBuf, OpenRequest), String> {
+        let (flag_args, target) = split_open_args(&os(items))?;
+        let mut parsed =
+            parse_args(flag_args, &["runtime", "surface", "dismiss"]).map_err(|e| e.to_string())?;
+        let dir = folder(given(&mut parsed, Which::Runtime)).map_err(|e| e.to_string())?;
+        let req = resolve_open_request(&mut parsed, target)?;
+        Ok((dir, req))
+    }
+
+    #[test]
+    fn open_supports_external_surface_and_dismiss_and_rejects_invalid_combinations() {
+        assert_eq!(
+            parse_open(&["https://example.com"]),
+            Ok((
+                std::path::PathBuf::from("/run/skiff"),
+                OpenRequest::External(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            parse_open(&["--runtime", "/tmp/r", "--surface", "https://example.com"]),
+            Ok((
+                std::path::PathBuf::from("/tmp/r"),
+                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            parse_open(&["--surface", "--runtime", "/tmp/r", "https://example.com"]),
+            Ok((
+                std::path::PathBuf::from("/tmp/r"),
+                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            parse_open(&["https://example.com", "--surface"]),
+            Ok((
+                std::path::PathBuf::from("/run/skiff"),
+                OpenRequest::SurfaceShow(OsString::from("https://example.com"))
+            ))
+        );
+        assert_eq!(
+            parse_open(&["--runtime", "/tmp/r", "--dismiss"]),
+            Ok((
+                std::path::PathBuf::from("/tmp/r"),
+                OpenRequest::SurfaceDismiss
+            ))
+        );
+        assert_eq!(
+            parse_open(&["--dismiss", "--runtime=/tmp/r"]),
+            Ok((
+                std::path::PathBuf::from("/tmp/r"),
+                OpenRequest::SurfaceDismiss
+            ))
+        );
+
+        // Invalid flag combinations must all be rejected cleanly.
+        assert!(parse_open(&[]).is_err());
+        assert!(parse_open(&["--surface"]).is_err());
+        assert!(parse_open(&["--surface", "--dismiss"]).is_err());
+        assert!(parse_open(&["--surface", "--dismiss", "https://example.com"]).is_err());
+        assert!(parse_open(&["--dismiss", "https://example.com"]).is_err());
+        assert!(parse_open(&["--dismiss", "--", "https://example.com"]).is_err());
+        assert!(parse_open(&["--surface=https://example.com"]).is_err());
+        assert!(parse_open(&["--dismiss=1"]).is_err());
     }
 }

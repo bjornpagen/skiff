@@ -3,14 +3,13 @@
 //! `XConvertCase`/crash recovery, and outbound/inbound `INCR` MIME clipboard sync.
 
 use super::clipboard::{
-    build_selection, canonical_mime, filter_targets, outbound_incr_chunk_size, InboundIncrState,
+    build_selection, filter_targets, outbound_incr_chunk_size, InboundIncrState,
     OutboundIncrTransfer, OwnedSelections, SelectionSlot, MAX_INCR_CHUNK_BYTES,
     MIN_INCR_CHUNK_BYTES,
 };
 use super::keys::{is_modifier, lock_masks, plan_key, x_keycode, KeyStroke};
 use super::pointer::{
     build_xi2_scroll_request, point_to_x11, x11_button, DiscreteWheelAccumulator,
-    ScrollAccumulator, PX_PER_NOTCH,
 };
 use super::screen::{fit, physical_mm, select_output_and_crtc, ModeSpec, OutputCandidate};
 use super::text::{
@@ -18,10 +17,11 @@ use super::text::{
     unicode_to_keysym, x_convert_case, KeysymSlot, ShiftNeed, TextKeymap, TextPlan, TextStep,
     SAFE_SCRATCH, XK_SHIFT_L,
 };
+use crate::backend::{canonical_mime, ScrollAccumulator, PX_PER_NOTCH};
 use crate::keys::KeyUsage;
 use crate::protocol::{
     Button, ContinuousScroll, DiscreteScroll, DisplayWish, Key, KeyState, Lock, MimeType, Point,
-    RepresentationPayload, Scroll, ScrollPhase, MAX_SELECTION_BYTES,
+    RepresentationPayload, Scroll, ScrollMove, ScrollMovePhase, ScrollStop, MAX_SELECTION_BYTES,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -189,29 +189,29 @@ fn pointer_coordinates_buttons_scroll_discrete_fallback_and_xi2_packet() {
 
     let mut acc = ScrollAccumulator::new();
     assert_eq!(
-        acc.step(Scroll::Discrete(DiscreteScroll::new(60, -120).unwrap())),
+        acc.step(&Scroll::Discrete(DiscreteScroll::new(60, -120).unwrap())),
         Some((60, -120))
     );
     assert_eq!(acc.remainders(), (0, 0));
 
     let half_notch = (PX_PER_NOTCH as i32) * 128;
-    let first = acc.step(Scroll::Continuous(
-        ContinuousScroll::new(0, half_notch, Some(ScrollPhase::Began)).unwrap(),
-    ));
-    let second = acc.step(Scroll::Continuous(
-        ContinuousScroll::new(0, half_notch, Some(ScrollPhase::Changed)).unwrap(),
-    ));
+    let first = acc.step(&Scroll::Continuous(ContinuousScroll::Move(
+        ScrollMove::new(0, half_notch, Some(ScrollMovePhase::Began)).unwrap(),
+    )));
+    let second = acc.step(&Scroll::Continuous(ContinuousScroll::Move(
+        ScrollMove::new(0, half_notch, Some(ScrollMovePhase::Changed)).unwrap(),
+    )));
     assert_eq!(first.unwrap().1 + second.unwrap().1, 120);
     assert_eq!(acc.remainders(), (0, 0));
 
-    let _ = acc.step(Scroll::Continuous(
-        ContinuousScroll::new(100, 100, Some(ScrollPhase::Changed)).unwrap(),
-    ));
+    let _ = acc.step(&Scroll::Continuous(ContinuousScroll::Move(
+        ScrollMove::new(100, 100, Some(ScrollMovePhase::Changed)).unwrap(),
+    )));
     assert_ne!(acc.remainders(), (0, 0));
     assert_eq!(
-        acc.step(Scroll::Continuous(
-            ContinuousScroll::new(0, 0, Some(ScrollPhase::Ended)).unwrap()
-        )),
+        acc.step(&Scroll::Continuous(ContinuousScroll::Stop(
+            ScrollStop::Ended
+        ))),
         None
     );
     assert_eq!(acc.remainders(), (0, 0));

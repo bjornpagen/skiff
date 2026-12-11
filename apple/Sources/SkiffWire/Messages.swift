@@ -16,13 +16,26 @@ public protocol WireMessage: Equatable, Sendable {
 }
 
 // ---------------------------------------------------------------------------
+// Web targets (`skiff open`).
+
+public enum SurfaceAction: Equatable, Hashable, Sendable {
+    case show(SkiffURL)
+    case dismiss
+}
+
+public enum OpenTarget: Equatable, Hashable, Sendable {
+    case external(SkiffURL)
+    case surface(SurfaceAction)
+}
+
+// ---------------------------------------------------------------------------
 // Local control socket: Opening & Answer.
 
 public enum Opening: Equatable, Hashable, Sendable {
     case join
     case stats
     case screenshot
-    case open(Link)
+    case open(OpenTarget)
 }
 
 public enum Told: Equatable, Hashable, Sendable, CaseIterable {
@@ -45,7 +58,7 @@ public enum Down: Equatable, Sendable {
     case laneAttached
     case cursor(Cursor)
     case selection(Selection)
-    case link(Link)
+    case openTarget(OpenTarget)
     case ended(Ended)
     case audio(AudioPacket)
     case audioStatus(AudioStatus)
@@ -222,16 +235,6 @@ public struct AudioPacket: Equatable, Hashable, Sendable {
     }
 }
 
-public enum AudioWish: Equatable, Hashable, Sendable, CaseIterable {
-    case off
-    case on
-}
-
-public enum MicWish: Equatable, Hashable, Sendable, CaseIterable {
-    case off
-    case on
-}
-
 public enum AudioStatus: Equatable, Hashable, Sendable {
     case off
     case active
@@ -242,7 +245,7 @@ public enum AudioStatus: Equatable, Hashable, Sendable {
 // Control stream: Up (viewer -> daemon).
 
 public enum Up: Equatable, Hashable, Sendable {
-    case pointer(PointerFrame)
+    case pointer(PointerEvent)
     case keyboardEnter(KeyboardEnter)
     case key(Key)
     case leave
@@ -250,16 +253,18 @@ public enum Up: Equatable, Hashable, Sendable {
     case textDelete(TextDelete)
     case selection(Selection)
     case display(DisplayWish)
-    case watch(Watch)
-    case unwatch
-    case took(Took)
-    case audio(AudioWish)
-    case mic(MicWish)
+    case watch(WatchState)
+    case took(UInt32)
+    case audio(StreamWish)
+    case mic(StreamWish)
     case micPacket(AudioPacket)
     case tablet(TabletFrame)
 }
 
-/// Barrel button transition carried in `TabletMotion`.
+// ---------------------------------------------------------------------------
+// Stylus / graphics tablet input (Apple Pencil Pro, Wacom, pen PointerEvent).
+
+/// Barrel button transition carried in `TabletPoses` or `TabletButtons`.
 public struct TabletButtonChange: Equatable, Hashable, Sendable {
     public let button: TabletButton
     public let state: ButtonState
@@ -270,18 +275,16 @@ public struct TabletButtonChange: Equatable, Hashable, Sendable {
     }
 }
 
-/// One high-rate (up to 240 Hz) stylus telemetry sample, batched inside `TabletMotion`.
-public struct TabletSample: Equatable, Hashable, Sendable {
-    public static let maxPressure: UInt16 = 65_535
-    public static let maxDistance: UInt16 = 65_535
+/// Stylus pose while hovering above the digitizer (`distance` in `0...65535`).
+public struct HoverPose: Equatable, Hashable, Sendable {
+    public static let maxDistance: UInt32 = 65_535
     public static let minTilt256: Int32 = -23_040
     public static let maxTilt256: Int32 = 23_040
     public static let maxRotation256: UInt32 = 92_159
     public static let maxDtUs: UInt32 = 100_000
 
     public let at: Point
-    public let pressure: UInt16
-    public let distance: UInt16
+    public let distance: UInt32
     public let tiltX256: Int32
     public let tiltY256: Int32
     public let rotation256: UInt32
@@ -289,27 +292,28 @@ public struct TabletSample: Equatable, Hashable, Sendable {
 
     public init(
         at: Point,
-        pressure: UInt16 = 0,
-        distance: UInt16 = 0,
+        distance: UInt32 = 0,
         tiltX256: Int32 = 0,
         tiltY256: Int32 = 0,
         rotation256: UInt32 = 0,
         dtUs: UInt32 = 0
     ) throws(ProtocolError) {
+        guard distance <= Self.maxDistance else {
+            throw .outOfRange("hover_pose.distance")
+        }
         guard (Self.minTilt256...Self.maxTilt256).contains(tiltX256) else {
-            throw .outOfRange("tablet_sample.tilt_x_256")
+            throw .outOfRange("hover_pose.tilt_x_256")
         }
         guard (Self.minTilt256...Self.maxTilt256).contains(tiltY256) else {
-            throw .outOfRange("tablet_sample.tilt_y_256")
+            throw .outOfRange("hover_pose.tilt_y_256")
         }
         guard rotation256 <= Self.maxRotation256 else {
-            throw .outOfRange("tablet_sample.rotation_256")
+            throw .outOfRange("hover_pose.rotation_256")
         }
         guard dtUs <= Self.maxDtUs else {
-            throw .outOfRange("tablet_sample.dt_us")
+            throw .outOfRange("hover_pose.dt_us")
         }
         self.at = at
-        self.pressure = pressure
         self.distance = distance
         self.tiltX256 = tiltX256
         self.tiltY256 = tiltY256
@@ -318,39 +322,106 @@ public struct TabletSample: Equatable, Hashable, Sendable {
     }
 }
 
+/// Stylus pose while in tip contact with the digitizer (`pressure` in `0...65535`).
+public struct ContactPose: Equatable, Hashable, Sendable {
+    public static let maxPressure: UInt32 = 65_535
+    public static let minTilt256: Int32 = -23_040
+    public static let maxTilt256: Int32 = 23_040
+    public static let maxRotation256: UInt32 = 92_159
+    public static let maxDtUs: UInt32 = 100_000
+
+    public let at: Point
+    public let pressure: UInt32
+    public let tiltX256: Int32
+    public let tiltY256: Int32
+    public let rotation256: UInt32
+    public let dtUs: UInt32
+
+    public init(
+        at: Point,
+        pressure: UInt32 = 0,
+        tiltX256: Int32 = 0,
+        tiltY256: Int32 = 0,
+        rotation256: UInt32 = 0,
+        dtUs: UInt32 = 0
+    ) throws(ProtocolError) {
+        guard pressure <= Self.maxPressure else {
+            throw .outOfRange("contact_pose.pressure")
+        }
+        guard (Self.minTilt256...Self.maxTilt256).contains(tiltX256) else {
+            throw .outOfRange("contact_pose.tilt_x_256")
+        }
+        guard (Self.minTilt256...Self.maxTilt256).contains(tiltY256) else {
+            throw .outOfRange("contact_pose.tilt_y_256")
+        }
+        guard rotation256 <= Self.maxRotation256 else {
+            throw .outOfRange("contact_pose.rotation_256")
+        }
+        guard dtUs <= Self.maxDtUs else {
+            throw .outOfRange("contact_pose.dt_us")
+        }
+        self.at = at
+        self.pressure = pressure
+        self.tiltX256 = tiltX256
+        self.tiltY256 = tiltY256
+        self.rotation256 = rotation256
+        self.dtUs = dtUs
+    }
+}
+
+/// Stylus pose separating hover (distance) and contact (pressure) by construction.
+public enum TabletPose: Equatable, Hashable, Sendable {
+    case hover(HoverPose)
+    case contact(ContactPose)
+
+    public var at: Point {
+        switch self {
+        case .hover(let h): h.at
+        case .contact(let c): c.at
+        }
+    }
+
+    public var dtUs: UInt32 {
+        switch self {
+        case .hover(let h): h.dtUs
+        case .contact(let c): c.dtUs
+        }
+    }
+
+    public var isContact: Bool {
+        if case .contact = self { true } else { false }
+    }
+}
+
 /// Stylus entered digitizer proximity with its initial hover or contact pose.
 public struct TabletProximityIn: Equatable, Hashable, Sendable {
     public let tool: TabletTool
-    public let pose: TabletSample
+    public let pose: TabletPose
 
-    public init(tool: TabletTool, pose: TabletSample) {
+    public init(tool: TabletTool, pose: TabletPose) {
         self.tool = tool
         self.pose = pose
     }
 }
 
-/// Motion, tip contact change, and/or barrel button changes while in proximity.
-public struct TabletMotion: Equatable, Hashable, Sendable {
-    public static let maxSamples = 64
+/// Non-empty pose batch (`1...64`) with optional unique barrel button transitions (`0...3`).
+public struct TabletPoses: Equatable, Hashable, Sendable {
+    public static let minPoses = 1
+    public static let maxPoses = 64
     public static let maxButtons = 3
 
-    public let samples: [TabletSample]
-    public let tip: TabletTip?
+    public let poses: [TabletPose]
     public let buttons: [TabletButtonChange]
 
     public init(
-        samples: [TabletSample] = [],
-        tip: TabletTip? = nil,
+        poses: [TabletPose],
         buttons: [TabletButtonChange] = []
     ) throws(ProtocolError) {
-        guard samples.count <= Self.maxSamples else {
-            throw .invalidLength("tablet_motion.samples")
+        guard (Self.minPoses...Self.maxPoses).contains(poses.count) else {
+            throw .invalidLength("tablet_poses.poses")
         }
         guard buttons.count <= Self.maxButtons else {
-            throw .invalidLength("tablet_motion.buttons")
-        }
-        guard !samples.isEmpty || tip != nil || !buttons.isEmpty else {
-            throw .tabletMotionEmpty
+            throw .invalidLength("tablet_poses.buttons")
         }
         var seen = Set<TabletButton>(minimumCapacity: buttons.count)
         for change in buttons {
@@ -358,18 +429,48 @@ public struct TabletMotion: Equatable, Hashable, Sendable {
                 throw .tabletButtonsUnique
             }
         }
-        self.samples = samples
-        self.tip = tip
+        self.poses = poses
         self.buttons = buttons
     }
+}
+
+/// Non-empty barrel button transitions (`1...3` unique) while in proximity.
+public struct TabletButtons: Equatable, Hashable, Sendable {
+    public static let minButtons = 1
+    public static let maxButtons = 3
+
+    public let buttons: [TabletButtonChange]
+
+    public init(buttons: [TabletButtonChange]) throws(ProtocolError) {
+        guard (Self.minButtons...Self.maxButtons).contains(buttons.count) else {
+            throw .invalidLength("tablet_buttons.buttons")
+        }
+        var seen = Set<TabletButton>(minimumCapacity: buttons.count)
+        for change in buttons {
+            guard seen.insert(change.button).inserted else {
+                throw .tabletButtonsUnique
+            }
+        }
+        self.buttons = buttons
+    }
+}
+
+/// Non-empty in-proximity tablet update.
+public enum TabletUpdate: Equatable, Hashable, Sendable {
+    case poses(TabletPoses)
+    case buttons(TabletButtons)
 }
 
 /// Stylus / graphics tablet frame (`Up.tablet`).
 public enum TabletFrame: Equatable, Hashable, Sendable {
     case proximityIn(TabletProximityIn)
-    case motion(TabletMotion)
+    case update(TabletUpdate)
     case proximityOut
+    case gesture(TabletGesture)
 }
+
+// ---------------------------------------------------------------------------
+// Pointer & scroll input (non-empty by construction).
 
 /// Position in 1/256ths of a picture pixel (`0...16_777_216`).
 public struct Point: Equatable, Hashable, Sendable {
@@ -409,38 +510,45 @@ public struct ButtonChange: Equatable, Hashable, Sendable {
     }
 }
 
-public enum ScrollPhase: Equatable, Hashable, Sendable, CaseIterable {
+public enum ScrollMovePhase: Equatable, Hashable, Sendable, CaseIterable {
     case began
     case changed
+}
+
+public enum ScrollStop: Equatable, Hashable, Sendable, CaseIterable {
     case ended
     case cancelled
 }
 
-/// Continuous pixel-surface scroll (`-16_777_216...16_777_216`; zero delta allowed only on
-/// `ended` / `cancelled`).
-public struct ContinuousScroll: Equatable, Hashable, Sendable {
+/// Non-zero continuous scroll delta in 1/256ths of a picture pixel (`-16_777_216...16_777_216`).
+public struct ScrollMove: Equatable, Hashable, Sendable {
     public static let min: Int32 = -16_777_216
     public static let max: Int32 = 16_777_216
 
     public let dx: Int32
     public let dy: Int32
-    public let phase: ScrollPhase?
+    public let phase: ScrollMovePhase?
 
-    public init(dx: Int32, dy: Int32, phase: ScrollPhase? = nil) throws(ProtocolError) {
+    public init(dx: Int32, dy: Int32, phase: ScrollMovePhase? = nil) throws(ProtocolError) {
         guard (Self.min...Self.max).contains(dx) else {
-            throw .outOfRange("continuous_scroll.dx")
+            throw .outOfRange("scroll_move.dx")
         }
         guard (Self.min...Self.max).contains(dy) else {
-            throw .outOfRange("continuous_scroll.dy")
+            throw .outOfRange("scroll_move.dy")
         }
-        let isTerminal = phase == .ended || phase == .cancelled
-        if dx == 0 && dy == 0 && !isTerminal {
-            throw .continuousScrollEmpty
+        guard dx != 0 || dy != 0 else {
+            throw .scrollMoveEmpty
         }
         self.dx = dx
         self.dy = dy
         self.phase = phase
     }
+}
+
+/// Continuous pixel-surface scroll: either a non-zero movement or a zero-delta gesture stop.
+public enum ContinuousScroll: Equatable, Hashable, Sendable {
+    case move(ScrollMove)
+    case stop(ScrollStop)
 }
 
 /// Discrete mouse-wheel scroll in 1/120th detent units (`-120_000...120_000`, non-zero).
@@ -471,24 +579,21 @@ public enum Scroll: Equatable, Hashable, Sendable {
     case discrete(DiscreteScroll)
 }
 
-/// Atomic pointer frame: carries at least one of motion, unique button changes (`<= 5`), or scroll.
-public struct PointerFrame: Equatable, Hashable, Sendable {
+/// Pointer motion with optional unique button changes (`0...5`) and optional scroll.
+public struct PointerMove: Equatable, Hashable, Sendable {
     public static let maxButtons = 5
 
-    public let at: Point?
+    public let at: Point
     public let buttons: [ButtonChange]
     public let scroll: Scroll?
 
     public init(
-        at: Point? = nil,
+        at: Point,
         buttons: [ButtonChange] = [],
         scroll: Scroll? = nil
     ) throws(ProtocolError) {
         guard buttons.count <= Self.maxButtons else {
-            throw .invalidLength("pointer_frame.buttons")
-        }
-        guard at != nil || !buttons.isEmpty || scroll != nil else {
-            throw .pointerEmpty
+            throw .invalidLength("pointer_move.buttons")
         }
         var seen = Set<Button>(minimumCapacity: buttons.count)
         for change in buttons {
@@ -501,6 +606,42 @@ public struct PointerFrame: Equatable, Hashable, Sendable {
         self.scroll = scroll
     }
 }
+
+/// Non-empty unique pointer button changes (`1...5`) with optional scroll.
+public struct PointerButtons: Equatable, Hashable, Sendable {
+    public static let minButtons = 1
+    public static let maxButtons = 5
+
+    public let buttons: [ButtonChange]
+    public let scroll: Scroll?
+
+    public init(
+        buttons: [ButtonChange],
+        scroll: Scroll? = nil
+    ) throws(ProtocolError) {
+        guard (Self.minButtons...Self.maxButtons).contains(buttons.count) else {
+            throw .invalidLength("pointer_buttons.buttons")
+        }
+        var seen = Set<Button>(minimumCapacity: buttons.count)
+        for change in buttons {
+            guard seen.insert(change.button).inserted else {
+                throw .pointerButtonsUnique
+            }
+        }
+        self.buttons = buttons
+        self.scroll = scroll
+    }
+}
+
+/// Atomic non-empty pointer event.
+public enum PointerEvent: Equatable, Hashable, Sendable {
+    case move(PointerMove)
+    case buttons(PointerButtons)
+    case scroll(Scroll)
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard & non-physical text entry.
 
 public enum Lock: Equatable, Hashable, Sendable, CaseIterable {
     case caps
@@ -570,21 +711,47 @@ public struct TextCommit: Equatable, Hashable, Sendable, CustomStringConvertible
     public var description: String { text }
 }
 
-/// Non-empty editing deletion (`before <= 1024`, `after <= 1024`, `before + after > 0`).
-public struct TextDelete: Equatable, Hashable, Sendable {
+/// Non-empty editing deletion around the insertion point (each side `1...1024`).
+public enum TextDelete: Equatable, Hashable, Sendable {
+    public static let minSide: UInt32 = 1
     public static let maxSide: UInt32 = 1024
 
-    public let before: UInt32
-    public let after: UInt32
+    case before(UInt32)
+    case after(UInt32)
+    case both(before: UInt32, after: UInt32)
 
-    public init(before: UInt32, after: UInt32) throws(ProtocolError) {
+    public static func make(before: UInt32, after: UInt32) throws(ProtocolError) -> TextDelete {
         guard before <= Self.maxSide else { throw .outOfRange("text_delete.before") }
         guard after <= Self.maxSide else { throw .outOfRange("text_delete.after") }
-        guard before > 0 || after > 0 else { throw .textDeleteEmpty }
-        self.before = before
-        self.after = after
+        switch (before, after) {
+        case (0, 0):
+            throw .outOfRange("text_delete.before")
+        case (let b, 0):
+            return .before(b)
+        case (0, let a):
+            return .after(a)
+        case (let b, let a):
+            return .both(before: b, after: a)
+        }
+    }
+
+    public var beforeCount: UInt32 {
+        switch self {
+        case .before(let b), .both(let b, _): b
+        case .after: 0
+        }
+    }
+
+    public var afterCount: UInt32 {
+        switch self {
+        case .after(let a), .both(_, let a): a
+        case .before: 0
+        }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Display geometry, video watch state, and 1-frame lane.
 
 /// Desired display geometry (`1...16384` px each side, `30...1200` scale in 1/120ths).
 public struct DisplayWish: Equatable, Hashable, Sendable {
@@ -618,20 +785,9 @@ public enum Holds: Equatable, Hashable, Sendable {
     case through(UInt32)
 }
 
-public struct Watch: Equatable, Hashable, Sendable {
-    public let holds: Holds
-
-    public init(holds: Holds) {
-        self.holds = holds
-    }
-}
-
-public struct Took: Equatable, Hashable, Sendable {
-    public let version: UInt32
-
-    public init(version: UInt32) {
-        self.version = version
-    }
+public enum WatchState: Equatable, Hashable, Sendable {
+    case off
+    case watching(Holds)
 }
 
 // ---------------------------------------------------------------------------

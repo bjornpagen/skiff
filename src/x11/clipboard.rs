@@ -9,8 +9,9 @@
 //! - Inbound `INCR` transfers abort any representation exceeding `MAX_SELECTION_BYTES`
 //!   instead of publishing truncated/corrupted bytes.
 
-use crate::protocol::{MimeType, Representation, Selection, MAX_SELECTION_BYTES};
-use std::collections::HashSet;
+pub use crate::backend::build_selection;
+use crate::backend::filter_clipboard_offers;
+use crate::protocol::{MimeType, Selection, MAX_SELECTION_BYTES};
 use std::time::{Duration, Instant};
 
 /// Upper bound on one outbound `INCR` property chunk (256 KiB, well below typical X11
@@ -117,18 +118,6 @@ impl InboundIncrState {
     }
 }
 
-/// Maps an X11 selection target atom name to its canonical bare lowercase [`MimeType`].
-pub fn canonical_mime(atom_name: &str) -> Option<MimeType> {
-    match atom_name {
-        "UTF8_STRING" | "text/plain;charset=utf-8" | "text/plain;charset=UTF-8" => {
-            return MimeType::parse("text/plain").ok();
-        }
-        _ => {}
-    }
-    let bare = atom_name.split(';').next()?.trim().to_ascii_lowercase();
-    MimeType::parse(bare).ok()
-}
-
 /// Priority rank for selecting which X11 target atom serves canonical `"text/plain"`.
 fn plain_text_priority(atom_name: &str) -> u8 {
     match atom_name {
@@ -142,78 +131,10 @@ fn plain_text_priority(atom_name: &str) -> u8 {
 /// Filters and deduplicates offered `(atom_id, atom_name)` X11 `TARGETS` into the ordered
 /// list of `(atom_id, canonical_mime)` targets to fetch from the clipboard owner.
 pub fn filter_targets(offered: &[(u32, String)]) -> Vec<(u32, MimeType)> {
-    let mut best_plain: Option<(u8, u32)> = None;
-    let mut has_png = false;
-    let mut candidates: Vec<(u32, MimeType)> = Vec::new();
-
-    for (atom, name) in offered {
-        let Some(mime) = canonical_mime(name) else {
-            continue;
-        };
-        if mime.as_str() == "text/plain" {
-            let prio = plain_text_priority(name);
-            if best_plain.is_none_or(|(best, _)| prio > best) {
-                best_plain = Some((prio, *atom));
-            }
-            continue;
-        }
-        if mime.as_str() == "image/png" {
-            has_png = true;
-        }
-        candidates.push((*atom, mime));
-    }
-
-    let mut out = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some((_, atom)) = best_plain {
-        let plain = MimeType::parse("text/plain").unwrap();
-        seen.insert(plain.as_str().to_string());
-        out.push((atom, plain));
-    }
-
-    for (atom, mime) in candidates {
-        if has_png && matches!(mime.as_str(), "image/bmp" | "image/tiff") {
-            continue;
-        }
-        if out.len() >= Selection::MAX_ITEMS {
-            break;
-        }
-        if seen.insert(mime.as_str().to_string()) {
-            out.push((atom, mime));
-        }
-    }
-    out
-}
-
-/// Converts fetched `(MimeType, raw_bytes)` entries into a validated [`Selection`],
-/// dropping empty items, invalid UTF-8 `text/*` entries, and items exceeding the 16 MiB cap.
-pub fn build_selection(items: Vec<(MimeType, Vec<u8>)>) -> Option<Selection> {
-    let mut reps = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total = 0usize;
-
-    for (mime, bytes) in items {
-        if bytes.is_empty() || !seen.insert(mime.as_str().to_string()) {
-            continue;
-        }
-        if total.saturating_add(bytes.len()) > MAX_SELECTION_BYTES {
-            continue;
-        }
-        let rep = if mime.is_text() {
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            Representation::text(mime, text).ok()?
-        } else {
-            Representation::bytes(mime, bytes).ok()?
-        };
-        total += rep.byte_len();
-        reps.push(rep);
-        if reps.len() >= Selection::MAX_ITEMS {
-            break;
-        }
-    }
-    Selection::new(reps).ok()
+    filter_clipboard_offers(
+        offered.iter().map(|(atom, name)| (*atom, name.as_str())),
+        plain_text_priority,
+    )
 }
 
 /// Which X11 selection buffer a `SelectionRequest` or `SelectionClear` targets.

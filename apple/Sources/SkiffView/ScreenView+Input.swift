@@ -38,9 +38,12 @@
             }
             let hadPointer = !pointer.heldButtons.isEmpty
             let tabletUps = tablet.leave()
-            activePencilTouch = nil
+            indirectMouse.releasePress()
+            pencilTracking.reset()
+            fingerPanAnchor = nil
             _ = pointer.leave()
             let ups = keyboard.leave()
+            drawCursor()
             if case .open = running {
                 if !tabletUps.isEmpty {
                     say(tabletUps)

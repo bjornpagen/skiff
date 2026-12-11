@@ -49,6 +49,12 @@
         public func setMicEnabled(_ enabled: Bool) {
             screen.setMicEnabled(enabled)
         }
+
+        /// Immediately pushes `text` (or reads `NSPasteboard.general` when nil) as `Up.selection`
+        /// on the active session.
+        public func pushClipboardText(_ text: String? = nil) {
+            screen.pushClipboardText(text)
+        }
     }
 
     /// SwiftUI wrapper for the single-lifetime macOS `SkiffViewController`.
@@ -66,9 +72,7 @@
 
         public func makeNSViewController(context: Context) -> SkiffViewController {
             let vc = SkiffViewController()
-            controller?.onDetach = { [weak vc] clearPicture in
-                vc?.detach(clearPicture: clearPicture)
-            }
+            bindController(to: vc)
             if let session {
                 vc.attach(session)
             }
@@ -76,9 +80,7 @@
         }
 
         public func updateNSViewController(_ vc: SkiffViewController, context: Context) {
-            controller?.onDetach = { [weak vc] clearPicture in
-                vc?.detach(clearPicture: clearPicture)
-            }
+            bindController(to: vc)
             if let session {
                 vc.attach(session)
             } else {
@@ -90,6 +92,15 @@
             _ vc: SkiffViewController, coordinator: Void
         ) {
             vc.close()
+        }
+
+        private func bindController(to vc: SkiffViewController) {
+            controller?.onDetach = { [weak vc] clearPicture in
+                vc?.detach(clearPicture: clearPicture)
+            }
+            controller?.onSyncClipboard = { [weak vc] text in
+                vc?.pushClipboardText(text)
+            }
         }
     }
 #endif

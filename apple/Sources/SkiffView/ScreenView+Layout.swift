@@ -37,7 +37,7 @@
             if showing != was {
                 mark()
             }
-            if micWanted {
+            if case .requested = micState {
                 say([.mic(.on)])
             }
             offerClipboard(trigger: .automatic, allowAsyncImage: true)
@@ -110,6 +110,27 @@
         func receiveSelection(_ selection: Selection, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
             Self.clipboardRegister.take(selection, into: DevicePasteboard())
+        }
+
+        /// Immediately pushes `text` (or reads `UIPasteboard.general` when nil) as `Up.selection`
+        /// on the active session — used by Skiff's in-app `WKWebView` surface on "Copy notes"
+        /// for instant, zero-prompt clipboard handoff to the desktop.
+        func pushClipboardText(_ text: String?) {
+            if let text {
+                guard !text.isEmpty else { return }
+                UIPasteboard.general.string = text
+                guard let selection = ClipboardMIME.buildSelection(
+                    from: [("text/plain", .text(text))])
+                else { return }
+                if case .open(let active) = running {
+                    let newCount = UIPasteboard.general.changeCount
+                    _ = Self.clipboardRegister.recordLocal(
+                        selection, changeCount: newCount, sessionID: active.id)
+                    say([.selection(selection)])
+                }
+                return
+            }
+            offerClipboard(trigger: .explicitPaste, allowAsyncImage: false)
         }
 
         /// Syncs `UIPasteboard.general` to the remote desktop before invoking `afterSync`.

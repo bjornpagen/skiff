@@ -193,7 +193,7 @@ private actor FakeViewer: Viewer {
         case opened(Open)
         case cursor(Cursor)
         case selection(Selection)
-        case link(Link)
+        case openTarget(OpenTarget)
         case audioStatus(AudioStatus)
         case micStatus(AudioStatus)
     }
@@ -207,7 +207,7 @@ private actor FakeViewer: Viewer {
     }
     func cursor(_ cursor: Cursor) async { saw.append(.cursor(cursor)) }
     func selection(_ selection: Selection) async { saw.append(.selection(selection)) }
-    func link(_ link: Link) async { saw.append(.link(link)) }
+    func openTarget(_ target: OpenTarget) async { saw.append(.openTarget(target)) }
     func audioStatus(_ status: AudioStatus) async { saw.append(.audioStatus(status)) }
     func micStatus(_ status: AudioStatus) async { saw.append(.micStatus(status)) }
 }
@@ -244,7 +244,7 @@ private actor FakeViewer: Viewer {
         #expect(laneOpening == LaneOpening(capability: cap, holds: .nothing))
         await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(wish))
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(Watch(holds: .nothing)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(.watching(.nothing)))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .audio(.on))
         #expect(await viewer.openedGate.next() == open)
 
@@ -259,27 +259,27 @@ private actor FakeViewer: Viewer {
         await lane.feed(.data(try f1.encodeFramed()))
         #expect(await decoder.handed.next() == f1)
         await decoder.verdicts.put(.shown)
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(Took(version: 1)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(1))
 
-        // Delta v2 triggers decoderLost -> Took(2) + Watch(Holds.nothing), NO lane reopen!
+        // Delta v2 triggers decoderLost -> Took(2) + Watch(.watching(.nothing)), NO lane reopen!
         let f2 = try Frame(version: 2, coding: .delta, pipeUs: 300, av1: Data([0x12, 0x00, 0x02]))
         await lane.feed(.data(try f2.encodeFramed()))
         #expect(await decoder.handed.next() == f2)
         await decoder.verdicts.put(.lost)
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(Took(version: 2)))
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(Watch(holds: .nothing)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(2))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(.watching(.nothing)))
 
         // Stale delta v3 discarded without reaching decoder, still answered with Took(3).
         let f3 = try Frame(version: 3, coding: .delta, pipeUs: 350, av1: Data([0x12, 0x00, 0x03]))
         await lane.feed(.data(try f3.encodeFramed()))
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(Took(version: 3)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(3))
 
         // Recovery keyframe v4 decoded normally on the SAME lane.
         let f4 = try Frame(version: 4, coding: .key, pipeUs: 400, av1: Data([0x12, 0x00, 0x04]))
         await lane.feed(.data(try f4.encodeFramed()))
         #expect(await decoder.handed.next() == f4)
         await decoder.verdicts.put(.shown)
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(Took(version: 4)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(4))
 
         inputs.finish()
         #expect(await task.value == .closed)
@@ -317,7 +317,7 @@ private actor FakeViewer: Viewer {
         _ = await lane.takeFramedMessage()
         await transport.far.feed(.data(try Down.laneAttached.encodeFramed()))
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(wish))
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(Watch(holds: .nothing)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .watch(.watching(.nothing)))
         #expect(await decoder.configuring.next() == open.codec)
 
         inputs.yield(.say(.leave))
@@ -329,7 +329,7 @@ private actor FakeViewer: Viewer {
         await decoder.allowConfigure.put(())
         #expect(await decoder.handed.next() == f1)
         await decoder.verdicts.put(.shown)
-        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(Took(version: 1)))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(1))
 
         inputs.finish()
         #expect(await task.value == .closed)

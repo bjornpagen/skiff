@@ -127,8 +127,8 @@
             screen?.receiveSelection(selection, sessionID: sessionID)
         }
 
-        func link(_ link: Link) async {
-            screen?.notifyEvent(.open(link), sessionID: sessionID)
+        func openTarget(_ target: OpenTarget) async {
+            screen?.notifyEvent(.open(target), sessionID: sessionID)
         }
 
         func audioStatus(_ status: AudioStatus) async {
@@ -223,11 +223,8 @@
 
         private let audioPlayer = AudioPlayer()
         private let micCapture = MicCapture()
-        private var audioWanted = false
-        private var micWanted = false
-        private var remoteAudioStatus = AudioStatus.off
-        private var remoteMicStatus = AudioStatus.off
-        private var micPermissionTask: Task<Void, Never>?
+        private var audioState = AudioPlaybackState.muted
+        private var micState = MicrophoneState.off
 
         private var windowObservers: [NSObjectProtocol] = []
         private static var clipboardRegister = ClipboardRegister()
@@ -253,7 +250,7 @@
 
         isolated deinit {
             removeWindowObservers()
-            micPermissionTask?.cancel()
+            micState.transition(to: .off)
             micCapture.stop()
             audioPlayer.stop()
             if let active = running.activeSession {
@@ -271,7 +268,7 @@
             case .unseen(let pending) where pending.id == attachment.id:
                 return
             case .connecting, .open, .unseen:
-                stopCurrentSession(notifyEnd: false, clearPicture: false)
+                teardownSession(notifyEnd: nil, clearPicture: false)
             case .detached:
                 break
             }
@@ -282,35 +279,45 @@
         }
 
         func detach(clearPicture: Bool = false) {
-            stopCurrentSession(notifyEnd: false, clearPicture: clearPicture)
-            mark()
+            teardownSession(notifyEnd: nil, clearPicture: clearPicture)
         }
 
         func close() {
-            stopCurrentSession(notifyEnd: true, clearPicture: true)
-            mark()
+            teardownSession(notifyEnd: .closed, clearPicture: true)
         }
 
         func setAudioEnabled(_ enabled: Bool) {
-            guard audioWanted != enabled else { return }
-            audioWanted = enabled
-            audioPlayer.setMuted(!enabled)
-            if !enabled {
+            switch (audioState, enabled) {
+            case (.muted, true), (.backgroundSilenced, true):
+                audioState = .enabled
+                audioPlayer.setMuted(false)
+                tell([.wantsAudio(true)])
+            case (.enabled, false):
+                audioState = .muted
+                audioPlayer.setMuted(true)
                 audioPlayer.stop()
+                tell([.wantsAudio(false)])
+            case (.backgroundSilenced, false):
+                audioState = .muted
+                audioPlayer.setMuted(true)
+                audioPlayer.stop()
+            case (.muted, false), (.enabled, true), (.unavailable, _):
+                break
             }
-            tell([.wantsAudio(enabled)])
         }
 
         func setMicEnabled(_ enabled: Bool) {
-            guard micWanted != enabled else { return }
-            micWanted = enabled
-            if enabled {
+            switch (micState, enabled) {
+            case (.off, true):
+                micState.transition(to: .requested)
                 say([.mic(.on)])
-            } else {
-                micPermissionTask?.cancel()
-                micPermissionTask = nil
+            case (.requested, false), (.awaitingPermission, false), (.capturing, false):
+                micState.transition(to: .off)
                 micCapture.stop()
                 say([.mic(.off)])
+            case (.off, false), (.requested, true), (.awaitingPermission, true),
+                (.capturing, true), (.unavailable, _):
+                break
             }
         }
 
@@ -320,41 +327,51 @@
             tablet.reset()
         }
 
-        private func stopCurrentSession(notifyEnd: Bool, clearPicture: Bool) {
-            micPermissionTask?.cancel()
-            micPermissionTask = nil
+        private func teardownSession(notifyEnd: End?, clearPicture: Bool) {
+            let previous = running
+            running = .detached
+
+            micState.transition(to: .off)
             micCapture.stop()
             audioPlayer.stop()
-            micWanted = false
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
+            audioState.resetForSessionEnd(inBackground: sceneActivity == .background)
             resetInputState()
-            switch running {
+
+            let onEndCallback: (@MainActor @Sendable (End) -> Void)?
+            switch previous {
             case .detached:
-                break
+                onEndCallback = nil
             case .unseen(let pending):
-                running = .detached
                 showing.sessionStopped()
-                if notifyEnd { pending.onEnd(.closed) }
+                onEndCallback = pending.onEnd
             case .connecting(let active), .open(let active):
-                running = .detached
                 presenter.endSession(id: active.id)
                 audioPlayer.endSession(id: active.id)
                 active.inputs.finish()
                 showing.sessionStopped()
-                if notifyEnd { active.onEnd(.closed) }
+                onEndCallback = active.onEnd
             }
+
             if clearPicture {
                 presenter.clearLastSample()
                 showing = .nothing(.open)
                 pictureLayer.isHidden = true
             }
+
+            rebuildCursor()
+            mark()
+
+            if let end = notifyEnd, let onEndCallback {
+                onEndCallback(end)
+            }
         }
 
         private func begin(_ attachment: SessionAttachment, initialDisplay: DisplayWish) {
             resetInputState()
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
+            audioState.prepareForForegroundSession()
+            if case .unavailable = micState {
+                micState.transition(to: .off)
+            }
             let (stream, continuation) = AsyncStream.makeStream(of: SessionInput.self)
             let sessionID = attachment.id
             running = .connecting(
@@ -369,8 +386,9 @@
             let alwaysNotify = attachment.diagnostics == .timings
             presenter.beginSession(id: sessionID, alwaysNotify: alwaysNotify)
 
+            let wantsAudio = audioState.isEnabledForForeground
             audioPlayer.beginSession(id: sessionID)
-            audioPlayer.setMuted(!audioWanted)
+            audioPlayer.setMuted(!wantsAudio)
             let audioSink = audioPlayer.output(forSession: sessionID)
 
             let rawDecoder = attachment.decoder { picture async throws(DecoderFault) in
@@ -388,8 +406,6 @@
             }
 
             let viewer = MacOnlooker(self, sessionID: sessionID)
-            let wantsAudio = self.audioWanted
-            let onEnd = attachment.onEnd
 
             Task { [weak self] in
                 let end = await Driver.run(
@@ -401,26 +417,13 @@
                     watch: true,
                     wantsAudio: wantsAudio,
                     inputs: stream)
-                self?.sessionEnded(id: sessionID, end: end, onEnd: onEnd)
+                self?.sessionEnded(id: sessionID, end: end)
             }
         }
 
-        private func sessionEnded(id: UInt64, end: End, onEnd: @MainActor @Sendable (End) -> Void) {
-            guard let active = running.activeSession, active.id == id else { return }
-            micPermissionTask?.cancel()
-            micPermissionTask = nil
-            running = .detached
-            presenter.endSession(id: active.id)
-            audioPlayer.endSession(id: active.id)
-            micCapture.stop()
-            audioPlayer.stop()
-            micWanted = false
-            remoteAudioStatus = .off
-            remoteMicStatus = .off
-            resetInputState()
-            showing.sessionStopped()
-            mark()
-            onEnd(end)
+        private func sessionEnded(id: UInt64, end: End) {
+            guard running.activeSession?.id == id else { return }
+            teardownSession(notifyEnd: end, clearPicture: false)
         }
 
         // MARK: Viewer callbacks
@@ -429,7 +432,7 @@
             guard case .connecting(let session) = running, session.id == sessionID else { return }
             running = .open(session)
             showing.opened()
-            if micWanted {
+            if case .requested = micState {
                 say([.mic(.on)])
             }
             offerClipboard(trigger: .automatic)
@@ -442,55 +445,77 @@
 
         func updateAudioStatus(_ status: AudioStatus, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
-            remoteAudioStatus = status
-            if case .unavailable = status {
+            switch status {
+            case .unavailable:
+                audioState = .unavailable(restoreOnReconnect: audioState.isControlLit)
                 audioPlayer.stop()
+            case .off, .active:
+                if case .unavailable(let restore) = audioState {
+                    if restore {
+                        audioState = sceneActivity == .background ? .backgroundSilenced : .enabled
+                        if audioState == .enabled {
+                            audioPlayer.setMuted(false)
+                        }
+                    } else {
+                        audioState = .muted
+                    }
+                }
             }
         }
 
         func updateMicStatus(_ status: AudioStatus, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
-            remoteMicStatus = status
-            switch status {
-            case .active where micWanted:
-                requestAndStartMicCapture(sessionID: sessionID)
-            case .off, .unavailable, .active:
-                micPermissionTask?.cancel()
-                micPermissionTask = nil
+            switch (micState, status) {
+            case (_, .unavailable):
+                micState.transition(to: .unavailable)
                 micCapture.stop()
-                if case .unavailable = status {
-                    micWanted = false
-                }
+            case (.unavailable, .off), (.unavailable, .active):
+                micState.transition(to: .off)
+                micCapture.stop()
+            case (.requested, .active):
+                requestAndStartMicCapture(sessionID: sessionID)
+            case (.requested, .off):
+                break
+            case (.awaitingPermission, .active), (.capturing, .active):
+                break
+            case (.awaitingPermission, .off), (.capturing, .off):
+                micState.transition(to: .off)
+                micCapture.stop()
+            case (.off, .off), (.off, .active):
+                micCapture.stop()
             }
         }
 
         private func requestAndStartMicCapture(sessionID: UInt64) {
-            guard !micCapture.isRunning else { return }
+            guard !micCapture.isRunning else {
+                micState.transition(to: .capturing(sessionID: sessionID))
+                return
+            }
             switch AVAudioApplication.shared.recordPermission {
             case .granted:
                 startMicCaptureDirect(sessionID: sessionID)
             case .denied:
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
             case .undetermined:
-                micPermissionTask?.cancel()
-                micPermissionTask = Task { [weak self] in
+                let task = Task { [weak self] in
                     let granted = await AVAudioApplication.requestRecordPermission()
-                    guard !Task.isCancelled, let self else { return }
-                    guard case .open(let active) = self.running,
-                        active.id == sessionID,
-                        self.micWanted,
-                        self.remoteMicStatus == .active
+                    guard !Task.isCancelled, let self,
+                        case .awaitingPermission(let pendingID, _) = self.micState,
+                        pendingID == sessionID,
+                        case .open(let active) = self.running,
+                        active.id == sessionID
                     else { return }
                     if granted {
                         self.startMicCaptureDirect(sessionID: sessionID)
                     } else {
-                        self.micWanted = false
+                        self.micState.transition(to: .off)
                         self.say([.mic(.off)])
                     }
                 }
+                micState.transition(to: .awaitingPermission(sessionID: sessionID, task: task))
             @unknown default:
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
             }
         }
@@ -505,8 +530,9 @@
                 try micCapture.start { packet in
                     inputs.yield(.say(.micPacket(packet)))
                 }
+                micState.transition(to: .capturing(sessionID: sessionID))
             } catch {
-                micWanted = false
+                micState.transition(to: .off)
                 say([.mic(.off)])
             }
         }
@@ -514,6 +540,25 @@
         func receiveSelection(_ selection: Selection, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
             Self.clipboardRegister.take(selection, into: MacPasteboard())
+        }
+
+        func pushClipboardText(_ text: String?) {
+            if let text {
+                guard !text.isEmpty else { return }
+                let board = NSPasteboard.general
+                board.clearContents()
+                board.setString(text, forType: .string)
+                guard let selection = ClipboardMIME.buildSelection(
+                    from: [("text/plain", .text(text))])
+                else { return }
+                if case .open(let active) = running {
+                    _ = Self.clipboardRegister.recordLocal(
+                        selection, changeCount: board.changeCount, sessionID: active.id)
+                    say([.selection(selection)])
+                }
+                return
+            }
+            offerClipboard(trigger: .explicitPaste)
         }
 
         private func offerClipboard(trigger: ClipboardTrigger) {
@@ -971,15 +1016,26 @@
         override func scrollWheel(with event: NSEvent) {
             let pt = convert(event.locationInWindow, from: nil)
             if event.hasPreciseScrollingDeltas {
-                let phase = Self.scrollPhase(for: event.phase)
+                let dx = -Double(event.scrollingDeltaX)
+                let dy = -Double(event.scrollingDeltaY)
+                let phase = event.phase
                 withPoint(at: pt) { place, surface, desk in
-                    pointer.continuousScroll(
-                        dx: -Double(event.scrollingDeltaX),
-                        dy: -Double(event.scrollingDeltaY),
-                        phase: phase,
-                        at: place,
-                        on: surface,
-                        of: desk)
+                    if phase.contains(.began) {
+                        pointer.continuousScroll(
+                            dx: dx, dy: dy, phase: .began, at: place, on: surface, of: desk)
+                    } else if phase.contains(.changed) {
+                        pointer.continuousScroll(
+                            dx: dx, dy: dy, phase: .changed, at: place, on: surface, of: desk)
+                    } else if phase.contains(.ended) {
+                        pointer.continuousScroll(
+                            dx: dx, dy: dy, phase: .ended, at: place, on: surface, of: desk)
+                    } else if phase.contains(.cancelled) {
+                        pointer.continuousScroll(
+                            dx: dx, dy: dy, phase: .cancelled, at: place, on: surface, of: desk)
+                    } else {
+                        pointer.continuousScroll(
+                            dx: dx, dy: dy, phase: nil, at: place, on: surface, of: desk)
+                    }
                 }
             } else {
                 let dx120 = Int32(
@@ -995,14 +1051,6 @@
                         dx120: dx120, dy120: dy120, at: place, on: surface, of: desk)
                 }
             }
-        }
-
-        private static func scrollPhase(for phase: NSEvent.Phase) -> ScrollPhase? {
-            if phase.contains(.began) { return .began }
-            if phase.contains(.changed) { return .changed }
-            if phase.contains(.ended) { return .ended }
-            if phase.contains(.cancelled) { return .cancelled }
-            return nil
         }
 
         // MARK: NSEvent Tablet Pass-Through (Wacom / Sidecar)
@@ -1033,7 +1081,7 @@
                 let tool: TabletTool = event.pointingDeviceType == .eraser ? .eraser : .pen
                 let pt = convert(event.locationInWindow, from: nil)
                 withPoint(at: pt) { place, surface, desk in
-                    let pose = Tablet.sampleFromAppKit(
+                    let pose = Tablet.poseFromAppKit(
                         at: place,
                         pressure: 0,
                         distance: 0,
@@ -1073,7 +1121,7 @@
             let rotation = Double(event.rotation)
 
             withPoint(at: pt) { place, surface, desk in
-                let sample = Tablet.sampleFromAppKit(
+                guard let pose = Tablet.poseFromAppKit(
                     at: place,
                     pressure: pressure,
                     distance: 0,
@@ -1084,7 +1132,8 @@
                     tipDown: tipDown,
                     on: surface,
                     of: desk)
-                return tablet.updateSnapshot(sample: sample, tipDown: tipDown, buttons: buttons)
+                else { return [] }
+                return tablet.updateSnapshot(pose: pose, buttons: buttons)
             }
         }
     }

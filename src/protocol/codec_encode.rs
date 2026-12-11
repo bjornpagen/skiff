@@ -1,13 +1,15 @@
 //! Domain-to-protobuf encoding for `proto/skiff.proto`.
 
 use super::{
-    Answer, AudioChannels, AudioPacket, AudioStatus, AudioWish, Button, ButtonChange, ButtonState,
-    Capability, Coding, ContinuousScroll, Cursor, CursorImage, DiscreteScroll, DisplayWish, Down,
-    Ended, Failure, Frame, FromPage, Holds, Key, KeyState, KeyUsage, KeyboardEnter, LaneOpening,
-    Link, Lock, MicWish, Open, Opening, Point, PointerFrame, ProtocolError, RelayEnded,
-    Representation, RepresentationPayload, Scroll, ScrollPhase, Selection, TabletButton,
-    TabletButtonChange, TabletFrame, TabletMotion, TabletProximityIn, TabletSample, TabletTip,
-    TabletTool, TextCommit, TextDelete, ToPage, Told, Took, Up, Watch, WireMessage,
+    Answer, AudioChannels, AudioPacket, AudioStatus, Button, ButtonChange, ButtonState, Capability,
+    Coding, ContactPose, ContinuousScroll, Cursor, CursorImage, DiscreteScroll, DisplayWish, Down,
+    Ended, Failure, Frame, FromPage, Holds, HoverPose, Key, KeyState, KeyUsage, KeyboardEnter,
+    LaneOpening, Lock, Open, OpenTarget, Opening, Point, PointerButtons, PointerEvent, PointerMove,
+    ProtocolError, RelayEnded, Representation, RepresentationPayload, Scroll, ScrollMove,
+    ScrollMovePhase, ScrollStop, Selection, StreamWish, SurfaceAction, TabletButton,
+    TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses,
+    TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url,
+    WatchState, WireMessage,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
@@ -32,6 +34,13 @@ fn encode_audio_channels(v: AudioChannels) -> pb::AudioChannels {
     }
 }
 
+fn encode_stream_wish(v: StreamWish) -> pb::StreamWish {
+    match v {
+        StreamWish::Off => pb::StreamWish::STREAM_WISH_OFF,
+        StreamWish::On => pb::StreamWish::STREAM_WISH_ON,
+    }
+}
+
 fn encode_button(v: Button) -> pb::Button {
     match v {
         Button::Primary => pb::Button::BUTTON_PRIMARY,
@@ -49,12 +58,17 @@ fn encode_button_state(v: ButtonState) -> pb::ButtonState {
     }
 }
 
-fn encode_scroll_phase(v: ScrollPhase) -> pb::ScrollPhase {
+fn encode_scroll_move_phase(v: ScrollMovePhase) -> pb::ScrollMovePhase {
     match v {
-        ScrollPhase::Began => pb::ScrollPhase::SCROLL_PHASE_BEGAN,
-        ScrollPhase::Changed => pb::ScrollPhase::SCROLL_PHASE_CHANGED,
-        ScrollPhase::Ended => pb::ScrollPhase::SCROLL_PHASE_ENDED,
-        ScrollPhase::Cancelled => pb::ScrollPhase::SCROLL_PHASE_CANCELLED,
+        ScrollMovePhase::Began => pb::ScrollMovePhase::SCROLL_MOVE_PHASE_BEGAN,
+        ScrollMovePhase::Changed => pb::ScrollMovePhase::SCROLL_MOVE_PHASE_CHANGED,
+    }
+}
+
+fn encode_scroll_stop(v: ScrollStop) -> pb::ScrollStop {
+    match v {
+        ScrollStop::Ended => pb::ScrollStop::SCROLL_STOP_ENDED,
+        ScrollStop::Cancelled => pb::ScrollStop::SCROLL_STOP_CANCELLED,
     }
 }
 
@@ -95,10 +109,9 @@ fn encode_tablet_button(v: TabletButton) -> pb::TabletButton {
     }
 }
 
-fn encode_tablet_tip(v: TabletTip) -> pb::TabletTip {
+fn encode_tablet_gesture(v: TabletGesture) -> pb::TabletGesture {
     match v {
-        TabletTip::Up => pb::TabletTip::TABLET_TIP_UP,
-        TabletTip::Down => pb::TabletTip::TABLET_TIP_DOWN,
+        TabletGesture::DoubleTap => pb::TabletGesture::TABLET_GESTURE_DOUBLE_TAP,
     }
 }
 
@@ -110,15 +123,36 @@ fn encode_tablet_button_change(v: TabletButtonChange) -> pb::TabletButtonChange 
     }
 }
 
-fn encode_tablet_sample(v: TabletSample) -> pb::TabletSample {
-    pb::TabletSample {
+fn encode_hover_pose(v: HoverPose) -> pb::HoverPose {
+    pb::HoverPose {
         at: MessageField::some(encode_point(v.at())),
-        pressure: Some(u32::from(v.pressure())),
         distance: Some(u32::from(v.distance())),
-        tilt_x_256: Some(v.tilt_x_256()),
-        tilt_y_256: Some(v.tilt_y_256()),
+        tilt_x_256: Some(i32::from(v.tilt_x_256())),
+        tilt_y_256: Some(i32::from(v.tilt_y_256())),
         rotation_256: Some(v.rotation_256()),
         dt_us: Some(v.dt_us()),
+        ..Default::default()
+    }
+}
+
+fn encode_contact_pose(v: ContactPose) -> pb::ContactPose {
+    pb::ContactPose {
+        at: MessageField::some(encode_point(v.at())),
+        pressure: Some(u32::from(v.pressure())),
+        tilt_x_256: Some(i32::from(v.tilt_x_256())),
+        tilt_y_256: Some(i32::from(v.tilt_y_256())),
+        rotation_256: Some(v.rotation_256()),
+        dt_us: Some(v.dt_us()),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_pose(v: TabletPose) -> pb::TabletPose {
+    pb::TabletPose {
+        state: Some(match v {
+            TabletPose::Hover(h) => oneof::tablet_pose::State::from(encode_hover_pose(h)),
+            TabletPose::Contact(c) => oneof::tablet_pose::State::from(encode_contact_pose(c)),
+        }),
         ..Default::default()
     }
 }
@@ -126,20 +160,14 @@ fn encode_tablet_sample(v: TabletSample) -> pb::TabletSample {
 fn encode_tablet_proximity_in(v: TabletProximityIn) -> pb::TabletProximityIn {
     pb::TabletProximityIn {
         tool: Some(encode_tablet_tool(v.tool)),
-        pose: MessageField::some(encode_tablet_sample(v.pose)),
+        pose: MessageField::some(encode_tablet_pose(v.pose)),
         ..Default::default()
     }
 }
 
-fn encode_tablet_motion(v: &TabletMotion) -> pb::TabletMotion {
-    pb::TabletMotion {
-        samples: v
-            .samples()
-            .iter()
-            .copied()
-            .map(encode_tablet_sample)
-            .collect(),
-        tip: v.tip().map(encode_tablet_tip),
+fn encode_tablet_poses(v: &TabletPoses) -> pb::TabletPoses {
+    pb::TabletPoses {
+        poses: v.poses().iter().copied().map(encode_tablet_pose).collect(),
         buttons: v
             .buttons()
             .iter()
@@ -150,24 +178,71 @@ fn encode_tablet_motion(v: &TabletMotion) -> pb::TabletMotion {
     }
 }
 
+fn encode_tablet_buttons(v: &TabletButtons) -> pb::TabletButtons {
+    pb::TabletButtons {
+        buttons: v
+            .buttons()
+            .iter()
+            .copied()
+            .map(encode_tablet_button_change)
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn encode_tablet_update(v: &TabletUpdate) -> pb::TabletUpdate {
+    pb::TabletUpdate {
+        is: Some(match v {
+            TabletUpdate::Poses(p) => oneof::tablet_update::Is::from(encode_tablet_poses(p)),
+            TabletUpdate::Buttons(b) => oneof::tablet_update::Is::from(encode_tablet_buttons(b)),
+        }),
+        ..Default::default()
+    }
+}
+
 fn encode_tablet_frame(v: &TabletFrame) -> pb::TabletFrame {
     pb::TabletFrame {
         event: Some(match v {
             TabletFrame::ProximityIn(p) => {
                 oneof::tablet_frame::Event::from(encode_tablet_proximity_in(*p))
             }
-            TabletFrame::Motion(m) => oneof::tablet_frame::Event::from(encode_tablet_motion(m)),
+            TabletFrame::Update(u) => oneof::tablet_frame::Event::from(encode_tablet_update(u)),
             TabletFrame::ProximityOut => {
                 oneof::tablet_frame::Event::from(pb::TabletProximityOut::default())
+            }
+            TabletFrame::Gesture(g) => {
+                oneof::tablet_frame::Event::Gesture(encode_tablet_gesture(*g))
             }
         }),
         ..Default::default()
     }
 }
 
-fn encode_link(v: &Link) -> pb::Link {
-    pb::Link {
-        url: Some(v.as_str().to_owned()),
+fn encode_url(v: &Url) -> pb::Url {
+    pb::Url {
+        raw: Some(v.as_str().to_owned()),
+        ..Default::default()
+    }
+}
+
+fn encode_surface_action(v: &SurfaceAction) -> pb::SurfaceAction {
+    pb::SurfaceAction {
+        is: Some(match v {
+            SurfaceAction::Show(u) => oneof::surface_action::Is::from(encode_url(u)),
+            SurfaceAction::Dismiss => {
+                oneof::surface_action::Is::from(pb::SurfaceDismiss::default())
+            }
+        }),
+        ..Default::default()
+    }
+}
+
+fn encode_open_target(v: &OpenTarget) -> pb::OpenTarget {
+    pb::OpenTarget {
+        kind: Some(match v {
+            OpenTarget::External(u) => oneof::open_target::Kind::from(encode_url(u)),
+            OpenTarget::Surface(s) => oneof::open_target::Kind::from(encode_surface_action(s)),
+        }),
         ..Default::default()
     }
 }
@@ -254,31 +329,11 @@ fn encode_audio_packet(v: &AudioPacket) -> pb::AudioPacket {
     }
 }
 
-fn encode_audio_wish(v: AudioWish) -> pb::AudioWish {
-    pb::AudioWish {
-        is: Some(match v {
-            AudioWish::Off => oneof::audio_wish::Is::from(pb::AudioOff::default()),
-            AudioWish::On => oneof::audio_wish::Is::from(pb::AudioOn::default()),
-        }),
-        ..Default::default()
-    }
-}
-
-fn encode_mic_wish(v: MicWish) -> pb::MicWish {
-    pb::MicWish {
-        is: Some(match v {
-            MicWish::Off => oneof::mic_wish::Is::from(pb::AudioOff::default()),
-            MicWish::On => oneof::mic_wish::Is::from(pb::AudioOn::default()),
-        }),
-        ..Default::default()
-    }
-}
-
 fn encode_audio_status(v: &AudioStatus) -> pb::AudioStatus {
     pb::AudioStatus {
         is: Some(match v {
-            AudioStatus::Off => oneof::audio_status::Is::from(pb::AudioOff::default()),
-            AudioStatus::Active => oneof::audio_status::Is::from(pb::AudioOn::default()),
+            AudioStatus::Off => oneof::audio_status::Is::from(pb::AudioInactive::default()),
+            AudioStatus::Active => oneof::audio_status::Is::from(pb::AudioActive::default()),
             AudioStatus::Unavailable(f) => oneof::audio_status::Is::from(encode_failure(f)),
         }),
         ..Default::default()
@@ -301,11 +356,21 @@ fn encode_button_change(v: ButtonChange) -> pb::ButtonChange {
     }
 }
 
-fn encode_continuous_scroll(v: ContinuousScroll) -> pb::ContinuousScroll {
-    pb::ContinuousScroll {
+fn encode_scroll_move(v: ScrollMove) -> pb::ScrollMove {
+    pb::ScrollMove {
         dx: Some(v.dx()),
         dy: Some(v.dy()),
-        phase: v.phase().map(encode_scroll_phase),
+        phase: v.phase().map(encode_scroll_move_phase),
+        ..Default::default()
+    }
+}
+
+fn encode_continuous_scroll(v: ContinuousScroll) -> pb::ContinuousScroll {
+    pb::ContinuousScroll {
+        is: Some(match v {
+            ContinuousScroll::Move(m) => oneof::continuous_scroll::Is::from(encode_scroll_move(m)),
+            ContinuousScroll::Stop(s) => oneof::continuous_scroll::Is::Stop(encode_scroll_stop(s)),
+        }),
         ..Default::default()
     }
 }
@@ -328,12 +393,9 @@ fn encode_scroll(v: Scroll) -> pb::Scroll {
     }
 }
 
-fn encode_pointer_frame(v: &PointerFrame) -> pb::PointerFrame {
-    pb::PointerFrame {
-        at: match v.at() {
-            Some(p) => MessageField::some(encode_point(p)),
-            None => MessageField::default(),
-        },
+fn encode_pointer_move(v: &PointerMove) -> pb::PointerMove {
+    pb::PointerMove {
+        at: MessageField::some(encode_point(v.at())),
         buttons: v
             .buttons()
             .iter()
@@ -341,9 +403,36 @@ fn encode_pointer_frame(v: &PointerFrame) -> pb::PointerFrame {
             .map(encode_button_change)
             .collect(),
         scroll: match v.scroll() {
-            Some(s) => MessageField::some(encode_scroll(s)),
+            Some(s) => MessageField::some(encode_scroll(*s)),
             None => MessageField::default(),
         },
+        ..Default::default()
+    }
+}
+
+fn encode_pointer_buttons(v: &PointerButtons) -> pb::PointerButtons {
+    pb::PointerButtons {
+        buttons: v
+            .buttons()
+            .iter()
+            .copied()
+            .map(encode_button_change)
+            .collect(),
+        scroll: match v.scroll() {
+            Some(s) => MessageField::some(encode_scroll(*s)),
+            None => MessageField::default(),
+        },
+        ..Default::default()
+    }
+}
+
+fn encode_pointer_event(v: &PointerEvent) -> pb::PointerEvent {
+    pb::PointerEvent {
+        is: Some(match v {
+            PointerEvent::Move(m) => oneof::pointer_event::Is::from(encode_pointer_move(m)),
+            PointerEvent::Buttons(b) => oneof::pointer_event::Is::from(encode_pointer_buttons(b)),
+            PointerEvent::Scroll(s) => oneof::pointer_event::Is::from(encode_scroll(*s)),
+        }),
         ..Default::default()
     }
 }
@@ -373,8 +462,17 @@ fn encode_text_commit(v: &TextCommit) -> pb::TextCommit {
 
 fn encode_text_delete(v: TextDelete) -> pb::TextDelete {
     pb::TextDelete {
-        before: Some(v.before()),
-        after: Some(v.after()),
+        is: Some(match v {
+            TextDelete::Before(b) => oneof::text_delete::Is::Before(b),
+            TextDelete::After(a) => oneof::text_delete::Is::After(a),
+            TextDelete::Both { before, after } => {
+                oneof::text_delete::Is::from(pb::TextDeleteRange {
+                    before: Some(before),
+                    after: Some(after),
+                    ..Default::default()
+                })
+            }
+        }),
         ..Default::default()
     }
 }
@@ -398,16 +496,19 @@ fn encode_holds(v: Holds) -> pb::Holds {
     }
 }
 
-fn encode_watch(v: Watch) -> pb::Watch {
-    pb::Watch {
-        holds: MessageField::some(encode_holds(v.holds)),
+fn encode_watch_state(v: WatchState) -> pb::WatchState {
+    pb::WatchState {
+        is: Some(match v {
+            WatchState::Off => oneof::watch_state::Is::from(pb::Unwatched::default()),
+            WatchState::Watching(h) => oneof::watch_state::Is::from(encode_holds(h)),
+        }),
         ..Default::default()
     }
 }
 
-fn encode_took(v: Took) -> pb::Took {
+fn encode_took(version: u32) -> pb::Took {
     pb::Took {
-        version: Some(v.version),
+        version: Some(version),
         ..Default::default()
     }
 }
@@ -437,7 +538,7 @@ pub(crate) fn to_proto_opening(v: &Opening) -> pb::Opening {
             Opening::Join => oneof::opening::Is::from(pb::Join::default()),
             Opening::Stats => oneof::opening::Is::from(pb::StatsQuery::default()),
             Opening::Screenshot => oneof::opening::Is::from(pb::ScreenshotQuery::default()),
-            Opening::Open(link) => oneof::opening::Is::from(encode_link(link)),
+            Opening::Open(target) => oneof::opening::Is::from(encode_open_target(target)),
         }),
         ..Default::default()
     }
@@ -462,7 +563,7 @@ pub(crate) fn to_proto_down(v: &Down) -> pb::Down {
             Down::LaneAttached => oneof::down::Is::from(pb::LaneAttached::default()),
             Down::Cursor(c) => oneof::down::Is::from(encode_cursor(c)),
             Down::Selection(s) => oneof::down::Is::from(encode_selection(s)),
-            Down::Link(l) => oneof::down::Is::from(encode_link(l)),
+            Down::OpenTarget(t) => oneof::down::Is::from(encode_open_target(t)),
             Down::Ended(e) => oneof::down::Is::from(encode_ended(e)),
             Down::Audio(a) => oneof::down::Is::from(encode_audio_packet(a)),
             Down::AudioStatus(s) => oneof::down::Is::AudioStatus(Box::new(encode_audio_status(s))),
@@ -475,7 +576,7 @@ pub(crate) fn to_proto_down(v: &Down) -> pb::Down {
 pub(crate) fn to_proto_up(v: &Up) -> pb::Up {
     pb::Up {
         is: Some(match v {
-            Up::Pointer(p) => oneof::up::Is::from(encode_pointer_frame(p)),
+            Up::Pointer(p) => oneof::up::Is::from(encode_pointer_event(p)),
             Up::KeyboardEnter(ke) => oneof::up::Is::from(encode_keyboard_enter(ke)),
             Up::Key(k) => oneof::up::Is::from(encode_key(*k)),
             Up::Leave => oneof::up::Is::from(pb::Leave::default()),
@@ -483,11 +584,10 @@ pub(crate) fn to_proto_up(v: &Up) -> pb::Up {
             Up::TextDelete(td) => oneof::up::Is::from(encode_text_delete(*td)),
             Up::Selection(s) => oneof::up::Is::from(encode_selection(s)),
             Up::Display(d) => oneof::up::Is::from(encode_display_wish(*d)),
-            Up::Watch(w) => oneof::up::Is::from(encode_watch(*w)),
-            Up::Unwatch => oneof::up::Is::from(pb::Unwatch::default()),
-            Up::Took(t) => oneof::up::Is::from(encode_took(*t)),
-            Up::Audio(a) => oneof::up::Is::from(encode_audio_wish(*a)),
-            Up::Mic(m) => oneof::up::Is::from(encode_mic_wish(*m)),
+            Up::Watch(w) => oneof::up::Is::from(encode_watch_state(*w)),
+            Up::Took(ver) => oneof::up::Is::from(encode_took(*ver)),
+            Up::Audio(w) => oneof::up::Is::Audio(encode_stream_wish(*w)),
+            Up::Mic(w) => oneof::up::Is::Mic(encode_stream_wish(*w)),
             Up::MicPacket(p) => oneof::up::Is::from(encode_audio_packet(p)),
             Up::Tablet(t) => oneof::up::Is::from(encode_tablet_frame(t)),
         }),

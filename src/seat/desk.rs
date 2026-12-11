@@ -10,8 +10,8 @@ use crate::audio::AudioCommand;
 use crate::backend::ClipboardSink;
 use crate::event::DesktopInput;
 use crate::protocol::{
-    AudioPacket, AudioWish, Capability, Codec, Cursor, DisplayWish, Down, Failure, Holds,
-    LaneOpening, MicWish, Open, SchemaDigest, Selection,
+    AudioPacket, Capability, Codec, Cursor, DisplayWish, Down, Failure, Holds, LaneOpening, Open,
+    SchemaDigest, Selection, StreamWish,
 };
 use crate::session::query::Snapshot;
 use crate::session::sender::{Lane, Writer};
@@ -239,7 +239,7 @@ impl Desk {
         }
     }
 
-    pub fn set_audio(&self, token: SeatToken, wish: AudioWish) {
+    pub fn set_audio(&self, token: SeatToken, wish: StreamWish) {
         let mut seat = self.seat.lock();
         if let Some(session) = seat.matching(token) {
             session.audio = wish;
@@ -247,7 +247,7 @@ impl Desk {
         }
     }
 
-    pub fn set_mic(&self, token: SeatToken, wish: MicWish) {
+    pub fn set_mic(&self, token: SeatToken, wish: StreamWish) {
         let mut seat = self.seat.lock();
         if let Some(session) = seat.matching(token) {
             session.mic = wish;
@@ -257,7 +257,7 @@ impl Desk {
 
     pub fn mic_packet(&self, token: SeatToken, packet: AudioPacket) {
         let seat = self.seat.lock();
-        if matches!(&*seat, Seat::Taken(s) if s.token == token && s.mic == MicWish::On) {
+        if matches!(&*seat, Seat::Taken(s) if s.token == token && s.mic == StreamWish::On) {
             self.push_audio(AudioCommand::MicPacket(token, packet));
         }
     }

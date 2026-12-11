@@ -19,19 +19,21 @@ use super::hid_tablet::{
     HID_FLAG_IN_RANGE, HID_FLAG_SECONDARY_BARREL_SWITCH, HID_FLAG_TIP_SWITCH, HID_REPORT_ID,
     HID_REPORT_LEN,
 };
-use super::input::{cg_scroll_phase, modifier_spec, utf16_chunks, MAX_UTF16_CHUNK};
+use super::input::{
+    cg_scroll_move_phase, cg_scroll_stop_phase, modifier_spec, utf16_chunks, MAX_UTF16_CHUNK,
+};
 use super::screen::{choose_best_mode, max_shape_for_modes, DisplayModeInfo};
 use super::tablet::{
     combine_button_mask, normalize_pressure, normalize_rotation, normalize_tilt,
     pose_to_quartz_point, tablet_button_bit, tool_pointer_types, CgEventTablet, PlannedTabletEvent,
-    TabletPose, TabletState, TABLET_BTN_STYLUS, TABLET_BTN_STYLUS2, TABLET_BTN_STYLUS3,
-    TABLET_BTN_TIP,
+    TabletState, TABLET_BTN_STYLUS, TABLET_BTN_STYLUS2, TABLET_BTN_STYLUS3, TABLET_BTN_TIP,
 };
 use super::{even_size, DisplayGeometry};
 use crate::keys::KeyUsage;
 use crate::protocol::{
-    ButtonState, DisplayWish, MimeType, Point, ScrollPhase, TabletButton, TabletButtonChange,
-    TabletFrame, TabletMotion, TabletProximityIn, TabletSample, TabletTip, TabletTool,
+    ButtonState, ContactPose, DisplayWish, HoverPose, MimeType, Point, ScrollMovePhase, ScrollStop,
+    TabletButton, TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose,
+    TabletPoses, TabletProximityIn, TabletTool, TabletUpdate,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -134,16 +136,18 @@ fn tablet_conversions_match_appkit_and_iollevent_specs() {
     );
 
     // Hover forces pressure to 0.0 in QuartzTabletPoint while keeping Z, tilt, rotation.
-    let pose = TabletPose {
-        x_fixed: 2560,
-        y_fixed: 5120,
-        pressure: 40_000,
-        distance: 12_345,
-        tilt_x_256: 30 * 256,
-        tilt_y_256: -15 * 256,
-        rotation_256: 180 * 256,
-    };
-    let hover = pose_to_quartz_point(pose, false, 0, retina_geom());
+    let hover_pose = TabletPose::Hover(
+        HoverPose::new(
+            Point::new(2560, 5120).unwrap(),
+            12_345,
+            30 * 256,
+            -15 * 256,
+            180 * 256,
+            0,
+        )
+        .unwrap(),
+    );
+    let hover = pose_to_quartz_point(&hover_pose, 0, retina_geom());
     assert_eq!(hover.pressure, 0.0);
     assert_eq!(hover.abs_z, 12_345);
     assert_eq!(hover.abs_x, 2560);
@@ -152,8 +156,20 @@ fn tablet_conversions_match_appkit_and_iollevent_specs() {
     assert!((hover.tilt_y + 0.25).abs() < 1e-9);
     assert!((hover.rotation - 180.0).abs() < 1e-9);
 
-    let contact = pose_to_quartz_point(pose, true, TABLET_BTN_STYLUS, retina_geom());
+    let contact_pose = TabletPose::Contact(
+        ContactPose::new(
+            Point::new(2560, 5120).unwrap(),
+            40_000,
+            30 * 256,
+            -15 * 256,
+            180 * 256,
+            0,
+        )
+        .unwrap(),
+    );
+    let contact = pose_to_quartz_point(&contact_pose, TABLET_BTN_STYLUS, retina_geom());
     assert!((contact.pressure - (40_000.0 / 65_535.0)).abs() < 1e-9);
+    assert_eq!(contact.abs_z, 0);
     assert_eq!(
         contact.buttons,
         i64::from(TABLET_BTN_TIP | TABLET_BTN_STYLUS)
@@ -338,22 +354,53 @@ fn hid_report_encoding_covers_pen_eraser_tilt_twist_and_out_of_range() {
 // CgEventTablet state machine transitions
 
 #[test]
-fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
+fn cgevent_tablet_lifecycle_coalesced_poses_hover_barrel_gesture_and_release() {
     let geom = retina_geom();
     let mut tab = CgEventTablet::new(std::ptr::null_mut());
     assert_eq!(tab.state(), TabletState::OutOfProximity);
 
-    // 1. ProximityIn (Pen)
-    let p_in = TabletSample::new(
-        Point::new(200 * 256, 400 * 256).unwrap(),
-        0,
-        5000,
-        15 * 256,
-        0,
-        45 * 256,
-        0,
-    )
-    .unwrap();
+    // 0. DoubleTap out of proximity sends synthetic ProximityIn + TabletPointer pulse + ProximityOut
+    //    without clicking at (0, 0), and leaves state OutOfProximity.
+    let evs = tab.plan_frame(&TabletFrame::Gesture(TabletGesture::DoubleTap), geom);
+    assert_eq!(evs.len(), 4);
+    assert!(matches!(
+        evs[0],
+        PlannedTabletEvent::Proximity {
+            enter: true,
+            tool: TabletTool::Pen,
+            ..
+        }
+    ));
+    assert!(matches!(
+        evs[1],
+        PlannedTabletEvent::TabletPointer { point } if point.buttons == i64::from(TABLET_BTN_STYLUS2)
+    ));
+    assert!(matches!(
+        evs[2],
+        PlannedTabletEvent::TabletPointer { point } if point.buttons == 0
+    ));
+    assert!(matches!(
+        evs[3],
+        PlannedTabletEvent::Proximity {
+            enter: false,
+            tool: TabletTool::Pen,
+            ..
+        }
+    ));
+    assert_eq!(tab.state(), TabletState::OutOfProximity);
+
+    // 1. ProximityIn (Pen hovering)
+    let p_in = TabletPose::Hover(
+        HoverPose::new(
+            Point::new(200 * 256, 400 * 256).unwrap(),
+            5000,
+            15 * 256,
+            0,
+            45 * 256,
+            0,
+        )
+        .unwrap(),
+    );
     let evs = tab.plan_frame(
         &TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Pen,
@@ -375,17 +422,41 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         PlannedTabletEvent::MousePoint { event_type, .. } if event_type == kCGEventMouseMoved
     ));
 
-    // 2. Hover Squeeze (Stylus) triggers right-click down + up cleanly.
-    let squeeze_dn = TabletMotion::new(
-        vec![],
-        None,
-        vec![TabletButtonChange {
+    // 1b. DoubleTap while hovering triggers a clean secondary-barrel click pulse.
+    let evs = tab.plan_frame(&TabletFrame::Gesture(TabletGesture::DoubleTap), geom);
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(
+        evs[0],
+        PlannedTabletEvent::MousePoint {
+            event_type,
+            mouse_button,
+            point,
+            ..
+        } if event_type == kCGEventOtherMouseDown
+            && mouse_button == kCGMouseButtonCenter
+            && point.buttons == i64::from(TABLET_BTN_STYLUS2)
+    ));
+    assert!(matches!(
+        evs[1],
+        PlannedTabletEvent::MousePoint {
+            event_type,
+            mouse_button,
+            point,
+            ..
+        } if event_type == kCGEventOtherMouseUp
+            && mouse_button == kCGMouseButtonCenter
+            && point.buttons == 0
+    ));
+
+    // 2. Hover Squeeze (Stylus) via TabletUpdate::Buttons triggers right-click down + up cleanly.
+    let squeeze_dn = TabletUpdate::Buttons(
+        TabletButtons::new(vec![TabletButtonChange {
             button: TabletButton::Stylus,
             state: ButtonState::Pressed,
-        }],
-    )
-    .unwrap();
-    let evs = tab.plan_frame(&TabletFrame::Motion(squeeze_dn), geom);
+        }])
+        .unwrap(),
+    );
+    let evs = tab.plan_frame(&TabletFrame::Update(squeeze_dn), geom);
     assert!(evs.iter().any(|e| matches!(
         e,
         PlannedTabletEvent::MousePoint {
@@ -395,16 +466,14 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         } if *event_type == kCGEventRightMouseDown && *mouse_button == kCGMouseButtonRight
     )));
 
-    let squeeze_up = TabletMotion::new(
-        vec![],
-        None,
-        vec![TabletButtonChange {
+    let squeeze_up = TabletUpdate::Buttons(
+        TabletButtons::new(vec![TabletButtonChange {
             button: TabletButton::Stylus,
             state: ButtonState::Released,
-        }],
-    )
-    .unwrap();
-    let evs = tab.plan_frame(&TabletFrame::Motion(squeeze_up), geom);
+        }])
+        .unwrap(),
+    );
+    let evs = tab.plan_frame(&TabletFrame::Update(squeeze_up), geom);
     assert!(evs.iter().any(|e| matches!(
         e,
         PlannedTabletEvent::MousePoint {
@@ -414,29 +483,31 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         } if *event_type == kCGEventRightMouseUp && *mouse_button == kCGMouseButtonRight
     )));
 
-    // 3. Coalesced hover sample (tilt changed) + tip-down final sample.
-    let s0 = TabletSample::new(
-        Point::new(210 * 256, 410 * 256).unwrap(),
-        0,
-        2000,
-        30 * 256,
-        10 * 256,
-        90 * 256,
-        0,
-    )
-    .unwrap();
-    let s1 = TabletSample::new(
-        Point::new(220 * 256, 420 * 256).unwrap(),
-        32_768,
-        0,
-        30 * 256,
-        10 * 256,
-        90 * 256,
-        4167,
-    )
-    .unwrap();
-    let down = TabletMotion::new(vec![s0, s1], Some(TabletTip::Down), vec![]).unwrap();
-    let evs = tab.plan_frame(&TabletFrame::Motion(down), geom);
+    // 3. Coalesced hover pose (tilt changed) + contact pose transitions Hover -> Contact cleanly.
+    let s0 = TabletPose::Hover(
+        HoverPose::new(
+            Point::new(210 * 256, 410 * 256).unwrap(),
+            2000,
+            30 * 256,
+            10 * 256,
+            90 * 256,
+            0,
+        )
+        .unwrap(),
+    );
+    let s1 = TabletPose::Contact(
+        ContactPose::new(
+            Point::new(220 * 256, 420 * 256).unwrap(),
+            32_768,
+            30 * 256,
+            10 * 256,
+            90 * 256,
+            4167,
+        )
+        .unwrap(),
+    );
+    let down = TabletUpdate::Poses(TabletPoses::new(vec![s0, s1], vec![]).unwrap());
+    let evs = tab.plan_frame(&TabletFrame::Update(down), geom);
     // Intermediate hover moved + standalone TabletPointer (because tilt/distance/roll changed) + LeftMouseDown.
     assert_eq!(evs.len(), 3);
     assert!(matches!(
@@ -462,34 +533,62 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         }
     }
 
-    // 4. Coalesced 2-sample drag preserves BOTH samples as LeftMouseDragged.
-    let d0 = TabletSample::new(
-        Point::new(230 * 256, 430 * 256).unwrap(),
-        45_000,
-        0,
-        30 * 256,
-        15 * 256,
-        100 * 256,
-        0,
-    )
-    .unwrap();
-    let d1 = TabletSample::new(
-        Point::new(240 * 256, 440 * 256).unwrap(),
-        65_535,
-        0,
-        30 * 256,
-        20 * 256,
-        110 * 256,
-        4167,
-    )
-    .unwrap();
-    let drag = TabletMotion::new(vec![d0, d1], None, vec![]).unwrap();
-    let evs = tab.plan_frame(&TabletFrame::Motion(drag), geom);
+    // 3b. DoubleTap during contact emits pure TabletPointer pulse (never disrupts active drag).
+    let evs = tab.plan_frame(&TabletFrame::Gesture(TabletGesture::DoubleTap), geom);
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(
+        evs[0],
+        PlannedTabletEvent::TabletPointer { point }
+            if point.buttons == i64::from(TABLET_BTN_TIP | TABLET_BTN_STYLUS2)
+    ));
+    assert!(matches!(
+        evs[1],
+        PlannedTabletEvent::TabletPointer { point } if point.buttons == i64::from(TABLET_BTN_TIP)
+    ));
+
+    // 4. Coalesced 2-pose drag preserves BOTH poses as LeftMouseDragged.
+    let d0 = TabletPose::Contact(
+        ContactPose::new(
+            Point::new(230 * 256, 430 * 256).unwrap(),
+            45_000,
+            30 * 256,
+            15 * 256,
+            100 * 256,
+            0,
+        )
+        .unwrap(),
+    );
+    let d1 = TabletPose::Contact(
+        ContactPose::new(
+            Point::new(240 * 256, 440 * 256).unwrap(),
+            65_535,
+            30 * 256,
+            20 * 256,
+            110 * 256,
+            4167,
+        )
+        .unwrap(),
+    );
+    let drag = TabletUpdate::Poses(TabletPoses::new(vec![d0, d1], vec![]).unwrap());
+    let evs = tab.plan_frame(&TabletFrame::Update(drag), geom);
     assert_eq!(evs.len(), 2);
     assert!(evs.iter().all(|e| matches!(
         e,
         PlannedTabletEvent::MousePoint { event_type, .. } if *event_type == kCGEventLeftMouseDragged
     )));
+
+    // 4b. Mid-batch Contact -> Hover -> Contact transitions emit LeftMouseUp then LeftMouseDown.
+    let lift_recontact = TabletUpdate::Poses(TabletPoses::new(vec![s0, s1], vec![]).unwrap());
+    let evs = tab.plan_frame(&TabletFrame::Update(lift_recontact), geom);
+    assert_eq!(evs.len(), 2);
+    assert!(matches!(
+        evs[0],
+        PlannedTabletEvent::MousePoint { event_type, .. } if event_type == kCGEventLeftMouseUp
+    ));
+    assert!(matches!(
+        evs[1],
+        PlannedTabletEvent::MousePoint { event_type, .. } if event_type == kCGEventLeftMouseDown
+    ));
 
     // 5. ProximityOut while tip is STILL down emits LeftMouseUp THEN Proximity(enter=false).
     let evs = tab.plan_frame(&TabletFrame::ProximityOut, geom);
@@ -511,8 +610,8 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
     // 6. Duplicate ProximityOut is a no-op.
     assert!(tab.plan_frame(&TabletFrame::ProximityOut, geom).is_empty());
 
-    // 7. Hover Stylus2 triggers middle click, and tool switch Pen -> Eraser while tip down
-    //    cleanly releases tip + middle button + old tool before entering Eraser proximity.
+    // 7. Hover Stylus2 triggers middle click, and tool switch Pen -> Eraser (entering directly in
+    //    Contact) cleanly releases tip + middle button + old tool before entering Eraser with LeftMouseDown.
     let _ = tab.plan_frame(
         &TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Pen,
@@ -520,16 +619,14 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         }),
         geom,
     );
-    let s2_dn = TabletMotion::new(
-        vec![],
-        None,
-        vec![TabletButtonChange {
+    let s2_dn = TabletUpdate::Buttons(
+        TabletButtons::new(vec![TabletButtonChange {
             button: TabletButton::Stylus2,
             state: ButtonState::Pressed,
-        }],
-    )
-    .unwrap();
-    let evs = tab.plan_frame(&TabletFrame::Motion(s2_dn), geom);
+        }])
+        .unwrap(),
+    );
+    let evs = tab.plan_frame(&TabletFrame::Update(s2_dn), geom);
     assert!(evs.iter().any(|e| matches!(
         e,
         PlannedTabletEvent::MousePoint {
@@ -539,14 +636,14 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
         } if *event_type == kCGEventOtherMouseDown && *mouse_button == kCGMouseButtonCenter
     )));
 
-    let tip_dn = TabletMotion::new(vec![], Some(TabletTip::Down), vec![]).unwrap();
-    let _ = tab.plan_frame(&TabletFrame::Motion(tip_dn), geom);
+    let tip_dn = TabletUpdate::Poses(TabletPoses::new(vec![s1], vec![]).unwrap());
+    let _ = tab.plan_frame(&TabletFrame::Update(tip_dn), geom);
 
-    // Switch tool directly to Eraser without explicit ProximityOut.
+    // Switch tool directly to Eraser in Contact without explicit ProximityOut.
     let evs = tab.plan_frame(
         &TabletFrame::ProximityIn(TabletProximityIn {
             tool: TabletTool::Eraser,
-            pose: p_in,
+            pose: s1,
         }),
         geom,
     );
@@ -581,7 +678,7 @@ fn cgevent_tablet_lifecycle_coalesced_samples_hover_barrel_and_release() {
     ));
     assert!(matches!(
         evs[4],
-        PlannedTabletEvent::MousePoint { event_type, .. } if event_type == kCGEventMouseMoved
+        PlannedTabletEvent::MousePoint { event_type, .. } if event_type == kCGEventLeftMouseDown
     ));
 }
 
@@ -725,10 +822,10 @@ fn modifiers_and_scroll_phases_match_sdk_constants() {
     }
     assert!(modifier_spec(KeyUsage::KeyA).is_none());
 
-    assert_eq!(cg_scroll_phase(ScrollPhase::Began), 1);
-    assert_eq!(cg_scroll_phase(ScrollPhase::Changed), 2);
-    assert_eq!(cg_scroll_phase(ScrollPhase::Ended), 4);
-    assert_eq!(cg_scroll_phase(ScrollPhase::Cancelled), 8);
+    assert_eq!(cg_scroll_move_phase(ScrollMovePhase::Began), 1);
+    assert_eq!(cg_scroll_move_phase(ScrollMovePhase::Changed), 2);
+    assert_eq!(cg_scroll_stop_phase(ScrollStop::Ended), 4);
+    assert_eq!(cg_scroll_stop_phase(ScrollStop::Cancelled), 8);
 }
 
 #[test]

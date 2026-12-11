@@ -11,6 +11,7 @@ import SkiffView
 import SkiffWire
 import SwiftUI
 import Synchronization
+import UIKit
 
 @main
 struct SkiffApp: App {
@@ -85,13 +86,29 @@ private struct DeskView: View {
     let folder: String
     let mounter: URL?
     @State private var connection = Connection<SocketTransport>.asleep
-    @State private var screenController = SkiffScreenController()
+    @State private var screenController: SkiffScreenController
+    @State private var surface: SurfaceState
     @State private var graceTask: Task<Void, Never>?
     @State private var reconnectTask: Task<Void, Never>?
     @State private var connectTask: Task<Void, Never>?
     @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
+
+    init(folder: String, mounter: URL?) {
+        self.folder = folder
+        self.mounter = mounter
+        let controller = SkiffScreenController()
+        _screenController = State(initialValue: controller)
+        _surface = State(
+            initialValue: SurfaceState(
+                onPushClipboard: { text in
+                    controller.pushClipboardText(text)
+                },
+                onOpenExternal: { url in
+                    UIApplication.shared.open(url)
+                }))
+    }
 
     private var activeSession: SessionAttachment? {
         guard let transport = connection.heldSession else { return nil }
@@ -107,24 +124,33 @@ private struct DeskView: View {
     }
 
     var body: some View {
-        ZStack {
-            // Single lifetime ScreenView: keeps the last frame natively dimmed while reconnecting.
-            SkiffScreen(session: activeSession, controller: screenController)
-                .ignoresSafeArea()
+        GeometryReader { proxy in
+            let size = proxy.size
+            let desktopWidth = surface.desktopWidth(in: size)
 
-            if let fault = connection.prolongedTransientFault {
-                transientNotice(fault)
-            } else {
-                switch connection {
-                case .asleep, .on, .resting:
-                    EmptyView()
-                case .reaching, .waiting:
-                    Reaching()
-                case .stuck(let stuck):
-                    notice(stuck)
+            ZStack(alignment: .topLeading) {
+                // Single lifetime ScreenView: ALWAYS mounted in the exact same structural identity
+                // position across .hidden / .collapsed / .split / .sheet so SkiffViewController
+                // is never dismantled or recreated. Keeps the last frame natively dimmed while
+                // reconnecting.
+                SkiffScreen(session: activeSession, controller: screenController)
+                    .frame(width: desktopWidth, height: size.height)
+                    .transaction { $0.animation = nil }
+
+                connectionOverlay
+                    .frame(width: desktopWidth, height: size.height)
+
+                if size.width > 0, size.height > 0 {
+                    SurfaceOverlayLayer(
+                        surface: surface,
+                        containerSize: size,
+                        safeAreaInsets: proxy.safeAreaInsets)
                 }
             }
+            .frame(width: size.width, height: size.height)
+            .coordinateSpace(name: SurfaceLayout.coordinateSpaceName)
         }
+        .ignoresSafeArea()
         .onChange(of: phase, initial: true) { _, now in
             switch now {
             case .active:
@@ -145,9 +171,30 @@ private struct DeskView: View {
             // Screen locked: tear down sockets & IOSurface immediately for zero overnight power.
             sleepNow()
         }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)
+        ) { _ in
+            guard phase == .active else { return }
+            surface.handlePasteboardChanged()
+        }
         .task(id: phase == .active && connection.needsSignals) {
             guard phase == .active, connection.needsSignals else { return }
             for await _ in Signals.of(folder: folder) { happen(.changed) }
+        }
+    }
+
+    @ViewBuilder private var connectionOverlay: some View {
+        if let fault = connection.prolongedTransientFault {
+            transientNotice(fault)
+        } else {
+            switch connection {
+            case .asleep, .on, .resting:
+                EmptyView()
+            case .reaching, .waiting:
+                Reaching()
+            case .stuck(let stuck):
+                notice(stuck)
+            }
         }
     }
 
@@ -322,9 +369,18 @@ private struct DeskView: View {
 
     private func handleEvent(_ event: ViewerEvent) {
         switch event {
-        case .open(let link):
-            if let url = URL(string: link.url) {
-                UIApplication.shared.open(url)
+        case .open(let target):
+            switch target {
+            case .external(let url):
+                if let foundationURL = url.foundationURL {
+                    UIApplication.shared.open(foundationURL)
+                }
+            case .surface(.show(let url)):
+                if let foundationURL = url.foundationURL {
+                    surface.open(foundationURL)
+                }
+            case .surface(.dismiss):
+                surface.dismiss()
             }
         }
     }

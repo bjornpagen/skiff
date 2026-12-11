@@ -4,10 +4,10 @@ use super::{access, envelope, headers, http, lane, session, ssh, ws, Flags, FLAG
 use crate::protocol::{
     decode_from_page, decode_to_page, encode_down, encode_frame, encode_from_page,
     encode_lane_opening, encode_to_page, encode_up, encode_varint, read_frame, write_frame,
-    AudioChannels, AudioPacket, AudioSamples, AudioStatus, AudioWish, Capability, Codec, Coding,
-    Cursor, Down, Ended, Failure, Frame, FromPage, Holds, LaneOpening, Link, MicWish, MimeType,
-    Open, ProtocolError, RelayEnded, Representation, SchemaDigest, Selection, TabletFrame, ToPage,
-    Took, Up, WireMessage, MAX_MESSAGE,
+    AudioChannels, AudioPacket, AudioSamples, AudioStatus, Capability, Codec, Coding, Cursor, Down,
+    Ended, Failure, Frame, FromPage, Holds, LaneOpening, MimeType, Open, OpenTarget, ProtocolError,
+    RelayEnded, Representation, SchemaDigest, Selection, StreamWish, SurfaceAction, TabletFrame,
+    ToPage, Up, Url, WatchState, WireMessage, MAX_MESSAGE,
 };
 use crate::xorshift::Xorshift;
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -585,20 +585,12 @@ async fn e2e_handshake_lane_frames_and_took() {
 
     // 1-frame gate: only f1 arrives until Took(1) is sent.
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f1));
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 1 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 1 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(1))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(1));
 
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f2));
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 2 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 2 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(2))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(2));
 
     ws.send_close().await;
     let end = h.ended("session end").await;
@@ -671,16 +663,16 @@ async fn e2e_audio_flows_unobstructed_while_video_frame_is_in_flight() {
     }
 
     let up_msgs = vec![
-        Up::Audio(AudioWish::On),
-        Up::Mic(MicWish::On),
+        Up::Audio(StreamWish::On),
+        Up::Mic(StreamWish::On),
         Up::MicPacket(sample_audio(2_000, AudioSamples::Ms20, AudioChannels::Mono)),
         Up::MicPacket(sample_audio(
             22_000,
             AudioSamples::Ms20,
             AudioChannels::Mono,
         )),
-        Up::Mic(MicWish::Off),
-        Up::Audio(AudioWish::Off),
+        Up::Mic(StreamWish::Off),
+        Up::Audio(StreamWish::Off),
     ];
     for msg in &up_msgs {
         ws.send_from_page(&FromPage::Up(msg.clone())).await;
@@ -690,12 +682,8 @@ async fn e2e_audio_flows_unobstructed_while_video_frame_is_in_flight() {
     }
 
     // Now release the 1-frame gate: f2 arrives immediately after Took(10).
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 10 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 10 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(10))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(10));
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f2));
 
     ws.send_close().await;
@@ -724,19 +712,15 @@ async fn e2e_stale_took_after_lane_eof_does_not_fail_session() {
     let f1 = sample_frame(1, Coding::Key);
     write_framed_msg(&mut lane1, &f1).await;
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f1));
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 1 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 1 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(1))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(1));
 
     drop(lane1);
     assert_eq!(ws.recv_to_page().await, ToPage::LaneEnded);
 
     // Send stale Took messages while Lane::Closed — must forward cleanly without closing session!
     for stale in [1u32, 999u32] {
-        let up = Up::Took(Took { version: stale });
+        let up = Up::Took(stale);
         ws.send_from_page(&FromPage::Up(up.clone())).await;
         assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, up);
     }
@@ -757,23 +741,15 @@ async fn e2e_stale_took_after_lane_eof_does_not_fail_session() {
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f2));
 
     // Mismatched Took(1) while waiting for Took(2): forwarded, does not fail, does not unlock f3.
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 1 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 1 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(1))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(1));
     let ping_down = Down::AudioStatus(AudioStatus::Off);
     write_framed_msg(&mut h.control_tx, &ping_down).await;
     assert_eq!(ws.recv_to_page().await, ToPage::Down(ping_down));
 
     // Matching Took(2) unlocks f3.
-    ws.send_from_page(&FromPage::Up(Up::Took(Took { version: 2 })))
-        .await;
-    assert_eq!(
-        read_framed_msg::<Up>(&mut h.control_rx).await,
-        Up::Took(Took { version: 2 })
-    );
+    ws.send_from_page(&FromPage::Up(Up::Took(2))).await;
+    assert_eq!(read_framed_msg::<Up>(&mut h.control_rx).await, Up::Took(2));
     assert_eq!(ws.recv_to_page().await, ToPage::Frame(f3));
 
     ws.send_close().await;
@@ -816,14 +792,19 @@ async fn e2e_invalid_protobuf_and_unknown_fields_refused_cleanly() {
     append_varint_field(1, 5, &mut unknown_took_inner);
     append_varint_field(99, 1, &mut unknown_took_inner);
     let mut up_unknown_took = Vec::new();
-    append_len_field(11, &unknown_took_inner, &mut up_unknown_took);
+    append_len_field(10, &unknown_took_inner, &mut up_unknown_took);
     let mut from_page_unknown_took = Vec::new();
     append_len_field(1, &up_unknown_took, &mut from_page_unknown_took);
 
     let mut up_empty_took = Vec::new();
-    append_len_field(11, &[], &mut up_empty_took);
+    append_len_field(10, &[], &mut up_empty_took);
     let mut from_page_empty_took = Vec::new();
     append_len_field(1, &up_empty_took, &mut from_page_empty_took);
+
+    let mut up_unknown_audio_enum = Vec::new();
+    append_varint_field(11, 99, &mut up_unknown_audio_enum);
+    let mut from_page_unknown_audio_enum = Vec::new();
+    append_len_field(1, &up_unknown_audio_enum, &mut from_page_unknown_audio_enum);
 
     let mut bad_lane_unknown = valid_open_lane.clone();
     append_varint_field(99, 1, &mut bad_lane_unknown);
@@ -853,6 +834,10 @@ async fn e2e_invalid_protobuf_and_unknown_fields_refused_cleanly() {
         (
             "missing_took_version",
             BadInput::Binary(from_page_empty_took),
+        ),
+        (
+            "unknown_stream_wish_enum",
+            BadInput::Binary(from_page_unknown_audio_enum),
         ),
         (
             "unknown_lane_opening_field",
@@ -1162,13 +1147,10 @@ async fn lane_is_backpressured_while_video_frame_in_flight_and_audio_flows() {
     // Sending Took(1) unblocks lane reads, completes the stalled writer, and delivers big_f2.
     says_tx
         .send(Ok(Message::Binary(
-            encode_from_page(&FromPage::Up(Up::Took(Took { version: 1 }))).into(),
+            encode_from_page(&FromPage::Up(Up::Took(1))).into(),
         )))
         .unwrap();
-    assert_eq!(
-        read_framed_msg::<Up>(&mut control_rx).await,
-        Up::Took(Took { version: 1 })
-    );
+    assert_eq!(read_framed_msg::<Up>(&mut control_rx).await, Up::Took(1));
     let Message::Binary(m2) = page_rx.recv().await.unwrap() else {
         panic!("expected frame 2");
     };
@@ -1463,7 +1445,10 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
         Down::LaneAttached,
         Down::Cursor(Cursor::Hidden),
         Down::Selection(selection),
-        Down::Link(Link::parse("https://example.com/path").unwrap()),
+        Down::OpenTarget(OpenTarget::External(
+            Url::parse("https://example.com/path").unwrap(),
+        )),
+        Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Dismiss)),
         Down::Ended(Ended::Displaced),
         Down::Ended(Ended::Refused(Failure::new("bad input").unwrap())),
         Down::Audio(sample_audio(42, AudioSamples::Ms20, AudioChannels::Stereo)),
@@ -1479,7 +1464,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
             Down::LaneAttached
             | Down::Cursor(_)
             | Down::Selection(_)
-            | Down::Link(_)
+            | Down::OpenTarget(_)
             | Down::Audio(_)
             | Down::AudioStatus(_)
             | Down::MicStatus(_) => assert_eq!(kind, envelope::DownKind::Other),
@@ -1507,9 +1492,10 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
     // Verify FromPage parsing agrees with `decode_from_page` for Up::Took, audio Up, Tablet, and OpenLane.
     let (cap, _) = sample_open();
     let from_pages = [
-        FromPage::Up(Up::Took(Took { version: 77 })),
-        FromPage::Up(Up::Audio(AudioWish::On)),
-        FromPage::Up(Up::Mic(MicWish::Off)),
+        FromPage::Up(Up::Watch(WatchState::Off)),
+        FromPage::Up(Up::Took(77)),
+        FromPage::Up(Up::Audio(StreamWish::On)),
+        FromPage::Up(Up::Mic(StreamWish::Off)),
         FromPage::Up(Up::MicPacket(sample_audio(
             99,
             AudioSamples::Ms10,
@@ -1528,7 +1514,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
             (envelope::PageFrame::Up { raw, took }, FromPage::Up(up)) => {
                 assert_eq!(raw, encode_up(&up).as_slice());
                 match up {
-                    Up::Took(t) => assert_eq!(took, Some(t.version)),
+                    Up::Took(ver) => assert_eq!(took, Some(ver)),
                     Up::Pointer(_)
                     | Up::KeyboardEnter(_)
                     | Up::Key(_)
@@ -1538,7 +1524,6 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
                     | Up::Selection(_)
                     | Up::Display(_)
                     | Up::Watch(_)
-                    | Up::Unwatch
                     | Up::Audio(_)
                     | Up::Mic(_)
                     | Up::MicPacket(_)
@@ -1582,11 +1567,11 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
         Err(crate::protocol::ProtocolError::WireDecode(_))
     ));
 
-    // Overflowing u32 took.version inside FromPage -> Up -> Took.
+    // Overflowing u32 took.version inside FromPage -> Up -> Took (field 10).
     let mut overflow_took = Vec::new();
     append_varint_field(1, u64::from(u32::MAX) + 1, &mut overflow_took);
     let mut up_took = Vec::new();
-    append_len_field(11, &overflow_took, &mut up_took);
+    append_len_field(10, &overflow_took, &mut up_took);
     let mut from_page_took = Vec::new();
     append_len_field(1, &up_took, &mut from_page_took);
     assert!(matches!(

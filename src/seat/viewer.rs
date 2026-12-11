@@ -48,7 +48,7 @@ pub fn reattached(viewer: Viewer, holds: Holds) -> Viewer {
     }
 }
 
-/// `Up::Unwatch`: stops watching while keeping the latest frame version decoded/sent.
+/// `Up::Watch(WatchState::Off)`: stops watching while keeping the latest frame version decoded/sent.
 pub fn stopped(viewer: Viewer) -> Viewer {
     match viewer {
         Viewer::Started { through } => Viewer::NotWatching(Holds::Through(through)),
@@ -57,8 +57,8 @@ pub fn stopped(viewer: Viewer) -> Viewer {
     }
 }
 
-/// `Up::Watch(holds)`: transitions from **every** state (including `Promised` and
-/// `Started`) to `Watching(holds)`.
+/// `Up::Watch(WatchState::Watching(holds))`: transitions from **every** state (including `Promised`
+/// and `Started`) to `Watching(holds)`.
 ///
 /// If an encode job was in flight while `Viewer` was `Promised(v0)` and `Watch(Holds::Nothing)`
 /// arrives mid-encode (even if a second keyframe `v1` is immediately planned under 2-slot
