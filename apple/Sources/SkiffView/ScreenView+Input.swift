@@ -89,7 +89,8 @@
             keyBarControl.addTarget(
                 self, action: #selector(toggleKeyBar), for: .primaryActionTriggered)
 
-            controlStack.axis = .horizontal
+            controlStack.axis = .vertical
+            controlStack.alignment = .trailing
             controlStack.spacing = UIStackView.spacingUseSystem
             controlStack.translatesAutoresizingMaskIntoConstraints = false
             addSubview(controlStack)
