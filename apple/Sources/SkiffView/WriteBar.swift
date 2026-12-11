@@ -1,17 +1,59 @@
-// Compact floating Liquid-Glass prompt bar for native Apple Pencil Scribble (and optional
-// finger editing / dictation) aimed at terminal sessions such as Claude Code CLI.
+// Ergonomic floating Liquid-Glass Write Pad for native Apple Pencil Scribble aimed at terminal
+// sessions such as Claude Code CLI.
 //
-// Deliberately avoids calling `becomeFirstResponder()` when opened so Apple Pencil Scribble
-// engages directly on the `UITextView` without popping up the full-width iPadOS software keyboard.
+// Zero Send button: Squeeze Pencil Pro to open, write & scratch-out naturally with Apple Pencil
+// Scribble, then Squeeze again to send (+ Enter) and close (or Squeeze while empty / tap ✕ to
+// close without sending). Floats comfortably up from the bottom edge leaving palm-resting room
+// below, and drags vertically via its top grab handle.
 #if canImport(UIKit)
     import UIKit
 
     @MainActor
-    final class WriteBar: UIVisualEffectView, UITextViewDelegate {
+    final class WriteBar: UIVisualEffectView, UITextViewDelegate, UIScribbleInteractionDelegate {
         static let maxWidth: CGFloat = 640
-        private static let minTextHeight: CGFloat = 42
-        private static let maxTextHeight: CGFloat = 120
+        private static let headerHeight: CGFloat = 44
+        private static let minTextHeight: CGFloat = 112
+        private static let maxTextHeight: CGFloat = 180
         private static let cornerRadius: CGFloat = 24
+        private static let scribbleFlushGrace: Duration = .milliseconds(350)
+
+        private final class NoScribbleView: UIView, UIScribbleInteractionDelegate {
+            override init(frame: CGRect) {
+                super.init(frame: frame)
+                addInteraction(UIScribbleInteraction(delegate: self))
+            }
+
+            @available(*, unavailable)
+            required init?(coder: NSCoder) {
+                fatalError("NoScribbleView is constructed programmatically")
+            }
+
+            func scribbleInteraction(
+                _ interaction: UIScribbleInteraction,
+                shouldBeginAt location: CGPoint
+            ) -> Bool {
+                false
+            }
+        }
+
+        private final class NoScribbleButton: UIButton, UIScribbleInteractionDelegate {
+            override init(frame: CGRect) {
+                super.init(frame: frame)
+                addInteraction(UIScribbleInteraction(delegate: self))
+            }
+
+            @available(*, unavailable)
+            required init?(coder: NSCoder) {
+                fatalError("NoScribbleButton is constructed programmatically")
+            }
+
+            func scribbleInteraction(
+                _ interaction: UIScribbleInteraction,
+                shouldBeginAt location: CGPoint
+            ) -> Bool {
+                false
+            }
+        }
 
         private final class PromptTextView: UITextView {
             var onSendShortcut: (() -> Void)?
@@ -49,14 +91,22 @@
             }
         }
 
+        private let headerView = NoScribbleView()
+        private let hintLabel = UILabel()
+        private let grabHandle = UIView()
+        private let separator = UIView()
         private let textView = PromptTextView()
         private let placeholderLabel = UILabel()
-        private let sendButton = UIButton(configuration: .plain())
-        private let dismissButton = UIButton(configuration: .plain())
+        private let dismissButton = NoScribbleButton(configuration: .plain())
         private var textHeightConstraint: NSLayoutConstraint?
+
+        private var isScribbleWriting = false
+        private var lastScribbleFinish: ContinuousClock.Instant?
+        private var pendingFlushTask: Task<Void, Never>?
 
         private let onSend: (String) -> Void
         private let onDismiss: () -> Void
+        private let onDragDelta: (CGFloat) -> Void
 
         var isEditing: Bool {
             textView.isFirstResponder
@@ -68,10 +118,12 @@
 
         init(
             onSend: @escaping (String) -> Void,
-            onDismiss: @escaping () -> Void
+            onDismiss: @escaping () -> Void,
+            onDragDelta: @escaping (CGFloat) -> Void = { _ in }
         ) {
             self.onSend = onSend
             self.onDismiss = onDismiss
+            self.onDragDelta = onDragDelta
             let glass = UIGlassEffect()
             glass.isInteractive = true
             super.init(effect: glass)
@@ -80,15 +132,20 @@
             layer.cornerCurve = .continuous
             clipsToBounds = true
 
+            configureHeader()
             configureTextView()
-            configureButtons()
+            configureDismissButton()
             installLayout()
-            updateHeightAndButtons()
+            updateHeightAndHints()
         }
 
         @available(*, unavailable)
         required init?(coder: NSCoder) {
             fatalError("WriteBar is constructed programmatically")
+        }
+
+        isolated deinit {
+            pendingFlushTask?.cancel()
         }
 
         override func layoutSubviews() {
@@ -98,12 +155,75 @@
 
         /// Ends any active first-responder editing while preserving draft text.
         func finishEditing() {
+            pendingFlushTask?.cancel()
+            pendingFlushTask = nil
             if textView.isFirstResponder {
                 textView.resignFirstResponder()
             }
         }
 
+        /// Apple Pencil Pro Squeeze while the Write Pad is visible:
+        /// - If text is present (or Scribble just finished a stroke): flush & send (+ Enter) and close.
+        /// - If the buffer is empty: close cleanly.
+        func handleSqueeze() {
+            pendingFlushTask?.cancel()
+            pendingFlushTask = nil
+
+            let mayHavePendingScribble = hasRecentScribbleActivity()
+            if textView.markedTextRange != nil {
+                textView.unmarkText()
+            }
+            if textView.isFirstResponder {
+                textView.resignFirstResponder()
+            }
+
+            if flushAndDeliverIfNonEmpty() {
+                return
+            }
+
+            if mayHavePendingScribble {
+                // User squeezed immediately after lifting the Pencil from the last word; give
+                // iPadOS Scribble one short async turn to commit recognized text before deciding.
+                pendingFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled, let self else { return }
+                    self.pendingFlushTask = nil
+                    if !self.flushAndDeliverIfNonEmpty() {
+                        self.dismissTapped()
+                    }
+                }
+                return
+            }
+
+            dismissTapped()
+        }
+
         // MARK: Configuration
+
+        private func configureHeader() {
+            headerView.backgroundColor = .clear
+            headerView.translatesAutoresizingMaskIntoConstraints = false
+
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(headerDragged(_:)))
+            pan.allowedTouchTypes = [
+                NSNumber(value: UITouch.TouchType.direct.rawValue),
+                NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            ]
+            headerView.addGestureRecognizer(pan)
+
+            hintLabel.font = .systemFont(ofSize: 13, weight: .medium)
+            hintLabel.isUserInteractionEnabled = false
+            hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            grabHandle.backgroundColor = .tertiaryLabel
+            grabHandle.layer.cornerRadius = 2.25
+            grabHandle.isUserInteractionEnabled = false
+            grabHandle.translatesAutoresizingMaskIntoConstraints = false
+
+            separator.backgroundColor = .separator.withAlphaComponent(0.35)
+            separator.isUserInteractionEnabled = false
+            separator.translatesAutoresizingMaskIntoConstraints = false
+        }
 
         private func configureTextView() {
             let bodyFont = UIFont.preferredFont(forTextStyle: .body)
@@ -114,7 +234,7 @@
             textView.font = bodyFont
             textView.adjustsFontForContentSizeCategory = true
             textView.textColor = .label
-            textView.textContainerInset = UIEdgeInsets(top: 10, left: 4, bottom: 10, right: 4)
+            textView.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 16, right: 16)
             textView.textContainer.lineFragmentPadding = 0
             textView.autocorrectionType = .no
             textView.autocapitalizationType = .none
@@ -127,6 +247,7 @@
             textView.delegate = self
             textView.accessibilityLabel = "Write terminal prompt"
             textView.translatesAutoresizingMaskIntoConstraints = false
+            textView.addInteraction(UIScribbleInteraction(delegate: self))
             textView.onSendShortcut = { [weak self] in self?.submitIfNonEmpty() }
             textView.onDismissShortcut = { [weak self] in self?.dismissTapped() }
 
@@ -138,20 +259,7 @@
             placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
         }
 
-        private func configureButtons() {
-            var sendConfig = UIButton.Configuration.plain()
-            sendConfig.image = UIImage(
-                systemName: "arrow.up.circle.fill",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .semibold))
-            sendConfig.baseForegroundColor = .tintColor
-            sendConfig.contentInsets = .zero
-            sendButton.configuration = sendConfig
-            sendButton.accessibilityLabel = "Send to terminal"
-            sendButton.translatesAutoresizingMaskIntoConstraints = false
-            sendButton.addAction(
-                UIAction { [weak self] _ in self?.submitIfNonEmpty() },
-                for: .touchUpInside)
-
+        private func configureDismissButton() {
             var dismissConfig = UIButton.Configuration.plain()
             dismissConfig.image = UIImage(
                 systemName: "xmark",
@@ -159,7 +267,7 @@
             dismissConfig.baseForegroundColor = .secondaryLabel
             dismissConfig.contentInsets = .zero
             dismissButton.configuration = dismissConfig
-            dismissButton.accessibilityLabel = "Close write bar"
+            dismissButton.accessibilityLabel = "Close write pad"
             dismissButton.translatesAutoresizingMaskIntoConstraints = false
             dismissButton.addAction(
                 UIAction { [weak self] _ in self?.dismissTapped() },
@@ -167,54 +275,96 @@
         }
 
         private func installLayout() {
+            contentView.addSubview(headerView)
+            contentView.addSubview(separator)
             contentView.addSubview(textView)
             contentView.addSubview(placeholderLabel)
-            contentView.addSubview(sendButton)
-            contentView.addSubview(dismissButton)
+
+            headerView.addSubview(hintLabel)
+            headerView.addSubview(grabHandle)
+            headerView.addSubview(dismissButton)
 
             let heightConstraint = textView.heightAnchor.constraint(
                 equalToConstant: Self.minTextHeight)
             textHeightConstraint = heightConstraint
 
             NSLayoutConstraint.activate([
-                textView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
-                textView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
-                textView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+                headerView.topAnchor.constraint(equalTo: contentView.topAnchor),
+                headerView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                headerView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                headerView.heightAnchor.constraint(equalToConstant: Self.headerHeight),
+
+                hintLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
+                hintLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+                hintLabel.trailingAnchor.constraint(
+                    lessThanOrEqualTo: grabHandle.leadingAnchor, constant: -10),
+
+                grabHandle.centerXAnchor.constraint(equalTo: headerView.centerXAnchor),
+                grabHandle.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+                grabHandle.widthAnchor.constraint(equalToConstant: 36),
+                grabHandle.heightAnchor.constraint(equalToConstant: 4.5),
+
+                dismissButton.trailingAnchor.constraint(
+                    equalTo: headerView.trailingAnchor, constant: -4),
+                dismissButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+                dismissButton.widthAnchor.constraint(equalToConstant: 44),
+                dismissButton.heightAnchor.constraint(equalToConstant: 44),
+
+                separator.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+                separator.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                separator.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                separator.heightAnchor.constraint(equalToConstant: 0.5),
+
+                textView.topAnchor.constraint(equalTo: separator.bottomAnchor),
+                textView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                textView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                textView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
                 heightConstraint,
 
-                placeholderLabel.topAnchor.constraint(equalTo: textView.topAnchor, constant: 10),
+                placeholderLabel.topAnchor.constraint(equalTo: textView.topAnchor, constant: 12),
                 placeholderLabel.leadingAnchor.constraint(
-                    equalTo: textView.leadingAnchor, constant: 4),
+                    equalTo: textView.leadingAnchor, constant: 16),
                 placeholderLabel.trailingAnchor.constraint(
-                    lessThanOrEqualTo: textView.trailingAnchor, constant: -4),
-
-                sendButton.leadingAnchor.constraint(
-                    equalTo: textView.trailingAnchor, constant: 6),
-                sendButton.bottomAnchor.constraint(
-                    equalTo: contentView.bottomAnchor, constant: -6),
-                sendButton.widthAnchor.constraint(equalToConstant: 40),
-                sendButton.heightAnchor.constraint(equalToConstant: Self.minTextHeight),
-
-                dismissButton.leadingAnchor.constraint(
-                    equalTo: sendButton.trailingAnchor, constant: 2),
-                dismissButton.trailingAnchor.constraint(
-                    equalTo: contentView.trailingAnchor, constant: -8),
-                dismissButton.bottomAnchor.constraint(
-                    equalTo: contentView.bottomAnchor, constant: -6),
-                dismissButton.widthAnchor.constraint(equalToConstant: 36),
-                dismissButton.heightAnchor.constraint(equalToConstant: Self.minTextHeight),
+                    lessThanOrEqualTo: textView.trailingAnchor, constant: -16),
             ])
+        }
+
+        // MARK: Header drag
+
+        @objc private func headerDragged(_ pan: UIPanGestureRecognizer) {
+            guard pan.state == .changed || pan.state == .ended else { return }
+            let delta = pan.translation(in: superview)
+            pan.setTranslation(.zero, in: superview)
+            if delta.y != 0 {
+                onDragDelta(delta.y)
+            }
+        }
+
+        // MARK: UIScribbleInteractionDelegate (on textView)
+
+        func scribbleInteractionWillBeginWriting(_ interaction: UIScribbleInteraction) {
+            isScribbleWriting = true
+            updateHeightAndHints()
+        }
+
+        func scribbleInteractionDidFinishWriting(_ interaction: UIScribbleInteraction) {
+            isScribbleWriting = false
+            lastScribbleFinish = ContinuousClock.now
+            updateHeightAndHints()
         }
 
         // MARK: UITextViewDelegate & actions
 
         func textViewDidChange(_ textView: UITextView) {
-            updateHeightAndButtons()
+            updateHeightAndHints()
         }
 
-        private func updateHeightAndButtons() {
-            placeholderLabel.isHidden = !(textView.text ?? "").isEmpty
-            sendButton.isEnabled = hasSendableText
+        private func updateHeightAndHints() {
+            let empty = (textView.text ?? "").isEmpty
+            let readyToSend = hasSendableText || isScribbleWriting
+            placeholderLabel.isHidden = !empty || isScribbleWriting
+            hintLabel.text = readyToSend ? "Squeeze to send ↵" : "Squeeze to close"
+            hintLabel.textColor = readyToSend ? .tintColor : .secondaryLabel
             updateTextHeight()
         }
 
@@ -234,15 +384,41 @@
             }
         }
 
+        private func hasRecentScribbleActivity() -> Bool {
+            if isScribbleWriting { return true }
+            if let last = lastScribbleFinish,
+                ContinuousClock.now - last < Self.scribbleFlushGrace
+            {
+                return true
+            }
+            return false
+        }
+
         private func submitIfNonEmpty() {
+            pendingFlushTask?.cancel()
+            pendingFlushTask = nil
+            if textView.markedTextRange != nil {
+                textView.unmarkText()
+            }
             if textView.isFirstResponder {
                 textView.resignFirstResponder()
             }
+            _ = flushAndDeliverIfNonEmpty()
+        }
+
+        @discardableResult
+        private func flushAndDeliverIfNonEmpty() -> Bool {
             let raw = textView.text ?? ""
-            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                updateHeightAndHints()
+                return false
+            }
             textView.text = ""
-            updateHeightAndButtons()
+            isScribbleWriting = false
+            lastScribbleFinish = nil
+            updateHeightAndHints()
             onSend(raw)
+            return true
         }
 
         private func dismissTapped() {

@@ -227,16 +227,15 @@
         lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
         lazy var writeBar = WriteBar(
             onSend: { [weak self] text in self?.sendWriteBarText(text) },
-            onDismiss: { [weak self] in self?.showWriteBar(false) })
-        var writeBarBottomConstraints: [NSLayoutConstraint] = []
-        var writeBarAboveControlsConstraint: NSLayoutConstraint?
+            onDismiss: { [weak self] in self?.showWriteBar(false) },
+            onDragDelta: { [weak self] dy in self?.dragWriteBar(by: dy) })
+        var writeBarBottomConstraint: NSLayoutConstraint?
+        var writeBarBottomFraction: CGFloat = 0.30
         let room = UILayoutGuide()
 
         var pointer = Pointer()
         var tablet = Tablet()
         var pencilTracking = PencilTrackingState()
-        var pencilScrollClutch = PencilScrollClutch.off
-        var lastPencilHoverLocation: CGPoint?
         lazy var pencilInteraction = UIPencilInteraction(delegate: self)
         var presses: [UIGestureRecognizer: (FingerGesture.Press, Button)] = [:]
         var slides: [UIPanGestureRecognizer: FingerGesture.Slide] = [:]
@@ -345,8 +344,6 @@
             mousePasteGate = .idle
             indirectMouse.releasePress()
             pencilTracking.reset()
-            _ = pencilScrollClutch.cancel()
-            lastPencilHoverLocation = nil
             fingerPanAnchor = nil
             _ = keyboard.leave()
             _ = pointer.leave()
@@ -358,9 +355,6 @@
         /// and `Driver.run` completion so audio, mic, clipboard, input, presenter, cursor, and
         /// pace cleanup can never diverge.
         private func teardownSession(notifyEnd: End?, clearPicture: Bool) {
-            if let cancelScroll = pencilScrollClutch.cancel() {
-                emitPencilClutchScroll(cancelScroll)
-            }
             let previous = running
             running = .detached
 
