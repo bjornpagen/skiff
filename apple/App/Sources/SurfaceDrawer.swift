@@ -948,6 +948,63 @@ private final class WeakScriptMessageHandlerWithReply: NSObject, WKScriptMessage
     }
 }
 
+/// Algebraic lifecycle of a `SurfacePage`'s main-frame load.
+///
+/// Replaces independent `isLoading`, `estimatedProgress`, and `lastLoadError` fields so
+/// impossible combinations (e.g. loading + failed, or stale errors after a commit) are
+/// unrepresentable.
+enum SurfaceLoadState: Equatable, Sendable {
+    case idle
+    case loading(progress: Double)
+    case retrying(attempt: Int)
+    case loaded
+    case failed(String)
+
+    var progress: Double? {
+        switch self {
+        case .loading(let value) where value > 0 && value < 1:
+            value
+        case .retrying:
+            0.25
+        case .idle, .loading, .loaded, .failed:
+            nil
+        }
+    }
+
+    var failureMessage: String? {
+        if case .failed(let message) = self {
+            return message
+        }
+        return nil
+    }
+}
+
+/// Bounded retry schedule for transient local loopback / `*.localhost` load blips
+/// (e.g. QUIC tunnel re-establishing right after iPad wake).
+enum SurfaceRetryPolicy {
+    static let backoffDurations: [Duration] = [.milliseconds(300), .milliseconds(900)]
+    static let maxAttempts = backoffDurations.count
+
+    private static let transientURLErrorCodes: Set<Int> = [
+        NSURLErrorCannotConnectToHost,
+        NSURLErrorNetworkConnectionLost,
+        NSURLErrorTimedOut,
+        NSURLErrorNotConnectedToInternet,
+        NSURLErrorCannotFindHost,
+        NSURLErrorDNSLookupFailed,
+        NSURLErrorSecureConnectionFailed,
+    ]
+
+    static func retryDelay(for error: NSError, url: URL?, priorAttempts: Int) -> Duration? {
+        guard priorAttempts >= 0, priorAttempts < maxAttempts else { return nil }
+        guard let url, SurfaceURLPolicy.isLocalSurfaceHost(url.host()) else { return nil }
+        guard error.domain == NSURLErrorDomain,
+            transientURLErrorCodes.contains(error.code)
+        else { return nil }
+        return backoffDurations[priorAttempts]
+    }
+}
+
 /// Observable metadata for one opened page in the surface's bounded recent-page list.
 @MainActor
 @Observable
@@ -958,9 +1015,7 @@ final class SurfacePage: Identifiable {
     var title: String = ""
     var canGoBack: Bool = false
     var canGoForward: Bool = false
-    var isLoading: Bool = false
-    var estimatedProgress: Double = 0
-    var lastLoadError: String?
+    var loadState: SurfaceLoadState = .idle
     var replyTarget: UInt64?
     var originTitle: String?
 
@@ -1006,6 +1061,8 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     private let onToast: @MainActor (String) -> Void
     private let onOpenExternal: @MainActor (URL) -> Void
     private var observations: [NSKeyValueObservation] = []
+    private var retryTask: Task<Void, Never>?
+    private var retryAttempt = 0
     private var tornDown = false
 
     init(
@@ -1062,23 +1119,29 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func load(_ url: URL) {
-        page.lastLoadError = nil
+        cancelRetry()
+        retryAttempt = 0
         page.currentURL = url
+        page.loadState = .loading(progress: 0)
         webView.load(URLRequest(url: url))
     }
 
     func reload() {
-        page.lastLoadError = nil
+        cancelRetry()
+        retryAttempt = 0
+        page.loadState = .loading(progress: 0)
         if webView.url != nil {
             webView.reload()
         } else {
-            load(page.currentURL)
+            webView.load(URLRequest(url: page.currentURL))
         }
     }
 
     func teardown() {
         guard !tornDown else { return }
         tornDown = true
+        cancelRetry()
+        retryAttempt = 0
         observations.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -1086,6 +1149,11 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.configuration.userContentController.removeAllUserScripts()
         webView.removeFromSuperview()
+    }
+
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
     }
 
     private func installObservers() {
@@ -1119,11 +1187,16 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         if page.canGoForward != webView.canGoForward {
             page.canGoForward = webView.canGoForward
         }
-        if page.isLoading != webView.isLoading {
-            page.isLoading = webView.isLoading
-        }
-        if page.estimatedProgress != webView.estimatedProgress {
-            page.estimatedProgress = webView.estimatedProgress
+        if webView.isLoading {
+            switch page.loadState {
+            case .retrying:
+                break
+            case .idle, .loading, .loaded, .failed:
+                let next = SurfaceLoadState.loading(progress: webView.estimatedProgress)
+                if page.loadState != next {
+                    page.loadState = next
+                }
+            }
         }
     }
 
@@ -1229,17 +1302,25 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        page.lastLoadError = nil
+        if case .retrying = page.loadState {
+            // Keep `.retrying` state and retryAttempt intact until commit or exhaustion.
+        } else {
+            page.loadState = .loading(progress: webView.estimatedProgress)
+        }
         syncFromWebView()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        page.lastLoadError = nil
+        cancelRetry()
+        retryAttempt = 0
+        page.loadState = .loading(progress: webView.estimatedProgress)
         syncFromWebView()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        page.lastLoadError = nil
+        cancelRetry()
+        retryAttempt = 0
+        page.loadState = .loaded
         syncFromWebView()
     }
 
@@ -1265,15 +1346,48 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     private func handleLoadError(_ error: any Error) {
+        guard !tornDown else { return }
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
+            if !webView.isLoading, case .loading = page.loadState {
+                page.loadState = webView.url != nil ? .loaded : .idle
+            }
             return
         }
         // WebKit frame-load interrupted when handing off an external link or download.
         if nsError.domain == "WebKitErrorDomain", nsError.code == 102 {
+            if !webView.isLoading, case .loading = page.loadState {
+                page.loadState = webView.url != nil ? .loaded : .idle
+            }
             return
         }
-        page.lastLoadError = error.localizedDescription
+
+        let failingURL =
+            (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+            ?? webView.url
+            ?? page.currentURL
+        if let delay = SurfaceRetryPolicy.retryDelay(
+            for: nsError,
+            url: failingURL,
+            priorAttempts: retryAttempt)
+        {
+            let nextAttempt = retryAttempt + 1
+            retryAttempt = nextAttempt
+            page.loadState = .retrying(attempt: nextAttempt)
+            cancelRetry()
+            retryTask = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, !self.tornDown else { return }
+                self.retryTask = nil
+                self.webView.load(URLRequest(url: failingURL))
+            }
+            syncFromWebView()
+            return
+        }
+
+        cancelRetry()
+        retryAttempt = 0
+        page.loadState = .failed(error.localizedDescription)
         syncFromWebView()
     }
 
@@ -1325,7 +1439,8 @@ final class SurfaceState {
     @ObservationIgnored private var slotLRU: [SurfacePage.ID] = []
     @ObservationIgnored private let onDeliverText: @MainActor (String, Bool, UInt64?) -> Bool
     @ObservationIgnored private let onDeliverPNG: @MainActor (Data, Bool, UInt64?) -> Bool
-    @ObservationIgnored private let onOpenExternal: @MainActor (URL) -> Void
+    @ObservationIgnored private let onOpenExternal:
+        @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var markupCaptureTask: Task<Void, Never>?
     @ObservationIgnored private var markupSendTask: Task<Void, Never>?
@@ -1333,7 +1448,7 @@ final class SurfaceState {
     init(
         onDeliverText: @escaping @MainActor (String, Bool, UInt64?) -> Bool,
         onDeliverPNG: @escaping @MainActor (Data, Bool, UInt64?) -> Bool = { _, _, _ in false },
-        onOpenExternal: @escaping @MainActor (URL) -> Void
+        onOpenExternal: @escaping @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
     ) {
         self.onDeliverText = onDeliverText
         self.onDeliverPNG = onDeliverPNG
@@ -1395,8 +1510,11 @@ final class SurfaceState {
             activePageID = page.id
             if let slot = slots[page.id] {
                 touchSlot(page.id)
-                // Preserve scroll offset and <textarea> notes when the page is already at `url`.
-                if slot.webView.url != url && page.currentURL != url {
+                // Preserve scroll offset and <textarea> notes when warm and loaded; reload if
+                // previously failed or navigated away from `url`.
+                if page.loadState.failureMessage != nil
+                    || (slot.webView.url != url && page.currentURL != url)
+                {
                     slot.load(url)
                 }
             } else {
@@ -1481,18 +1599,7 @@ final class SurfaceState {
         }
         evictSlot(current.id)
         pages.removeAll(where: { $0.id == current.id })
-        if let next = pages.first {
-            activePageID = next.id
-            if slots[next.id] == nil {
-                let slot = createSlot(for: next)
-                slot.load(next.currentURL)
-            } else {
-                touchSlot(next.id)
-            }
-        } else {
-            activePageID = nil
-            presentation = .hidden
-        }
+        activateNextRemainingPageOrHide()
     }
 
     /// Closes all pages and releases every cached `WKWebView`.
@@ -1555,9 +1662,17 @@ final class SurfaceState {
         }
     }
 
+    func openExternal(_ url: URL) {
+        onOpenExternal(url) { [weak self] accepted in
+            if !accepted {
+                self?.showToast("Could not open link", isError: true)
+            }
+        }
+    }
+
     func openActiveInSafari() {
         guard let url = activePage?.currentURL else { return }
-        onOpenExternal(url)
+        openExternal(url)
     }
 
     // MARK: Red-Pen Markup
@@ -1573,7 +1688,7 @@ final class SurfaceState {
     @discardableResult
     func beginMarkup() -> Bool {
         guard isExpanded, !isMarkingUp else { return false }
-        guard let page = activePage, page.lastLoadError == nil,
+        guard let page = activePage, page.loadState.failureMessage == nil,
             let webView = activeWebView, !webView.bounds.isEmpty
         else {
             return false
@@ -1631,13 +1746,11 @@ final class SurfaceState {
         let finalize: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
             self.cancelMarkup()
-            self.recordExpandedPreference()
             if let pageID {
                 self.evictSlot(pageID)
                 self.pages.removeAll(where: { $0.id == pageID })
             }
-            self.activePageID = self.pages.first?.id
-            self.presentation = self.pages.isEmpty ? .hidden : .collapsed
+            self.activateNextRemainingPageOrHide()
             self.showToast(origin.map { "Sent to \($0)" } ?? "Sent to desktop")
         }
         return (true, nil, finalize)
@@ -1740,6 +1853,22 @@ final class SurfaceState {
         }
     }
 
+    private func activateNextRemainingPageOrHide() {
+        if let next = pages.first {
+            activePageID = next.id
+            if slots[next.id] == nil {
+                let slot = createSlot(for: next)
+                slot.load(next.currentURL)
+            } else {
+                touchSlot(next.id)
+            }
+        } else {
+            recordExpandedPreference()
+            activePageID = nil
+            presentation = .hidden
+        }
+    }
+
     private func createSlot(for page: SurfacePage) -> SurfaceWebSlot {
         if let existing = slots[page.id] {
             touchSlot(page.id)
@@ -1757,7 +1886,9 @@ final class SurfaceState {
             onToast: { [weak self] message in
                 self?.showToast(message)
             },
-            onOpenExternal: onOpenExternal)
+            onOpenExternal: { [weak self] url in
+                self?.openExternal(url)
+            })
         slots[page.id] = slot
         touchSlot(page.id)
         evictOverflowSlots()
@@ -2146,7 +2277,7 @@ private struct SurfaceDrawerPanel: View {
                         onSendImage: { surface.sendMarkupImage() })
                 }
 
-                if let error = surface.activePage?.lastLoadError {
+                if let error = surface.activePage?.loadState.failureMessage {
                     SurfaceLoadErrorOverlay(
                         message: error,
                         onReload: { surface.reload() },
@@ -2181,7 +2312,8 @@ private struct SurfaceToolbar: View {
                             systemName: "pencil.tip",
                             label: surface.isMarkingUp ? "Exit Red-Pen Markup" : "Red-Pen Markup",
                             active: surface.isMarkingUp,
-                            disabled: surface.activeWebView == nil || page.lastLoadError != nil,
+                            disabled: surface.activeWebView == nil
+                                || page.loadState.failureMessage != nil,
                             action: { surface.toggleMarkupMode() })
                         toolbarIconButton(
                             systemName: isSplit ? "chevron.right.2" : "chevron.down",
@@ -2203,14 +2335,14 @@ private struct SurfaceToolbar: View {
                 Rectangle()
                     .fill(Color.white.opacity(0.1))
                     .frame(height: 0.5)
-                if page.isLoading, page.estimatedProgress > 0, page.estimatedProgress < 1 {
+                if let progress = page.loadState.progress {
                     GeometryReader { proxy in
                         Rectangle()
                             .fill(Color.accentColor)
                             .frame(
-                                width: max(12, proxy.size.width * page.estimatedProgress),
+                                width: max(12, proxy.size.width * progress),
                                 height: 2)
-                            .animation(.easeOut(duration: 0.12), value: page.estimatedProgress)
+                            .animation(.easeOut(duration: 0.12), value: progress)
                     }
                     .frame(height: 2)
                 }

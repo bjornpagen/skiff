@@ -7,7 +7,8 @@ use super::viewer::{Part, Viewer};
 use crate::audio::AudioSink;
 use crate::backend::DesktopSink;
 use crate::protocol::{
-    AudioPacket, AudioStatus, Coding, Cursor, Down, OpenTarget, Selection, StreamWish, Told,
+    AudioPacket, AudioStatus, Coding, Cursor, Down, OpenTarget, Selection, StreamWish,
+    SurfaceAction, Told,
 };
 use crate::session::link::Gate;
 use crate::session::sender::encode_framed_video;
@@ -16,12 +17,38 @@ use crate::session::sender::Lane;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+/// Result of delivering an [`OpenTarget`] through [`Desk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenDelivery {
+    /// Delivered immediately to the currently seated viewer.
+    Seated,
+    /// Held in [`Seat::Empty`]'s pending-surface inbox for automatic delivery on next join.
+    Queued { pending: usize },
+    /// Cleared live queued surfaces from [`Seat::Empty`]'s pending-surface inbox.
+    ClearedPending { cleared: usize },
+    /// Neither delivered nor queued (external link while empty, dismiss with nothing queued, or
+    /// seated viewer's control sink already closed/overflowed).
+    Nobody,
+}
+
+impl OpenDelivery {
+    /// Projects into wire-level [`Told`] without changing `proto/skiff.proto`.
+    pub fn into_told(self) -> Told {
+        match self {
+            OpenDelivery::Seated
+            | OpenDelivery::Queued { .. }
+            | OpenDelivery::ClearedPending { .. } => Told::Viewer,
+            OpenDelivery::Nobody => Told::Nobody,
+        }
+    }
+}
+
 impl Desk {
     /// One capture-loop look at the seated viewer (zero allocations).
     pub fn look(&self) -> Option<(Viewer, Gate)> {
         let seat = self.seat.lock();
         match &*seat {
-            Seat::Empty => None,
+            Seat::Empty(_) => None,
             Seat::Taken(s) => s.link.look(Instant::now()),
         }
     }
@@ -31,7 +58,7 @@ impl Desk {
         let next_ver = self.peek_version();
         let mut seat = self.seat.lock();
         match &mut *seat {
-            Seat::Empty => Part::Skipped,
+            Seat::Empty(_) => Part::Skipped,
             Seat::Taken(s) => s.link.plan(gate, head, next_ver),
         }
     }
@@ -110,16 +137,40 @@ impl Desk {
         let seat = self.seat.lock();
         match &*seat {
             Seat::Taken(s) => s.control.send(Down::Selection(selection)),
-            Seat::Empty => false,
+            Seat::Empty(_) => false,
         }
     }
 
-    /// Forwards `skiff open` target to the seated viewer (if any).
-    pub fn open_target(&self, target: OpenTarget) -> Told {
-        let seat = self.seat.lock();
-        match &*seat {
-            Seat::Taken(s) if s.control.send(Down::OpenTarget(target)) => Told::Viewer,
-            Seat::Taken(_) | Seat::Empty => Told::Nobody,
+    /// Forwards `skiff open` target to the seated viewer, or queues local `Surface::Show`
+    /// targets inside [`Seat::Empty`] until the next viewer joins.
+    pub fn open_target(&self, target: OpenTarget) -> OpenDelivery {
+        self.open_target_at(target, Instant::now())
+    }
+
+    pub(crate) fn open_target_at(&self, target: OpenTarget, now: Instant) -> OpenDelivery {
+        let mut seat = self.seat.lock();
+        match &mut *seat {
+            Seat::Taken(s) => {
+                if s.control.send(Down::OpenTarget(target)) {
+                    OpenDelivery::Seated
+                } else {
+                    OpenDelivery::Nobody
+                }
+            }
+            Seat::Empty(pending) => match target {
+                OpenTarget::Surface(SurfaceAction::Show(show)) => OpenDelivery::Queued {
+                    pending: pending.push(show, now),
+                },
+                OpenTarget::Surface(SurfaceAction::Dismiss) => {
+                    let cleared = pending.clear(now);
+                    if cleared > 0 {
+                        OpenDelivery::ClearedPending { cleared }
+                    } else {
+                        OpenDelivery::Nobody
+                    }
+                }
+                OpenTarget::External(_) => OpenDelivery::Nobody,
+            },
         }
     }
 
@@ -127,9 +178,10 @@ impl Desk {
     pub fn stats(&self) -> serde_json::Value {
         let st = &self.stats;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        let session = match &*self.seat.lock() {
-            Seat::Empty => serde_json::Value::Null,
-            Seat::Taken(s) => s.stats(Instant::now()),
+        let now = Instant::now();
+        let (session, pending_surfaces) = match &*self.seat.lock() {
+            Seat::Empty(pending) => (serde_json::Value::Null, pending.live_len(now)),
+            Seat::Taken(s) => (s.stats(now), 0),
         };
         serde_json::json!({
             "uptime_us": self.start.elapsed().as_micros() as u64,
@@ -153,6 +205,7 @@ impl Desk {
                 "delta": st.took.delta.stats(),
             },
             "session": session,
+            "pending_surfaces": pending_surfaces,
         })
     }
 
@@ -160,7 +213,7 @@ impl Desk {
     pub fn viewer(&self) -> Option<Viewer> {
         match &*self.seat.lock() {
             Seat::Taken(s) => s.link.viewer(),
-            Seat::Empty => None,
+            Seat::Empty(_) => None,
         }
     }
 
@@ -170,7 +223,7 @@ impl Desk {
             let seat = self.seat.lock();
             match &*seat {
                 Seat::Taken(s) => s.link.lane_arc(),
-                Seat::Empty => None,
+                Seat::Empty(_) => None,
             }
         }?;
         let mut g = lane.lock();
@@ -179,7 +232,7 @@ impl Desk {
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        matches!(&*self.seat.lock(), Seat::Empty)
+        matches!(&*self.seat.lock(), Seat::Empty(_))
     }
 }
 

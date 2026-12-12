@@ -113,8 +113,12 @@ private struct DeskView: View {
             onDeliverPNG: { pngData, submit, target in
                 controller.deliverPNG(pngData, submit: submit, target: target)
             },
-            onOpenExternal: { url in
-                UIApplication.shared.open(url)
+            onOpenExternal: { url, completion in
+                UIApplication.shared.open(url, options: [:]) { accepted in
+                    Task { @MainActor in
+                        completion(accepted)
+                    }
+                }
             })
         _screenController = State(initialValue: controller)
         _surface = State(initialValue: surfaceState)
@@ -406,7 +410,9 @@ private struct DeskView: View {
             switch target {
             case .external(let url):
                 if let foundationURL = url.foundationURL {
-                    UIApplication.shared.open(foundationURL)
+                    surface.openExternal(foundationURL)
+                } else {
+                    surface.showToast("Could not open link", isError: true)
                 }
             case .surface(.show(let show)):
                 surface.open(show)

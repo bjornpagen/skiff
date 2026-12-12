@@ -1,10 +1,11 @@
 //! Tests for single-seat displacement, `Watch` state transitions, bounded `ControlSink`,
 //! and synchronous `InputState` reference-model validation.
 
+use super::seat::{MAX_PENDING_SURFACES, PENDING_SURFACE_TTL};
 use super::sink::{self, MAX_AUDIO_PACKETS, MAX_AUDIO_STREAK, MAX_DISCRETE};
 use super::viewer::{planned, reattached, restarted, stopped, watching, Part, Viewer};
 use super::wake::{wait_any, wait_slice, Wake};
-use super::{Desk, InputRefused, InputState};
+use super::{Desk, InputRefused, InputState, OpenDelivery};
 use crate::audio::{AudioCommand, AudioSink};
 use crate::backend::{ClipboardSink, DesktopSink};
 use crate::event::DesktopInput;
@@ -14,15 +15,17 @@ use crate::protocol::{
     Codec, Coding, ContactPose, ContinuousScroll, Cursor, DisplayWish, Down, Ended, Holds,
     HoverPose, Key, KeyState, KeyboardEnter, LaneOpening, Lock, MimeType, OpenTarget, Point,
     PointerEvent, PointerMove, Representation, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
-    Selection, StreamWish, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
-    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, Told, Url,
+    Selection, StreamWish, SurfaceAction, SurfaceShow, TabletButton, TabletButtonChange,
+    TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses, TabletProximityIn,
+    TabletTool, TabletUpdate, Url,
 };
 use crate::session::link::Gate;
 use crate::xorshift::Xorshift;
 use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) fn test_codec() -> Codec {
     Codec::parse("av01.0.13M.08").unwrap()
@@ -105,7 +108,7 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
         desk.open_target(OpenTarget::External(
             Url::parse("https://example.com").unwrap()
         )),
-        Told::Viewer
+        OpenDelivery::Seated
     );
     assert!(matches!(
         second.control_rx.recv().await,
@@ -658,4 +661,165 @@ fn wake_wait_any_and_wait_slice_return_on_signal_and_timeout() {
     wake.signal();
     wait_slice(&[wake.waitable()], Some(Duration::from_secs(5))).unwrap();
     wake.drain();
+}
+
+#[tokio::test]
+async fn pending_surfaces_queue_dedup_cap_expire_dismiss_and_drain_on_join() {
+    let desk = Desk::new(test_codec()).unwrap();
+    let t0 = Instant::now();
+    let show = |n: usize, token: Option<u64>, origin: Option<&str>| {
+        SurfaceShow::new(
+            Url::parse(format!("http://cap{n}.localhost/page-{n}.html")).unwrap(),
+            token.and_then(NonZeroU64::new),
+            origin.map(String::from),
+        )
+        .unwrap()
+    };
+
+    // External URLs and dismiss on empty inbox never queue and return Nobody.
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::External(Url::parse("https://example.com").unwrap()),
+            t0
+        ),
+        OpenDelivery::Nobody
+    );
+    assert_eq!(
+        desk.open_target_at(OpenTarget::Surface(SurfaceAction::Dismiss), t0),
+        OpenDelivery::Nobody
+    );
+
+    // Queue 10 distinct surfaces -> capped at MAX_PENDING_SURFACES (8), oldest 0 & 1 evicted.
+    for i in 0..(MAX_PENDING_SURFACES + 2) {
+        let expected_len = (i + 1).min(MAX_PENDING_SURFACES);
+        assert_eq!(
+            desk.open_target_at(
+                OpenTarget::Surface(SurfaceAction::Show(show(i, Some(i as u64 + 1), None))),
+                t0 + Duration::from_secs(i as u64)
+            ),
+            OpenDelivery::Queued {
+                pending: expected_len
+            }
+        );
+    }
+
+    // Re-opening URL #3 deduplicates and refreshes its position to newest with updated metadata.
+    let refreshed_3 = show(3, Some(99), Some("agent-3"));
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Show(refreshed_3.clone())),
+            t0 + Duration::from_secs(100)
+        ),
+        OpenDelivery::Queued {
+            pending: MAX_PENDING_SURFACES
+        }
+    );
+
+    // Join drains all 8 in chronological FIFO order (oldest first, refreshed #3 last).
+    let mut joined = desk.join_at(t0 + Duration::from_secs(120)).unwrap();
+    assert!(matches!(joined.control_rx.recv().await, Some(Down::Open(_))));
+    let expected_order = [2usize, 4, 5, 6, 7, 8, 9, 3];
+    for expected_n in expected_order {
+        let Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(got)))) =
+            joined.control_rx.recv().await
+        else {
+            panic!("expected queued SurfaceShow for {expected_n}");
+        };
+        assert_eq!(
+            got.url().as_str(),
+            format!("http://cap{expected_n}.localhost/page-{expected_n}.html")
+        );
+        if expected_n == 3 {
+            assert_eq!(got, refreshed_3);
+        }
+    }
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(joined.control_rx.recv()),
+        None
+    );
+
+    // While seated, open delivers immediately and never queues.
+    let live_show = show(42, Some(42), Some("live"));
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Show(live_show.clone())),
+            t0 + Duration::from_secs(130)
+        ),
+        OpenDelivery::Seated
+    );
+    assert_eq!(
+        joined.control_rx.recv().await,
+        Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
+            live_show
+        ))))
+    );
+
+    // Leave empties the seat; next join sees nothing left over.
+    desk.leave(joined.token);
+    let mut clean = desk.join_at(t0 + Duration::from_secs(140)).unwrap();
+    assert!(matches!(clean.control_rx.recv().await, Some(Down::Open(_))));
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(clean.control_rx.recv()),
+        None
+    );
+    desk.leave(clean.token);
+
+    // Dismiss clears live queued surfaces and reports ClearedPending.
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Show(show(50, None, None))),
+            t0 + Duration::from_secs(200)
+        ),
+        OpenDelivery::Queued { pending: 1 }
+    );
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Dismiss),
+            t0 + Duration::from_secs(201)
+        ),
+        OpenDelivery::ClearedPending { cleared: 1 }
+    );
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Dismiss),
+            t0 + Duration::from_secs(202)
+        ),
+        OpenDelivery::Nobody
+    );
+
+    // TTL expiry: entries >= PENDING_SURFACE_TTL old are dropped before join drains.
+    let expired_at = t0 + Duration::from_secs(300);
+    let fresh_at = expired_at + Duration::from_secs(60);
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Show(show(60, None, None))),
+            expired_at
+        ),
+        OpenDelivery::Queued { pending: 1 }
+    );
+    assert_eq!(
+        desk.open_target_at(
+            OpenTarget::Surface(SurfaceAction::Show(show(61, None, None))),
+            fresh_at
+        ),
+        OpenDelivery::Queued { pending: 2 }
+    );
+    let mut after_ttl = desk.join_at(expired_at + PENDING_SURFACE_TTL).unwrap();
+    assert!(matches!(
+        after_ttl.control_rx.recv().await,
+        Some(Down::Open(_))
+    ));
+    let Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(only_fresh)))) =
+        after_ttl.control_rx.recv().await
+    else {
+        panic!("expected only the non-expired surface");
+    };
+    assert_eq!(
+        only_fresh.url().as_str(),
+        "http://cap61.localhost/page-61.html"
+    );
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(after_ttl.control_rx.recv()),
+        None
+    );
 }

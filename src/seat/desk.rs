@@ -1,6 +1,6 @@
 //! `Desk`: single-seat coordinator for session join/displacement and control-stream commands.
 
-use super::seat::Seat;
+use super::seat::{PendingSurfaces, Seat};
 use super::session::Session;
 use super::sink::{self, ControlReceiver};
 use super::stats::Stats;
@@ -13,7 +13,7 @@ use crate::backend::{
 use crate::event::DesktopInput;
 use crate::protocol::{
     AudioPacket, Capability, Codec, Cursor, DisplayWish, Down, Failure, Holds, LaneOpening, Open,
-    SchemaDigest, Selection, StreamWish,
+    OpenTarget, SchemaDigest, Selection, StreamWish, SurfaceAction,
 };
 use crate::session::query::Snapshot;
 use crate::session::sender::{Lane, Writer};
@@ -58,7 +58,7 @@ impl Desk {
     /// Creates an empty [`Desk`] advertising `codec` in every `Down::Open`.
     pub fn new(codec: Codec) -> std::io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            seat: Mutex::new(Seat::Empty),
+            seat: Mutex::new(Seat::Empty(PendingSurfaces::new())),
             tokens: TokenMint::new(),
             versions: AtomicU32::new(0),
             codec: Mutex::new(codec),
@@ -128,7 +128,14 @@ impl Desk {
 
     /// Seats a new session, displacing any previous occupant atomically and synchronously
     /// releasing all inputs, pending resizes, and audio before returning the new handle.
+    ///
+    /// If the seat was empty with queued surface opens, drains all non-expired entries onto
+    /// the new session's control stream right after `Down::Open` (and `Down::Cursor`).
     pub fn join(&self) -> Result<Joined, getrandom::Error> {
+        self.join_at(Instant::now())
+    }
+
+    pub(crate) fn join_at(&self, now: Instant) -> Result<Joined, getrandom::Error> {
         let capability = Capability::mint()?;
         let token = self.tokens.next();
         let (control, control_rx) = sink::channel();
@@ -141,24 +148,38 @@ impl Desk {
             schema: SchemaDigest::CURRENT,
         }));
 
-        let displaced = {
+        let (displaced, drained_surfaces) = {
             let mut seat = self.seat.lock();
             if let Some(cursor) = self.latest_cursor.lock().clone() {
                 control.send(Down::Cursor(cursor));
             }
-            let session = Box::new(Session::new(token, control, cancel_tx, capability));
-            let old = match std::mem::replace(&mut *seat, Seat::Taken(session)) {
+            let mut drained_surfaces = 0usize;
+            let old = match std::mem::replace(&mut *seat, Seat::Empty(PendingSurfaces::new())) {
                 Seat::Taken(old) => Some(*old),
-                Seat::Empty => None,
+                Seat::Empty(pending) => {
+                    for show in pending.drain_live(now) {
+                        control.send(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(
+                            show,
+                        ))));
+                        drained_surfaces += 1;
+                    }
+                    None
+                }
             };
+            *seat = Seat::Taken(Box::new(Session::new(
+                token, control, cancel_tx, capability,
+            )));
             *self.resize_req.lock() = None;
             if let Some(ref old) = old {
                 self.push_input(DesktopInput::ReleaseAll);
                 self.push_audio(AudioCommand::SessionEnded(old.token));
             }
-            old
+            (old, drained_surfaces)
         };
 
+        if drained_surfaces > 0 {
+            log::info!("delivered {drained_surfaces} queued surface(s) to newly seated viewer");
+        }
         if let Some(old) = displaced {
             old.displace();
         }

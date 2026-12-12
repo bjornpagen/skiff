@@ -223,7 +223,7 @@
         let keyboardControl = Control(ScreenView.keyboardDown)
         let keyBarControl = Control(ScreenView.keyBarHidden)
         lazy var controlStack = UIStackView(
-            arrangedSubviews: [keyBarControl, keyboardControl])
+            arrangedSubviews: [keyboardControl, keyBarControl])
         lazy var keyBar = KeyBar { [weak self] struck in self?.struck(struck) }
         lazy var writeBar = WriteBar(
             onSend: { [weak self] text in self?.sendWriteBarText(text) ?? false },

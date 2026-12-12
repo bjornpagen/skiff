@@ -303,16 +303,34 @@ async fn queries_use_opening_and_answer_and_respect_single_seat() {
     let parsed: serde_json::Value = serde_json::from_str(stats_empty.as_str()).unwrap();
     assert!(parsed["session"].is_null());
 
-    // Open with empty seat returns Told::Nobody.
+    // Open external with empty seat returns Told::Nobody.
     let external = OpenTarget::External(Url::parse("https://example.com/docs").unwrap());
     assert_eq!(
         ask_query(&desk, Opening::Open(external.clone())).await,
         Answer::Told(Told::Nobody)
     );
 
-    // Seat a viewer -> Open returns Told::Viewer and delivers Down::OpenTarget (external & surface).
+    // Open surface with empty seat queues it (Told::Viewer) and delivers automatically on join.
+    let queued_surface = OpenTarget::Surface(SurfaceAction::Show(SurfaceShow::url_only(
+        Url::parse("http://queued.localhost/brief.html").unwrap(),
+    )));
+    assert_eq!(
+        ask_query(&desk, Opening::Open(queued_surface.clone())).await,
+        Answer::Told(Told::Viewer)
+    );
+    let Answer::StatsJson(stats_queued) = ask_query(&desk, Opening::Stats).await else {
+        panic!("expected StatsJson");
+    };
+    let parsed_queued: serde_json::Value = serde_json::from_str(stats_queued.as_str()).unwrap();
+    assert_eq!(parsed_queued["pending_surfaces"], 1);
+
+    // Seat a viewer -> receives the queued surface immediately after Open, then live opens.
     let mut peer = Peer::open(&desk).await;
     let _cap = peer.open_greeted().await;
+    assert_eq!(
+        peer.next_down().await,
+        Some(Down::OpenTarget(queued_surface))
+    );
     assert_eq!(
         ask_query(&desk, Opening::Open(external.clone())).await,
         Answer::Told(Told::Viewer)

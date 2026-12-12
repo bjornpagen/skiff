@@ -6,7 +6,7 @@ use crate::protocol::{
     Answer, Failure, Framer, OpenTarget, Opening, Png, StatsJson, SurfaceAction, SurfaceShow, Told,
     WireMessage as _,
 };
-use crate::seat::Desk;
+use crate::seat::{Desk, OpenDelivery};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -105,9 +105,9 @@ pub async fn answer(
                     OpenTarget::Surface(SurfaceAction::Show(viewer_show))
                 }
             };
-            let told = desk.open_target(viewer_target.clone());
-            if told == Told::Viewer {
-                match &viewer_target {
+            let delivery = desk.open_target(viewer_target.clone());
+            match delivery {
+                OpenDelivery::Seated => match &viewer_target {
                     OpenTarget::External(url) => {
                         log::info!("opened external {} on seated viewer", url.as_str());
                     }
@@ -130,9 +130,31 @@ pub async fn answer(
                     OpenTarget::Surface(SurfaceAction::Dismiss) => {
                         log::info!("dismissed surface on seated viewer");
                     }
+                },
+                OpenDelivery::Queued { pending } => {
+                    if let OpenTarget::Surface(SurfaceAction::Show(show)) = &viewer_target {
+                        match (show.target(), show.origin()) {
+                            (Some(token), Some(origin)) => log::info!(
+                                "queued surface {} for next viewer (pending={pending}, target={token}, origin={origin})",
+                                show.url().as_str()
+                            ),
+                            (Some(token), None) => log::info!(
+                                "queued surface {} for next viewer (pending={pending}, target={token})",
+                                show.url().as_str()
+                            ),
+                            (None, _) => log::info!(
+                                "queued surface {} for next viewer (pending={pending})",
+                                show.url().as_str()
+                            ),
+                        }
+                    }
                 }
+                OpenDelivery::ClearedPending { cleared } => {
+                    log::info!("cleared {cleared} queued surface(s) while seat empty");
+                }
+                OpenDelivery::Nobody => {}
             }
-            Answer::Told(told)
+            Answer::Told(delivery.into_told())
         }
         Opening::Join => unreachable!("Opening::Join is handled as a session"),
     };
