@@ -7,10 +7,13 @@ import {
 	KeyboardState,
 	chunkTextCommit,
 	isModifierKey,
+	textPaste,
 	type DomKeyEvent,
 } from './client/keyboard-state.ts';
 import {
 	KEY_USAGES,
+	MAX_SELECTION_BYTES,
+	decodeUp,
 	encodeUp,
 	keyFromDomCode,
 	type KeyUsage,
@@ -73,6 +76,7 @@ class DaemonInputOracle {
 				break;
 			case 'textCommit':
 			case 'textDelete':
+			case 'deliver':
 				break;
 			default:
 				throw new Error(`${ctx}: unexpected Up.${up.kind}`);
@@ -236,6 +240,80 @@ for (const u of KEY_USAGES) {
 	const staleGen = kb.beginClipboardRead();
 	oracle.apply(kb.leave(), 'cancel-paste');
 	assert(kb.finishPaste(staleGen).length === 0, 'stale paste must not flush');
+}
+
+// Native text paste can arrive without a physical shortcut (voice tools, menu).
+// Never chunk, trim, normalize or turn a trailing newline into a Return key.
+{
+	const kb = new KeyboardState(true);
+	for (const text of [
+		' \t\r\n\n ',
+		'\uFEFFe\u0301 ≠ é 👩🏾‍🚀 中文\r\n\tsecond\rthird\n',
+		'🐚'.repeat(4097),
+	]) {
+		const ups = kb.pasteText(text);
+		assert(ups.length === 1, 'one voice paste, no shortcut');
+		const up = decodeUp(encodeUp(ups[0]));
+		assert(
+			up.kind === 'deliver' &&
+				up.deliver.payload.kind === 'text' &&
+				up.deliver.payload.text === text &&
+				!up.deliver.submit &&
+				up.deliver.target === undefined,
+			'paste into current focus preserves exact UTF-8 and never submits'
+		);
+	}
+	const limit = '🐚'.repeat(MAX_SELECTION_BYTES / 4);
+	assert(textPaste(limit)?.kind === 'deliver', '16 MiB inclusive');
+	for (const invalid of ['', 'x\0y', '\ud800', 'a\udfff', limit + 'x']) {
+		assert(
+			kb.pasteText(invalid).length === 0,
+			'reject invalid paste atomically'
+		);
+	}
+	const image = kb.beginClipboardRead();
+	assert(kb.pasteText('queued').length === 0, 'wait for a menu image paste');
+	assert(kb.finishPaste(image)[0]?.kind === 'deliver', 'release queued text');
+}
+
+// A successful paste consumes only the deferred V. No duplicate key replay,
+// even on macOS when keyup is swallowed. Never paste stale data on refusal.
+for (const mac of [true, false]) {
+	const kb = new KeyboardState(mac);
+	const oracle = new DaemonInputOracle();
+	const mod = mac ? 'MetaLeft' : 'ControlLeft';
+	const flags = mac ? { metaKey: true } : { ctrlKey: true };
+	for (const up of kb.keyDown(mkEvent(mod, flags)).ups) oracle.apply(up, mod);
+	const v = mkEvent('KeyV', { ...flags, key: 'v' });
+	kb.keyDown(v);
+	const gen = kb.pasteGeneration;
+	const paste = kb.pasteText('test');
+	assert(paste.length === 1 && paste[0].kind === 'deliver', 'consume V');
+	assert(
+		!kb.hasPendingPaste && kb.flushAwaitingPaste(gen).length === 0,
+		'no timer replay'
+	);
+	if (!mac) assert(kb.keyUp(v).length === 0, 'no stray V release');
+	kb.keyDown(v);
+	assert(kb.pasteText('bad\0text').length === 0, 'no stale V on refusal');
+	for (const up of kb.keyUp(mkEvent(mod))) oracle.apply(up, mod);
+	assert(oracle.held.size === 0, 'modifier release survives paste');
+
+	// A second, shortcut-free paste must not overtake a pending file read.
+	kb.keyDown(v);
+	const read = kb.beginClipboardRead();
+	kb.keyUp(v);
+	kb.keyUp(mkEvent(mod));
+	assert(kb.pasteText('second').length === 0, 'wait for image paste');
+	kb.keyDown(mkEvent('Space'));
+	const flushed = kb.finishPaste(read);
+	assert(flushed.at(-2)?.kind === 'deliver', 'paste ordered before next key');
+	for (const up of flushed) oracle.apply(up, 'image then text');
+	kb.keyDown(v);
+	const stale = kb.beginClipboardRead();
+	kb.pasteText('cancelled');
+	kb.resetLocal();
+	assert(kb.finishPaste(stale).length === 0, 'reset drops queued text');
 }
 
 // 2g. Regression: Cmd+Shift+V / Ctrl+Cmd+V / Ctrl+Shift+V must NOT enter awaitingPaste deadlock.

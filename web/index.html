@@ -116,7 +116,8 @@
 				backdrop-filter: blur(30px);
 				-webkit-backdrop-filter: blur(30px);
 			}
-			#tools.show {
+			#tools.show,
+			#tools:focus-within {
 				opacity: 1;
 				pointer-events: auto;
 			}
@@ -190,6 +191,72 @@
 			}
 			#mic-btn.err svg.i {
 				color: var(--negative);
+			}
+
+			#text-entry {
+				width: min(480px, 80vw);
+				padding: 18px;
+				border: 1px solid var(--border-default);
+				border-radius: 16px;
+				background: var(--surface-raised);
+				color: var(--text-title);
+				font: 14px/1.45 var(--font);
+				box-shadow: 0 20px 60px #0006;
+			}
+			#text-entry::backdrop {
+				background: #0005;
+			}
+			#text-entry label {
+				font-weight: 600;
+			}
+			#draft {
+				display: block;
+				box-sizing: border-box;
+				width: 100%;
+				height: min(200px, 40vh);
+				margin: 12px 0;
+				padding: 12px;
+				resize: vertical;
+				font:
+					15px/1.5 ui-monospace,
+					monospace;
+				color: inherit;
+				background: #141414;
+				border: 1px solid var(--border-default);
+				border-radius: 8px;
+			}
+			#draft:focus {
+				outline: none;
+				box-shadow: var(--focus-ring);
+			}
+			#paste-hint {
+				color: var(--text-default);
+				font-size: 13px;
+			}
+			#text-entry footer {
+				display: flex;
+				justify-content: flex-end;
+				gap: 8px;
+				margin-top: 16px;
+			}
+			#text-entry button {
+				border: 0;
+				border-radius: 8px;
+				padding: 7px 14px;
+				background: var(--surface-secondary);
+				cursor: pointer;
+			}
+			#text-entry button:hover {
+				filter: brightness(1.15);
+			}
+			#text-entry #paste-draft {
+				background: var(--accent);
+				color: #080808;
+				font-weight: 600;
+			}
+			#text-entry button:disabled {
+				opacity: 0.5;
+				cursor: default;
 			}
 
 			#status {
@@ -274,8 +341,24 @@
 			autocapitalize="off"
 			spellcheck="false"
 			tabindex="-1"
-			aria-hidden="true"></textarea>
+			aria-label="Remote desktop keyboard"></textarea>
 		<div id="tools">
+			<button
+				id="text-btn"
+				class="ib"
+				type="button"
+				aria-haspopup="dialog"
+				title="Paste text…"
+				aria-label="Paste text">
+				<svg class="i" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+					<path
+						d="M4 8V5H20V8M12 5V19M8 19H16"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round" />
+				</svg>
+			</button>
 			<button
 				id="audio-btn"
 				class="ib on"
@@ -350,6 +433,28 @@
 				</svg>
 			</button>
 		</div>
+		<dialog id="text-entry" aria-labelledby="draft-label">
+			<label id="draft-label" for="draft"
+				>Paste text into the remote desktop</label
+			>
+			<textarea
+				id="draft"
+				autofocus
+				autocomplete="off"
+				autocorrect="off"
+				autocapitalize="off"
+				spellcheck="false"
+				aria-describedby="paste-hint"
+				placeholder="Type, dictate or paste here"></textarea>
+			<div id="paste-hint">
+				Paste replaces the remote clipboard and sends no Enter key. Some shells
+				run pasted lines immediately.
+			</div>
+			<footer>
+				<button id="cancel-draft" type="button">Cancel</button>
+				<button id="paste-draft" type="button" disabled>Paste</button>
+			</footer>
+		</dialog>
 		<div id="status">Connecting…</div>
 		<div id="link-banner" role="status" aria-live="polite">
 			<span>Open link:</span>

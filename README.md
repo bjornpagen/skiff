@@ -138,6 +138,20 @@ On the viewer machine (open a tunnel whose local Unix socket forwards to the dae
 Open `http://127.0.0.1:6901/` in Chrome or Edge (requires WebCodecs video & audio,
 `MediaStreamTrackGenerator`, `ClipboardItem`, Keyboard Lock, and cross-origin isolation).
 
+### Pasting text in the browser
+
+Focus the destination on the remote desktop. For tools that type individual keys
+(such as Skydive), move to the top-right toolbar, click **T** (Paste text), and
+dictate or type in the local editor. Enter adds a line. Click **Paste** to send
+the whole draft once, or press Escape to discard it. A multiline text insertion
+into the desktop's keyboard field also opens this editor for review.
+
+Plain-text browser pastes, including dictation tools that paste without a shortcut,
+go directly to the focused remote app. Both paths use the remote clipboard and
+leave the browser machine's clipboard alone. Skiff sends no extra Return.
+A shell without bracketed paste may execute newlines in the text itself.
+The limit is 16 MiB of UTF-8 text without NUL characters.
+
 ### Subcommands & flags
 
 | Command | Purpose |

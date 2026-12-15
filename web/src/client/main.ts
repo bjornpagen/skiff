@@ -16,6 +16,7 @@ import { setupKeyboard } from './keyboard.ts';
 import { createMic } from './mic.ts';
 import { setupPointer } from './pointer.ts';
 import { HIDDEN, diffSight, sightOf, type Sight } from './sight.ts';
+import { setupTextEntry } from './text-entry.ts';
 import { setupToolbar } from './toolbar.ts';
 import { createVideo } from './video.ts';
 
@@ -206,7 +207,8 @@ function main(): void {
 	};
 
 	const pointer = setupPointer(host, onInteract);
-	const keyboard = setupKeyboard(host, clipboard, onInteract);
+	const textEntry = setupTextEntry(host);
+	const keyboard = setupKeyboard(host, clipboard, onInteract, textEntry.review);
 	resetInputs = () => {
 		keyboard.resetLocal();
 		pointer.resetLocal();
@@ -274,6 +276,7 @@ function main(): void {
 				desk = undefined;
 				currentFit = undefined;
 				resetInputs();
+				textEntry.setAvailable(false);
 				video.setActive(false);
 				statusEl.style.display = '';
 				statusEl.classList.remove('ended');
@@ -289,6 +292,7 @@ function main(): void {
 				desk = undefined;
 				currentFit = undefined;
 				resetInputs();
+				textEntry.setAvailable(false);
 				cursor.clear();
 				mic.onClosed();
 				audio.onClosed();
@@ -311,6 +315,7 @@ function main(): void {
 		desk = undefined;
 		currentFit = undefined;
 		resetInputs();
+		textEntry.setAvailable(false);
 		cursor.clear();
 		mic.onClosed();
 		audio.onClosed();
@@ -328,6 +333,7 @@ function main(): void {
 				statusEl.style.display = 'none';
 				video.setActive(true);
 				video.layout(desk);
+				textEntry.setAvailable(activeSessionId !== undefined);
 				return;
 			case 'open':
 				activeSessionId = msg.sessionId;

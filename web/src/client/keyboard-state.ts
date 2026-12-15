@@ -6,8 +6,10 @@
 //   and macOS Meta keyup swallowing are reconciled before reaching the wire.
 // - Paste shortcuts hold and queue subsequent key events in order until clipboard read completes.
 
+import { MAX_SELECTION_BYTES } from '../wire/errors.ts';
 import { keyFromDomCode, type KeyUsage } from '../wire/keys.ts';
 import type { Lock, TextDelete, Up } from '../wire/types.ts';
+import { utf8ByteLen } from './clipboard-codec.ts';
 
 export interface DomKeyEvent {
 	readonly code: string;
@@ -74,7 +76,8 @@ function flagOf(e: DomKeyEvent, family: ModFamily): boolean {
 
 type QueuedKeyEvent =
 	| { readonly kind: 'down'; readonly event: DomKeyEvent }
-	| { readonly kind: 'up'; readonly event: DomKeyEvent };
+	| { readonly kind: 'up'; readonly event: DomKeyEvent }
+	| { readonly kind: 'paste'; readonly up: Up };
 
 type PendingPaste =
 	| { readonly s: 'none' }
@@ -94,6 +97,23 @@ export interface KeyDownResult {
 	/** Whether the DOM event should be preventDefault'd (false while deferring for browser paste). */
 	readonly consumed: boolean;
 	readonly ups: readonly Up[];
+}
+
+/** One native paste, never a sequence of Return/Tab keystrokes. Reject lossy
+ * UTF-8 conversions and invalid payloads here, before they can close the socket. */
+export function textPaste(text: string): Up | undefined {
+	if (
+		text.length === 0 ||
+		text.length > MAX_SELECTION_BYTES ||
+		/[\0\uD800-\uDFFF]/u.test(text) ||
+		utf8ByteLen(text) > MAX_SELECTION_BYTES
+	) {
+		return undefined;
+	}
+	return {
+		kind: 'deliver',
+		deliver: { payload: { kind: 'text', text }, submit: false },
+	};
 }
 
 export function chunkTextCommit(text: string): string[] {
@@ -204,6 +224,10 @@ export class KeyboardState {
 	beginClipboardRead(): number {
 		if (this.#paste.s === 'awaitingPaste') {
 			this.#paste = { s: 'readingClipboard', queued: this.#paste.queued };
+		} else if (this.#paste.s === 'none') {
+			// A menu paste also needs an ordering barrier during image conversion.
+			this.#pasteGen++;
+			this.#paste = { s: 'readingClipboard', queued: [] };
 		}
 		return this.#pasteGen;
 	}
@@ -220,6 +244,19 @@ export class KeyboardState {
 	finishPaste(generation: number): readonly Up[] {
 		if (generation !== this.#pasteGen) return [];
 		return this.#flushQueuedPaste();
+	}
+
+	/** The host chooses the paste chord. Swallow just the deferred V, retaining
+	 * modifier releases and any following keys. A menu/voice paste has no V. */
+	pasteText(text: string): readonly Up[] {
+		const up = textPaste(text);
+		if (this.#paste.s === 'readingClipboard') {
+			if (up !== undefined) this.#paste.queued.push({ kind: 'paste', up });
+			return [];
+		}
+		if (this.#paste.s === 'awaitingPaste') this.#paste.queued.shift();
+		const tail = this.#flushQueuedPaste();
+		return up === undefined ? tail : [up, ...tail];
 	}
 
 	textCommit(text: string): readonly Up[] {
@@ -273,6 +310,10 @@ export class KeyboardState {
 		this.#paste = NO_PASTE;
 		const ups: Up[] = [];
 		for (const item of queued) {
+			if (item.kind === 'paste') {
+				ups.push(item.up);
+				continue;
+			}
 			const usage = keyFromDomCode(item.event.code);
 			if (usage === undefined) continue;
 			if (item.kind === 'down') {
