@@ -85,7 +85,7 @@ private struct DeskView: View {
     /// @scope one unlocked background stay before tearing down both Unix sockets to `.asleep`
     /// @guards avoids both reconnect/keyframe/.stale flash on <30 s Safari switches and overnight
     ///   idle socket/radio retention when the user leaves the app
-    /// @measure record distribution of Safari-artifact round-trip background durations on ipdp
+    /// @measure record distribution of Safari-artifact round-trip background durations on the client tablet
     /// @origin chosen within UIKit's ~30 s beginBackgroundTask budget (2026-12-09)
     /// @recorded 2026-12-09
     private static let backgroundGraceSeconds: UInt64 = 30

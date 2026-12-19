@@ -113,8 +113,8 @@ const MAX_LOG2_TILES: u32 = 6;
 /// @owner skiff: src/av1/config.rs (Tiling::for_stream)
 /// @unit superblocks (64 px each)
 /// @scope minimum tile column width and tile row height when choosing 2D tile counts
-/// @evidence live metis-box `skiff stats` on iPad Pro 13" M5 portrait + keyboard (2064x2070, 2026-12-09)
-/// @observed 2026-12-09 America/Chicago
+/// @evidence live `skiff stats` in portrait with the on-screen keyboard open (2064x2070)
+/// @observed 2026-12-09
 /// @environment AWS r9gd.16xlarge (64-core Neoverse-V3), Ubuntu 26.04, libaom 3.13.1,
 ///   `SPEED = 10`, `QUANTISER = 4`, `ROW_MT = 0`, `MAX_ENCODE_THREADS = 16`
 /// @workload interactive terminal/Claude Code sessions at 2064x2070 (iPadOS on-screen keyboard open)
@@ -135,7 +135,7 @@ const MIN_TILE_SIDE: u32 = MIN_TILE_SUPERBLOCKS * SUPERBLOCK;
 /// @unit libaom cpu-used level (0..=12 in AOM_USAGE_REALTIME)
 /// @scope encoder speed-vs-quality operating point for every frame
 /// @evidence arm64 NEON libaom 3.13/3.15 screen-content sweep at 2064x2752 (2026-12-09)
-/// @observed 2026-12-09 America/Chicago
+/// @observed 2026-12-09
 /// @environment arm64 NEON libaom realtime screen content (`AOM_CONTENT_SCREEN`, 64x64 SB)
 /// @workload 2064x2752 desktop frames (keyframe + scroll/edit deltas) across cpu-used 9, 10, 11
 /// @result cpu=9 hits a ~6x keyframe latency cliff; cpu=11 degrades PSNR and scroll time;
@@ -151,12 +151,12 @@ pub(crate) const SPEED: c_int = 10;
 /// @unit libaom quantizer step (0..=63)
 /// @scope constant quantizer for every frame (no rate-control pumping)
 /// @evidence arm64 NEON libaom screen-content sweep at 2064x2752 (2026-12-09)
-/// @observed 2026-12-09 America/Chicago
+/// @observed 2026-12-09
 /// @environment arm64 NEON libaom realtime screen content (`SPEED = 10`, `ENABLE_CDEF = 0`)
 /// @workload 2064x2752 desktop frames with crisp 1px text and UI chrome
 /// @result q=4 (`base_q_idx = 16`) achieves 74.3 dB Y / 57.2 dB UV with max Y error 3
 /// @decision set fixed quantiser to 4; revalidate against live Graviton5 encode p50/p99 under 8.33 ms
-/// @revalidate live metis-box `skiff stats` encode latency if q=4 eats into 8.33 ms headroom (step to 6)
+/// @revalidate live `skiff stats` encode latency if q=4 eats into 8.33 ms headroom (step to 6)
 pub(crate) const QUANTISER: u32 = 4;
 
 /// Screen-content tools: palette enabled, intra block copy disabled (avoids MT corruption).
@@ -182,7 +182,7 @@ pub(crate) const ENABLE_CDEF: c_int = 0;
 /// @scope deblocking filter applied to every encoded desktop frame
 /// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 sweep across 2752x2064, 2064x2752,
 ///   and 3024x1898 desktop workloads (2026-12-09)
-/// @observed 2026-12-09 America/Chicago
+/// @observed 2026-12-09
 /// @environment AWS r9gd.16xlarge (64-core Neoverse-V3), Ubuntu 26.04, libaom 3.13.1,
 ///   `SPEED = 10`, `QUANTISER = 4`, `ENABLE_CDEF = 0`
 /// @workload tiny 32x32 deltas, 1200x1000 & 1400x1100 window drags (over flat teal and over
@@ -203,7 +203,7 @@ pub(crate) const LOOPFILTER_CONTROL: c_int = 0;
 /// @scope `cfg.g_threads` for one `av1::Stream`
 /// @evidence Graviton5 (r9gd.16xlarge) libaom 3.13.1 thread sweep at 8, 12, 16, 24, 32, 64
 ///   threads under load 293-388 (2026-12-09)
-/// @observed 2026-12-09 America/Chicago
+/// @observed 2026-12-09
 /// @environment AWS r9gd.16xlarge (64-core Neoverse-V3, 2 NUMA nodes x 32 cores), libaom 3.13.1
 /// @workload 2752x2064, 2064x2752, and 3024x1898 keyframes, tiny deltas, window drags, and scroll
 /// @result on 32 tiles (`8x4` / `4x8`), 16 threads (2 tiles/thread for lock-free work stealing)

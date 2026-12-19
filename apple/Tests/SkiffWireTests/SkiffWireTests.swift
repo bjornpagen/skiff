@@ -350,7 +350,7 @@ private func roundTripMessage(
                     try SurfaceShow(
                         url: try SkiffURL("http://127.0.0.1:8787/brief.html"),
                         target: 42,
-                        origin: "Terminal - ◑ metis"))),
+                        origin: "Terminal - ◑ shell"))),
             OpenTarget.surface(.dismiss),
         ] {
             let opening = Opening.open(target)
@@ -864,8 +864,8 @@ private func roundTripMessage(
             try SurfaceShow(url: url),
             try SurfaceShow(url: url, target: 1),
             try SurfaceShow(url: url, target: UInt64.max),
-            try SurfaceShow(url: url, origin: "Terminal - ◑ metis"),
-            try SurfaceShow(url: url, target: 42, origin: "Terminal - ◑ metis"),
+            try SurfaceShow(url: url, origin: "Terminal - ◑ shell"),
+            try SurfaceShow(url: url, target: 42, origin: "Terminal - ◑ shell"),
             try SurfaceShow(url: url, target: 7, origin: exact128ASCII),
             try SurfaceShow(url: url, target: 8, origin: exact128Emoji),
         ]

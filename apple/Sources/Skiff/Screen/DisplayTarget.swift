@@ -189,9 +189,9 @@ public enum DisplayCadence: Equatable, Sendable {
     /// @owner Skiff Apple display pacing (DisplayCadence in DisplayTarget.swift)
     /// @unit nanoseconds
     /// @scope one inactivity window following boosted video motion or local pointer/scroll/key input
-    /// @evidence live Tandem OLED iPad Pro 13" M5 reading/terminal sessions on metis-box (2026-12-09)
-    /// @observed 2026-12-09 America/Chicago
-    /// @environment iPad Pro 13" M5 (10–120 Hz ProMotion Tandem OLED) viewing XFCE + Claude Code
+    /// @evidence interactive reading and terminal sessions on a variable-refresh tablet
+    /// @observed 2026-12-09
+    /// @environment 10–120 Hz OLED display showing a remote desktop and terminal
     /// @workload reading terminal output with ~1 Hz cursor blinks / status ticks interleaved with typing
     /// @result a 1000 ms hold window exceeded the ~500 ms 1 Hz cursor blink half-period, trapping
     ///   ProMotion at 120 Hz continuously while reading; 250 ms stays safely below 500 ms so the
@@ -207,9 +207,9 @@ public enum DisplayCadence: Equatable, Sendable {
     /// @owner Skiff Apple display pacing (DisplayCadence in DisplayTarget.swift)
     /// @unit nanoseconds
     /// @scope inter-frame interval required for frame-triggered `.idle -> .primed -> .boosted`
-    /// @evidence live Tandem OLED iPad Pro 13" M5 reading/terminal sessions on metis-box (2026-12-09)
-    /// @observed 2026-12-09 America/Chicago
-    /// @environment iPad Pro 13" M5 (10–120 Hz ProMotion) viewing XFCE + Claude Code
+    /// @evidence interactive reading and terminal sessions on a variable-refresh tablet
+    /// @observed 2026-12-09
+    /// @environment 10–120 Hz OLED display showing a remote desktop and terminal
     /// @workload lone cursor blinks / 1 Hz clock ticks (>=500 ms spacing) vs scrolling/streaming (<=16 ms)
     /// @result requiring 2 frames within 150 ms (>=6.7 Hz) lets lone cursor blinks and clock ticks
     ///   display directly on `AVSampleBufferDisplayLayer` at 10 Hz while engaging 120 Hz by the

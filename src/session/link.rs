@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 /// @owner skiff: src/session/link.rs (`RESPONSE`)
 /// @unit milliseconds
 /// @scope extra ACK slack above the lane's measured fastest RTT before `Outstanding::gate` reports `Gate::Late`
-/// @evidence live metis-box `skiff stats` over iPad Pro 13" M5 Wi-Fi (`ipdp` -> `us-east-2`, 2026-12-09)
-/// @observed 2026-12-09 America/Chicago
-/// @environment iPad Pro 13" M5 on 802.11 Wi-Fi with power-save mode (PSM), QUIC via device-gate to Ohio r9gd.16xlarge
+/// @evidence live `skiff stats` over a wide-area Wi-Fi connection
+/// @observed 2026-12-09
+/// @environment tablet on 802.11 Wi-Fi with power-save mode (PSM), QUIC tunnel to a remote host
 /// @workload interactive terminal and Claude Code sessions over Wi-Fi
 /// @result a single 802.11 100 TU DTIM beacon interval is 102.4 ms, causing 6 false-positive
 ///   `Gate::Late` stalls at the previous 100 ms threshold on an uncongested link

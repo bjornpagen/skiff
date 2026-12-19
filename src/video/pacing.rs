@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// @scope minimum spacing between two capture starts
 /// @guards without a floor below 1.0, wake jitter near 1/FRAMERATE misses every other beat;
 ///   without a floor above 0.0, rapid XDamage bursts would encode above FRAMERATE
-/// @measure inspect inter-frame interval histogram on metis-box at 120 fps under steady scroll
+/// @measure inspect inter-frame interval histogram on the server at 120 fps under steady scroll
 /// @origin carried from the initial pacing loop (8a2e301)
 /// @recorded 2026-12-09
 pub const MIN_INTERVAL_SHARE: f64 = 0.85;
