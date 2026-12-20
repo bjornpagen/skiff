@@ -667,6 +667,7 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
         damage: Damage,
         buffered_damage: bool,
         inject_damage_during_grab: bool,
+        paused: mpsc::Sender<()>,
         rebuild: Arc<AtomicBool>,
         capture_into_calls: Arc<AtomicUsize>,
     }
@@ -691,6 +692,9 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
         }
         fn set_active(&mut self, active: bool) -> Result<(), String> {
             self.buffered_damage = active;
+            if !active {
+                self.paused.send(()).unwrap();
+            }
             Ok(())
         }
         fn needs_rebuild(&self) -> bool {
@@ -739,22 +743,17 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
     let desk = Desk::new(crate::seat::tests::test_codec()).unwrap();
     let rebuild = Arc::new(AtomicBool::new(false));
     let capture_into_calls = Arc::new(AtomicUsize::new(0));
+    let (paused, pause_rx) = mpsc::channel();
     let mut cap = BufferedMockCapture {
         w: 64,
         h: 64,
         damage: Damage::new(64, 64),
         buffered_damage: false,
         inject_damage_during_grab: true,
+        paused,
         rebuild: rebuild.clone(),
         capture_into_calls: capture_into_calls.clone(),
     };
-    let coded = test_stream(64, 64);
-    let desk_t = desk.clone();
-    let handle = std::thread::spawn(move || {
-        let mut screen = NoopResize;
-        capture_loop(&mut cap, coded, desk_t, &mut screen)
-    });
-
     // 1. Join, attach, watch -> captures initial keyframe (call #1).
     let mut joined = desk.join().unwrap();
     let Down::Open(open) = futures_util::FutureExt::now_or_never(joined.control_rx.recv())
@@ -772,18 +771,30 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
     let lane = desk.lane_for_writer(token, &writer).unwrap();
     desk.watch(token, Holds::Nothing);
 
-    let take_frame = |lane: &Arc<parking_lot::Mutex<crate::session::sender::Lane>>| -> u32 {
+    // Start watched so the only pause notification belongs to unwatch below.
+    let coded = test_stream(64, 64);
+    let desk_t = desk.clone();
+    let handle = std::thread::spawn(move || {
+        let mut screen = NoopResize;
+        capture_loop(&mut cap, coded, desk_t, &mut screen)
+    });
+
+    // frames() drains the lane. The two resumed frames can arrive together.
+    let mut queued = std::collections::VecDeque::new();
+    let mut take_frame = |phase: &str| {
         for _ in 0..200 {
-            let frames = lane.lock().frames();
-            if let Some(last) = frames.last() {
-                return last.version();
+            if queued.is_empty() {
+                queued.extend(lane.lock().frames());
+            }
+            if let Some(frame) = queued.pop_front() {
+                return frame.version();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("timed out waiting for frame on lane");
+        panic!("timed out waiting for {phase} frame on lane");
     };
 
-    let v1 = take_frame(&lane);
+    let v1 = take_frame("initial");
     desk.took(token, v1);
     assert_eq!(capture_into_calls.load(Ordering::Acquire), 1);
 
@@ -791,17 +802,19 @@ fn capture_loop_pumps_buffered_damage_after_set_active_resume_with_holds_same() 
     //    with Holds::Through(v1) (watching_holding -> set_active(true) with buffered damage!).
     //    Before our fix, capture_loop slept forever here!
     desk.unwatch(token);
-    std::thread::sleep(Duration::from_millis(20));
+    pause_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("capture did not pause after unwatch");
     desk.watch(token, Holds::Through(v1));
 
-    let v2 = take_frame(&lane);
+    let v2 = take_frame("resume");
     assert!(v2 > v1);
     desk.took(token, v2);
 
     // 3. Call #2 also injected buffered damage during capture_into() (modeling XShmGetImage
     //    pulling a DamageNotify off the socket): has_buffered_events() must prevent sleeping
     //    forever and produce call #3!
-    let v3 = take_frame(&lane);
+    let v3 = take_frame("buffered damage");
     assert!(v3 > v2);
     assert!(capture_into_calls.load(Ordering::Acquire) >= 3);
 
