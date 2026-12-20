@@ -28,8 +28,23 @@ targets:
         product: SkiffVideoToolbox
       - package: Skiff
         product: SkiffView
+    preBuildScripts:
+      - name: Build Rust viewer
+        script: '"$SRCROOT/../build-session" "$DERIVED_FILE_DIR/libskiff_viewer.a"'
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/../build-session
+          - $(SRCROOT)/../Sources/Skiff/Session/Policy.swift
+          - $(SRCROOT)/../../rust-toolchain.toml
+          - $(SRCROOT)/../../src/protocol/prefix.rs
+          - $(SRCROOT)/../../src/viewer/core.rs
+          - $(SRCROOT)/../../src/viewer/generate.rs
+          - $(SRCROOT)/../../src/viewer/native.rs
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/libskiff_viewer.a
     settings:
       base:
+        "OTHER_LDFLAGS[sdk=iphoneos*]": '$(inherited) "$(DERIVED_FILE_DIR)/libskiff_viewer.a"'
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         MARKETING_VERSION: "1"

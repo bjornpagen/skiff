@@ -11,8 +11,11 @@ mod codec_decode;
 mod codec_encode;
 #[cfg(test)]
 mod fixtures;
+mod prefix;
 mod types;
 mod uri;
+
+use prefix::VarintStep;
 
 pub use crate::keys::KeyUsage;
 pub use types::*;
@@ -31,8 +34,7 @@ pub const MAX_UP: usize = 17 * 1024 * 1024;
 /// Maximum wire message or framed payload size in bytes (64 MiB).
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-/// Maximum length of a canonical framed length-prefix varint in bytes (5 bytes).
-pub const MAX_VARINT_BYTES: usize = 5;
+pub use prefix::MAX_VARINT_BYTES;
 
 /// Capacity threshold above which a drained [`Framer`] shrinks its buffer back down.
 const FRAMER_SHRINK_CAP: usize = 64 * 1024;
@@ -165,33 +167,8 @@ pub fn frame_bytes(payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     Ok(out)
 }
 
-/// Outcome of attempting to decode a canonical varint length prefix from a buffer.
-enum VarintStep {
-    NeedMore,
-    Ready { value: u64, consumed: usize },
-}
-
 fn parse_canonical_varint(buf: &[u8]) -> Result<VarintStep, ProtocolError> {
-    let mut value: u64 = 0;
-    for (i, &byte) in buf.iter().enumerate() {
-        if byte < 0x80 {
-            // Multi-byte varint ending in 0x00 is non-canonical (overlong).
-            if i > 0 && byte == 0 {
-                return Err(ProtocolError::OverlongVarint);
-            }
-            value |= u64::from(byte) << (i * 7);
-            return Ok(VarintStep::Ready {
-                value,
-                consumed: i + 1,
-            });
-        }
-        if i + 1 >= MAX_VARINT_BYTES {
-            // 5th byte still has the continuation bit set (>5-byte varint).
-            return Err(ProtocolError::OverlongVarint);
-        }
-        value |= u64::from(byte & 0x7F) << (i * 7);
-    }
-    Ok(VarintStep::NeedMore)
+    prefix::parse(buf).map_err(|prefix::Overlong| ProtocolError::OverlongVarint)
 }
 
 /// Decodes one canonical varint-framed payload bounded by `max_message` from the front of

@@ -1,0 +1,35 @@
+#!/bin/sh
+# Build only the stateless viewer library, never the daemon or its dependencies.
+# Xcode calls this for devices. The simulator uses Rust-generated constants.
+set -eu
+case "${PLATFORM_NAME:-iphoneos}" in
+    iphoneos) ;;
+    *) exit 0 ;;
+esac
+out=${1:?usage: apple/build-session /absolute/path/to/libskiff_viewer.a}
+case "$out" in /*) ;; *) echo "expected an absolute output path" >&2; exit 1 ;; esac
+cd "$(dirname "$0")/.."
+channel=$(awk -F'"' '/^channel = / {print $2}' rust-toolchain.toml)
+case "$(uname -m)" in arm64) host=aarch64 ;; x86_64) host=x86_64 ;; *) exit 1 ;; esac
+# Use the installed compiler directly. Never trigger rustup provisioning in Xcode.
+rustc=${SKIFF_VIEWER_RUSTC:-${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$channel-$host-apple-darwin/bin/rustc}
+if [ ! -x "$rustc" ]; then echo "Missing local $channel compiler at $rustc" >&2; exit 1; fi
+work=$(mktemp -d "${TEMP_DIR:-${TMPDIR:-/tmp}}/skiff-viewer.XXXXXXXX")
+trap 'rm -f "$work/session.o" "$work/check" "$work/viewer.a"; rmdir "$work"' EXIT
+"$rustc" --edition=2021 src/viewer/generate.rs -o "$work/check"
+"$work/check" --check-apple
+set -- --target aarch64-apple-ios
+if [ -n "${SKIFF_VIEWER_RLIBS:-}" ]; then
+    # For offline cross-checks with matching locally built, target-specific core.
+    set -- "$@" --extern "core=$SKIFF_VIEWER_RLIBS/libcore.rlib" \
+        --extern "compiler_builtins=$SKIFF_VIEWER_RLIBS/libcompiler_builtins.rlib"
+elif [ ! -d "$("$rustc" "$@" --print target-libdir)" ]; then
+    echo "Missing local aarch64-apple-ios target for $rustc" >&2
+    exit 1
+fi
+"$rustc" "$@" --edition=2021 --crate-type=lib --emit=obj -Cpanic=abort -O \
+    src/viewer/native.rs -o "$work/session.o"
+undefined=$(xcrun nm -u "$work/session.o")
+if [ -n "$undefined" ]; then echo "Unresolved viewer symbols: $undefined" >&2; exit 1; fi
+xcrun libtool -static -o "$work/viewer.a" "$work/session.o"
+mv "$work/viewer.a" "$out"

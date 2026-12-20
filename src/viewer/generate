@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -f "$work/generate"; rmdir "$work"' EXIT
+rustc --edition=2021 src/viewer/generate.rs -o "$work/generate"
+"$work/generate"

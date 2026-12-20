@@ -1,0 +1,4 @@
+module SkiffNative {
+    header "SkiffNative.h"
+    export *
+}

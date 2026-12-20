@@ -15,10 +15,11 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", revision: "07bb78f7b1c7f2a6fd816f83bdf2bfd4f41ac465"),
     ],
     targets: [
-        .target(name: "Skiff", dependencies: ["SkiffWire"]),
+        .systemLibrary(name: "SkiffNative"),
+        .target(name: "Skiff", dependencies: ["SkiffWire", "SkiffNative"]),
         .target(
             name: "SkiffWire",
-            dependencies: [.product(name: "SwiftProtobuf", package: "swift-protobuf")]
+            dependencies: ["SkiffNative", .product(name: "SwiftProtobuf", package: "swift-protobuf")]
         ),
         .target(name: "SkiffVideoToolbox", dependencies: ["Skiff", "SkiffWire"]),
         .target(name: "SkiffView", dependencies: ["Skiff", "SkiffWire", "SkiffVideoToolbox"]),

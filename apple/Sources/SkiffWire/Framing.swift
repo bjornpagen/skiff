@@ -1,4 +1,7 @@
 import Foundation
+#if (os(iOS) && !targetEnvironment(simulator)) || SKIFF_NATIVE
+    import SkiffNative
+#endif
 
 // ---------------------------------------------------------------------------
 // Canonical unsigned base-128 varint framing for byte streams.
@@ -38,6 +41,17 @@ private enum VarintStep {
 private let maxVarintBytes = 5
 
 private func parseCanonicalVarint(_ bytes: UnsafeRawBufferPointer) -> Result<VarintStep, ProtocolError> {
+    #if (os(iOS) && !targetEnvironment(simulator)) || SKIFF_NATIVE
+    let count = min(maxVarintBytes, bytes.count)
+    var prefix: UInt64 = 0
+    for i in 0..<count {
+        prefix |= UInt64(bytes[i]) << (8 * i)
+    }
+    let result = skiff_frame_length_v1(prefix, UInt32(count))
+    if result == .max { return .failure(.overlongVarint) }
+    if result == 0 { return .success(.needMore) }
+    return .success(.ready(value: result >> 8, consumed: Int(result & 255)))
+    #else
     var value: UInt64 = 0
     for i in 0..<bytes.count {
         let byte = bytes[i]
@@ -55,6 +69,7 @@ private func parseCanonicalVarint(_ bytes: UnsafeRawBufferPointer) -> Result<Var
         value |= UInt64(byte & 0x7F) << (i * 7)
     }
     return .success(.needMore)
+    #endif
 }
 
 /// Decodes one canonical varint-framed payload from the front of `input`, returning

@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 
+#[path = "src/viewer/generate.rs"]
+mod viewer;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/viewer");
+    viewer::check();
     let target = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS");
     let libs = unix_libs(&target);
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

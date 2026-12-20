@@ -34,6 +34,11 @@ path = "src/lib.rs"
 name = "skiff"
 path = "src/main.rs"
 
+# Build the same standalone entry points used by the device archive.
+[[test]]
+name = "viewer"
+path = "src/viewer/native.rs"
+
 [dependencies]
 tokio = { version = "1", features = [
 	"rt-multi-thread",
