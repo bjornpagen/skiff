@@ -56,29 +56,20 @@ impl std::fmt::Display for Given {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FlagError {
+    #[error("{0:?}: not a flag")]
     NotAFlag(String),
+    #[error("--{0}: no such flag (skiff --help lists them)")]
     Unknown(String),
+    #[error("--{0}: given more than once")]
     Duplicate(&'static str),
+    #[error("--{flag} {value}: takes {takes}")]
     Malformed {
         flag: &'static str,
         value: Given,
         takes: &'static str,
     },
-}
-
-impl std::fmt::Display for FlagError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FlagError::NotAFlag(w) => write!(f, "{w:?}: not a flag"),
-            FlagError::Unknown(k) => write!(f, "--{k}: no such flag (skiff --help lists them)"),
-            FlagError::Duplicate(k) => write!(f, "--{k}: given more than once"),
-            FlagError::Malformed { flag, value, takes } => {
-                write!(f, "--{flag} {value}: takes {takes}")
-            }
-        }
-    }
 }
 
 pub(crate) fn parse_args(

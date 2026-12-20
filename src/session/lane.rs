@@ -95,35 +95,35 @@ async fn lane_with_permit(
     }
 }
 
-async fn read_lane_opening(stream: &mut UnixStream) -> Result<LaneOpening, String> {
+async fn read_lane_opening(stream: &mut UnixStream) -> Result<LaneOpening, super::OpeningError> {
     let mut framer = ScrubbingFramer(Framer::with_max_message(MAX_LANE_OPENING));
     let mut buf = [0u8; MAX_LANE_OPENING];
     let mut total = 0usize;
     loop {
         match framer.0.next_frame_max(MAX_LANE_OPENING) {
             Ok(Some(payload)) => {
-                let res = LaneOpening::decode(payload).map_err(|e| e.to_string());
+                let res = LaneOpening::decode_typed(payload).map_err(super::OpeningError::from);
                 Capability::scrub(&mut buf);
                 return res;
             }
             Ok(None) => {}
             Err(e) => {
                 Capability::scrub(&mut buf);
-                return Err(e.to_string());
+                return Err(e.into());
             }
         }
         if total >= MAX_LANE_OPENING {
             Capability::scrub(&mut buf);
-            return Err("LaneOpening exceeded maximum frame size".into());
+            return Err(super::OpeningError::LaneTooLarge);
         }
         let n = match stream.read(&mut buf[..MAX_LANE_OPENING - total]).await {
             Ok(0) => {
                 Capability::scrub(&mut buf);
-                return Err("EOF before LaneOpening".into());
+                return Err(super::OpeningError::LaneEof);
             }
             Err(e) => {
                 Capability::scrub(&mut buf);
-                return Err(e.to_string());
+                return Err(e.into());
             }
             Ok(n) => n,
         };

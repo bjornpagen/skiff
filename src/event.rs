@@ -4,6 +4,7 @@
 //! are Quartz/Wayland-native domain types from [`crate::protocol`]; X11 quirks stay
 //! strictly behind `src/x11/`.
 
+use crate::backend::BackendError;
 use crate::protocol::{
     Deliver, Key, KeyboardEnter, PointerEvent, TabletFrame, TextCommit, TextDelete,
 };
@@ -69,7 +70,7 @@ pub struct Input {
 }
 
 /// Spawns the input thread, constructing its [`Inject`] implementation on that thread.
-pub fn spawn<I: Inject>(start: impl FnOnce() -> I + Send + 'static) -> Result<Input, String> {
+pub fn spawn<I: Inject>(start: impl FnOnce() -> I + Send + 'static) -> Result<Input, BackendError> {
     let (events, rx) = mpsc::channel::<DesktopInput>();
     let (done, finished) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -80,7 +81,10 @@ pub fn spawn<I: Inject>(start: impl FnOnce() -> I + Send + 'static) -> Result<In
                 log::info!("the daemon stopped before the input was let go");
             }
         })
-        .map_err(|e| format!("no input thread: {e}"))?;
+        .map_err(|source| BackendError::Spawn {
+            name: "input",
+            source,
+        })?;
     Ok(Input { events, finished })
 }
 

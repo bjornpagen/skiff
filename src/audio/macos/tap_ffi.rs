@@ -1,6 +1,7 @@
 //! CoreAudio Process Tap, ObjC `CATapDescription`, and CoreFoundation aggregate-device FFI.
 
 use super::audiotoolbox_ffi::AudioStreamBasicDescription;
+use super::CoreAudioError;
 use std::ffi::{c_char, c_void};
 
 pub(crate) type OSStatus = i32;
@@ -144,7 +145,7 @@ impl Drop for AutoreleasePool {
     }
 }
 
-pub(crate) fn translate_self_pid() -> Result<AudioObjectID, String> {
+pub(crate) fn translate_self_pid() -> Result<AudioObjectID, CoreAudioError> {
     let mut pid: i32 = std::process::id() as i32;
     let addr = AudioObjectPropertyAddress {
         m_selector: K_PROP_TRANSLATE_PID,
@@ -165,14 +166,14 @@ pub(crate) fn translate_self_pid() -> Result<AudioObjectID, String> {
         )
     };
     if status != NO_ERR {
-        return Err(format!("TranslatePIDToProcessObject failed: {status}"));
+        return Err(CoreAudioError::TranslatePid(status));
     }
     Ok(proc_obj)
 }
 
 pub(crate) fn create_global_stereo_tap_excluding(
     self_obj: AudioObjectID,
-) -> Result<AudioObjectID, String> {
+) -> Result<AudioObjectID, CoreAudioError> {
     type MsgId = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type MsgU32 = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> *mut c_void;
     type MsgObj = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
@@ -188,7 +189,7 @@ pub(crate) fn create_global_stereo_tap_excluding(
         let cls_arr = objc_getClass(c"NSArray".as_ptr());
         let cls_desc = objc_getClass(c"CATapDescription".as_ptr());
         if cls_num.is_null() || cls_arr.is_null() || cls_desc.is_null() {
-            return Err("CoreAudio CATapDescription unavailable (requires macOS 14.2+)".into());
+            return Err(CoreAudioError::TapUnavailable);
         }
         let send_id: MsgId = std::mem::transmute(objc_msgSend as *const ());
         let send_u32: MsgU32 = std::mem::transmute(objc_msgSend as *const ());
@@ -214,7 +215,7 @@ pub(crate) fn create_global_stereo_tap_excluding(
             exclude,
         );
         if desc.is_null() {
-            return Err("CATapDescription init failed".into());
+            return Err(CoreAudioError::TapDescription);
         }
         send_bool(desc, sel_registerName(c"setPrivate:".as_ptr()), 1);
         send_int(desc, sel_registerName(c"setMuteBehavior:".as_ptr()), 0);
@@ -223,13 +224,13 @@ pub(crate) fn create_global_stereo_tap_excluding(
         let status = AudioHardwareCreateProcessTap(desc, &mut tap_id);
         send_void(desc, sel_registerName(c"release".as_ptr()));
         if status != NO_ERR || tap_id == 0 {
-            return Err(format!("AudioHardwareCreateProcessTap failed: {status}"));
+            return Err(CoreAudioError::CreateTap(status));
         }
         Ok(tap_id)
     }
 }
 
-pub(crate) fn read_tap_uid(tap_id: AudioObjectID) -> Result<CFStringRef, String> {
+pub(crate) fn read_tap_uid(tap_id: AudioObjectID) -> Result<CFStringRef, CoreAudioError> {
     let addr = AudioObjectPropertyAddress {
         m_selector: K_PROP_TAP_UID,
         m_scope: K_AUDIO_OBJECT_SCOPE_GLOBAL,
@@ -249,14 +250,14 @@ pub(crate) fn read_tap_uid(tap_id: AudioObjectID) -> Result<CFStringRef, String>
         )
     };
     if status != NO_ERR || uid.is_null() {
-        return Err(format!("read kAudioTapPropertyUID failed: {status}"));
+        return Err(CoreAudioError::ReadUid(status));
     }
     Ok(uid)
 }
 
 pub(crate) fn read_tap_format(
     tap_id: AudioObjectID,
-) -> Result<AudioStreamBasicDescription, String> {
+) -> Result<AudioStreamBasicDescription, CoreAudioError> {
     let addr = AudioObjectPropertyAddress {
         m_selector: K_PROP_TAP_FORMAT,
         m_scope: K_AUDIO_OBJECT_SCOPE_GLOBAL,
@@ -276,7 +277,7 @@ pub(crate) fn read_tap_format(
         )
     };
     if status != NO_ERR {
-        return Err(format!("read kAudioTapPropertyFormat failed: {status}"));
+        return Err(CoreAudioError::ReadFormat(status));
     }
     Ok(asbd)
 }
@@ -305,7 +306,9 @@ fn cf_i32(val: i32) -> CFNumberRef {
     }
 }
 
-pub(crate) fn create_tap_aggregate_device(tap_uid: CFStringRef) -> Result<AudioObjectID, String> {
+pub(crate) fn create_tap_aggregate_device(
+    tap_uid: CFStringRef,
+) -> Result<AudioObjectID, CoreAudioError> {
     let uid_str = format!("skiff.process-tap.aggregate.{}", std::process::id());
     // SAFETY: balanced CoreFoundation allocations and `CFRelease` calls.
     // CoreAudio `kAudioAggregateDeviceIsPrivateKey` and `kAudioSubTapDriftCompensationKey`
@@ -354,9 +357,7 @@ pub(crate) fn create_tap_aggregate_device(tap_uid: CFStringRef) -> Result<AudioO
             }
         }
         if status != NO_ERR || device_id == 0 {
-            return Err(format!(
-                "AudioHardwareCreateAggregateDevice failed: {status}"
-            ));
+            return Err(CoreAudioError::CreateAggregate(status));
         }
         Ok(device_id)
     }

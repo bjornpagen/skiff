@@ -230,7 +230,8 @@ const MAX_TILES_FOR_THREADS: u32 = MAX_ENCODE_THREADS * 2;
 pub(crate) const CDF_UPDATE_MODE: c_int = 2;
 
 /// A stream of a shape no AV1 level of `LEVELS` holds at `video::FRAMERATE`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("no AV1 level holds {0:?}")]
 pub struct Unleveled(pub Shape);
 
 /// Orientation-aware 2D tile grid, thread budget, and row-MT selection derived from

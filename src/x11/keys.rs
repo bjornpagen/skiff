@@ -1,6 +1,7 @@
 //! X11 physical keycode injection (`evdev + 8`), XTEST repeat (`Release+Press`),
 //! XKB lock synchronization (`xkb_latch_lock_state`), and core autorepeat control.
 
+use super::X11Error;
 use crate::keys::KeyUsage;
 use crate::protocol::{Key, KeyState, Lock};
 #[cfg(target_os = "linux")]
@@ -131,25 +132,19 @@ pub(crate) fn set_caps_lock(
 /// Disables X11 core keyboard autorepeat on every keycode, returning the prior 32-byte
 /// bitmask so `finish` restores it on clean shutdown.
 #[cfg(target_os = "linux")]
-pub(crate) fn repeat_off(conn: &RustConnection) -> Result<[u8; 32], String> {
-    let xkb = conn
-        .xkb_use_extension(1, 0)
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map_err(|e| e.to_string())?;
+pub(crate) fn repeat_off(conn: &RustConnection) -> Result<[u8; 32], X11Error> {
+    let xkb = conn.xkb_use_extension(1, 0)?.reply()?;
     if !xkb.supported {
-        return Err(format!(
-            "XKB {}.{} older than 1.0",
-            xkb.server_major, xkb.server_minor
-        ));
+        return Err(X11Error::XkbVersion {
+            major: xkb.server_major,
+            minor: xkb.server_minor,
+        });
     }
     let found = conn
-        .xkb_get_controls(xkb::ID::USE_CORE_KBD.into())
-        .map_err(|e| e.to_string())?
-        .reply()
-        .map_err(|e| e.to_string())?
+        .xkb_get_controls(xkb::ID::USE_CORE_KBD.into())?
+        .reply()?
         .per_key_repeat;
-    set_repeat(conn, &[0; 32]).map_err(|e| e.to_string())?;
+    set_repeat(conn, &[0; 32])?;
     Ok(found)
 }
 

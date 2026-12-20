@@ -10,6 +10,8 @@
 use super::ffi::*;
 use super::tablet::QuartzTablet;
 use super::DisplayGeometry;
+use super::QuartzError;
+use crate::backend::BackendError;
 use crate::backend::{
     plan_paste_chord, plan_submit_enter, ChordStep, ClipboardSink, DetentAccumulator, PasteChord,
     DELIVER_SUBMIT_SETTLE,
@@ -148,11 +150,11 @@ impl QuartzInjector {
     fn open(
         geometry: Arc<Mutex<DisplayGeometry>>,
         clipboard: Arc<dyn ClipboardSink>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, QuartzError> {
         // SAFETY: creates a HID-state CoreGraphics event source owned until `Drop`.
         let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
         if src.is_null() {
-            return Err("CGEventSourceCreate(kCGEventSourceStateHIDSystemState) failed".into());
+            return Err(QuartzError::EventSource);
         }
         let geom = *geometry.lock();
         let initial_pos = CGPoint {
@@ -611,7 +613,7 @@ impl Drop for QuartzInjector {
 pub fn spawn(
     geometry: Arc<Mutex<DisplayGeometry>>,
     clipboard: Arc<dyn ClipboardSink>,
-) -> Result<Input, String> {
+) -> Result<Input, BackendError> {
     let inj = QuartzInjector::open(geometry, clipboard)?;
     event::spawn(move || inj)
 }

@@ -6,7 +6,7 @@
 use super::ffi::{raw, RawAudioPod, PW_ID_ANY};
 use crate::audio::constants::{channel_count, MIC_CHANNELS, MIC_MONO_SAMPLES, SAMPLE_RATE};
 use crate::audio::jitter::JitterBuffer;
-use crate::audio::MicSink;
+use crate::audio::{AudioError, MicSink, OnError, PipeWireEndpoint, PipeWireStreamError};
 use parking_lot::Mutex;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ struct MicState {
     stream: *mut raw::pw_stream,
     jitter: Arc<Mutex<JitterBuffer>>,
     scratch: Vec<i16>,
-    on_error: Arc<dyn Fn(String) + Send + Sync>,
+    on_error: OnError,
 }
 
 // SAFETY: `MicState` is accessed on the PipeWire thread loop once connected, and dropped
@@ -42,8 +42,8 @@ impl MicSink for PipeWireMic {}
 impl PipeWireMic {
     pub(crate) fn start(
         jitter: Arc<Mutex<JitterBuffer>>,
-        on_error: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<Self, String> {
+        on_error: OnError,
+    ) -> Result<Self, AudioError> {
         let mut state = Box::new(MicState {
             stream: std::ptr::null_mut(),
             jitter,
@@ -55,7 +55,7 @@ impl PipeWireMic {
         unsafe {
             let thread_loop = raw::pw_thread_loop_new(c"skiff-mic".as_ptr(), std::ptr::null());
             if thread_loop.is_null() {
-                return Err("pw_thread_loop_new failed".into());
+                return Err(AudioError::PipeWireLoop);
             }
 
             // Do NOT set `media.category = "Playback"` or `PW_STREAM_FLAG_AUTOCONNECT` on an
@@ -76,7 +76,7 @@ impl PipeWireMic {
             );
             if props.is_null() {
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err("pw_properties_new failed".into());
+                return Err(AudioError::PipeWireProperties);
             }
 
             let mut events: Box<raw::pw_stream_events> = Box::new(std::mem::zeroed());
@@ -94,7 +94,7 @@ impl PipeWireMic {
             );
             if stream.is_null() {
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err("pw_stream_new_simple failed".into());
+                return Err(AudioError::PipeWireStream);
             }
             state.stream = stream;
 
@@ -112,14 +112,14 @@ impl PipeWireMic {
             if rc < 0 {
                 raw::pw_stream_destroy(stream);
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err(format!("pw_stream_connect failed: {rc}"));
+                return Err(AudioError::PipeWireConnect(rc));
             }
 
             let rc = raw::pw_thread_loop_start(thread_loop);
             if rc < 0 {
                 raw::pw_stream_destroy(stream);
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err(format!("pw_thread_loop_start failed: {rc}"));
+                return Err(AudioError::PipeWireStart(rc));
             }
 
             log::info!("PipeWire virtual microphone started");
@@ -147,19 +147,21 @@ impl Drop for PipeWireMic {
 
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
-    _old: raw::pw_stream_state,
+    old: raw::pw_stream_state,
     state: raw::pw_stream_state,
     error: *const c_char,
 ) {
     if state == raw::PW_STREAM_STATE_ERROR && !data.is_null() {
-        let msg = if error.is_null() {
-            "PipeWire virtual microphone entered error state".to_string()
-        } else {
-            CStr::from_ptr(error).to_string_lossy().into_owned()
+        // SAFETY: PipeWire owns this nullable C string only during the callback.
+        let failure = PipeWireStreamError {
+            endpoint: PipeWireEndpoint::Microphone,
+            previous_state: old,
+            state,
+            detail: (!error.is_null()).then(|| CStr::from_ptr(error).to_bytes().to_vec()),
         };
-        log::warn!("PipeWire virtual microphone error: {msg}");
+        log::warn!("PipeWire virtual microphone error: {failure}");
         let st = &*data.cast::<MicState>();
-        (st.on_error)(msg);
+        (st.on_error)(failure.into());
     }
 }
 

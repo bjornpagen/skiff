@@ -120,43 +120,94 @@ async fn stop_signal() {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ActivationError {
+    #[error("LISTEN_PID is not set (must be socket-activated with Accept=no)")]
+    MissingPid(#[source] std::env::VarError),
+    #[error("LISTEN_PID is not a valid PID")]
+    InvalidPid(#[source] std::num::ParseIntError),
+    #[error("LISTEN_PID={listen_pid} does not match pid {me}")]
+    WrongPid { listen_pid: u32, me: u32 },
+    #[error("LISTEN_FDS is not set")]
+    MissingFds(#[source] std::env::VarError),
+    #[error("LISTEN_FDS is not a valid count")]
+    InvalidFds(#[source] std::num::ParseIntError),
+    #[error("expected LISTEN_FDS=1, got {0}")]
+    WrongCount(usize),
+    #[error("inherited fd {fd} is not open: {source}")]
+    NotOpen {
+        fd: libc::c_int,
+        source: std::io::Error,
+    },
+    #[error("failed to set FD_CLOEXEC on fd {fd}: {source}")]
+    CloseOnExec {
+        fd: libc::c_int,
+        source: std::io::Error,
+    },
+    #[error("inherited fd {fd} is not a socket: {source}")]
+    NotSocket {
+        fd: libc::c_int,
+        source: std::io::Error,
+    },
+    #[error("inherited fd {fd} has socket type {sock_type}, expected SOCK_STREAM")]
+    WrongType {
+        fd: libc::c_int,
+        sock_type: libc::c_int,
+    },
+    #[error("getsockname on fd {fd} failed: {source}")]
+    SocketName {
+        fd: libc::c_int,
+        source: std::io::Error,
+    },
+    #[error("inherited fd {fd} has address family {family}, expected AF_UNIX")]
+    WrongFamily {
+        fd: libc::c_int,
+        family: libc::sa_family_t,
+    },
+    #[error("failed to set fd {fd} non-blocking: {source}")]
+    NonBlocking {
+        fd: libc::c_int,
+        source: std::io::Error,
+    },
+}
+
 /// Validates systemd socket activation (`LISTEN_PID` / `LISTEN_FDS=1`) and adopts fd 3
 /// as a non-blocking `AF_UNIX` `SOCK_STREAM` listener.
-fn adopt_systemd_unix_listener() -> Result<std::os::unix::net::UnixListener, String> {
+fn adopt_systemd_unix_listener() -> Result<std::os::unix::net::UnixListener, ActivationError> {
     let listen_pid: u32 = std::env::var("LISTEN_PID")
-        .map_err(|_| "LISTEN_PID is not set (must be socket-activated with Accept=no)".to_string())?
+        .map_err(ActivationError::MissingPid)?
         .parse()
-        .map_err(|_| "LISTEN_PID is not a valid PID".to_string())?;
+        .map_err(ActivationError::InvalidPid)?;
     let me = std::process::id();
     if listen_pid != me {
-        return Err(format!("LISTEN_PID={listen_pid} does not match pid {me}"));
+        return Err(ActivationError::WrongPid { listen_pid, me });
     }
     let listen_fds: usize = std::env::var("LISTEN_FDS")
-        .map_err(|_| "LISTEN_FDS is not set".to_string())?
+        .map_err(ActivationError::MissingFds)?
         .parse()
-        .map_err(|_| "LISTEN_FDS is not a valid count".to_string())?;
+        .map_err(ActivationError::InvalidFds)?;
     if listen_fds != 1 {
-        return Err(format!("expected LISTEN_FDS=1, got {listen_fds}"));
+        return Err(ActivationError::WrongCount(listen_fds));
     }
     validate_and_adopt_unix_listener_fd(SD_LISTEN_FDS_START)
 }
 
 fn validate_and_adopt_unix_listener_fd(
     fd: libc::c_int,
-) -> Result<std::os::unix::net::UnixListener, String> {
+) -> Result<std::os::unix::net::UnixListener, ActivationError> {
     // SAFETY: fcntl(F_GETFD / F_SETFD) only inspects and sets close-on-exec on `fd`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {
-        return Err(format!(
-            "inherited fd {fd} is not open: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(ActivationError::NotOpen {
+            fd,
+            source: std::io::Error::last_os_error(),
+        });
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(format!(
-            "failed to set FD_CLOEXEC on fd {fd}: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(ActivationError::CloseOnExec {
+            fd,
+            source: std::io::Error::last_os_error(),
+        });
     }
 
     let mut sock_type: libc::c_int = 0;
@@ -172,31 +223,29 @@ fn validate_and_adopt_unix_listener_fd(
         )
     } < 0
     {
-        return Err(format!(
-            "inherited fd {fd} is not a socket: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(ActivationError::NotSocket {
+            fd,
+            source: std::io::Error::last_os_error(),
+        });
     }
     if sock_type != libc::SOCK_STREAM {
-        return Err(format!(
-            "inherited fd {fd} has socket type {sock_type}, expected SOCK_STREAM"
-        ));
+        return Err(ActivationError::WrongType { fd, sock_type });
     }
 
     let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     // SAFETY: `addr` and `addr_len` are valid writable out-parameters.
     if unsafe { libc::getsockname(fd, (&raw mut addr).cast(), &raw mut addr_len) } < 0 {
-        return Err(format!(
-            "getsockname on fd {fd} failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(ActivationError::SocketName {
+            fd,
+            source: std::io::Error::last_os_error(),
+        });
     }
     if i32::from(addr.ss_family) != libc::AF_UNIX {
-        return Err(format!(
-            "inherited fd {fd} has address family {}, expected AF_UNIX",
-            addr.ss_family
-        ));
+        return Err(ActivationError::WrongFamily {
+            fd,
+            family: addr.ss_family,
+        });
     }
 
     // SAFETY: fd was validated as an open AF_UNIX SOCK_STREAM listener passed by systemd;
@@ -204,8 +253,23 @@ fn validate_and_adopt_unix_listener_fd(
     let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("failed to set fd {fd} non-blocking: {e}"))?;
+        .map_err(|source| ActivationError::NonBlocking { fd, source })?;
     Ok(listener)
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_inherited_descriptor_keeps_the_os_error() {
+    let err = validate_and_adopt_unix_listener_fd(-1).unwrap_err();
+    let ActivationError::NotOpen { fd, source } = &err else {
+        panic!("unexpected activation error: {err}");
+    };
+    assert_eq!(*fd, -1);
+    assert_eq!(source.raw_os_error(), Some(libc::EBADF));
+    assert_eq!(
+        err.to_string(),
+        format!("inherited fd -1 is not open: {source}")
+    );
 }
 
 /// Accepts viewer streams on `listener`, connects each to `control`, writes `Opening::Join`,

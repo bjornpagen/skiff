@@ -41,22 +41,15 @@ pub enum FrameCoding<'a> {
 }
 
 /// A libaom call that failed, or an encode invariant broken by the codec.
-#[derive(Debug)]
-pub struct Failed {
-    what: &'static str,
-    error: ffi::AomCodecErr,
-}
-
-impl Failed {
-    pub(crate) fn new(what: &'static str, error: ffi::AomCodecErr) -> Self {
-        Self { what, error }
-    }
-}
-
-impl std::fmt::Display for Failed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "libaom {}: error {}", self.what, self.error)
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum Failed {
+    #[error("libaom {what}: error {error}")]
+    Codec {
+        what: &'static str,
+        error: ffi::AomCodecErr,
+    },
+    #[error("libaom {0}: error {code}", code = ffi::AOM_CODEC_ERROR)]
+    Invariant(&'static str),
 }
 
 /// Live libaom AV1 encoder with its settled stream [`Configuration`].

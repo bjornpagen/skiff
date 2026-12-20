@@ -11,6 +11,8 @@ use super::clipboard::{
 };
 use super::connection::{said, AtomCache};
 use super::cursor::publish_cursor;
+use super::X11Error;
+use crate::backend::BackendError;
 use crate::backend::{
     sanitize_origin_title, x11_matches_delivery_requestor, ClipboardSink, DeliveryOutcome,
     DesktopSink, ResolvedWindow, WindowResolver,
@@ -177,14 +179,17 @@ pub(crate) struct X11DesktopHandles {
 
 /// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync +
 /// verified window origin resolution).
-pub fn spawn(display: String, desk: Arc<dyn DesktopSink>) -> Result<X11DesktopHandles, String> {
-    let (conn, n) = RustConnection::connect(Some(&display)).map_err(|e| e.to_string())?;
+pub fn spawn(
+    display: String,
+    desk: Arc<dyn DesktopSink>,
+) -> Result<X11DesktopHandles, BackendError> {
+    let (conn, n) = RustConnection::connect(Some(&display)).map_err(X11Error::from)?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)
-        .map_err(|e| e.to_string())?
+        .map_err(X11Error::from)?
         .reply()
-        .map_err(|e| e.to_string())?;
-    let win = conn.generate_id().map_err(|e| e.to_string())?;
+        .map_err(X11Error::from)?;
+    let win = conn.generate_id().map_err(X11Error::from)?;
     conn.create_window(
         0,
         win,
@@ -198,21 +203,21 @@ pub fn spawn(display: String, desk: Arc<dyn DesktopSink>) -> Result<X11DesktopHa
         0,
         &xproto::CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(X11Error::from)?;
     let atoms = Atoms::intern(&conn)?;
     conn.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)
-        .map_err(|e| e.to_string())?;
-    conn.xfixes_hide_cursor(root).map_err(|e| e.to_string())?;
+        .map_err(X11Error::from)?;
+    conn.xfixes_hide_cursor(root).map_err(X11Error::from)?;
     conn.xfixes_select_selection_input(
         root,
         atoms.clipboard,
         xfixes::SelectionEventMask::SET_SELECTION_OWNER,
     )
-    .map_err(|e| e.to_string())?;
-    conn.flush().map_err(|e| e.to_string())?;
+    .map_err(X11Error::from)?;
+    conn.flush().map_err(X11Error::from)?;
 
     let (tx, rx) = mpsc::channel();
-    let wake = Arc::new(Wake::new().map_err(|e| e.to_string())?);
+    let wake = Arc::new(Wake::new().map_err(X11Error::DesktopWake)?);
     let thread_wake = wake.clone();
     let desktop = Desktop {
         conn,
@@ -235,7 +240,10 @@ pub fn spawn(display: String, desk: Arc<dyn DesktopSink>) -> Result<X11DesktopHa
                 crate::logging::exit(1);
             }
         })
-        .map_err(|e| format!("no desktop thread: {e}"))?;
+        .map_err(|source| BackendError::Spawn {
+            name: "desktop",
+            source,
+        })?;
 
     let delivery = X11DeliveryBridge {
         tx: tx.clone(),

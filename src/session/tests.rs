@@ -212,11 +212,7 @@ async fn protocol_input_violation_flushes_ended_refused_and_releases_inputs() {
     let Some(Down::Ended(Ended::Refused(detail))) = peer.next_down().await else {
         panic!("expected Down::Ended(Refused)");
     };
-    assert!(
-        detail.detail().contains("keyboard_enter"),
-        "{}",
-        detail.detail()
-    );
+    assert_eq!(detail.detail(), "key before keyboard_enter");
     assert_eq!(peer.next_down().await, None);
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
     assert!(desk.is_empty());
@@ -550,7 +546,7 @@ async fn control_routes_tablet_through_input_state_and_selection_to_clipboard_si
     let Some(Down::Ended(Ended::Refused(detail))) = peer.next_down().await else {
         panic!("expected Down::Ended(Refused)");
     };
-    assert!(detail.detail().contains("tablet button already held"));
+    assert_eq!(detail.detail(), "tablet button already held");
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
     assert!(desk.is_empty());
 }
@@ -681,6 +677,24 @@ async fn control_writer_overflow_vacates_seat_immediately_without_zombie_reader(
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
 }
 
+#[test]
+fn opening_errors_preserve_protocol_and_io_causes() {
+    use super::OpeningError;
+    use crate::protocol::ProtocolError;
+    use std::error::Error;
+
+    let err = OpeningError::from(ProtocolError::UnknownField);
+    assert_eq!(
+        err.source().unwrap().downcast_ref::<ProtocolError>(),
+        Some(&ProtocolError::UnknownField)
+    );
+    assert_eq!(err.to_string(), "unknown field or closed enum value");
+    let io = OpeningError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+    assert!(matches!(io, OpeningError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+    assert_eq!(OpeningError::ControlEof.to_string(), "EOF before Opening");
+    assert_eq!(OpeningError::LaneEof.to_string(), "EOF before LaneOpening");
+}
+
 #[tokio::test]
 async fn query_ask_rejects_mismatched_answer_variant() {
     let (client, mut server) = UnixStream::pair().unwrap();
@@ -729,15 +743,15 @@ fn runtime_folder_validation_and_private_file_permissions() {
 
     // Group-writable directory must be rejected (0o022 check).
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o730)).unwrap();
-    assert_eq!(
+    assert!(matches!(
         Runtime::open(dir.clone()),
         Err(Untrusted::OthersWrite(0o730))
-    );
+    ));
 
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(
+    assert!(matches!(
         Runtime::open(dir.clone()),
         Err(Untrusted::OthersWrite(0o777))
-    );
+    ));
     std::fs::remove_dir_all(&base).unwrap();
 }

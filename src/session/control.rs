@@ -9,11 +9,12 @@
 //! Conversely, if the writer exits first (`ControlSink::Overflowed` or write error), the
 //! reader is cancelled immediately and `desk.leave(token)` vacates the seat.
 
+use super::OpeningError;
 use crate::event::DesktopInput;
 use crate::protocol::{
     Capability, Down, Framer, Opening, Up, WatchState, WireMessage as _, MAX_OPENING, MAX_UP,
 };
-use crate::seat::{ControlReceiver, Desk, InputState, SeatToken};
+use crate::seat::{ControlReceiver, Desk, InputRefused, InputState, SeatToken};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,17 +85,15 @@ pub(super) async fn connection(stream: UnixStream, desk: Arc<Desk>) {
 async fn read_opening(
     read: &mut tokio::net::unix::OwnedReadHalf,
     framer: &mut Framer,
-) -> Result<Opening, String> {
+) -> Result<Opening, OpeningError> {
     let mut buf = [0u8; 4096];
     loop {
-        match framer.next_frame_max(MAX_OPENING) {
-            Ok(Some(payload)) => return Opening::decode(payload).map_err(|e| e.to_string()),
-            Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+        if let Some(payload) = framer.next_frame_max(MAX_OPENING)? {
+            return Ok(Opening::decode_typed(payload)?);
         }
-        let n = read.read(&mut buf).await.map_err(|e| e.to_string())?;
+        let n = read.read(&mut buf).await?;
         if n == 0 {
-            return Err("EOF before Opening".into());
+            return Err(OpeningError::ControlEof);
         }
         framer.push(&buf[..n]);
     }
@@ -171,12 +170,22 @@ async fn control_writer(mut rx: ControlReceiver, mut write: tokio::net::unix::Ow
     let _ = write.shutdown().await;
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("{0}")]
+    Decode(#[from] crate::protocol::MessageDecodeError),
+    #[error("{0}")]
+    Protocol(#[from] crate::protocol::ProtocolError),
+    #[error("{0}")]
+    Input(#[from] InputRefused),
+}
+
 enum ReadEnd {
     Displaced,
     Closed,
     WriteEnded,
     Io(std::io::Error),
-    Refused(String),
+    Refused(Refusal),
 }
 
 impl std::fmt::Display for ReadEnd {
@@ -210,7 +219,7 @@ async fn read_control(
             res = read.read(&mut buf) => match res {
                 Ok(0) => return match framer.finish() {
                     Ok(()) => ReadEnd::Closed,
-                    Err(e) => ReadEnd::Refused(e.to_string()),
+                    Err(e) => ReadEnd::Refused(e.into()),
                 },
                 Ok(n) => framer.push(&buf[..n]),
                 Err(e) => return ReadEnd::Io(e),
@@ -229,14 +238,14 @@ fn drain_frames(
         let payload = match framer.next_frame() {
             Ok(Some(p)) => p,
             Ok(None) => return None,
-            Err(e) => return Some(ReadEnd::Refused(e.to_string())),
+            Err(e) => return Some(ReadEnd::Refused(e.into())),
         };
-        let up = match Up::decode(payload) {
+        let up = match Up::decode_typed(payload) {
             Ok(u) => u,
-            Err(e) => return Some(ReadEnd::Refused(e.to_string())),
+            Err(e) => return Some(ReadEnd::Refused(e.into())),
         };
         if let Err(detail) = dispatch_up(desk, token, input, up) {
-            return Some(ReadEnd::Refused(detail));
+            return Some(ReadEnd::Refused(detail.into()));
         }
     }
 }
@@ -246,22 +255,18 @@ fn dispatch_up(
     token: SeatToken,
     input: &mut InputState,
     up: Up,
-) -> Result<(), String> {
+) -> Result<(), InputRefused> {
     match up {
         Up::Pointer(frame) => {
-            input
-                .on_pointer(&frame)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_pointer(&frame)?;
             desk.send_input(token, DesktopInput::Pointer(frame));
         }
         Up::KeyboardEnter(enter) => {
-            input
-                .on_keyboard_enter(&enter)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_keyboard_enter(&enter)?;
             desk.send_input(token, DesktopInput::KeyboardEnter(enter));
         }
         Up::Key(key) => {
-            input.on_key(key).map_err(|e| e.detail().to_string())?;
+            input.on_key(key)?;
             desk.send_input(token, DesktopInput::Key(key));
         }
         Up::Leave => {
@@ -269,15 +274,11 @@ fn dispatch_up(
             desk.send_input(token, DesktopInput::ReleaseAll);
         }
         Up::TextCommit(commit) => {
-            input
-                .on_text_commit(&commit)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_text_commit(&commit)?;
             desk.send_input(token, DesktopInput::TextCommit(commit));
         }
         Up::TextDelete(delete) => {
-            input
-                .on_text_delete(&delete)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_text_delete(&delete)?;
             desk.send_input(token, DesktopInput::TextDelete(delete));
         }
         Up::Selection(sel) => {
@@ -305,17 +306,35 @@ fn dispatch_up(
             desk.mic_packet(token, pkt);
         }
         Up::Tablet(frame) => {
-            input
-                .on_tablet(&frame)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_tablet(&frame)?;
             desk.send_input(token, DesktopInput::Tablet(frame));
         }
         Up::Deliver(deliver) => {
-            input
-                .on_deliver(&deliver)
-                .map_err(|e| e.detail().to_string())?;
+            input.on_deliver(&deliver)?;
             desk.send_input(token, DesktopInput::Deliver(deliver));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn malformed_opening_retains_the_parser_source() {
+    use std::error::Error;
+    let (mut peer, stream) = UnixStream::pair().unwrap();
+    peer.write_all(&[1, 0x80]).await.unwrap();
+    drop(peer);
+    let (mut read, _write) = stream.into_split();
+    let err = read_opening(&mut read, &mut Framer::with_max_message(MAX_OPENING))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        Opening::decode(&[0x80]).unwrap_err().to_string()
+    );
+    let parser = err.source().unwrap().source().unwrap();
+    assert_eq!(
+        parser.downcast_ref::<buffa::DecodeError>(),
+        Some(&buffa::DecodeError::UnexpectedEof)
+    );
 }

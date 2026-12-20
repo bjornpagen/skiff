@@ -626,18 +626,25 @@ pub unsafe fn cf_dict_i64(dict: CFDictionaryRef, key: *const c_void) -> Option<i
     (CFNumberGetValue(val, kCFNumberSInt64Type, (&mut out as *mut i64).cast()) != 0).then_some(out)
 }
 
-/// Extracts `localizedDescription` from an `NSError *`, if non-null.
+/// Copies the native failure before the autorelease pool drains.
 ///
 /// # Safety
-/// `err` must be null or a valid `NSError *`.
-pub unsafe fn ns_error_description(err: Id) -> String {
+/// The argument must be null or a valid NSError for the duration of this call.
+pub unsafe fn screen_capture_error(err: Id) -> Option<super::ScreenCaptureError> {
     if err.is_null() {
-        return "unknown error".into();
+        return None;
     }
     type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
+    type MsgInteger = unsafe extern "C" fn(Id, Sel) -> isize;
     let send_id: MsgId = std::mem::transmute(objc_msgSend as *const ());
+    let send_integer: MsgInteger = std::mem::transmute(objc_msgSend as *const ());
     let desc = send_id(err, sel_registerName(c"localizedDescription".as_ptr()));
-    cf_string_to_rust(desc.cast()).unwrap_or_else(|| "NSError".into())
+    let domain = send_id(err, sel_registerName(c"domain".as_ptr()));
+    Some(super::ScreenCaptureError {
+        domain: cf_string_to_rust(domain.cast()),
+        code: send_integer(err, sel_registerName(c"code".as_ptr())),
+        description: cf_string_to_rust(desc.cast()).unwrap_or_else(|| "NSError".into()),
+    })
 }
 
 /// Retains an Objective-C object (`[obj retain]`).

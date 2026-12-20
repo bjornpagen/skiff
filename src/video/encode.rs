@@ -5,6 +5,7 @@
 
 use super::damage::{ActiveMap, SlotId};
 use super::stats::pipe_us;
+use super::VideoError;
 use crate::av1::{self, FrameCoding};
 use crate::convert::I420;
 use crate::protocol::Coding;
@@ -78,7 +79,10 @@ pub(crate) struct Stream {
 pub(crate) struct Stopped(mpsc::Receiver<std::convert::Infallible>);
 
 impl Stopped {
-    pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<Self, String> {
+    pub(crate) fn spawn(
+        name: &'static str,
+        work: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, VideoError> {
         let (running, stopped) = mpsc::channel();
         std::thread::Builder::new()
             .name(name.into())
@@ -86,7 +90,7 @@ impl Stopped {
                 let _running = running;
                 work()
             })
-            .map_err(|e| format!("no {name} thread: {e}"))?;
+            .map_err(|source| VideoError::Spawn { name, source })?;
         Ok(Self(stopped))
     }
 }
@@ -107,7 +111,10 @@ impl Drop for Woken {
     }
 }
 
-fn encoder_thread(desk: Arc<Desk>, run: impl FnOnce() + Send + 'static) -> Result<Stopped, String> {
+fn encoder_thread(
+    desk: Arc<Desk>,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<Stopped, VideoError> {
     let woken = Woken(desk);
     Stopped::spawn("encode", move || {
         let _woken = woken;
@@ -117,7 +124,7 @@ fn encoder_thread(desk: Arc<Desk>, run: impl FnOnce() + Send + 'static) -> Resul
 
 impl Stream {
     /// Spawns the encode thread for `coded`; libaom initializes lazily on the first job.
-    pub(crate) fn start(desk: &Arc<Desk>, coded: av1::Stream) -> Result<Self, String> {
+    pub(crate) fn start(desk: &Arc<Desk>, coded: av1::Stream) -> Result<Self, VideoError> {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
         let (ret_tx, ret_rx) = mpsc::sync_channel::<Box<FrameSlot>>(SLOT_COUNT);
         let desk = desk.clone();

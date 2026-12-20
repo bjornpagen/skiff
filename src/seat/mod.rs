@@ -22,9 +22,7 @@ pub mod wake;
 
 pub use desk::Desk;
 pub use desk_media::OpenDelivery;
-#[cfg(test)]
-pub use input_state::InputRefused;
-pub use input_state::InputState;
+pub use input_state::{InputRefused, InputState};
 pub use sink::ControlReceiver;
 pub use stats::Stats;
 pub use token::SeatToken;

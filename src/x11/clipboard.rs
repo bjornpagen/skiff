@@ -201,6 +201,7 @@ pub(crate) mod x11_owner {
     use super::super::connection::{intern_atom, AtomCache};
     use super::{outbound_incr_chunk_size, OutboundIncrTransfer, SelectionSlot};
     use crate::protocol::{RepresentationPayload, Selection};
+    use crate::x11::X11Error;
     use std::time::Instant;
     use x11rb::connection::RequestConnection as _;
     use x11rb::errors::ConnectionError;
@@ -225,7 +226,7 @@ pub(crate) mod x11_owner {
     }
 
     impl Atoms {
-        pub(crate) fn intern(conn: &RustConnection) -> Result<Self, String> {
+        pub(crate) fn intern(conn: &RustConnection) -> Result<Self, X11Error> {
             Ok(Self {
                 clipboard: intern_atom(conn, "CLIPBOARD")?,
                 clipboard_manager: intern_atom(conn, "CLIPBOARD_MANAGER")?,

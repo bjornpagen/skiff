@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "linux")]
 use super::connection::sent;
+use super::X11Error;
 use crate::backend::DetentAccumulator;
 use crate::protocol::{Button, Point};
 #[cfg(target_os = "linux")]
@@ -127,27 +128,29 @@ pub(crate) struct SmoothScroll {
 
 #[cfg(target_os = "linux")]
 impl SmoothScroll {
-    pub(crate) fn detect(conn: &RustConnection) -> Result<Self, String> {
+    pub(crate) fn detect(conn: &RustConnection) -> Result<Self, X11Error> {
         use x11rb::connection::RequestConnection;
         use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceClassData, ScrollType};
 
-        let e = |e: &dyn std::fmt::Display| format!("XI2 smooth scrolling: {e}");
-        let extension = |name| conn.extension_information(name).map_err(|x| e(&x));
+        fn scroll_error(e: impl Into<x11rb::errors::ReplyError>) -> X11Error {
+            X11Error::Scroll(e.into())
+        }
+        let extension = |name| conn.extension_information(name).map_err(scroll_error);
         let (Some(xtest), Some(xi)) = (
             extension(x11rb::protocol::xtest::X11_EXTENSION_NAME)?,
             extension(xinput::X11_EXTENSION_NAME)?,
         ) else {
-            return Err("XI2 smooth scrolling: XTEST or XInput extension missing".into());
+            return Err(X11Error::NoScrollExtension);
         };
         conn.xinput_xi_query_version(2, 2)
-            .map_err(|x| e(&x))?
+            .map_err(scroll_error)?
             .reply()
-            .map_err(|x| e(&x))?;
+            .map_err(scroll_error)?;
         let reply = conn
             .xinput_xi_query_device(xinput::Device::ALL)
-            .map_err(|x| e(&x))?
+            .map_err(scroll_error)?
             .reply()
-            .map_err(|x| e(&x))?;
+            .map_err(scroll_error)?;
         for dev in reply.infos {
             if dev.deviceid > MAX_XI1_DEVICE_ID {
                 continue;
@@ -176,7 +179,7 @@ impl SmoothScroll {
                 });
             }
         }
-        Err("XI2 smooth scrolling: XTEST pointer has no XI2 scroll axes".into())
+        Err(X11Error::NoScrollAxes)
     }
 
     pub(crate) fn send(&self, conn: &RustConnection, vertical: i32, horizontal: i32) {

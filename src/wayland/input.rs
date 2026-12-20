@@ -147,6 +147,7 @@ mod linux {
         DELIVER_FALLBACK_REMAINING, DELIVER_FALLBACK_WAIT, DELIVER_SUBMIT_SETTLE,
         NON_SHIFT_MODIFIERS,
     };
+    use crate::backend::{BackendError, WaylandBackendError};
     use crate::event::{DesktopInput, Inject, Input};
     use crate::protocol::{
         Button, ButtonState, ContinuousScroll, Deliver, Key, KeyState, KeyboardEnter, PointerEvent,
@@ -196,14 +197,14 @@ mod linux {
     }
 
     impl EiPending {
-        fn connect() -> Result<Option<Self>, String> {
+        fn connect() -> Result<Option<Self>, WaylandBackendError> {
             let Some(ctx) =
-                ei::Context::connect_to_env().map_err(|e| format!("LIBEI_SOCKET connect: {e}"))?
+                ei::Context::connect_to_env().map_err(WaylandBackendError::EiConnect)?
             else {
                 return Ok(None);
             };
             let resp = ei_handshake_blocking(&ctx, "skiff", ei::handshake::ContextType::Sender)
-                .map_err(|e| format!("libei handshake: {e}"))?;
+                .map_err(WaylandBackendError::EiHandshake)?;
             Ok(Some(Self { ctx, resp }))
         }
 
@@ -717,7 +718,7 @@ mod linux {
         fn open(
             shared_size: Arc<AtomicU64>,
             delivery: WaylandDeliveryBridge,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, BackendError> {
             let backend = match EiPending::connect() {
                 Ok(Some(ei)) => {
                     log::info!("Wayland pointer/keyboard injection via libei (LIBEI_SOCKET)");
@@ -751,7 +752,7 @@ mod linux {
             })
         }
 
-        fn open_uinput_pk() -> Result<PreparedBackend, String> {
+        fn open_uinput_pk() -> Result<PreparedBackend, BackendError> {
             let pointer = VirtualPointer::open()?;
             let keyboard = VirtualKeyboard::open()?;
             log::info!(
@@ -1065,7 +1066,7 @@ mod linux {
     pub fn spawn(
         shared_size: Arc<AtomicU64>,
         delivery: WaylandDeliveryBridge,
-    ) -> Result<Input, String> {
+    ) -> Result<Input, BackendError> {
         let prepared = PreparedInjector::open(shared_size, delivery)?;
         crate::event::spawn(move || prepared.start())
     }

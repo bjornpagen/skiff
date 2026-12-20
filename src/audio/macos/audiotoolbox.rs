@@ -11,8 +11,10 @@ use super::audiotoolbox_ffi::{
     K_AUDIO_CONVERTER_PRIME_INFO, K_AUDIO_CONVERTER_PRIME_METHOD, K_CONVERTER_PRIME_METHOD_NONE,
     NO_ERR, NO_MORE_DATA,
 };
+use super::CoreAudioError;
 use crate::audio::constants::{channel_count, DESKTOP_CHANNELS};
 use crate::audio::spsc::SpscConsumer;
+use crate::audio::{opus::OpusError, StreamError};
 use crate::protocol::{AudioChannels, AudioSamples};
 use std::ffi::c_void;
 
@@ -38,14 +40,14 @@ impl AtOpusEncoder {
         channels: AudioChannels,
         frame_samples: AudioSamples,
         bitrate: u32,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, OpusError> {
         let src = pcm_i16_asbd(channels);
         let dst = opus_asbd(channels, frame_samples.as_u32());
         let mut converter: AudioConverterRef = std::ptr::null_mut();
         // SAFETY: valid ASBD pointers and output converter slot.
         let status = unsafe { AudioConverterNew(&src, &dst, &mut converter) };
         if status != NO_ERR || converter.is_null() {
-            return Err(format!("AudioConverterNew(Opus enc) failed: {status}"));
+            return Err(OpusError::CreateEncoder(status));
         }
         let br = bitrate;
         let delay_min = K_AUDIO_CODEC_DELAY_MODE_MINIMUM;
@@ -78,7 +80,7 @@ impl AtOpusEncoder {
         })
     }
 
-    pub(crate) fn encode_i16(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, String> {
+    pub(crate) fn encode_i16(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, OpusError> {
         struct Feed<'a> {
             pcm: &'a [i16],
             channels: u32,
@@ -138,9 +140,7 @@ impl AtOpusEncoder {
             )
         };
         if status != NO_ERR && status != NO_MORE_DATA {
-            return Err(format!(
-                "AudioConverterFillComplexBuffer(Opus enc) failed: {status}"
-            ));
+            return Err(OpusError::Encode(status));
         }
         if out_packets == 0 {
             return Ok(0);
@@ -168,7 +168,7 @@ impl Drop for AtOpusDecoder {
 }
 
 impl AtOpusDecoder {
-    pub(crate) fn new(channels: AudioChannels) -> Result<Self, String> {
+    pub(crate) fn new(channels: AudioChannels) -> Result<Self, OpusError> {
         let mut dec = Self {
             channels,
             converter: None,
@@ -177,7 +177,7 @@ impl AtOpusDecoder {
         Ok(dec)
     }
 
-    fn ensure_converter(&mut self, frames_per_packet: u32) -> Result<AudioConverterRef, String> {
+    fn ensure_converter(&mut self, frames_per_packet: u32) -> Result<AudioConverterRef, OpusError> {
         if let Some((fpp, conv)) = self.converter {
             if fpp == frames_per_packet {
                 return Ok(conv);
@@ -191,7 +191,7 @@ impl AtOpusDecoder {
         // the live converter intact.
         let status = unsafe { AudioConverterNew(&src, &dst, &mut conv) };
         if status != NO_ERR || conv.is_null() {
-            return Err(format!("AudioConverterNew(Opus dec) failed: {status}"));
+            return Err(OpusError::CreateDecoder(status));
         }
         let prime_none = K_CONVERTER_PRIME_METHOD_NONE;
         let zero_prime = AudioConverterPrimeInfo {
@@ -220,17 +220,21 @@ impl AtOpusDecoder {
         Ok(conv)
     }
 
-    pub(crate) fn decode_i16(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, String> {
-        let pkt_samples =
-            opus_packet_samples_48k(packet).ok_or_else(|| "invalid opus TOC header".to_string())?;
+    pub(crate) fn decode_i16(
+        &mut self,
+        packet: &[u8],
+        out: &mut [i16],
+    ) -> Result<usize, OpusError> {
+        let pkt_samples = opus_packet_samples_48k(packet).ok_or(OpusError::InvalidToc)?;
         let ch = channel_count(self.channels) as u32;
         let max_frames = (out.len() / ch as usize).min(u32::MAX as usize) as u32;
         // Validate output buffer capacity BEFORE touching `ensure_converter` so malformed or
         // oversized packets can never tear down the live converter.
         if max_frames < pkt_samples {
-            return Err(format!(
-                "opus decode buffer holds {max_frames} frames, packet needs {pkt_samples}"
-            ));
+            return Err(OpusError::PacketTooLarge {
+                max_frames,
+                pkt_samples,
+            });
         }
         let conv = self.ensure_converter(pkt_samples)?;
 
@@ -299,9 +303,7 @@ impl AtOpusDecoder {
             )
         };
         if status != NO_ERR && status != NO_MORE_DATA {
-            return Err(format!(
-                "AudioConverterFillComplexBuffer(Opus dec) failed: {status}"
-            ));
+            return Err(OpusError::Decode(status));
         }
         Ok(out_frames as usize)
     }
@@ -325,9 +327,9 @@ impl Drop for StereoPcmResampler {
 }
 
 impl StereoPcmResampler {
-    pub(crate) fn new(src_sample_rate: f64) -> Result<Self, String> {
+    pub(crate) fn new(src_sample_rate: f64) -> Result<Self, CoreAudioError> {
         if !src_sample_rate.is_finite() || src_sample_rate <= 0.0 {
-            return Err(format!("invalid tap sample rate: {src_sample_rate}"));
+            return Err(CoreAudioError::TapRate(src_sample_rate));
         }
         let src = pcm_f32_interleaved_asbd(src_sample_rate, 2);
         let dst = pcm_i16_asbd(DESKTOP_CHANNELS);
@@ -335,9 +337,10 @@ impl StereoPcmResampler {
         // SAFETY: valid ASBD pointers and output converter slot.
         let status = unsafe { AudioConverterNew(&src, &dst, &mut converter) };
         if status != NO_ERR || converter.is_null() {
-            return Err(format!(
-                "AudioConverterNew(resample {src_sample_rate}Hz -> 48000Hz) failed: {status}"
-            ));
+            return Err(CoreAudioError::Resampler {
+                rate: src_sample_rate,
+                status,
+            });
         }
         Ok(Self {
             converter,
@@ -352,7 +355,7 @@ impl StereoPcmResampler {
         &mut self,
         consumer: &mut SpscConsumer<f32>,
         dst: &mut [i16],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StreamError> {
         debug_assert_eq!(dst.len() % 2, 0);
         let want_frames = (dst.len() / 2) as u32;
 
@@ -422,9 +425,7 @@ impl StereoPcmResampler {
             )
         };
         if status != NO_ERR && status != NO_MORE_DATA {
-            return Err(format!(
-                "AudioConverterFillComplexBuffer(resample) failed: {status}"
-            ));
+            return Err(StreamError::Resample(status));
         }
         Ok(out_frames == want_frames && !feed.eof)
     }

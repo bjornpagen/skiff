@@ -52,112 +52,87 @@ pub const SCHEMA_DIGEST_LEN: usize = 32;
 /// Why wire bytes or a domain constructor were refused at the protocol boundary.
 ///
 /// Each variant corresponds 1-to-1 with `skiff.fixtures.RefusalRule`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
     /// Framed input ended before a complete length prefix or payload.
+    #[error("framed message ended early")]
     Truncated,
     /// Framed length-prefix varint is non-canonical or exceeds 5 bytes.
+    #[error("overlong or non-canonical varint")]
     OverlongVarint,
     /// Message or framed length exceeds [`MAX_MESSAGE`] (64 MiB).
+    #[error("message length {len} exceeds max {}", MAX_MESSAGE)]
     OverMaxMessage { len: u64 },
     /// Raw protobuf wire decoding failed.
+    #[error("protobuf wire decode failed: {0}")]
     WireDecode(String),
     /// An unknown field or unknown closed-enum value was present anywhere in the message.
+    #[error("unknown field or closed enum value")]
     UnknownField,
     /// A required `oneof` was unset.
+    #[error("missing required oneof: {0}")]
     MissingOneof(&'static str),
     /// A required field was unset.
+    #[error("missing required field: {0}")]
     MissingRequired(&'static str),
     /// A numeric field fell outside its permitted range.
+    #[error("value out of range: {0}")]
     OutOfRange(&'static str),
     /// A string, bytes, or repeated field fell outside its permitted length or count.
+    #[error("invalid length: {0}")]
     InvalidLength(&'static str),
     /// A string field failed its required pattern (`Open.codec` or `Representation.mime`).
+    #[error("invalid pattern: {0}")]
     InvalidPattern(&'static str),
     /// A repeated field with `unique = true` contained a duplicate item.
+    #[error("duplicate item in {0}")]
     DuplicateItem(&'static str),
     /// `CursorImage.bgra` length did not equal `width * height * 4`.
+    #[error("cursor bgra does not match width*height*4")]
     CursorPixels,
     /// `CursorImage` hot spot fell outside `0..width` x `0..height`.
+    #[error("cursor hot spot is outside the image")]
     CursorHot,
     /// `Selection` contained duplicate MIME types.
+    #[error("duplicate MIME type in selection")]
     SelectionUnique,
     /// Total byte length across `Selection.representations` exceeded 16 MiB.
+    #[error("selection total {total} bytes exceeds {}", MAX_SELECTION_BYTES)]
     SelectionTooLarge { total: usize },
     /// `Representation` payload kind did not match `mime.starts_with("text/")`.
+    #[error("text/ MIME must carry UTF-8 text; other MIME must carry bytes")]
     RepresentationText,
     /// `Url.raw` scheme was neither lowercase `http://` nor `https://`.
+    #[error("url scheme must be http:// or https://")]
     UrlScheme,
     /// `Url.raw` was not a valid printable-ASCII HTTP/HTTPS URL.
+    #[error("url is not a valid http/https URL")]
     UrlInvalid,
     /// `Url.raw` had an empty host.
+    #[error("url must have a non-empty host")]
     UrlWithoutHost,
     /// `PointerMove.buttons` or `PointerButtons.buttons` listed the same button more than once.
+    #[error("duplicate button in pointer event")]
     PointerButtonsUnique,
     /// `ScrollMove` had `(0, 0)` delta.
+    #[error("continuous scroll move must be non-zero")]
     ScrollMoveEmpty,
     /// `DiscreteScroll` had `(0, 0)` delta.
+    #[error("discrete scroll must move")]
     DiscreteScrollEmpty,
     /// `TextCommit.text` contained a NUL (`\0`) byte.
+    #[error("committed text contains NUL")]
     TextCommitNul,
     /// `AudioPacket.samples` was not one of `[120, 240, 480, 960, 1920, 2880]`.
+    #[error("unsupported 48 kHz Opus samples: {0}")]
     AudioSamples(u32),
     /// `TabletPoses.buttons` or `TabletButtons.buttons` listed the same tablet button more than once.
+    #[error("duplicate button in tablet update")]
     TabletButtonsUnique,
     /// `Deliver.text` contained a NUL (`\0`) byte.
+    #[error("delivered text contains NUL")]
     DeliverTextNul,
 }
-
-impl std::fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ProtocolError::Truncated => write!(f, "framed message ended early"),
-            ProtocolError::OverlongVarint => write!(f, "overlong or non-canonical varint"),
-            ProtocolError::OverMaxMessage { len } => {
-                write!(f, "message length {len} exceeds max {MAX_MESSAGE}")
-            }
-            ProtocolError::WireDecode(msg) => write!(f, "protobuf wire decode failed: {msg}"),
-            ProtocolError::UnknownField => write!(f, "unknown field or closed enum value"),
-            ProtocolError::MissingOneof(w) => write!(f, "missing required oneof: {w}"),
-            ProtocolError::MissingRequired(w) => write!(f, "missing required field: {w}"),
-            ProtocolError::OutOfRange(w) => write!(f, "value out of range: {w}"),
-            ProtocolError::InvalidLength(w) => write!(f, "invalid length: {w}"),
-            ProtocolError::InvalidPattern(w) => write!(f, "invalid pattern: {w}"),
-            ProtocolError::DuplicateItem(w) => write!(f, "duplicate item in {w}"),
-            ProtocolError::CursorPixels => write!(f, "cursor bgra does not match width*height*4"),
-            ProtocolError::CursorHot => write!(f, "cursor hot spot is outside the image"),
-            ProtocolError::SelectionUnique => write!(f, "duplicate MIME type in selection"),
-            ProtocolError::SelectionTooLarge { total } => {
-                write!(
-                    f,
-                    "selection total {total} bytes exceeds {MAX_SELECTION_BYTES}"
-                )
-            }
-            ProtocolError::RepresentationText => {
-                write!(
-                    f,
-                    "text/ MIME must carry UTF-8 text; other MIME must carry bytes"
-                )
-            }
-            ProtocolError::UrlScheme => write!(f, "url scheme must be http:// or https://"),
-            ProtocolError::UrlInvalid => write!(f, "url is not a valid http/https URL"),
-            ProtocolError::UrlWithoutHost => write!(f, "url must have a non-empty host"),
-            ProtocolError::PointerButtonsUnique => {
-                write!(f, "duplicate button in pointer event")
-            }
-            ProtocolError::ScrollMoveEmpty => write!(f, "continuous scroll move must be non-zero"),
-            ProtocolError::DiscreteScrollEmpty => write!(f, "discrete scroll must move"),
-            ProtocolError::TextCommitNul => write!(f, "committed text contains NUL"),
-            ProtocolError::AudioSamples(s) => write!(f, "unsupported 48 kHz Opus samples: {s}"),
-            ProtocolError::TabletButtonsUnique => {
-                write!(f, "duplicate button in tablet update")
-            }
-            ProtocolError::DeliverTextNul => write!(f, "delivered text contains NUL"),
-        }
-    }
-}
-
-impl std::error::Error for ProtocolError {}
 
 // ---------------------------------------------------------------------------
 // Canonical base-128 varint framing for byte streams.
@@ -408,6 +383,28 @@ impl Framer {
 // ---------------------------------------------------------------------------
 // Top-level message encode / decode trait and free functions.
 
+/// A protobuf parser failure or a refusal during domain validation.
+/// The original decoder is the compatibility boundary for the public refusal rules.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MessageDecodeError {
+    #[error("{0}")]
+    Protocol(#[from] ProtocolError),
+    #[error("{}", ProtocolError::UnknownField)]
+    UnknownField(#[source] buffa::DecodeError),
+    #[error("protobuf wire decode failed: {0}")]
+    Wire(#[source] buffa::DecodeError),
+}
+
+impl From<MessageDecodeError> for ProtocolError {
+    fn from(error: MessageDecodeError) -> Self {
+        match error {
+            MessageDecodeError::Protocol(reason) => reason,
+            MessageDecodeError::UnknownField(_) => Self::UnknownField,
+            MessageDecodeError::Wire(source) => Self::WireDecode(source.to_string()),
+        }
+    }
+}
+
 /// Common wire encoding/decoding interface for all 8 top-level `proto/skiff.proto` messages.
 pub trait WireMessage: Sized {
     /// Encodes this message to raw protobuf bytes.
@@ -430,6 +427,11 @@ pub trait WireMessage: Sized {
 
     /// Decodes and validates a raw protobuf payload strictly.
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError>;
+
+    /// Preserves the native parser cause when this decoder provides one.
+    fn decode_typed(bytes: &[u8]) -> Result<Self, MessageDecodeError> {
+        Self::decode(bytes).map_err(MessageDecodeError::Protocol)
+    }
 
     /// Decodes one varint-framed message from the front of `input`, returning `(msg, rest)`.
     fn decode_framed(input: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
@@ -502,4 +504,53 @@ pub fn encode_to_page(msg: &ToPage) -> Vec<u8> {
 }
 pub fn decode_to_page(bytes: &[u8]) -> Result<ToPage, ProtocolError> {
     ToPage::decode(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn protocol_diagnostics_keep_the_wire_refusal_and_limits() {
+    let err = decode_framed_slice(&[0x80, 0]).unwrap_err();
+    assert_eq!(err, ProtocolError::OverlongVarint);
+    assert_eq!(err.to_string(), "overlong or non-canonical varint");
+    let err = decode_framed_slice_bounded(&[5], 4).unwrap_err();
+    assert_eq!(err, ProtocolError::OverMaxMessage { len: 5 });
+    assert_eq!(
+        err.to_string(),
+        format!("message length 5 exceeds max {MAX_MESSAGE}")
+    );
+    let total = MAX_SELECTION_BYTES + 1;
+    assert_eq!(
+        ProtocolError::SelectionTooLarge { total }.to_string(),
+        format!("selection total {total} bytes exceeds {MAX_SELECTION_BYTES}")
+    );
+    assert_eq!(
+        ProtocolError::MissingOneof("up.is").to_string(),
+        "missing required oneof: up.is"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn typed_decode_preserves_parser_cause_and_refusal_rules() {
+    use std::error::Error;
+    for (input, cause) in [
+        (&[0x80][..], buffa::DecodeError::UnexpectedEof),
+        (
+            &[0xb8, 0x3e, 1][..],
+            buffa::DecodeError::UnknownFieldLimitExceeded,
+        ),
+    ] {
+        let typed = Opening::decode_typed(input).unwrap_err();
+        let legacy = Opening::decode(input).unwrap_err();
+        assert_eq!(
+            typed.source().unwrap().downcast_ref::<buffa::DecodeError>(),
+            Some(&cause)
+        );
+        assert_eq!(typed.to_string(), legacy.to_string());
+        assert_eq!(ProtocolError::from(typed), legacy);
+    }
+    assert!(matches!(
+        Opening::decode_typed(&[]),
+        Err(MessageDecodeError::Protocol(ProtocolError::MissingOneof(_)))
+    ));
 }

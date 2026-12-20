@@ -12,7 +12,7 @@ use crate::audio::constants::{
 };
 use crate::audio::opus::OpusEncoder;
 use crate::audio::spsc::{spsc_ring, SpscConsumer, SpscProducer};
-use crate::audio::AudioSource;
+use crate::audio::{AudioError, AudioSource, OnError, PipeWireEndpoint, PipeWireStreamError};
 use crate::protocol::AudioPacket;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ const RING_CAPACITY: usize = 65_536;
 struct CaptureState {
     stream: *mut raw::pw_stream,
     producer: SpscProducer<i16>,
-    on_error: Arc<dyn Fn(String) + Send + Sync>,
+    on_error: OnError,
 }
 
 // SAFETY: `CaptureState` is accessed exclusively on the PipeWire thread loop once connected,
@@ -49,9 +49,10 @@ impl AudioSource for PipeWireCapture {}
 impl PipeWireCapture {
     pub(crate) fn start(
         on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
-        on_error: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<Self, String> {
-        let encoder = OpusEncoder::new(DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE)?;
+        on_error: OnError,
+    ) -> Result<Self, AudioError> {
+        let encoder =
+            OpusEncoder::new_typed(DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE)?;
         let (producer, consumer) = spsc_ring::<i16>(RING_CAPACITY);
         let mut state = Box::new(CaptureState {
             stream: std::ptr::null_mut(),
@@ -63,7 +64,7 @@ impl PipeWireCapture {
         unsafe {
             let thread_loop = raw::pw_thread_loop_new(c"skiff-audio".as_ptr(), std::ptr::null());
             if thread_loop.is_null() {
-                return Err("pw_thread_loop_new failed".into());
+                return Err(AudioError::PipeWireLoop);
             }
 
             let props = raw::pw_properties_new(
@@ -83,7 +84,7 @@ impl PipeWireCapture {
             );
             if props.is_null() {
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err("pw_properties_new failed".into());
+                return Err(AudioError::PipeWireProperties);
             }
 
             let mut events: Box<raw::pw_stream_events> = Box::new(std::mem::zeroed());
@@ -101,7 +102,7 @@ impl PipeWireCapture {
             );
             if stream.is_null() {
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err("pw_stream_new_simple failed".into());
+                return Err(AudioError::PipeWireStream);
             }
             state.stream = stream;
 
@@ -121,7 +122,7 @@ impl PipeWireCapture {
             if rc < 0 {
                 raw::pw_stream_destroy(stream);
                 raw::pw_thread_loop_destroy(thread_loop);
-                return Err(format!("pw_stream_connect failed: {rc}"));
+                return Err(AudioError::PipeWireConnect(rc));
             }
 
             let worker = match std::thread::Builder::new()
@@ -132,7 +133,10 @@ impl PipeWireCapture {
                 Err(e) => {
                     raw::pw_stream_destroy(stream);
                     raw::pw_thread_loop_destroy(thread_loop);
-                    return Err(format!("no audio-encode thread: {e}"));
+                    return Err(AudioError::Spawn {
+                        name: "audio-encode",
+                        source: e,
+                    });
                 }
             };
 
@@ -142,7 +146,7 @@ impl PipeWireCapture {
                 raw::pw_thread_loop_destroy(thread_loop);
                 drop(state);
                 let _ = worker.join();
-                return Err(format!("pw_thread_loop_start failed: {rc}"));
+                return Err(AudioError::PipeWireStart(rc));
             }
 
             log::info!("PipeWire desktop audio capture started");
@@ -192,7 +196,7 @@ fn encode_loop(
         }
         // Always encode continuously (including quiet/silent passages) so Opus MDCT
         // overlap-add state never freezes or clicks on sound onset.
-        match encoder.encode_i16(&frame, &mut opus_out) {
+        match encoder.encode_i16_typed(&frame, &mut opus_out) {
             Ok(n) if n > 0 => {
                 let pts_us = sample_frames_emitted * 1_000_000 / u64::from(SAMPLE_RATE);
                 sample_frames_emitted += u64::from(DESKTOP_FRAME_SAMPLES.as_u32());
@@ -218,19 +222,21 @@ fn encode_loop(
 
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
-    _old: raw::pw_stream_state,
+    old: raw::pw_stream_state,
     state: raw::pw_stream_state,
     error: *const c_char,
 ) {
     if state == raw::PW_STREAM_STATE_ERROR && !data.is_null() {
-        let msg = if error.is_null() {
-            "PipeWire desktop capture stream entered error state".to_string()
-        } else {
-            CStr::from_ptr(error).to_string_lossy().into_owned()
+        // SAFETY: PipeWire owns this nullable C string only during the callback.
+        let failure = PipeWireStreamError {
+            endpoint: PipeWireEndpoint::Desktop,
+            previous_state: old,
+            state,
+            detail: (!error.is_null()).then(|| CStr::from_ptr(error).to_bytes().to_vec()),
         };
-        log::warn!("PipeWire desktop capture error: {msg}");
+        log::warn!("PipeWire desktop capture error: {failure}");
         let st = &*data.cast::<CaptureState>();
-        (st.on_error)(msg);
+        (st.on_error)(failure.into());
     }
 }
 

@@ -602,13 +602,39 @@ mod linux {
     const UI_SET_ABSBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 103, size_of::<c_int>());
     const UI_SET_PROPBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 110, size_of::<c_int>());
 
+    #[derive(Debug, thiserror::Error)]
+    pub enum UinputError {
+        #[error("open /dev/uinput: {0}")]
+        Open(#[source] std::io::Error),
+        #[error("uinput ioctl {req:#x} ({val:#x}): {source}")]
+        Ioctl {
+            req: libc::Ioctl,
+            val: u16,
+            source: std::io::Error,
+        },
+        #[error("UI_ABS_SETUP ({code:#x}): {source}")]
+        AbsSetup { code: u16, source: std::io::Error },
+        #[error("UI_DEV_SETUP ({name}): {source}")]
+        Setup {
+            name: String,
+            source: std::io::Error,
+        },
+        #[error("UI_DEV_CREATE ({name}): {source}")]
+        Create {
+            name: String,
+            source: std::io::Error,
+        },
+        #[error("uinput write: {0}")]
+        Write(#[source] std::io::Error),
+    }
+
     struct UinputFd {
         fd: OwnedFd,
         created: bool,
     }
 
     impl UinputFd {
-        fn open() -> Result<Self, String> {
+        fn open() -> Result<Self, UinputError> {
             let path = c"/dev/uinput";
             // SAFETY: `path` is a valid NUL-terminated static C string.
             let raw = unsafe {
@@ -618,45 +644,43 @@ mod linux {
                 )
             };
             if raw < 0 {
-                return Err(format!(
-                    "open /dev/uinput: {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err(UinputError::Open(std::io::Error::last_os_error()));
             }
             // SAFETY: `raw` is a freshly opened valid file descriptor owned solely by us.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             Ok(Self { fd, created: false })
         }
 
-        fn ioctl_int(&self, req: libc::Ioctl, val: u16) -> Result<(), String> {
+        fn ioctl_int(&self, req: libc::Ioctl, val: u16) -> Result<(), UinputError> {
             // SAFETY: valid `/dev/uinput` fd and integer bitmask ioctl (`UI_SET_*BIT`).
             let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), req, c_int::from(val)) };
             if rc < 0 {
-                return Err(format!(
-                    "uinput ioctl {req:#x} ({val:#x}): {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err(UinputError::Ioctl {
+                    req,
+                    val,
+                    source: std::io::Error::last_os_error(),
+                });
             }
             Ok(())
         }
 
-        fn set_evbit(&self, bit: u16) -> Result<(), String> {
+        fn set_evbit(&self, bit: u16) -> Result<(), UinputError> {
             self.ioctl_int(UI_SET_EVBIT, bit)
         }
 
-        fn set_keybit(&self, bit: u16) -> Result<(), String> {
+        fn set_keybit(&self, bit: u16) -> Result<(), UinputError> {
             self.ioctl_int(UI_SET_KEYBIT, bit)
         }
 
-        fn set_relbit(&self, bit: u16) -> Result<(), String> {
+        fn set_relbit(&self, bit: u16) -> Result<(), UinputError> {
             self.ioctl_int(UI_SET_RELBIT, bit)
         }
 
-        fn set_absbit(&self, bit: u16) -> Result<(), String> {
+        fn set_absbit(&self, bit: u16) -> Result<(), UinputError> {
             self.ioctl_int(UI_SET_ABSBIT, bit)
         }
 
-        fn set_propbit(&self, bit: u16) -> Result<(), String> {
+        fn set_propbit(&self, bit: u16) -> Result<(), UinputError> {
             self.ioctl_int(UI_SET_PROPBIT, bit)
         }
 
@@ -666,7 +690,7 @@ mod linux {
             minimum: i32,
             maximum: i32,
             resolution: i32,
-        ) -> Result<(), String> {
+        ) -> Result<(), UinputError> {
             self.set_absbit(code)?;
             let setup = UinputAbsSetup {
                 code,
@@ -682,15 +706,15 @@ mod linux {
             // SAFETY: `setup` is properly initialized `#[repr(C)]` `uinput_abs_setup`.
             let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UI_ABS_SETUP, &setup) };
             if rc < 0 {
-                return Err(format!(
-                    "UI_ABS_SETUP ({code:#x}): {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err(UinputError::AbsSetup {
+                    code,
+                    source: std::io::Error::last_os_error(),
+                });
             }
             Ok(())
         }
 
-        fn dev_setup_and_create(&mut self, name: &str, product: u16) -> Result<(), String> {
+        fn dev_setup_and_create(&mut self, name: &str, product: u16) -> Result<(), UinputError> {
             let mut name_buf = [0u8; UINPUT_MAX_NAME_SIZE];
             let bytes = name.as_bytes();
             let copy_len = bytes.len().min(UINPUT_MAX_NAME_SIZE - 1);
@@ -708,24 +732,24 @@ mod linux {
             // SAFETY: `setup` is a valid `#[repr(C)]` `uinput_setup` struct.
             let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UI_DEV_SETUP, &setup) };
             if rc < 0 {
-                return Err(format!(
-                    "UI_DEV_SETUP ({name}): {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err(UinputError::Setup {
+                    source: std::io::Error::last_os_error(),
+                    name: name.into(),
+                });
             }
             // SAFETY: `UI_DEV_CREATE` takes no argument.
             let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), UI_DEV_CREATE) };
             if rc < 0 {
-                return Err(format!(
-                    "UI_DEV_CREATE ({name}): {}",
-                    std::io::Error::last_os_error()
-                ));
+                return Err(UinputError::Create {
+                    source: std::io::Error::last_os_error(),
+                    name: name.into(),
+                });
             }
             self.created = true;
             Ok(())
         }
 
-        fn write_events(&self, events: &[InputEvent]) -> Result<(), String> {
+        fn write_events(&self, events: &[InputEvent]) -> Result<(), UinputError> {
             if events.is_empty() {
                 return Ok(());
             }
@@ -752,7 +776,7 @@ mod linux {
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    return Err(format!("uinput write: {err}"));
+                    return Err(UinputError::Write(err));
                 }
                 let wrote = n as usize;
                 // SAFETY: kernel reported `wrote <= remaining` bytes consumed.
@@ -782,7 +806,7 @@ mod linux {
     }
 
     impl VirtualTablet {
-        pub fn open() -> Result<Self, String> {
+        pub fn open() -> Result<Self, UinputError> {
             let mut dev = UinputFd::open()?;
             dev.set_evbit(EV_SYN)?;
             dev.set_evbit(EV_KEY)?;
@@ -840,7 +864,7 @@ mod linux {
     impl VirtualPointer {
         /// Opens a full virtual pointer (absolute motion + buttons + hi-res smooth scroll),
         /// used on Wayland compositors without `LIBEI_SOCKET`.
-        pub fn open() -> Result<Self, String> {
+        pub fn open() -> Result<Self, UinputError> {
             let mut dev = UinputFd::open()?;
             dev.set_evbit(EV_SYN)?;
             dev.set_evbit(EV_KEY)?;
@@ -866,7 +890,7 @@ mod linux {
         /// Opens a relative scroll-only virtual mouse (no `ABS_X`/`ABS_Y`) for injecting
         /// `REL_WHEEL_HI_RES` / `REL_HWHEEL_HI_RES` smooth scroll on unpatched Xorg servers
         /// while `XTEST` handles absolute pointer motion and buttons.
-        pub fn open_hires_scroll() -> Result<Self, String> {
+        pub fn open_hires_scroll() -> Result<Self, UinputError> {
             let mut dev = UinputFd::open()?;
             dev.set_evbit(EV_SYN)?;
             dev.set_evbit(EV_KEY)?;
@@ -928,7 +952,7 @@ mod linux {
     }
 
     impl VirtualKeyboard {
-        pub fn open() -> Result<Self, String> {
+        pub fn open() -> Result<Self, UinputError> {
             let mut dev = UinputFd::open()?;
             dev.set_evbit(EV_SYN)?;
             dev.set_evbit(EV_KEY)?;
@@ -1024,7 +1048,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{VirtualKeyboard, VirtualPointer, VirtualTablet};
+pub use linux::{UinputError, VirtualKeyboard, VirtualPointer, VirtualTablet};
 
 // ---------------------------------------------------------------------------
 // Unit tests (run on macOS, Linux, and CI without requiring `/dev/uinput`).

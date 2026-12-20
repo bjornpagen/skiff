@@ -26,7 +26,8 @@ mod quartz;
 mod relay;
 mod seat;
 mod session;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod uinput;
 mod video;
 #[cfg(target_os = "linux")]
@@ -77,11 +78,35 @@ fn command(args: &[OsString]) -> Option<(Command, &[OsString])> {
     Some((*command, rest))
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum ArgumentError {
+    #[error("argument is not valid UTF-8: {0:?}")]
+    NonUtf8(OsString),
+    #[error("{0}")]
+    Flag(#[from] flags::FlagError),
+    #[error("{}", OPEN_USAGE)]
+    OpenUsage,
+    #[error("--window {value}: takes a positive integer or 0x-prefixed hex window ID")]
+    Window {
+        value: Given,
+        #[source]
+        source: open::WindowError,
+    },
+    #[error("--window requires --surface")]
+    WindowWithoutSurface,
+    #[error("--surface and --dismiss cannot be used together")]
+    ConflictingActions,
+    #[error("--dismiss does not take a URL")]
+    DismissWithUrl,
+    #[error("--surface requires a URL")]
+    MissingSurfaceUrl,
+}
+
 fn utf8_args(args: &[OsString]) -> Vec<String> {
     args.iter()
         .map(|arg| {
             arg.clone().into_string().unwrap_or_else(|bad| {
-                eprintln!("skiff: argument is not valid UTF-8: {bad:?}");
+                eprintln!("skiff: {}", ArgumentError::NonUtf8(bad));
                 std::process::exit(2)
             })
         })
@@ -104,7 +129,7 @@ enum OpenRequest {
 /// Splits `skiff open` arguments into flags (`--runtime`, `--surface`, `--window`, `--dismiss`)
 /// and at most one positional `URL` target, supporting flags either before or after `URL` as well
 /// as `--`.
-fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>), String> {
+fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>), ArgumentError> {
     let mut flag_args = Vec::new();
     let mut target: Option<OsString> = None;
     let mut after_dashdash = false;
@@ -118,19 +143,13 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
             continue;
         }
         if !after_dashdash && arg.as_encoded_bytes().starts_with(b"--") {
-            let s = arg
-                .clone()
-                .into_string()
-                .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))?;
+            let s = arg.clone().into_string().map_err(ArgumentError::NonUtf8)?;
             let takes_next = s == "--runtime" || s == "--window";
             flag_args.push(s);
             if takes_next {
                 if let Some(next) = args.get(i + 1) {
                     if !next.as_encoded_bytes().starts_with(b"--") {
-                        let val = next
-                            .clone()
-                            .into_string()
-                            .map_err(|bad| format!("argument is not valid UTF-8: {bad:?}"))?;
+                        let val = next.clone().into_string().map_err(ArgumentError::NonUtf8)?;
                         flag_args.push(val);
                         i += 1;
                     }
@@ -138,7 +157,7 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
             }
         } else {
             if target.is_some() {
-                return Err(OPEN_USAGE.into());
+                return Err(ArgumentError::OpenUsage);
             }
             target = Some(arg.clone());
         }
@@ -151,44 +170,48 @@ fn split_open_args(args: &[OsString]) -> Result<(Vec<String>, Option<OsString>),
 fn resolve_open_request(
     flags: &mut std::collections::HashMap<&'static str, Given>,
     target: Option<OsString>,
-) -> Result<OpenRequest, String> {
-    let surface = match flags.remove("surface") {
-        None => false,
-        Some(Given::Alone) => true,
-        Some(other) => return Err(format!("--surface {other}: takes no value")),
+) -> Result<OpenRequest, ArgumentError> {
+    let switch = |flag: &'static str, value| match value {
+        None => Ok(false),
+        Some(Given::Alone) => Ok(true),
+        Some(value) => Err(flags::FlagError::Malformed {
+            flag,
+            value,
+            takes: "no value",
+        }),
     };
-    let dismiss = match flags.remove("dismiss") {
-        None => false,
-        Some(Given::Alone) => true,
-        Some(other) => return Err(format!("--dismiss {other}: takes no value")),
-    };
+    let surface = switch("surface", flags.remove("surface"))?;
+    let dismiss = switch("dismiss", flags.remove("dismiss"))?;
     let window = match flags.remove("window") {
         None => None,
-        Some(Given::Value(raw)) => match open::parse_window_id(&raw) {
-            Some(id) => Some(id),
-            None => {
-                return Err(format!(
-                    "--window {raw:?}: takes a positive integer or 0x-prefixed hex window ID"
-                ));
-            }
-        },
+        Some(Given::Value(raw)) => {
+            Some(
+                open::parse_window_id(&raw).map_err(|source| ArgumentError::Window {
+                    value: Given::Value(raw),
+                    source,
+                })?,
+            )
+        }
         Some(Given::Alone) => {
-            return Err(
-                "--window alone: takes a positive integer or 0x-prefixed hex window ID".into(),
-            );
+            return Err(flags::FlagError::Malformed {
+                flag: "window",
+                value: Given::Alone,
+                takes: "a positive integer or 0x-prefixed hex window ID",
+            }
+            .into())
         }
     };
     if window.is_some() && !surface {
-        return Err("--window requires --surface".into());
+        return Err(ArgumentError::WindowWithoutSurface);
     }
     match (surface, dismiss, target) {
-        (true, true, _) => Err("--surface and --dismiss cannot be used together".into()),
-        (false, true, Some(_)) => Err("--dismiss does not take a URL".into()),
+        (true, true, _) => Err(ArgumentError::ConflictingActions),
+        (false, true, Some(_)) => Err(ArgumentError::DismissWithUrl),
         (false, true, None) => Ok(OpenRequest::SurfaceDismiss),
         (true, false, Some(url)) => Ok(OpenRequest::SurfaceShow { url, window }),
-        (true, false, None) => Err("--surface requires a URL".into()),
+        (true, false, None) => Err(ArgumentError::MissingSurfaceUrl),
         (false, false, Some(url)) => Ok(OpenRequest::External(url)),
-        (false, false, None) => Err(OPEN_USAGE.into()),
+        (false, false, None) => Err(ArgumentError::OpenUsage),
     }
 }
 
@@ -447,7 +470,7 @@ async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
         }
     };
 
-    let audio_finished = match audio::spawn(desk.clone()) {
+    let audio_finished = match audio::spawn_typed(desk.clone()) {
         Ok(audio::AudioHandle { commands, finished }) => {
             desk.set_audio_cmd(Some(commands));
             finished
@@ -571,13 +594,37 @@ mod tests {
         assert_eq!(target, Some(bad_link));
     }
 
-    fn parse_open(items: &[&str]) -> Result<(std::path::PathBuf, OpenRequest), String> {
+    fn parse_open(items: &[&str]) -> Result<(std::path::PathBuf, OpenRequest), ArgumentError> {
         let (flag_args, target) = split_open_args(&os(items))?;
-        let mut parsed = parse_args(flag_args, &["runtime", "surface", "dismiss", "window"])
-            .map_err(|e| e.to_string())?;
-        let dir = folder(given(&mut parsed, Which::Runtime)).map_err(|e| e.to_string())?;
+        let mut parsed = parse_args(flag_args, &["runtime", "surface", "dismiss", "window"])?;
+        let dir = folder(given(&mut parsed, Which::Runtime))?;
         let req = resolve_open_request(&mut parsed, target)?;
         Ok((dir, req))
+    }
+
+    #[test]
+    fn open_argument_errors_preserve_values_and_diagnostics() {
+        let err = parse_open(&["--surface", "--window", "0x0", "https://example.com"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--window \"0x0\": takes a positive integer or 0x-prefixed hex window ID"
+        );
+        use std::error::Error;
+        assert!(err
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .is::<std::num::ParseIntError>());
+        assert!(matches!(err, ArgumentError::Window {value: Given::Value(raw), ..} if raw=="0x0"));
+        assert_eq!(
+            parse_open(&["--window=7"]),
+            Err(ArgumentError::WindowWithoutSurface)
+        );
+        assert_eq!(
+            parse_open(&["--surface", "--dismiss"]),
+            Err(ArgumentError::ConflictingActions)
+        );
     }
 
     #[test]

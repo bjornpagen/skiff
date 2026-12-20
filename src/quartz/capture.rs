@@ -9,6 +9,8 @@
 
 use super::ffi::*;
 use super::DisplayGeometry;
+use super::QuartzError;
+use crate::backend::BackendError;
 use crate::backend::{Capture, CaptureFactory, EventSource};
 use crate::convert::{Rows, I420};
 use crate::seat::Desk;
@@ -57,34 +59,38 @@ struct PixelBufferLock {
 
 impl PixelBufferLock {
     /// Read-locks `pb`'s base address; unlocks automatically on drop.
-    fn lock(pb: CVPixelBufferRef) -> Result<Self, String> {
+    fn lock(pb: CVPixelBufferRef) -> Result<Self, QuartzError> {
         // SAFETY: `pb` is retained by the caller for longer than this lock guard.
         let ret = unsafe { CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) };
         if ret != 0 {
-            return Err(format!("CVPixelBufferLockBaseAddress failed: {ret}"));
+            return Err(QuartzError::Lock(ret));
         }
         Ok(Self { pb })
     }
 
-    fn as_slice(&self, expected_w: u32, expected_h: u32) -> Result<(&[u8], usize), String> {
+    fn as_slice(&self, expected_w: u32, expected_h: u32) -> Result<(&[u8], usize), QuartzError> {
         // SAFETY: pixel buffer is locked read-only for the lifetime of `&self`.
         unsafe {
             let base = CVPixelBufferGetBaseAddress(self.pb) as *const u8;
             if base.is_null() {
-                return Err("CVPixelBufferGetBaseAddress returned null".into());
+                return Err(QuartzError::NoBaseAddress);
             }
             let stride = CVPixelBufferGetBytesPerRow(self.pb);
             let w = CVPixelBufferGetWidth(self.pb);
             let h = CVPixelBufferGetHeight(self.pb);
             let min_row = (expected_w as usize) * 4;
             if w < expected_w as usize || h < expected_h as usize || stride < min_row {
-                return Err(format!(
-                    "CVPixelBuffer geometry {w}x{h} (stride {stride}) smaller than {expected_w}x{expected_h}"
-                ));
+                return Err(QuartzError::Geometry {
+                    w,
+                    h,
+                    stride,
+                    expected_w,
+                    expected_h,
+                });
             }
             let total_bytes = stride
                 .checked_mul(expected_h as usize)
-                .ok_or_else(|| "CVPixelBuffer byte size overflow".to_string())?;
+                .ok_or(QuartzError::BufferOverflow)?;
             Ok((std::slice::from_raw_parts(base, total_bytes), stride))
         }
     }
@@ -216,11 +222,8 @@ unsafe extern "C" fn sc_did_stop_with_error(this: Id, _cmd: Sel, _stream: Id, er
         return;
     }
     let state = &*raw;
-    if !err.is_null() {
-        log::warn!(
-            "ScreenCaptureKit stream stopped: {}",
-            ns_error_description(err)
-        );
+    if let Some(error) = screen_capture_error(err) {
+        log::warn!("ScreenCaptureKit stream stopped: {error}");
     }
     state.rebuild.store(true, Ordering::Release);
     state.desk.wake();
@@ -403,17 +406,15 @@ struct SendId(Id);
 unsafe impl Send for SendId {}
 
 /// Queries `SCShareableContent` synchronously (timeout 10s) for a retained `SCDisplay` matching `display_id`.
-fn fetch_shareable_display(display_id: CGDirectDisplayID) -> Result<Id, String> {
+fn fetch_shareable_display(display_id: CGDirectDisplayID) -> Result<Id, QuartzError> {
     let _pool = AutoreleasePool::new();
-    let (tx, rx) = mpsc::channel::<Result<SendId, String>>();
+    let (tx, rx) = mpsc::channel::<Result<SendId, QuartzError>>();
 
     // SAFETY: calls `+[SCShareableContent getShareableContentWithCompletionHandler:]`.
     unsafe {
         let cls = objc_getClass(c"SCShareableContent".as_ptr());
         if cls.is_null() {
-            return Err(
-                "ScreenCaptureKit SCShareableContent unavailable (macOS 12.3+ required)".into(),
-            );
+            return Err(QuartzError::ShareableContentUnavailable);
         }
         type MsgBlock = unsafe extern "C" fn(Class, Sel, *const c_void);
         let send_block: MsgBlock = std::mem::transmute(objc_msgSend as *const ());
@@ -423,10 +424,7 @@ fn fetch_shareable_display(display_id: CGDirectDisplayID) -> Result<Id, String> 
                 let res = if !content.is_null() {
                     find_sc_display(content, display_id).map(SendId)
                 } else {
-                    Err(format!(
-                        "{} (grant Screen Recording in System Settings > Privacy & Security)",
-                        ns_error_description(err)
-                    ))
+                    Err(QuartzError::ShareableContent(screen_capture_error(err)))
                 };
                 let _ = tx.send(res);
             },
@@ -443,11 +441,11 @@ fn fetch_shareable_display(display_id: CGDirectDisplayID) -> Result<Id, String> 
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(SendId(disp))) => Ok(disp),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("timed out querying SCShareableContent for displays".into()),
+        Err(source) => Err(QuartzError::QueryTimeout(source)),
     }
 }
 
-unsafe fn find_sc_display(content: Id, display_id: CGDirectDisplayID) -> Result<Id, String> {
+unsafe fn find_sc_display(content: Id, display_id: CGDirectDisplayID) -> Result<Id, QuartzError> {
     type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
     type MsgUsize = unsafe extern "C" fn(Id, Sel) -> usize;
     type MsgAt = unsafe extern "C" fn(Id, Sel, usize) -> Id;
@@ -460,7 +458,7 @@ unsafe fn find_sc_display(content: Id, display_id: CGDirectDisplayID) -> Result<
 
     let displays = send_id(content, sel_registerName(c"displays".as_ptr()));
     if displays.is_null() {
-        return Err("SCShareableContent returned no displays".into());
+        return Err(QuartzError::NoDisplays);
     }
     let count = send_usize(displays, sel_registerName(c"count".as_ptr()));
     let sel_at = sel_registerName(c"objectAtIndex:".as_ptr());
@@ -471,16 +469,14 @@ unsafe fn find_sc_display(content: Id, display_id: CGDirectDisplayID) -> Result<
             return Ok(objc_retain(d));
         }
     }
-    Err(format!(
-        "display {display_id} not found in SCShareableContent"
-    ))
+    Err(QuartzError::DisplayMissing(display_id))
 }
 
 /// Builds a +1 owned `SCStreamConfiguration` for `(width, height)` at `fps` in 32BGRA sRGB.
-unsafe fn build_sc_config(width: u32, height: u32, fps: i32) -> Result<Id, String> {
+unsafe fn build_sc_config(width: u32, height: u32, fps: i32) -> Result<Id, QuartzError> {
     let cls = objc_getClass(c"SCStreamConfiguration".as_ptr());
     if cls.is_null() {
-        return Err("SCStreamConfiguration class unavailable".into());
+        return Err(QuartzError::ConfigurationUnavailable);
     }
     type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
     type MsgUsize = unsafe extern "C" fn(Id, Sel, usize);
@@ -503,7 +499,7 @@ unsafe fn build_sc_config(width: u32, height: u32, fps: i32) -> Result<Id, Strin
     let raw = send_id(cls, sel_registerName(c"alloc".as_ptr()));
     let cfg = send_id(raw, sel_registerName(c"init".as_ptr()));
     if cfg.is_null() {
-        return Err("SCStreamConfiguration init failed".into());
+        return Err(QuartzError::Configuration);
     }
 
     send_usize(cfg, sel_registerName(c"setWidth:".as_ptr()), width as usize);
@@ -549,16 +545,14 @@ fn capture_cg_display_image(
     display: CGDirectDisplayID,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, QuartzError> {
     let (w, h) = (width as usize, height as usize);
     let mut buf = vec![0u8; w * h * 4];
     // SAFETY: draws the display's CGImage into a caller-owned BGRX bitmap context.
     unsafe {
         let img = CGDisplayCreateImage(display);
         if img.is_null() {
-            return Err(
-                "CGDisplayCreateImage returned null (check Screen Recording permission)".into(),
-            );
+            return Err(QuartzError::DisplayImage);
         }
         let cs = {
             let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -580,7 +574,7 @@ fn capture_cg_display_image(
         CGColorSpaceRelease(cs);
         if ctx.is_null() {
             CGImageRelease(img);
-            return Err("CGBitmapContextCreate failed for display snapshot".into());
+            return Err(QuartzError::BitmapContext);
         }
         CGContextDrawImage(
             ctx,
@@ -627,6 +621,10 @@ impl CaptureFactory for QuartzCaptureFactory {
     type Capturer = QuartzCapturer;
 
     fn build(&mut self, convert_threads: usize) -> Result<Self::Capturer, String> {
+        self.build_typed(convert_threads).map_err(|e| e.to_string())
+    }
+
+    fn build_typed(&mut self, convert_threads: usize) -> Result<Self::Capturer, BackendError> {
         QuartzCapturer::new(
             self.display,
             self.desk.clone(),
@@ -663,7 +661,7 @@ impl QuartzCapturer {
         desk: Arc<Desk>,
         geometry: Arc<Mutex<DisplayGeometry>>,
         convert_threads: usize,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BackendError> {
         let _pool = AutoreleasePool::new();
         let geom = DisplayGeometry::for_display(display);
         *geometry.lock() = geom;
@@ -713,7 +711,7 @@ impl QuartzCapturer {
                     .wait_for(&mut inc, Duration::from_millis(500));
             }
         }
-        cap.pump()?;
+        cap.pump_typed()?;
 
         log::info!(
             "ScreenCaptureKit capturing display {display} at {width}x{height} @ {CAPTURE_FPS_ACTIVE} fps (32BGRA sRGB)"
@@ -726,7 +724,7 @@ impl QuartzCapturer {
         width: u32,
         height: u32,
         state: Arc<CallbackState>,
-    ) -> Result<(Id, Id, DispatchQueueRef), String> {
+    ) -> Result<(Id, Id, DispatchQueueRef), QuartzError> {
         // SAFETY: constructs SCContentFilter, SCStreamConfiguration, delegate, queue, and SCStream.
         let (stream, delegate, queue) = unsafe {
             type MsgId = unsafe extern "C" fn(Id, Sel) -> Id;
@@ -748,7 +746,7 @@ impl QuartzCapturer {
             let delegate = send_id(del_raw, sel_registerName(c"init".as_ptr()));
             if delegate.is_null() {
                 objc_release(sc_display);
-                return Err("allocating SkiffSCStreamOutput delegate failed".into());
+                return Err(QuartzError::Delegate);
             }
             *delegate_ctx_slot(delegate) = Arc::into_raw(state);
 
@@ -766,7 +764,7 @@ impl QuartzCapturer {
             objc_release(sc_display);
             if filter.is_null() {
                 objc_release(delegate);
-                return Err("SCContentFilter initWithDisplay:excludingWindows: failed".into());
+                return Err(QuartzError::ContentFilter);
             }
 
             let cfg = match build_sc_config(width, height, CAPTURE_FPS_ACTIVE) {
@@ -791,14 +789,14 @@ impl QuartzCapturer {
             objc_release(filter);
             if stream.is_null() {
                 objc_release(delegate);
-                return Err("SCStream initWithFilter:configuration:delegate: failed".into());
+                return Err(QuartzError::Stream);
             }
 
             let queue = dispatch_queue_create(c"skiff.sck.capture".as_ptr(), std::ptr::null());
             if queue.is_null() {
                 objc_release(stream);
                 objc_release(delegate);
-                return Err("dispatch_queue_create failed".into());
+                return Err(QuartzError::DispatchQueue);
             }
 
             let mut add_err: Id = std::ptr::null_mut();
@@ -811,18 +809,22 @@ impl QuartzCapturer {
                 &mut add_err,
             );
             if added == 0 {
-                let desc = ns_error_description(add_err);
+                let error = screen_capture_error(add_err);
                 objc_release(stream);
                 objc_release(delegate);
                 dispatch_release(queue);
-                return Err(format!("SCStream addStreamOutput failed: {desc}"));
+                return Err(QuartzError::AddOutput(error));
             }
 
-            let (tx, rx) = mpsc::channel::<Option<String>>();
+            let (tx, rx) = mpsc::channel::<Result<(), QuartzError>>();
             with_block_1(
                 move |err: Id| {
-                    let msg = (!err.is_null()).then(|| ns_error_description(err));
-                    let _ = tx.send(msg);
+                    let result = if err.is_null() {
+                        Ok(())
+                    } else {
+                        Err(QuartzError::Start(screen_capture_error(err)))
+                    };
+                    let _ = tx.send(result);
                 },
                 |block| {
                     send_start(
@@ -834,18 +836,18 @@ impl QuartzCapturer {
             );
 
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(None) => (stream, delegate, queue),
-                Ok(Some(e)) => {
+                Ok(Ok(())) => (stream, delegate, queue),
+                Ok(Err(e)) => {
                     objc_release(stream);
                     objc_release(delegate);
                     dispatch_release(queue);
-                    return Err(format!("SCStream startCapture failed: {e}"));
+                    return Err(e);
                 }
-                Err(_) => {
+                Err(source) => {
                     objc_release(stream);
                     objc_release(delegate);
                     dispatch_release(queue);
-                    return Err("timed out starting ScreenCaptureKit stream".into());
+                    return Err(QuartzError::StartTimeout(source));
                 }
             }
         };
@@ -876,6 +878,10 @@ impl Capture for QuartzCapturer {
     }
 
     fn pump(&mut self) -> Result<(), String> {
+        self.pump_typed().map_err(|e| e.to_string())
+    }
+
+    fn pump_typed(&mut self) -> Result<(), BackendError> {
         self.adopt_latest();
 
         // Periodically detect external display resolution changes (e.g. System Settings).
@@ -894,6 +900,10 @@ impl Capture for QuartzCapturer {
     }
 
     fn set_active(&mut self, active: bool) -> Result<(), String> {
+        self.set_active_typed(active).map_err(|e| e.to_string())
+    }
+
+    fn set_active_typed(&mut self, active: bool) -> Result<(), BackendError> {
         if self.active == active {
             return Ok(());
         }
@@ -958,6 +968,10 @@ impl Capture for QuartzCapturer {
     }
 
     fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.snapshot_typed().map_err(|e| e.to_string())
+    }
+
+    fn snapshot_typed(&mut self) -> Result<Vec<u8>, BackendError> {
         self.adopt_latest();
         if let Some(ref pb) = self.current {
             let lock = PixelBufferLock::lock(pb.0)?;
@@ -970,10 +984,15 @@ impl Capture for QuartzCapturer {
             }
             return Ok(out);
         }
-        capture_cg_display_image(self.display, self.width, self.height)
+        capture_cg_display_image(self.display, self.width, self.height).map_err(BackendError::from)
     }
 
     fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+        self.capture_into_typed(dst, bands)
+            .map_err(|e| e.to_string())
+    }
+
+    fn capture_into_typed(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), BackendError> {
         if bands.is_empty() {
             return Ok(());
         }
@@ -983,12 +1002,16 @@ impl Capture for QuartzCapturer {
         if let Some(ref pb) = self.current {
             let lock = PixelBufferLock::lock(pb.0)?;
             let (slice, stride) = lock.as_slice(self.width, self.height)?;
-            return self.rows.convert_bands(slice, stride, dst, bands);
+            return self
+                .rows
+                .convert_bands(slice, stride, dst, bands)
+                .map_err(BackendError::from);
         }
         // Fallback when no ScreenCaptureKit frame has arrived yet (static screen on startup).
         let bgrx = capture_cg_display_image(self.display, self.width, self.height)?;
         self.rows
             .convert_bands(&bgrx, (self.width as usize) * 4, dst, bands)
+            .map_err(BackendError::from)
     }
 }
 

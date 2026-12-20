@@ -11,30 +11,16 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use std::fmt;
 
 /// Why a request was turned away.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum Refused {
     /// A `Host` other than `127.0.0.1` or `localhost` at the relay's port.
+    #[error("skiff doesn't answer for the host {0:?}: open it at 127.0.0.1 or localhost, at the relay's port")]
     Host(String),
     /// An `Origin` other than the relay's own page.
+    #[error("skiff only takes requests from its own page, not from {0}")]
     Origin(String),
-}
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Refused::Host(host) => write!(
-                f,
-                "skiff doesn't answer for the host {host:?}: open it at 127.0.0.1 or localhost, at the relay's port"
-            ),
-            Refused::Origin(origin) => write!(
-                f,
-                "skiff only takes requests from its own page, not from {origin}"
-            ),
-        }
-    }
 }
 
 /// Host names the relay answers for (`<label>.localhost` is never included).

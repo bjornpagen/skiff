@@ -16,28 +16,37 @@ use crate::seat::Desk;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[derive(Debug, thiserror::Error)]
+enum OpeningError {
+    #[error("{0}")]
+    Decode(#[from] crate::protocol::MessageDecodeError),
+    #[error("{0}")]
+    Protocol(#[from] crate::protocol::ProtocolError),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("EOF before Opening")]
+    ControlEof,
+    #[error("EOF before LaneOpening")]
+    LaneEof,
+    #[error("LaneOpening exceeded maximum frame size")]
+    LaneTooLarge,
+}
+
 /// Trusted runtime directory (`--runtime`) holding the daemon's sockets and keymap file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime(PathBuf);
 
 /// Why a runtime folder is refused.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum Untrusted {
-    Unread(String),
+    #[error("{0}")]
+    Unread(#[from] std::io::Error),
+    #[error("not a folder")]
     NotAFolder,
+    #[error("owned by uid {0}, not this user")]
     NotOurs(u32),
+    #[error("mode {0:o}: others may write in it")]
     OthersWrite(u32),
-}
-
-impl std::fmt::Display for Untrusted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Untrusted::Unread(e) => write!(f, "{e}"),
-            Untrusted::NotAFolder => write!(f, "not a folder"),
-            Untrusted::NotOurs(uid) => write!(f, "owned by uid {uid}, not this user"),
-            Untrusted::OthersWrite(mode) => write!(f, "mode {mode:o}: others may write in it"),
-        }
-    }
 }
 
 impl Runtime {
@@ -45,7 +54,7 @@ impl Runtime {
     /// neither group-writable nor world-writable (`mode & 0o022 == 0`).
     pub fn open(dir: PathBuf) -> Result<Runtime, Untrusted> {
         use std::os::unix::fs::MetadataExt;
-        let md = std::fs::symlink_metadata(&dir).map_err(|e| Untrusted::Unread(e.to_string()))?;
+        let md = std::fs::symlink_metadata(&dir)?;
         // SAFETY: getuid has no failure mode and reads no memory.
         let me = unsafe { libc::getuid() };
         if !md.is_dir() {

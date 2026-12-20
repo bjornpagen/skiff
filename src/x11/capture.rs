@@ -5,6 +5,8 @@
 //! Works uniformly on headless `Xorg` (`xf86-video-dummy`), GPU `Xorg`, and `Xvfb` with
 //! zero server-specific hacks and zero live-framebuffer aliasing UB.
 
+use super::X11Error;
+use crate::backend::BackendError;
 use crate::backend::{Capture, CaptureFactory, EventSource};
 use crate::convert::{Rows, I420};
 use crate::video::{ActiveMap, Band, Damage, Pending};
@@ -35,6 +37,10 @@ impl CaptureFactory for X11CaptureFactory {
     type Capturer = Capturer;
 
     fn build(&mut self, convert_threads: usize) -> Result<Self::Capturer, String> {
+        self.build_typed(convert_threads).map_err(|e| e.to_string())
+    }
+
+    fn build_typed(&mut self, convert_threads: usize) -> Result<Self::Capturer, BackendError> {
         Capturer::new(&self.display, convert_threads)
     }
 }
@@ -51,15 +57,15 @@ struct ShmSegment {
 unsafe impl Send for ShmSegment {}
 
 impl ShmSegment {
-    fn attach(conn: &RustConnection, len: usize) -> Result<Self, String> {
+    fn attach(conn: &RustConnection, len: usize) -> Result<Self, X11Error> {
         let alloc_len = len.max(4);
         // SAFETY: `shmget` with `IPC_PRIVATE` creates a private SysV shared memory segment.
         let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, alloc_len, libc::IPC_CREAT | 0o600) };
         if shmid < 0 {
-            return Err(format!(
-                "MIT-SHM shmget({alloc_len}): {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(X11Error::ShmGet {
+                alloc_len,
+                source: std::io::Error::last_os_error(),
+            });
         }
         // SAFETY: `shmid` is valid; attaching read-write at kernel-chosen address.
         let addr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
@@ -69,7 +75,7 @@ impl ShmSegment {
             unsafe {
                 libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
             }
-            return Err(format!("MIT-SHM shmat: {err}"));
+            return Err(X11Error::ShmAt(err));
         }
 
         let seg = match conn.generate_id() {
@@ -80,18 +86,14 @@ impl ShmSegment {
                     libc::shmdt(addr);
                     libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
                 }
-                return Err(format!("MIT-SHM generate_id: {e}"));
+                return Err(X11Error::ShmId(e));
             }
         };
 
         let attach_res = conn
             .shm_attach(seg, shmid as u32, false)
-            .map_err(|e| format!("MIT-SHM shm_attach send: {e}"))
-            .and_then(|cookie| {
-                cookie
-                    .check()
-                    .map_err(|e| format!("MIT-SHM shm_attach: {e}"))
-            });
+            .map_err(X11Error::ShmAttachSend)
+            .and_then(|cookie| cookie.check().map_err(X11Error::ShmAttach));
 
         // Mark segment for automatic kernel removal once both processes detach (prevents
         // SysV SHM leaks even on SIGKILL).
@@ -146,13 +148,13 @@ enum DamageWatch {
 }
 
 impl DamageWatch {
-    fn create(conn: &RustConnection, root: u32) -> Result<Self, String> {
-        let id = conn.generate_id().map_err(|e| e.to_string())?;
+    fn create(conn: &RustConnection, root: u32) -> Result<Self, X11Error> {
+        let id = conn.generate_id()?;
         conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
-            .map_err(|e| format!("damage_create send: {e}"))?
+            .map_err(X11Error::DamageCreateSend)?
             .check()
-            .map_err(|e| format!("damage_create: {e}"))?;
-        conn.flush().map_err(|e| e.to_string())?;
+            .map_err(X11Error::DamageCreate)?;
+        conn.flush()?;
         Ok(Self::Active {
             id,
             server_dirty: true,
@@ -176,62 +178,62 @@ pub struct Capturer {
 }
 
 impl Capturer {
-    pub fn new(display: &str, convert_threads: usize) -> Result<Self, String> {
+    pub fn new(display: &str, convert_threads: usize) -> Result<Self, BackendError> {
         let (conn, screen_num) =
-            RustConnection::connect(Some(display)).map_err(|e| format!("X connect: {e}"))?;
+            RustConnection::connect(Some(display)).map_err(X11Error::CaptureConnect)?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         if screen.root_depth != 24 && screen.root_depth != 32 {
-            return Err(format!("unsupported root depth {}", screen.root_depth));
+            return Err(X11Error::RootDepth(screen.root_depth).into());
         }
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
         )
-        .map_err(|e| e.to_string())?
+        .map_err(X11Error::from)?
         .check()
-        .map_err(|e| e.to_string())?;
+        .map_err(X11Error::from)?;
 
         let geometry = conn
             .get_geometry(root)
-            .map_err(|e| e.to_string())?
+            .map_err(X11Error::from)?
             .reply()
-            .map_err(|e| e.to_string())?;
+            .map_err(X11Error::from)?;
         let width = u32::from(geometry.width);
         let height = u32::from(geometry.height);
         if width == 0 || height == 0 {
-            return Err(format!("invalid X11 root geometry {width}x{height}"));
+            return Err(X11Error::RootGeometry { width, height }.into());
         }
 
         conn.extension_information(shm::X11_EXTENSION_NAME)
-            .map_err(|e| e.to_string())?
-            .ok_or("no MIT-SHM extension")?;
+            .map_err(X11Error::from)?
+            .ok_or(X11Error::NoShm)?;
         conn.shm_query_version()
-            .map_err(|e| e.to_string())?
+            .map_err(X11Error::from)?
             .reply()
-            .map_err(|e| e.to_string())?;
+            .map_err(X11Error::from)?;
         conn.damage_query_version(1, 1)
-            .map_err(|e| e.to_string())?
+            .map_err(X11Error::from)?
             .reply()
-            .map_err(|e| e.to_string())?;
+            .map_err(X11Error::from)?;
         conn.xfixes_query_version(5, 0)
-            .map_err(|e| e.to_string())?
+            .map_err(X11Error::from)?
             .reply()
-            .map_err(|e| e.to_string())?;
+            .map_err(X11Error::from)?;
 
         let stride = (width as usize)
             .checked_mul(4)
-            .ok_or("X11 stride overflow")?;
+            .ok_or(X11Error::StrideOverflow)?;
         let fb_len = stride
             .checked_mul(height as usize)
-            .ok_or("X11 framebuffer size overflow")?;
+            .ok_or(X11Error::FramebufferOverflow)?;
         let shm = ShmSegment::attach(&conn, fb_len)?;
 
-        let parts_region = conn.generate_id().map_err(|e| e.to_string())?;
+        let parts_region = conn.generate_id().map_err(X11Error::from)?;
         conn.xfixes_create_region(parts_region, &[])
-            .map_err(|e| e.to_string())?
+            .map_err(X11Error::from)?
             .check()
-            .map_err(|e| e.to_string())?;
+            .map_err(X11Error::from)?;
 
         let watch = DamageWatch::create(&conn, root)?;
 
@@ -257,8 +259,8 @@ impl Capturer {
     /// (e.g. pulled off the socket during synchronous `.reply()`/`.check()` calls) plus any
     /// bytes currently readable on the X11 socket, updating `resize_pending` and `watch` so
     /// `EventSource` can never ask `ppoll(fd)` to sleep on an already-read `DamageNotify`.
-    fn drain_x11_events(&mut self) -> Result<(), String> {
-        while let Some(ev) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
+    fn drain_x11_events(&mut self) -> Result<(), X11Error> {
+        while let Some(ev) = self.conn.poll_for_event()? {
             if let Event::ConfigureNotify(e) = &ev {
                 if e.window == self.root
                     && (u32::from(e.width), u32::from(e.height)) != (self.width, self.height)
@@ -277,7 +279,7 @@ impl Capturer {
         Ok(())
     }
 
-    fn grab_strips(&mut self, strips: &[(u32, u32)]) -> Result<(), String> {
+    fn grab_strips(&mut self, strips: &[(u32, u32)]) -> Result<(), X11Error> {
         if strips.is_empty() {
             return Ok(());
         }
@@ -287,8 +289,8 @@ impl Capturer {
             if h == 0 {
                 continue;
             }
-            let offset = u32::try_from((y0 as usize) * self.stride)
-                .map_err(|_| "MIT-SHM offset exceeds u32".to_string())?;
+            let offset =
+                u32::try_from((y0 as usize) * self.stride).map_err(|_| X11Error::ShmOffset)?;
             let cookie = self
                 .conn
                 .shm_get_image(
@@ -302,13 +304,11 @@ impl Capturer {
                     self.shm.seg,
                     offset,
                 )
-                .map_err(|e| format!("XShmGetImage send: {e}"))?;
+                .map_err(X11Error::GetImageSend)?;
             cookies.push(cookie);
         }
         for cookie in cookies {
-            cookie
-                .reply()
-                .map_err(|e| format!("XShmGetImage reply: {e}"))?;
+            cookie.reply().map_err(X11Error::GetImageReply)?;
         }
         // Any DamageNotify/ConfigureNotify arriving during XShmGetImage().reply() was read
         // out of the kernel socket into x11rb's userspace queue; drain it immediately.
@@ -355,6 +355,10 @@ impl Capture for Capturer {
     }
 
     fn pump(&mut self) -> Result<(), String> {
+        self.pump_typed().map_err(|e| e.to_string())
+    }
+
+    fn pump_typed(&mut self) -> Result<(), BackendError> {
         self.drain_x11_events()?;
         if let DamageWatch::Active { id, server_dirty } = &mut self.watch {
             if *server_dirty {
@@ -362,13 +366,13 @@ impl Capture for Capturer {
                 *server_dirty = false;
                 self.conn
                     .damage_subtract(dmg_id, x11rb::NONE, self.parts_region)
-                    .map_err(|e| format!("damage_subtract: {e}"))?;
+                    .map_err(X11Error::DamageSubtract)?;
                 let reply = self
                     .conn
                     .xfixes_fetch_region(self.parts_region)
-                    .map_err(|e| format!("xfixes_fetch_region send: {e}"))?
+                    .map_err(X11Error::FetchRegionSend)?
                     .reply()
-                    .map_err(|e| format!("xfixes_fetch_region reply: {e}"))?;
+                    .map_err(X11Error::FetchRegionReply)?;
                 let now = Instant::now();
                 if !reply.rectangles.is_empty() {
                     for rect in &reply.rectangles {
@@ -394,6 +398,10 @@ impl Capture for Capturer {
     }
 
     fn set_active(&mut self, active: bool) -> Result<(), String> {
+        self.set_active_typed(active).map_err(|e| e.to_string())
+    }
+
+    fn set_active_typed(&mut self, active: bool) -> Result<(), BackendError> {
         match (active, self.watch) {
             (true, DamageWatch::Paused) => {
                 self.watch = DamageWatch::create(&self.conn, self.root)?;
@@ -403,7 +411,7 @@ impl Capture for Capturer {
             (false, DamageWatch::Active { id, .. }) => {
                 self.watch = DamageWatch::Paused;
                 let _ = self.conn.damage_destroy(id);
-                self.conn.flush().map_err(|e| e.to_string())?;
+                self.conn.flush().map_err(X11Error::from)?;
                 self.drain_x11_events()?;
             }
         }
@@ -443,11 +451,20 @@ impl Capture for Capturer {
     }
 
     fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+        self.snapshot_typed().map_err(|e| e.to_string())
+    }
+
+    fn snapshot_typed(&mut self) -> Result<Vec<u8>, BackendError> {
         self.grab_strips(&[(0, self.height)])?;
         Ok(self.shm.as_slice().to_vec())
     }
 
     fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+        self.capture_into_typed(dst, bands)
+            .map_err(|e| e.to_string())
+    }
+
+    fn capture_into_typed(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), BackendError> {
         if bands.is_empty() {
             return Ok(());
         }
@@ -455,6 +472,7 @@ impl Capture for Capturer {
         self.grab_strips(&strips)?;
         self.rows
             .convert_bands(self.shm.as_slice(), self.stride, dst, bands)
+            .map_err(BackendError::from)
     }
 }
 

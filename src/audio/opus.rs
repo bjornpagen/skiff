@@ -7,6 +7,49 @@
 use super::constants::channel_count;
 use crate::protocol::{AudioChannels, AudioSamples};
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OpusError {
+    #[error("opus encode expected {expected} interleaved samples, got {actual}")]
+    PcmLength { expected: usize, actual: usize },
+    #[error("empty opus packet")]
+    EmptyPacket,
+    #[error("opus decode output buffer too small")]
+    OutputTooSmall,
+    #[cfg(target_os = "linux")]
+    #[error("opus bitrate out of c_int range: {0}")]
+    BitrateRange(u32),
+    #[cfg(target_os = "linux")]
+    #[error("opus frame_samples out of c_int range: {0}")]
+    FrameRange(usize),
+    #[cfg(target_os = "linux")]
+    #[error("opus bitrate control failed: {0}")]
+    BitrateControl(i32),
+    #[cfg(target_os = "macos")]
+    #[error("invalid opus TOC header")]
+    InvalidToc,
+    #[cfg(target_os = "macos")]
+    #[error("opus decode buffer holds {max_frames} frames, packet needs {pkt_samples}")]
+    PacketTooLarge { max_frames: u32, pkt_samples: u32 },
+    #[cfg_attr(target_os = "linux", error("opus_encoder_create failed: {0}"))]
+    #[cfg_attr(target_os = "macos", error("AudioConverterNew(Opus enc) failed: {0}"))]
+    CreateEncoder(i32),
+    #[cfg_attr(target_os = "linux", error("opus_decoder_create failed: {0}"))]
+    #[cfg_attr(target_os = "macos", error("AudioConverterNew(Opus dec) failed: {0}"))]
+    CreateDecoder(i32),
+    #[cfg_attr(target_os = "linux", error("opus_encode failed: {0}"))]
+    #[cfg_attr(
+        target_os = "macos",
+        error("AudioConverterFillComplexBuffer(Opus enc) failed: {0}")
+    )]
+    Encode(i32),
+    #[cfg_attr(target_os = "linux", error("opus_decode failed: {0}"))]
+    #[cfg_attr(
+        target_os = "macos",
+        error("AudioConverterFillComplexBuffer(Opus dec) failed: {0}")
+    )]
+    Decode(i32),
+}
+
 /// 48 kHz Opus encoder (`Send`, properly freed on drop).
 pub struct OpusEncoder {
     #[cfg(target_os = "linux")]
@@ -33,6 +76,15 @@ impl OpusEncoder {
         frame_samples: AudioSamples,
         bitrate: u32,
     ) -> Result<Self, String> {
+        Self::new_typed(channels, frame_samples, bitrate).map_err(|e| e.to_string())
+    }
+
+    /// Creates an encoder and preserves the codec or platform failure.
+    pub fn new_typed(
+        channels: AudioChannels,
+        frame_samples: AudioSamples,
+        bitrate: u32,
+    ) -> Result<Self, OpusError> {
         #[cfg(target_os = "linux")]
         let inner = linux::Encoder::new(channels, bitrate)?;
         #[cfg(target_os = "macos")]
@@ -51,12 +103,17 @@ impl OpusEncoder {
     /// Encodes one interleaved 16-bit PCM frame (`frame_samples * channels` samples) into
     /// `out`, returning the encoded Opus packet byte length.
     pub fn encode_i16(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, String> {
+        self.encode_i16_typed(pcm, out).map_err(|e| e.to_string())
+    }
+
+    /// Encodes one frame and preserves argument and codec failures.
+    pub fn encode_i16_typed(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, OpusError> {
         let expected = (self.frame_samples.as_u32() as usize) * channel_count(self.channels);
         if pcm.len() != expected {
-            return Err(format!(
-                "opus encode expected {expected} interleaved samples, got {}",
-                pcm.len()
-            ));
+            return Err(OpusError::PcmLength {
+                expected,
+                actual: pcm.len(),
+            });
         }
         #[cfg(target_os = "linux")]
         {
@@ -81,6 +138,11 @@ impl OpusEncoder {
 impl OpusDecoder {
     /// Creates a 48 kHz Opus decoder for `channels`.
     pub fn new(channels: AudioChannels) -> Result<Self, String> {
+        Self::new_typed(channels).map_err(|e| e.to_string())
+    }
+
+    /// Creates a decoder and preserves the codec or platform failure.
+    pub fn new_typed(channels: AudioChannels) -> Result<Self, OpusError> {
         #[cfg(target_os = "linux")]
         let inner = linux::Decoder::new(channels)?;
         #[cfg(target_os = "macos")]
@@ -91,12 +153,18 @@ impl OpusDecoder {
     /// Decodes one Opus packet into interleaved 16-bit PCM in `out`, returning the number
     /// of decoded samples **per channel**.
     pub fn decode_i16(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, String> {
+        self.decode_i16_typed(packet, out)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Decodes one packet and preserves argument and codec failures.
+    pub fn decode_i16_typed(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, OpusError> {
         if packet.is_empty() {
-            return Err("empty opus packet".into());
+            return Err(OpusError::EmptyPacket);
         }
         let ch = channel_count(self.channels);
         if out.len() < ch {
-            return Err("opus decode output buffer too small".into());
+            return Err(OpusError::OutputTooSmall);
         }
         #[cfg(target_os = "linux")]
         {
@@ -116,6 +184,7 @@ impl OpusDecoder {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::constants::{channel_count, SAMPLE_RATE};
+    use super::OpusError;
     use crate::protocol::AudioChannels;
     use std::ffi::{c_int, c_void};
 
@@ -165,7 +234,7 @@ mod linux {
     }
 
     impl Encoder {
-        pub(super) fn new(channels: AudioChannels, bitrate: u32) -> Result<Self, String> {
+        pub(super) fn new(channels: AudioChannels, bitrate: u32) -> Result<Self, OpusError> {
             let mut err: c_int = 0;
             // SAFETY: valid sample rate, channel count, and output error pointer.
             let raw = unsafe {
@@ -177,15 +246,15 @@ mod linux {
                 )
             };
             if raw.is_null() {
-                return Err(format!("opus_encoder_create failed: {err}"));
+                return Err(OpusError::CreateEncoder(err));
             }
             let enc = Self(raw);
-            let bitrate_c = c_int::try_from(bitrate)
-                .map_err(|_| format!("opus bitrate out of c_int range: {bitrate}"))?;
+            let bitrate_c =
+                c_int::try_from(bitrate).map_err(|_| OpusError::BitrateRange(bitrate))?;
             // SAFETY: valid encoder handle and bitrate integer argument.
             let ctl = unsafe { opus_encoder_ctl(enc.0, OPUS_SET_BITRATE_REQUEST, bitrate_c) };
             if ctl != OPUS_OK {
-                return Err(format!("opus bitrate control failed: {ctl}"));
+                return Err(OpusError::BitrateControl(ctl));
             }
             Ok(enc)
         }
@@ -195,9 +264,9 @@ mod linux {
             pcm: &[i16],
             frame_samples: usize,
             out: &mut [u8],
-        ) -> Result<usize, String> {
-            let frame_size = c_int::try_from(frame_samples)
-                .map_err(|_| format!("opus frame_samples out of c_int range: {frame_samples}"))?;
+        ) -> Result<usize, OpusError> {
+            let frame_size =
+                c_int::try_from(frame_samples).map_err(|_| OpusError::FrameRange(frame_samples))?;
             // SAFETY: valid encoder, `pcm` has `frame_samples * channels` samples, `out` is writable.
             let n = unsafe {
                 opus_encode(
@@ -208,7 +277,7 @@ mod linux {
                     out.len().min(i32::MAX as usize) as i32,
                 )
             };
-            usize::try_from(n).map_err(|_| format!("opus_encode failed: {n}"))
+            usize::try_from(n).map_err(|_| OpusError::Encode(n))
         }
     }
 
@@ -225,7 +294,7 @@ mod linux {
     }
 
     impl Decoder {
-        pub(super) fn new(channels: AudioChannels) -> Result<Self, String> {
+        pub(super) fn new(channels: AudioChannels) -> Result<Self, OpusError> {
             let mut err: c_int = 0;
             // SAFETY: valid sample rate, channel count, and output error pointer.
             let raw = unsafe {
@@ -236,7 +305,7 @@ mod linux {
                 )
             };
             if raw.is_null() {
-                return Err(format!("opus_decoder_create failed: {err}"));
+                return Err(OpusError::CreateDecoder(err));
             }
             Ok(Self(raw))
         }
@@ -246,7 +315,7 @@ mod linux {
             packet: &[u8],
             out: &mut [i16],
             channels: usize,
-        ) -> Result<usize, String> {
+        ) -> Result<usize, OpusError> {
             let max_frame_samples = (out.len() / channels).min(c_int::MAX as usize) as c_int;
             // SAFETY: valid decoder, packet slice, and output PCM buffer of `max_frame_samples * channels`.
             let n = unsafe {
@@ -259,7 +328,7 @@ mod linux {
                     0,
                 )
             };
-            usize::try_from(n).map_err(|_| format!("opus_decode failed: {n}"))
+            usize::try_from(n).map_err(|_| OpusError::Decode(n))
         }
     }
 }

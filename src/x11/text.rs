@@ -13,6 +13,7 @@
 #[cfg(target_os = "linux")]
 use super::connection::sent;
 use super::keys::{x_keycode, KeyStroke};
+use super::X11Error;
 use crate::keys::KeyUsage;
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
@@ -670,7 +671,7 @@ impl ScratchKeymap {
         conn: &RustConnection,
         path: PathBuf,
         current_repeat: [u8; 32],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, X11Error> {
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         let mut recovered = RecoveryState::default();
@@ -679,7 +680,7 @@ impl ScratchKeymap {
                 recovered = parse_recovery_state(&old);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(e) => return Err(X11Error::KeymapRead { path, source: e }),
         }
 
         let repeat_saved = recovered.repeat_saved.unwrap_or(current_repeat);
@@ -701,7 +702,7 @@ impl ScratchKeymap {
                         sent(conn.change_keyboard_mapping(1, kc, me.per as u8, &empty));
                     }
                 }
-                conn.sync().map_err(|e| format!("recovering keymap: {e}"))?;
+                conn.sync().map_err(X11Error::KeymapRecovery)?;
             }
         }
         me.load(conn)?;
@@ -715,12 +716,12 @@ impl ScratchKeymap {
         &self.repeat_saved
     }
 
-    pub(crate) fn load(&mut self, conn: &RustConnection) -> Result<(), String> {
+    pub(crate) fn load(&mut self, conn: &RustConnection) -> Result<(), X11Error> {
         if self.max_kc < self.min_kc {
-            return Err(format!(
-                "invalid X11 keycode range {}..={}",
-                self.min_kc, self.max_kc
-            ));
+            return Err(X11Error::KeycodeRange {
+                min: self.min_kc,
+                max: self.max_kc,
+            });
         }
         // Compute total count in `usize` to avoid `u8` overflow when `min_kc == 0 && max_kc == 255`.
         let total = usize::from(self.max_kc) - usize::from(self.min_kc) + 1;
@@ -730,11 +731,7 @@ impl ScratchKeymap {
         while offset < total {
             let chunk = (total - offset).min(usize::from(u8::MAX)) as u8;
             let first = (usize::from(self.min_kc) + offset) as u8;
-            let reply = conn
-                .get_keyboard_mapping(first, chunk)
-                .map_err(|e| e.to_string())?
-                .reply()
-                .map_err(|e| e.to_string())?;
+            let reply = conn.get_keyboard_mapping(first, chunk)?.reply()?;
             let chunk_per = usize::from(reply.keysyms_per_keycode);
             if offset == 0 {
                 per = chunk_per;

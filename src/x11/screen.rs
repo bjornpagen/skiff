@@ -10,7 +10,9 @@
 
 #[cfg(target_os = "linux")]
 use super::connection::said;
+use super::X11Error;
 pub use crate::backend::fit_display_size as fit;
+use crate::backend::BackendError;
 #[cfg(target_os = "linux")]
 use crate::protocol::DisplayWish;
 #[cfg(target_os = "linux")]
@@ -165,14 +167,14 @@ pub struct Screen {
 }
 
 #[cfg(target_os = "linux")]
-fn err(e: impl std::fmt::Display) -> String {
-    format!("RandR: {e}")
+fn randr_error(e: impl Into<x11rb::errors::ReplyError>) -> X11Error {
+    X11Error::Randr(e.into())
 }
 
 #[cfg(target_os = "linux")]
 impl Screen {
-    pub fn open(display: &str) -> Result<Self, String> {
-        let (conn, n) = RustConnection::connect(Some(display)).map_err(err)?;
+    pub fn open(display: &str) -> Result<Self, X11Error> {
+        let (conn, n) = RustConnection::connect(Some(display)).map_err(X11Error::RandrConnect)?;
         let s = &conn.setup().roots[n];
         let (root, w, h) = (
             s.root,
@@ -184,20 +186,20 @@ impl Screen {
             u32::from(s.height_in_millimeters).max(1),
         );
         conn.randr_query_version(1, 3)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         let res = conn
             .randr_get_screen_resources(root)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
 
         let mut candidates = Vec::with_capacity(res.outputs.len());
         for &out in &res.outputs {
             if let Some(info) = said(
                 conn.randr_get_output_info(out, res.config_timestamp)
-                    .map_err(err)?
+                    .map_err(randr_error)?
                     .reply(),
             ) {
                 candidates.push(OutputCandidate {
@@ -209,13 +211,13 @@ impl Screen {
             }
         }
         let (output, crtc) = select_output_and_crtc(&candidates, res.crtcs.first().copied())
-            .ok_or("RandR: no usable output/CRTC")?;
+            .ok_or(X11Error::NoOutput)?;
 
         let range = conn
             .randr_get_screen_size_range(root)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         let mut screen = Self {
             conn,
             root,
@@ -236,7 +238,7 @@ impl Screen {
         self.max
     }
 
-    pub fn resize_wish(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
+    pub fn resize_wish(&mut self, wish: DisplayWish) -> Result<(u32, u32), X11Error> {
         let (w, h) = fit(wish, self.max);
         let target = ModeSpec::for_size(w, h, crate::video::FRAMERATE);
         let mm = physical_mm(w, h, wish.scale_120());
@@ -256,24 +258,24 @@ impl Screen {
         &mut self,
         target: ModeSpec,
         target_mm: (u32, u32),
-    ) -> Result<(u32, u32), String> {
+    ) -> Result<(u32, u32), X11Error> {
         let c = &self.conn;
         let geometry = c
             .get_geometry(self.root)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         let (cw, ch) = (u32::from(geometry.width), u32::from(geometry.height));
         let res = c
             .randr_get_screen_resources(self.root)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         let crtc_info = c
             .randr_get_crtc_info(self.crtc, res.config_timestamp)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         let active_matches = (cw, ch) == (target.width, target.height)
             && res
                 .modes
@@ -297,10 +299,10 @@ impl Screen {
                     target_mm.0,
                     target_mm.1,
                 )
-                .map_err(err)?
+                .map_err(randr_error)?
                 .check()
-                .map_err(err)?;
-                c.flush().map_err(err)?;
+                .map_err(randr_error)?;
+                c.flush().map_err(randr_error)?;
                 self.last_mm = target_mm;
             }
             return Ok((target.width, target.height));
@@ -320,15 +322,15 @@ impl Screen {
         };
         let on_output = c
             .randr_get_output_info(self.output, res.config_timestamp)
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?
+            .map_err(randr_error)?
             .modes;
         if !on_output.contains(&mode) {
             if let Err(e) = c
                 .randr_add_output_mode(self.output, mode)
-                .map_err(err)
-                .and_then(|ck| ck.check().map_err(err))
+                .map_err(randr_error)
+                .and_then(|ck| ck.check().map_err(randr_error))
             {
                 if created_fresh {
                     self.destroy_custom_mode(mode);
@@ -338,9 +340,9 @@ impl Screen {
         }
         let set_size = |w: u32, h: u32, mm: (u32, u32)| {
             c.randr_set_screen_size(self.root, w as u16, h as u16, mm.0, mm.1)
-                .map_err(err)?
+                .map_err(randr_error)?
                 .check()
-                .map_err(err)
+                .map_err(randr_error)
         };
         // Expand root framebuffer first when growing so the CRTC always fits inside it.
         let grow_w = target.width.max(cw);
@@ -362,20 +364,19 @@ impl Screen {
                 randr::Rotation::ROTATE0,
                 &[self.output],
             )
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?;
+            .map_err(randr_error)?;
         if reply.status != randr::SetConfig::SUCCESS {
             if created_fresh {
                 self.destroy_custom_mode(mode);
             }
-            return Err(format!(
-                "RandR: set mode {}x{}@{}: {:?}",
-                target.width,
-                target.height,
-                crate::video::FRAMERATE,
-                reply.status
-            ));
+            return Err(X11Error::SetMode {
+                width: target.width,
+                height: target.height,
+                refresh: crate::video::FRAMERATE,
+                status: reply.status,
+            });
         }
         set_size(target.width, target.height, target_mm)?;
         self.last_mm = target_mm;
@@ -393,7 +394,7 @@ impl Screen {
             }
         }
 
-        c.flush().map_err(err)?;
+        c.flush().map_err(randr_error)?;
         log::info!(
             "desktop mode set to {}x{}@{}Hz ({}x{}mm)",
             target.width,
@@ -405,7 +406,7 @@ impl Screen {
         Ok((target.width, target.height))
     }
 
-    fn make_mode(&self, spec: ModeSpec) -> Result<randr::Mode, String> {
+    fn make_mode(&self, spec: ModeSpec) -> Result<randr::Mode, X11Error> {
         let name = spec.name(crate::video::FRAMERATE);
         let info = randr::ModeInfo {
             id: 0,
@@ -425,9 +426,9 @@ impl Screen {
         Ok(self
             .conn
             .randr_create_mode(self.root, info, name.as_bytes())
-            .map_err(err)?
+            .map_err(randr_error)?
             .reply()
-            .map_err(err)?
+            .map_err(randr_error)?
             .mode)
     }
 }
@@ -435,6 +436,10 @@ impl Screen {
 #[cfg(target_os = "linux")]
 impl crate::backend::Resize for Screen {
     fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
-        self.resize_wish(wish)
+        self.resize_typed(wish).map_err(|e| e.to_string())
+    }
+
+    fn resize_typed(&mut self, wish: DisplayWish) -> Result<(u32, u32), BackendError> {
+        self.resize_wish(wish).map_err(BackendError::from)
     }
 }

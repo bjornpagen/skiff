@@ -7,7 +7,7 @@ use super::pacing::{
     Wait,
 };
 use super::stats::counted;
-use super::{VideoConfig, FRAMERATE};
+use super::{VideoConfig, VideoError, FRAMERATE};
 use crate::av1;
 pub use crate::backend::{Capture, CaptureFactory, EventSource, Resize};
 use crate::protocol::DisplayWish;
@@ -79,7 +79,7 @@ impl<B> Slots<B> {
 /// Applies a viewer's [`DisplayWish`] to `screen`; returns `true` iff the desktop's actual
 /// pixel dimensions changed (requiring a stream rebuild).
 pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32, u32)) -> bool {
-    match screen.resize(wish) {
+    match screen.resize_typed(wish) {
         Ok(size) => size != streamed,
         Err(e) => {
             log::warn!(
@@ -93,7 +93,7 @@ pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32,
     }
 }
 
-fn wait_for(wait: Wait, cap: &impl Capture, desk: &Desk) -> Result<(), String> {
+fn wait_for(wait: Wait, cap: &impl Capture, desk: &Desk) -> Result<(), VideoError> {
     let mut waited = Ok(());
     wait.through(|on, timeout| {
         waited = match (on, cap.event_source()) {
@@ -104,19 +104,18 @@ fn wait_for(wait: Wait, cap: &impl Capture, desk: &Desk) -> Result<(), String> {
             }
         };
     });
-    waited.map_err(|e| format!("the capture loop's wait: {e}"))
+    waited.map_err(VideoError::Wait)
 }
 
 pub(crate) fn build<F: CaptureFactory>(
     cfg: &VideoConfig,
     desk: &Arc<Desk>,
     factory: &mut F,
-) -> Result<(F::Capturer, av1::Stream), String> {
-    let cap = factory.build(cfg.convert_threads)?;
+) -> Result<(F::Capturer, av1::Stream), VideoError> {
+    let cap = factory.build_typed(cfg.convert_threads)?;
     let (width, height) = cap.size();
     let shape = av1::Shape { width, height };
-    let coded =
-        av1::Stream::new(shape, cfg.cores).map_err(|e| format!("no AV1 level holds {:?}", e.0))?;
+    let coded = av1::Stream::new(shape, cfg.cores)?;
     log::info!(
         "capturing {}x{} @ {FRAMERATE} fps as {}, {}x{} tiles, {} threads, row_mt={}",
         width,
@@ -137,7 +136,7 @@ fn capture_dirty(
     slot: &mut FrameSlot,
     sync: &mut SlotSync,
     bands: &mut Vec<Band>,
-) -> Result<(super::pacing::Waited, Instant), String> {
+) -> Result<(super::pacing::Waited, Instant), VideoError> {
     let t0 = Instant::now();
     let taken = cap.take_damage_into(&mut slot.active_map);
     let waited = hold.take(taken, t0);
@@ -145,7 +144,7 @@ fn capture_dirty(
     bands.clear();
     bands.extend(to_convert.bands());
     if !bands.is_empty() {
-        cap.capture_into(&mut slot.i420, bands)?;
+        cap.capture_into_typed(&mut slot.i420, bands)?;
     }
     sync.converted(slot.id);
     Ok((waited, t0))
@@ -157,14 +156,14 @@ fn flush_clean_slot(
     slot: &mut FrameSlot,
     sync: &mut SlotSync,
     bands: &mut Vec<Band>,
-) -> Result<(super::pacing::Waited, Instant), String> {
+) -> Result<(super::pacing::Waited, Instant), VideoError> {
     let t0 = Instant::now();
     let waited = hold.take(Pending::Clean, t0);
     let stale = sync.prepare_clean(slot.id);
     bands.clear();
     bands.extend(stale.bands());
     if !bands.is_empty() {
-        cap.capture_into(&mut slot.i420, bands)?;
+        cap.capture_into_typed(&mut slot.i420, bands)?;
     }
     sync.converted(slot.id);
     Ok((waited, t0))
@@ -205,7 +204,7 @@ pub(crate) fn capture_loop(
     coded: av1::Stream,
     desk: Arc<Desk>,
     screen: &mut impl Resize,
-) -> Result<(), String> {
+) -> Result<(), VideoError> {
     let (w, h) = cap.size();
     let interval = Duration::from_secs_f64(1.0 / f64::from(FRAMERATE));
     let min_interval = interval.mul_f64(super::pacing::MIN_INTERVAL_SHARE);
@@ -227,7 +226,7 @@ pub(crate) fn capture_loop(
                 return Ok(());
             }
         }
-        cap.pump()?;
+        cap.pump_typed()?;
         if cap.needs_rebuild() {
             return Ok(());
         }
@@ -236,7 +235,7 @@ pub(crate) fn capture_loop(
             let shot = Arc::new(crate::session::query::Snapshot {
                 width: w as usize,
                 height: h as usize,
-                bgrx: cap.snapshot()?,
+                bgrx: cap.snapshot_typed()?,
             });
             for tx in snaps {
                 if tx.send(shot.clone()).is_err() {
@@ -252,7 +251,7 @@ pub(crate) fn capture_loop(
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Err("encoder gone".into()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(VideoError::EncoderGone),
             }
         }
 
@@ -262,7 +261,7 @@ pub(crate) fn capture_loop(
         // Zero timer wakes and pause backend damage tracking when seat is empty or unwatched.
         let Some((_, gate)) = seen else {
             if activity != CaptureActivity::Paused {
-                cap.set_active(false)?;
+                cap.set_active_typed(false)?;
                 activity = CaptureActivity::Paused;
             }
             let pending = cap.pending();
@@ -271,12 +270,12 @@ pub(crate) fn capture_loop(
             continue;
         };
         if activity != CaptureActivity::Active {
-            cap.set_active(true)?;
+            cap.set_active_typed(true)?;
             activity = CaptureActivity::Active;
             // Drain any initial damage or resize event produced by resuming capture (e.g.
             // XDamageCreate's initial full-screen DamageNotify buffered during `.check()`)
             // before computing `pending` so `watching_holding` resumes never sleep forever.
-            cap.pump()?;
+            cap.pump_typed()?;
             if cap.needs_rebuild() {
                 return Ok(());
             }
@@ -311,7 +310,7 @@ pub(crate) fn capture_loop(
                 cap.clear_damage();
                 let full = [cap.full()];
                 let mut slot_a = Box::new(FrameSlot::new(SlotId::A, w, h));
-                cap.capture_into(&mut slot_a.i420, &full)?;
+                cap.capture_into_typed(&mut slot_a.i420, &full)?;
                 let slot_b = Box::new(FrameSlot::clone_i420_as(SlotId::B, &slot_a.i420, w, h));
                 pipeline = Pipeline::Running {
                     slots: Slots::One(slot_b),
@@ -357,7 +356,7 @@ pub(crate) fn capture_loop(
             })
             .is_err()
         {
-            return Err("encoder gone".into());
+            return Err(VideoError::EncoderGone);
         }
     }
 }

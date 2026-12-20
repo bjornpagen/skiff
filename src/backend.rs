@@ -8,6 +8,7 @@
 //!    injection (never stalled by 16 MiB clipboard transfers).
 //! 4. [`DesktopSink`] / [`ClipboardSink`] — asynchronous two-way MIME clipboard and cursor updates.
 
+pub use crate::convert::ConvertError;
 use crate::convert::I420;
 use crate::keys::KeyUsage;
 use crate::protocol::{
@@ -15,11 +16,46 @@ use crate::protocol::{
     Scroll, ScrollStop, Selection, TabletButton, TabletButtonChange, TabletFrame, TabletGesture,
     TabletPose, TabletUpdate, MAX_SELECTION_BYTES, MAX_SURFACE_ORIGIN_BYTES,
 };
+#[cfg(target_os = "macos")]
+pub use crate::quartz::{QuartzError, ScreenCaptureError};
 use crate::seat::Waitable;
+#[cfg(target_os = "linux")]
+pub use crate::uinput::UinputError;
 use crate::video::{ActiveMap, Band, Pending};
+#[cfg(target_os = "linux")]
+pub use crate::wayland::WaylandBackendError;
+#[cfg(target_os = "linux")]
+pub use crate::x11::X11Error;
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::time::Duration;
+
+/// Failure to initialize or operate a desktop backend.
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    /// A backend implementing only the original string-returning interface.
+    #[error("{0}")]
+    Legacy(String),
+    #[error("no {name} thread: {source}")]
+    Spawn {
+        name: &'static str,
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    Convert(#[from] ConvertError),
+    #[cfg(target_os = "macos")]
+    #[error("{0}")]
+    Quartz(#[from] QuartzError),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    Uinput(#[from] UinputError),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    Wayland(#[from] WaylandBackendError),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    X11(#[from] X11Error),
+}
 
 /// Narrow sink for desktop-to-seat events (cursor image and desktop clipboard changes),
 /// mirroring [`crate::audio::AudioSink`].
@@ -153,6 +189,9 @@ pub enum EventSource<'a> {
 
 /// Platform screen-capture source (supports both pull-based X11/Wayland SHM and push-based
 /// macOS ScreenCaptureKit / Wayland PipeWire).
+///
+/// The capture loop uses the typed methods. Their defaults preserve the text
+/// from existing implementations. Native capturers override them to keep causes.
 pub trait Capture: Send {
     fn size(&self) -> (u32, u32);
 
@@ -163,10 +202,18 @@ pub trait Capture: Send {
     /// Drains backend events and updates pending damage / rebuild flags without blocking.
     fn pump(&mut self) -> Result<(), String>;
 
+    fn pump_typed(&mut self) -> Result<(), BackendError> {
+        self.pump().map_err(BackendError::Legacy)
+    }
+
     /// Pause or resume backend damage tracking when the seat is empty or unwatched so idle
     /// sessions incur zero wakeups. Default is a no-op for backends with passive observation.
     fn set_active(&mut self, _active: bool) -> Result<(), String> {
         Ok(())
+    }
+
+    fn set_active_typed(&mut self, active: bool) -> Result<(), BackendError> {
+        self.set_active(active).map_err(BackendError::Legacy)
     }
 
     fn needs_rebuild(&self) -> bool;
@@ -178,22 +225,38 @@ pub trait Capture: Send {
     /// Returns a contiguous `width * height * 4` BGRX snapshot of the current desktop.
     fn snapshot(&mut self) -> Result<Vec<u8>, String>;
 
+    fn snapshot_typed(&mut self) -> Result<Vec<u8>, BackendError> {
+        self.snapshot().map_err(BackendError::Legacy)
+    }
+
     /// Acquires pixels and converts all requested `bands` into `dst` (full-range BT.601 `I420`).
     ///
     /// Combining acquisition and conversion keeps locked `XShm` / `wl_buffer` / `CVPixelBuffer`
     /// lifetimes strictly scoped and lets backends fan out all bands in a single worker barrier.
     fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String>;
+
+    fn capture_into_typed(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), BackendError> {
+        self.capture_into(dst, bands).map_err(BackendError::Legacy)
+    }
 }
 
 /// Factory constructing fresh [`Capture`] instances on startup and after resolution rebuilds.
 pub trait CaptureFactory: Send + 'static {
     type Capturer: Capture;
     fn build(&mut self, convert_threads: usize) -> Result<Self::Capturer, String>;
+
+    fn build_typed(&mut self, convert_threads: usize) -> Result<Self::Capturer, BackendError> {
+        self.build(convert_threads).map_err(BackendError::Legacy)
+    }
 }
 
 /// Platform dynamic-resolution resize abstraction accepting a scale-aware [`DisplayWish`].
 pub trait Resize: Send + 'static {
     fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String>;
+
+    fn resize_typed(&mut self, wish: DisplayWish) -> Result<(u32, u32), BackendError> {
+        self.resize(wish).map_err(BackendError::Legacy)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +949,74 @@ mod tests {
         ContactPose, DiscreteScroll, HoverPose, RepresentationPayload, ScrollMove, ScrollMovePhase,
         TabletButtons, TabletPoses, TabletProximityIn, TabletTool,
     };
+
+    #[test]
+    fn legacy_resize_errors_keep_the_original_message() {
+        struct Legacy;
+        impl Resize for Legacy {
+            fn resize(&mut self, _: DisplayWish) -> Result<(u32, u32), String> {
+                Err("display unavailable".into())
+            }
+        }
+
+        let mut screen = Legacy;
+        let screen: &mut dyn Resize = &mut screen;
+        let wish = DisplayWish::new(1920, 1080, 120).unwrap();
+        let original = screen.resize(wish).unwrap_err();
+        let typed = screen.resize_typed(wish).unwrap_err();
+        assert!(matches!(&typed, BackendError::Legacy(msg) if msg == &original));
+        assert_eq!(typed.to_string(), original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_errors_keep_device_context_and_os_cause() {
+        use std::error::Error;
+        let source = std::io::Error::from_raw_os_error(libc::EACCES);
+        let expected = format!("uinput ioctl 0x42 (0x1): {source}");
+        let err = BackendError::from(UinputError::Ioctl {
+            req: 0x42,
+            val: 1,
+            source,
+        });
+        assert_eq!(err.to_string(), expected);
+        let os = err
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(os.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(
+            BackendError::from(X11Error::RootDepth(16)).to_string(),
+            "unsupported root depth 16"
+        );
+        assert_eq!(
+            BackendError::from(WaylandBackendError::ModeRejected { w: 800, h: 600 }).to_string(),
+            "Wayland compositor rejected output mode 800x600"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quartz_errors_keep_geometry_and_recording_guidance() {
+        let err = BackendError::from(QuartzError::Geometry {
+            w: 640,
+            h: 480,
+            stride: 2560,
+            expected_w: 800,
+            expected_h: 600,
+        });
+        assert_eq!(
+            err.to_string(),
+            "CVPixelBuffer geometry 640x480 (stride 2560) smaller than 800x600"
+        );
+        assert_eq!(
+            QuartzError::ShareableContent(None).to_string(),
+            "unknown error (grant Screen Recording in System Settings > Privacy & Security)"
+        );
+    }
 
     #[test]
     fn scroll_and_detent_accumulators_handle_move_stop_and_discrete() {

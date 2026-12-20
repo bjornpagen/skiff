@@ -2,7 +2,9 @@
 //! [`crate::backend::Resize`], restoring the user's original display mode on drop.
 
 use super::ffi::*;
+use super::QuartzError;
 use super::{even_size, DisplayGeometry};
+use crate::backend::BackendError;
 use crate::backend::Resize;
 use crate::protocol::DisplayWish;
 use parking_lot::Mutex;
@@ -204,14 +206,12 @@ impl QuartzScreen {
     pub fn open(
         display: CGDirectDisplayID,
         geometry: Arc<Mutex<DisplayGeometry>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, QuartzError> {
         // SAFETY: CoreGraphics display-mode enumeration with balanced CFRelease/CFRetain.
         let (original, modes) = unsafe {
             let cur = CGDisplayCopyDisplayMode(display);
             if cur.is_null() {
-                return Err(format!(
-                    "CGDisplayCopyDisplayMode failed for display {display}"
-                ));
+                return Err(QuartzError::DisplayMode(display));
             }
             let orig_info = read_mode_info(cur);
             let original = StoredMode {
@@ -304,7 +304,7 @@ impl QuartzScreen {
     }
 
     /// Restores the original display mode if it was changed during the session.
-    pub fn restore(&mut self) -> Result<(), String> {
+    pub fn restore(&mut self) -> Result<(), QuartzError> {
         if !self.resized {
             return Ok(());
         }
@@ -331,6 +331,10 @@ impl QuartzScreen {
 
 impl Resize for QuartzScreen {
     fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
+        self.resize_typed(wish).map_err(|e| e.to_string())
+    }
+
+    fn resize_typed(&mut self, wish: DisplayWish) -> Result<(u32, u32), BackendError> {
         let infos: Vec<DisplayModeInfo> = self.modes.iter().map(|m| m.info).collect();
         let preferred_hz = if self.original.info.refresh_hz > 0.0 {
             self.original.info.refresh_hz.max(120.0)
@@ -404,22 +408,22 @@ fn set_display_mode(
     mode: CGDisplayModeRef,
     expected_io_id: i32,
     expected_pt: (u32, u32),
-) -> Result<(), String> {
+) -> Result<(), QuartzError> {
     // SAFETY: standard CoreGraphics display configuration transaction.
     unsafe {
         let mut cfg: CGDisplayConfigRef = std::ptr::null_mut();
         let begin = CGBeginDisplayConfiguration(&mut cfg);
         if begin != 0 || cfg.is_null() {
-            return Err(format!("CGBeginDisplayConfiguration failed: {begin}"));
+            return Err(QuartzError::BeginConfiguration(begin));
         }
         let conf = CGConfigureDisplayWithDisplayMode(cfg, display, mode, std::ptr::null());
         if conf != 0 {
             CGCancelDisplayConfiguration(cfg);
-            return Err(format!("CGConfigureDisplayWithDisplayMode failed: {conf}"));
+            return Err(QuartzError::ConfigureDisplay(conf));
         }
         let done = CGCompleteDisplayConfiguration(cfg, kCGConfigureForAppOnly);
         if done != 0 {
-            return Err(format!("CGCompleteDisplayConfiguration failed: {done}"));
+            return Err(QuartzError::CompleteConfiguration(done));
         }
     }
 

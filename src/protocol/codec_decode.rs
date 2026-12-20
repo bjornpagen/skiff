@@ -5,30 +5,31 @@ use super::{
     Answer, AudioChannels, AudioPacket, AudioSamples, AudioStatus, Button, ButtonChange,
     ButtonState, Capability, Codec, Coding, ContactPose, ContinuousScroll, Cursor, CursorImage,
     Deliver, DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose,
-    Key, KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MimeType, Open, OpenTarget, Opening,
-    Png, Point, PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded,
-    Representation, RepresentationPayload, SchemaDigest, Scroll, ScrollMove, ScrollMovePhase,
-    ScrollStop, Selection, StatsJson, StreamWish, SurfaceAction, SurfaceShow, TabletButton,
-    TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses,
-    TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url,
-    WatchState, MAX_MESSAGE,
+    Key, KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MessageDecodeError, MimeType, Open,
+    OpenTarget, Opening, Png, Point, PointerButtons, PointerEvent, PointerMove, ProtocolError,
+    RelayEnded, Representation, RepresentationPayload, SchemaDigest, Scroll, ScrollMove,
+    ScrollMovePhase, ScrollStop, Selection, StatsJson, StreamWish, SurfaceAction, SurfaceShow,
+    TabletButton, TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose,
+    TabletPoses, TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told,
+    Up, Url, WatchState, MAX_MESSAGE,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
 use buffa::{DecodeError, DecodeOptions, Enumeration as _, ExtensionSet, Message};
 use std::num::NonZeroU64;
 
-pub(crate) fn decode_proto<M: Message>(bytes: &[u8]) -> Result<M, ProtocolError> {
+pub(crate) fn decode_proto<M: Message>(bytes: &[u8]) -> Result<M, MessageDecodeError> {
     if bytes.len() > MAX_MESSAGE {
         return Err(ProtocolError::OverMaxMessage {
             len: bytes.len() as u64,
-        });
+        }
+        .into());
     }
     let opts = DecodeOptions::new()
         .with_max_message_size(MAX_MESSAGE)
         .with_unknown_field_limit(0);
     opts.decode_from_slice(bytes).map_err(|e| match e {
-        DecodeError::UnknownFieldLimitExceeded => ProtocolError::UnknownField,
+        DecodeError::UnknownFieldLimitExceeded => MessageDecodeError::UnknownField(e),
         DecodeError::UnexpectedEof
         | DecodeError::VarintTooLong
         | DecodeError::InvalidWireType(_)
@@ -40,9 +41,9 @@ pub(crate) fn decode_proto<M: Message>(bytes: &[u8]) -> Result<M, ProtocolError>
         | DecodeError::InvalidEndGroup(_)
         | DecodeError::InvalidMessageSet(_)
         | DecodeError::ElementMemoryLimitExceeded
-        | DecodeError::Custom(_) => ProtocolError::WireDecode(e.to_string()),
+        | DecodeError::Custom(_) => MessageDecodeError::Wire(e),
         #[allow(clippy::wildcard_enum_match_arm)]
-        _ => ProtocolError::WireDecode(e.to_string()),
+        _ => MessageDecodeError::Wire(e),
     })
 }
 

@@ -18,8 +18,8 @@ pub(crate) mod ffi {
 }
 
 #[cfg(test)]
-pub use config::{Level, Unleveled};
-pub use config::{Shape, Stream};
+pub use config::Level;
+pub use config::{Shape, Stream, Unleveled};
 pub use context::ACTIVE_MAP_BLOCK;
 pub use encoder::{ActiveMapRef, Encoder, Failed, FrameCoding, Planes};
 #[cfg(test)]

@@ -939,3 +939,48 @@ fn objc_block_abi_copies_invokes_and_disposes_cleanly() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 42);
 }
+
+#[test]
+fn screen_capture_error_keeps_native_fields_after_pool_drain() {
+    use super::ffi::*;
+    use crate::backend::{BackendError, QuartzError, ScreenCaptureError};
+    use std::error::Error;
+
+    let cause = {
+        let _pool = AutoreleasePool::new();
+        let domain = cf_str("org.skiff.fixture").unwrap();
+        // SAFETY: NSError's factory accepts NSString, NSInteger and nullable NSDictionary.
+        // Only Rust-owned data leaves the autorelease pool.
+        unsafe {
+            type Create = unsafe extern "C" fn(Class, Sel, CFStringRef, isize, Id) -> Id;
+            let send: Create = std::mem::transmute(objc_msgSend as *const ());
+            let err = send(
+                objc_getClass(c"NSError".as_ptr()),
+                sel_registerName(c"errorWithDomain:code:userInfo:".as_ptr()),
+                domain.as_ptr().cast(),
+                -73,
+                std::ptr::null_mut(),
+            );
+            screen_capture_error(err).unwrap()
+        }
+    };
+    let expected = format!("SCStream startCapture failed: {cause}");
+    let failure = BackendError::from(QuartzError::Start(Some(cause)));
+    assert_eq!(failure.to_string(), expected);
+    let native = failure
+        .source()
+        .unwrap()
+        .source()
+        .unwrap()
+        .downcast_ref::<ScreenCaptureError>()
+        .unwrap();
+    assert_eq!(native.domain.as_deref(), Some("org.skiff.fixture"));
+    assert_eq!(native.code, -73);
+    assert!(!native.description.is_empty());
+    let missing = QuartzError::AddOutput(None);
+    assert!(missing.source().is_none());
+    assert_eq!(
+        missing.to_string(),
+        "SCStream addStreamOutput failed: unknown error"
+    );
+}

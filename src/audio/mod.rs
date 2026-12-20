@@ -49,6 +49,101 @@ pub trait AudioSource: Send {}
 /// Active virtual microphone sink; stops and removes the virtual device when dropped.
 pub trait MicSink: Send {}
 
+/// Starting the coordinator or one of its platform devices.
+#[derive(Debug, thiserror::Error)]
+pub enum AudioError {
+    /// A backend implementing only the original string-returning interface.
+    #[error("{0}")]
+    Legacy(String),
+    #[error("{0}")]
+    Opus(#[from] opus::OpusError),
+    #[error("no {name} thread: {source}")]
+    Spawn {
+        name: &'static str,
+        source: std::io::Error,
+    },
+    #[error("no audio monitor")]
+    NoMonitor,
+    #[error("no virtual mic")]
+    NoMic,
+    #[cfg(target_os = "linux")]
+    #[error("pw_thread_loop_new failed")]
+    PipeWireLoop,
+    #[cfg(target_os = "linux")]
+    #[error("pw_properties_new failed")]
+    PipeWireProperties,
+    #[cfg(target_os = "linux")]
+    #[error("pw_stream_new_simple failed")]
+    PipeWireStream,
+    #[cfg(target_os = "linux")]
+    #[error("pw_stream_connect failed: {0}")]
+    PipeWireConnect(i32),
+    #[cfg(target_os = "linux")]
+    #[error("pw_thread_loop_start failed: {0}")]
+    PipeWireStart(i32),
+    #[cfg(target_os = "macos")]
+    #[error("{0}")]
+    CoreAudio(#[from] macos::CoreAudioError),
+}
+
+/// PipeWire supplies a state transition and an optional C string, with no errno.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeWireEndpoint {
+    Desktop,
+    Microphone,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
+pub struct PipeWireStreamError {
+    pub endpoint: PipeWireEndpoint,
+    pub previous_state: i32,
+    pub state: i32,
+    pub detail: Option<Vec<u8>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PipeWireStreamError {
+    fn message(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(bytes) = &self.detail {
+            return String::from_utf8_lossy(bytes);
+        }
+        match self.endpoint {
+            PipeWireEndpoint::Desktop => {
+                "PipeWire desktop capture stream entered error state".into()
+            }
+            PipeWireEndpoint::Microphone => {
+                "PipeWire virtual microphone entered error state".into()
+            }
+        }
+    }
+}
+
+/// Errors reported after a device has started. A native stream may supply only text.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StreamError {
+    /// Opaque text supplied by a legacy backend.
+    #[error("{0}")]
+    Device(String),
+    #[cfg(any(target_os = "linux", test))]
+    #[error("{0}")]
+    PipeWire(#[from] PipeWireStreamError),
+    #[error("{0}")]
+    Opus(#[from] opus::OpusError),
+    #[cfg(target_os = "macos")]
+    #[error("AudioConverterFillComplexBuffer(resample) failed: {0}")]
+    Resample(i32),
+}
+
+/// Receives structured failures from a running stream.
+pub type OnError = Arc<dyn Fn(StreamError) + Send + Sync>;
+
+fn text_callback(on_error: Arc<dyn Fn(String) + Send + Sync>) -> OnError {
+    Arc::new(move |error| on_error(error.to_string()))
+}
+
 /// Asynchronous runtime error reported by an active platform audio backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioEvent {
@@ -56,7 +151,17 @@ pub enum AudioEvent {
     MicFailed(String),
 }
 
+/// An event before the stream failure is formatted for a legacy callback or the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypedAudioEvent {
+    DesktopFailed(StreamError),
+    MicFailed(StreamError),
+}
+
 /// Platform audio backend creating desktop capture sources and virtual microphone sinks.
+///
+/// The typed methods default to the original methods for existing implementers.
+/// Native backends override them to keep the error and its source through the controller.
 pub trait AudioBackend: Send + 'static {
     fn start_desktop(
         &mut self,
@@ -69,6 +174,30 @@ pub trait AudioBackend: Send + 'static {
         jitter: Arc<Mutex<JitterBuffer>>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Box<dyn MicSink>, String>;
+
+    fn start_desktop_typed(
+        &mut self,
+        on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
+        on_error: OnError,
+    ) -> Result<Box<dyn AudioSource>, AudioError> {
+        self.start_desktop(
+            on_packet,
+            Arc::new(move |msg| on_error(StreamError::Device(msg))),
+        )
+        .map_err(AudioError::Legacy)
+    }
+
+    fn start_mic_typed(
+        &mut self,
+        jitter: Arc<Mutex<JitterBuffer>>,
+        on_error: OnError,
+    ) -> Result<Box<dyn MicSink>, AudioError> {
+        self.start_mic(
+            jitter,
+            Arc::new(move |msg| on_error(StreamError::Device(msg))),
+        )
+        .map_err(AudioError::Legacy)
+    }
 }
 
 /// Commands dispatched by the seated session's control reader to the audio coordinator.
@@ -135,8 +264,8 @@ pub struct AudioController<B: AudioBackend, S: AudioSink> {
     mic: MicState,
     jitter: Arc<Mutex<JitterBuffer>>,
     decode_buf: Vec<i16>,
-    event_tx: mpsc::Sender<(SeatToken, AudioEvent)>,
-    event_rx: mpsc::Receiver<(SeatToken, AudioEvent)>,
+    event_tx: mpsc::Sender<(SeatToken, TypedAudioEvent)>,
+    event_rx: mpsc::Receiver<(SeatToken, TypedAudioEvent)>,
 }
 
 impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
@@ -176,15 +305,26 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     /// Drains any pending asynchronous backend error events and updates session state.
     pub fn drain_events(&mut self) {
         while let Ok((token, event)) = self.event_rx.try_recv() {
-            self.handle_event(token, event);
+            self.handle_event_typed(token, event);
         }
     }
 
     /// Handles one asynchronous backend runtime error for `token`, transitioning the
     /// affected stream to [`AudioStatus::Unavailable`] if `token` still owns it.
     pub fn handle_event(&mut self, token: SeatToken, event: AudioEvent) {
+        let event = match event {
+            AudioEvent::DesktopFailed(msg) => {
+                TypedAudioEvent::DesktopFailed(StreamError::Device(msg))
+            }
+            AudioEvent::MicFailed(msg) => TypedAudioEvent::MicFailed(StreamError::Device(msg)),
+        };
+        self.handle_event_typed(token, event);
+    }
+
+    /// Handles a structured failure for the current stream owner.
+    pub fn handle_event_typed(&mut self, token: SeatToken, event: TypedAudioEvent) {
         match event {
-            AudioEvent::DesktopFailed(err) => {
+            TypedAudioEvent::DesktopFailed(err) => {
                 if matches!(self.desktop, DesktopState::Active { token: t, .. } if t == token) {
                     log::warn!("desktop audio runtime error: {err}");
                     let failure = failure_detail(&err);
@@ -193,7 +333,7 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                         .on_audio_status(token, AudioStatus::Unavailable(failure));
                 }
             }
-            AudioEvent::MicFailed(err) => {
+            TypedAudioEvent::MicFailed(err) => {
                 if matches!(self.mic, MicState::Active { token: t, .. } if t == token) {
                     log::warn!("microphone runtime error: {err}");
                     let failure = failure_detail(&err);
@@ -275,10 +415,10 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                 let cb: Arc<dyn Fn(AudioPacket) + Send + Sync> =
                     Arc::new(move |pkt| sink.on_audio_packet(token, pkt));
                 let err_tx = self.event_tx.clone();
-                let on_err: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg| {
-                    let _ = err_tx.send((token, AudioEvent::DesktopFailed(msg)));
+                let on_err: OnError = Arc::new(move |msg| {
+                    let _ = err_tx.send((token, TypedAudioEvent::DesktopFailed(msg)));
                 });
-                match self.backend.start_desktop(cb, on_err) {
+                match self.backend.start_desktop_typed(cb, on_err) {
                     Ok(stream) => {
                         self.desktop = DesktopState::Active {
                             token,
@@ -317,7 +457,7 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                     self.sink.on_mic_status(token, AudioStatus::Active);
                     return;
                 }
-                let decoder = match OpusDecoder::new(MIC_CHANNELS) {
+                let decoder = match OpusDecoder::new_typed(MIC_CHANNELS) {
                     Ok(dec) => dec,
                     Err(e) => {
                         log::warn!("microphone opus decoder unavailable: {e}");
@@ -330,10 +470,10 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
                 };
                 self.jitter.lock().reset();
                 let err_tx = self.event_tx.clone();
-                let on_err: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg| {
-                    let _ = err_tx.send((token, AudioEvent::MicFailed(msg)));
+                let on_err: OnError = Arc::new(move |msg| {
+                    let _ = err_tx.send((token, TypedAudioEvent::MicFailed(msg)));
                 });
-                match self.backend.start_mic(self.jitter.clone(), on_err) {
+                match self.backend.start_mic_typed(self.jitter.clone(), on_err) {
                     Ok(stream) => {
                         self.mic = MicState::Active {
                             token,
@@ -374,7 +514,7 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
             );
             return;
         }
-        match decoder.decode_i16(pkt.opus(), &mut self.decode_buf) {
+        match decoder.decode_i16_typed(pkt.opus(), &mut self.decode_buf) {
             Ok(samples) => self.jitter.lock().push(&self.decode_buf[..samples]),
             Err(e) => log::warn!("microphone packet refused by opus decoder: {e}"),
         }
@@ -387,8 +527,8 @@ impl<B: AudioBackend, S: AudioSink> AudioController<B, S> {
     }
 }
 
-fn failure_detail(msg: &str) -> Failure {
-    let trimmed: String = msg.chars().take(Failure::MAX_LEN).collect();
+fn failure_detail(error: &impl std::fmt::Display) -> Failure {
+    let trimmed: String = error.to_string().chars().take(Failure::MAX_LEN).collect();
     Failure::new(if trimmed.is_empty() {
         "audio backend unavailable".to_string()
     } else {
@@ -399,6 +539,11 @@ fn failure_detail(msg: &str) -> Failure {
 
 /// Spawns the dedicated audio coordinator thread for the current platform backend.
 pub fn spawn<S: AudioSink>(sink: Arc<S>) -> Result<AudioHandle, String> {
+    spawn_typed(sink).map_err(|e| e.to_string())
+}
+
+/// Spawns the audio coordinator and retains the thread creation error.
+pub fn spawn_typed<S: AudioSink>(sink: Arc<S>) -> Result<AudioHandle, AudioError> {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
     let (done_tx, finished) = oneshot::channel();
     std::thread::Builder::new()
@@ -428,7 +573,10 @@ pub fn spawn<S: AudioSink>(sink: Arc<S>) -> Result<AudioHandle, String> {
             ctrl.stop_all();
             let _ = done_tx.send(());
         })
-        .map_err(|e| format!("no audio thread: {e}"))?;
+        .map_err(|e| AudioError::Spawn {
+            name: "audio",
+            source: e,
+        })?;
     Ok(AudioHandle {
         commands: tx,
         finished,

@@ -68,6 +68,7 @@ pub fn lookup_selection_bytes<'a>(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::backend::{BackendError, WaylandBackendError};
     use crate::backend::{ClipboardSink, DeliveryOutcome, DesktopSink};
     use crate::seat::wake::{wake_pipe, Wake};
     use crate::wayland::connect_wayland;
@@ -527,7 +528,7 @@ mod linux {
             mut self,
             rx: mpsc::Receiver<ClipboardCommand>,
             wake: Arc<Wake>,
-        ) -> Result<(), String> {
+        ) -> Result<(), WaylandBackendError> {
             loop {
                 wake.drain();
                 let mut pending_set: Option<(Selection, Vec<mpsc::SyncSender<()>>)> = None;
@@ -568,13 +569,19 @@ mod linux {
 
                 self.queue
                     .flush()
-                    .map_err(|e| format!("Wayland clipboard flush: {e}"))?;
+                    .map_err(|source| WaylandBackendError::Transport {
+                        operation: "Wayland clipboard flush",
+                        source,
+                    })?;
                 self.queue
                     .dispatch_pending(&mut self.state)
-                    .map_err(|e| format!("Wayland clipboard dispatch: {e}"))?;
+                    .map_err(|source| WaylandBackendError::Dispatch {
+                        operation: "Wayland clipboard dispatch",
+                        source,
+                    })?;
                 self.process_state()?;
                 if self.state.finished {
-                    return Err("Wayland data_control device finished".into());
+                    return Err(WaylandBackendError::DataControlFinished);
                 }
 
                 // Poll Wayland socket + wake pipe + active inbound/outbound transfer pipes.
@@ -624,7 +631,12 @@ mod linux {
                             Ok(_) => {}
                             Err(WaylandError::Io(e))
                                 if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(e) => return Err(format!("Wayland clipboard read: {e}")),
+                            Err(e) => {
+                                return Err(WaylandBackendError::Transport {
+                                    operation: "Wayland clipboard read",
+                                    source: e,
+                                })
+                            }
                         }
                     } else {
                         drop(guard);
@@ -633,7 +645,7 @@ mod linux {
 
                 if let Err(e) = poll_res {
                     if e != nix::errno::Errno::EINTR {
-                        return Err(format!("Wayland clipboard poll: {e}"));
+                        return Err(WaylandBackendError::ClipboardPoll(e));
                     }
                 }
 
@@ -642,7 +654,7 @@ mod linux {
             }
         }
 
-        fn own(&mut self, selection: Selection) -> Result<(), String> {
+        fn own(&mut self, selection: Selection) -> Result<(), WaylandBackendError> {
             if self
                 .owned_clipboard
                 .as_ref()
@@ -713,9 +725,12 @@ mod linux {
             self.pending_self_selections = self.pending_self_selections.saturating_add(1);
             // Complete a Wayland roundtrip so the compositor registers the new data source
             // before any subsequent input event on the separate input connection pastes it.
-            self.queue
-                .roundtrip(&mut self.state)
-                .map_err(|e| format!("Wayland clipboard own roundtrip: {e}"))?;
+            self.queue.roundtrip(&mut self.state).map_err(|source| {
+                WaylandBackendError::Dispatch {
+                    operation: "Wayland clipboard own roundtrip",
+                    source,
+                }
+            })?;
             self.process_state()?;
             Ok(())
         }
@@ -724,7 +739,7 @@ mod linux {
             &mut self,
             selection: Selection,
             consumed_tx: mpsc::SyncSender<DeliveryOutcome>,
-        ) -> Result<(), String> {
+        ) -> Result<(), WaylandBackendError> {
             self.supersede_pending_delivery();
             self.pending_delivery = Some(consumed_tx);
             self.last_published = Some(selection.clone());
@@ -763,14 +778,17 @@ mod linux {
             self.pending_self_selections = self.pending_self_selections.saturating_add(1);
             // Complete a Wayland roundtrip so the compositor registers the new clipboard source
             // before the input thread injects the paste chord.
-            self.queue
-                .roundtrip(&mut self.state)
-                .map_err(|e| format!("Wayland delivery own roundtrip: {e}"))?;
+            self.queue.roundtrip(&mut self.state).map_err(|source| {
+                WaylandBackendError::Dispatch {
+                    operation: "Wayland delivery own roundtrip",
+                    source,
+                }
+            })?;
             self.process_state()?;
             Ok(())
         }
 
-        fn process_state(&mut self) -> Result<(), String> {
+        fn process_state(&mut self) -> Result<(), WaylandBackendError> {
             for (role, id) in std::mem::take(&mut self.state.cancelled_sources) {
                 match role {
                     SourceRole::Clipboard => {
@@ -1051,10 +1069,14 @@ mod linux {
     pub fn spawn(
         display: String,
         desk: Arc<dyn DesktopSink>,
-    ) -> Result<(Arc<dyn ClipboardSink>, WaylandDeliveryBridge), String> {
+    ) -> Result<(Arc<dyn ClipboardSink>, WaylandDeliveryBridge), BackendError> {
         let conn = connect_wayland(&display)?;
-        let (globals, mut queue) = registry_queue_init::<ClipState>(&conn)
-            .map_err(|e| format!("Wayland clipboard registry: {e}"))?;
+        let (globals, mut queue) = registry_queue_init::<ClipState>(&conn).map_err(|source| {
+            WaylandBackendError::Registry {
+                operation: "Wayland clipboard registry",
+                source,
+            }
+        })?;
         let qh = queue.handle();
         let mut state = ClipState::new();
 
@@ -1090,10 +1112,13 @@ mod linux {
 
         queue
             .roundtrip(&mut state)
-            .map_err(|e| format!("Wayland clipboard roundtrip: {e}"))?;
+            .map_err(|source| WaylandBackendError::Dispatch {
+                operation: "Wayland clipboard roundtrip",
+                source,
+            })?;
 
         let (tx, rx) = mpsc::channel();
-        let wake = Arc::new(Wake::new().map_err(|e| e.to_string())?);
+        let wake = Arc::new(Wake::new().map_err(WaylandBackendError::ClipboardWake)?);
         let thread_wake = wake.clone();
 
         let worker = ClipboardWorker {
@@ -1118,7 +1143,10 @@ mod linux {
                     log::warn!("Wayland clipboard thread stopped: {e}");
                 }
             })
-            .map_err(|e| format!("no Wayland clipboard thread: {e}"))?;
+            .map_err(|source| BackendError::Spawn {
+                name: "Wayland clipboard",
+                source,
+            })?;
 
         let delivery = WaylandDeliveryBridge(DeliveryBridgeInner::Active {
             tx: tx.clone(),

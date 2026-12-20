@@ -16,13 +16,14 @@ use super::tap_ffi::{
     AudioHardwareDestroyProcessTap, AudioObjectID, CFRelease, CoreAudioBuffer, CoreAudioBufferList,
     OSStatus, NO_ERR,
 };
+use super::CoreAudioError;
 use crate::audio::constants::{
     DESKTOP_BITRATE, DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_INTERLEAVED_SAMPLES,
     MAX_OPUS_PACKET, SAMPLE_RATE,
 };
 use crate::audio::opus::OpusEncoder;
 use crate::audio::spsc::{spsc_ring, SpscConsumer, SpscProducer};
-use crate::audio::AudioSource;
+use crate::audio::{AudioError, AudioSource, OnError};
 use crate::protocol::AudioPacket;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -58,7 +59,17 @@ impl ProcessTapCapture {
         on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        let encoder = OpusEncoder::new(DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE)?;
+        Self::start_typed(on_packet, crate::audio::text_callback(on_error))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Starts the device and retains the underlying platform error.
+    pub fn start_typed(
+        on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
+        on_error: OnError,
+    ) -> Result<Self, AudioError> {
+        let encoder =
+            OpusEncoder::new_typed(DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE)?;
         let self_obj = translate_self_pid()?;
         let tap_id = create_global_stereo_tap_excluding(self_obj)?;
 
@@ -67,7 +78,7 @@ impl ProcessTapCapture {
             Err(e) => {
                 // SAFETY: `tap_id` was just created above.
                 unsafe { AudioHardwareDestroyProcessTap(tap_id) };
-                return Err(e);
+                return Err(e.into());
             }
         };
 
@@ -79,7 +90,7 @@ impl ProcessTapCapture {
                     CFRelease(tap_uid);
                     AudioHardwareDestroyProcessTap(tap_id);
                 }
-                return Err(e);
+                return Err(e.into());
             }
         };
         if format.m_format_id != K_AUDIO_FORMAT_LINEAR_PCM
@@ -90,10 +101,12 @@ impl ProcessTapCapture {
                 CFRelease(tap_uid);
                 AudioHardwareDestroyProcessTap(tap_id);
             }
-            return Err(format!(
-                "unsupported CoreAudio tap format (id={:#x}, flags={:#x}, bits={})",
-                format.m_format_id, format.m_format_flags, format.m_bits_per_channel
-            ));
+            return Err(CoreAudioError::TapFormat {
+                id: format.m_format_id,
+                flags: format.m_format_flags,
+                bits: format.m_bits_per_channel,
+            }
+            .into());
         }
         let tap_rate = format.m_sample_rate;
         let tap_channels = format.m_channels_per_frame.max(1);
@@ -107,7 +120,7 @@ impl ProcessTapCapture {
                         CFRelease(tap_uid);
                         AudioHardwareDestroyProcessTap(tap_id);
                     }
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         } else {
@@ -126,7 +139,7 @@ impl ProcessTapCapture {
                     CFRelease(tap_uid);
                     AudioHardwareDestroyProcessTap(tap_id);
                 }
-                return Err(e);
+                return Err(e.into());
             }
         };
 
@@ -152,7 +165,7 @@ impl ProcessTapCapture {
                 AudioHardwareDestroyAggregateDevice(aggregate_id);
                 AudioHardwareDestroyProcessTap(tap_id);
             }
-            return Err(format!("AudioDeviceCreateIOProcID failed: {status}"));
+            return Err(CoreAudioError::CreateIoProc(status).into());
         }
 
         let worker = match std::thread::Builder::new()
@@ -166,7 +179,10 @@ impl ProcessTapCapture {
                     AudioHardwareDestroyAggregateDevice(aggregate_id);
                     AudioHardwareDestroyProcessTap(tap_id);
                 }
-                return Err(format!("no macos-audio-encode thread: {e}"));
+                return Err(AudioError::Spawn {
+                    name: "macos-audio-encode",
+                    source: e,
+                });
             }
         };
 
@@ -181,7 +197,7 @@ impl ProcessTapCapture {
             }
             drop(state);
             let _ = worker.join();
-            return Err(format!("AudioDeviceStart failed: {status}"));
+            return Err(CoreAudioError::Start(status).into());
         }
 
         log::info!(
@@ -257,7 +273,7 @@ fn encode_loop(
     mut resampler: Option<StereoPcmResampler>,
     mut encoder: OpusEncoder,
     on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
-    on_error: Arc<dyn Fn(String) + Send + Sync>,
+    on_error: OnError,
 ) {
     consumer.bind_current_thread();
     let mut f32_frame = [0.0f32; DESKTOP_INTERLEAVED_SAMPLES];
@@ -292,7 +308,7 @@ fn encode_loop(
 
         // Always encode continuously (including silent passages) so Opus MDCT overlap-add
         // state never freezes or clicks on sound onset.
-        match encoder.encode_i16(&i16_frame, &mut opus_out) {
+        match encoder.encode_i16_typed(&i16_frame, &mut opus_out) {
             Ok(n) if n > 0 => {
                 let pts_us = sample_frames_emitted * 1_000_000 / u64::from(SAMPLE_RATE);
                 sample_frames_emitted += u64::from(DESKTOP_FRAME_SAMPLES.as_u32());
@@ -310,7 +326,7 @@ fn encode_loop(
             }
             Err(e) => {
                 log::warn!("macOS desktop opus encode failed: {e}");
-                on_error(e);
+                on_error(e.into());
                 return;
             }
         }

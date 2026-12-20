@@ -13,24 +13,20 @@ use std::path::Path;
 pub struct Url(crate::protocol::Url);
 
 /// Why `skiff open` refuses a URL argument.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
+    #[error("a {0}: URL: only http and https URLs are opened")]
     Scheme(String),
+    #[error("{INVALID_URL}")]
     Invalid,
+    #[error("{INVALID_URL}")]
+    Encoding(#[from] std::str::Utf8Error),
+    #[error("{INVALID_URL}")]
+    Protocol(#[from] crate::protocol::ProtocolError),
 }
 
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Refused::Scheme(s) => write!(f, "a {s}: URL: only http and https URLs are opened"),
-            Refused::Invalid => write!(
-                f,
-                "not a valid URL: an http or https URL must be printable ASCII with a valid host"
-            ),
-        }
-    }
-}
-
+const INVALID_URL: &str =
+    "not a valid URL: an http or https URL must be printable ASCII with a valid host";
 const WEB: [&str; 2] = ["http", "https"];
 
 fn split_scheme(text: &str) -> Option<(&str, &str)> {
@@ -46,13 +42,13 @@ impl Url {
     /// Parses `bytes` as an `http://` or `https://` URL (case-insensitive scheme,
     /// normalized to lowercase and validated strictly by [`crate::protocol::Url::parse`]).
     pub fn parse(bytes: &[u8]) -> Result<Url, Refused> {
-        let text = std::str::from_utf8(bytes).map_err(|_| Refused::Invalid)?;
+        let text = std::str::from_utf8(bytes)?;
         let (scheme, rest) = split_scheme(text).ok_or(Refused::Invalid)?;
         if !WEB.iter().any(|w| w.eq_ignore_ascii_case(scheme)) {
             return Err(Refused::Scheme(scheme.into()));
         }
         let normalized = format!("{}:{rest}", scheme.to_ascii_lowercase());
-        let proto = crate::protocol::Url::parse(normalized).map_err(|_| Refused::Invalid)?;
+        let proto = crate::protocol::Url::parse(normalized)?;
         Ok(Url(proto))
     }
 
@@ -68,25 +64,28 @@ impl std::fmt::Display for Url {
     }
 }
 
-/// Parses a positive desktop window ID from decimal (`"37748743"`) or `0x`/`0X`-prefixed
-/// hexadecimal (`"0x2400007"`), returning `None` for zero, signed, empty, or malformed inputs.
-pub fn parse_window_id(raw: &str) -> Option<NonZeroU64> {
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WindowError {
+    #[error("signed window ID")]
+    Signed,
+    #[error("{0}")]
+    Number(#[from] std::num::ParseIntError),
+}
+
+/// The CLI rejects an explicit sign even when the integer parser accepts it.
+pub fn parse_window_id(raw: &str) -> Result<NonZeroU64, WindowError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('+') || trimmed.starts_with('-') {
-        return None;
-    }
-    let value = if let Some(hex) = trimmed
+    let (digits, radix) = match trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        if hex.is_empty() || hex.starts_with('+') {
-            return None;
-        }
-        u64::from_str_radix(hex, 16).ok()?
-    } else {
-        trimmed.parse::<u64>().ok()?
+        Some(hex) => (hex, 16),
+        None => (trimmed, 10),
     };
-    NonZeroU64::new(value)
+    if digits.starts_with(['+', '-']) {
+        return Err(WindowError::Signed);
+    }
+    Ok(NonZeroU64::from_str_radix(digits, radix)?)
 }
 
 /// Resolves the caller's native window ID from an explicit `--window` value or, when absent,
@@ -95,7 +94,7 @@ pub fn resolve_surface_window(
     explicit: Option<NonZeroU64>,
     env_window_id: Option<&str>,
 ) -> Option<NonZeroU64> {
-    explicit.or_else(|| env_window_id.and_then(parse_window_id))
+    explicit.or_else(|| env_window_id.and_then(|id| parse_window_id(id).ok()))
 }
 
 /// CLI open invocation mode parsed by `skiff open`.
@@ -109,20 +108,34 @@ pub enum Target<'a> {
     SurfaceDismiss,
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{argument}: {reason}")]
+pub struct TargetError {
+    argument: String,
+    #[source]
+    reason: Refused,
+}
+
 /// Validates a CLI [`Target`] into a protocol [`OpenTarget`].
-pub fn build_target(target: Target<'_>) -> Result<OpenTarget, (String, Refused)> {
+pub fn build_target(target: Target<'_>) -> Result<OpenTarget, TargetError> {
     use std::os::unix::ffi::OsStrExt;
     match target {
         Target::External(arg) => Url::parse(arg.as_bytes())
             .map(|u| OpenTarget::External(u.into_protocol()))
-            .map_err(|why| (arg.to_string_lossy().into_owned(), why)),
+            .map_err(|reason| TargetError {
+                argument: arg.to_string_lossy().into_owned(),
+                reason,
+            }),
         Target::SurfaceShow { url, window } => Url::parse(url.as_bytes())
             .map(|u| {
                 let show = SurfaceShow::new(u.into_protocol(), window, None)
                     .expect("SurfaceShow with no origin is always valid");
                 OpenTarget::Surface(SurfaceAction::Show(show))
             })
-            .map_err(|why| (url.to_string_lossy().into_owned(), why)),
+            .map_err(|reason| TargetError {
+                argument: url.to_string_lossy().into_owned(),
+                reason,
+            }),
         Target::SurfaceDismiss => Ok(OpenTarget::Surface(SurfaceAction::Dismiss)),
     }
 }
@@ -132,8 +145,8 @@ pub fn build_target(target: Target<'_>) -> Result<OpenTarget, (String, Refused)>
 pub fn run(target: Target<'_>, control: &Path) -> ! {
     let open_target = match build_target(target) {
         Ok(t) => t,
-        Err((arg, why)) => {
-            eprintln!("skiff open: {arg}: {why}");
+        Err(e) => {
+            eprintln!("skiff open: {e}");
             std::process::exit(2)
         }
     };
@@ -182,35 +195,64 @@ mod tests {
                             || proto.as_str().starts_with("https://")
                     );
                 }
-                (true, false) => assert_eq!(got, Err(Refused::Invalid), "{url}"),
+                (true, false) => assert!(matches!(got, Err(Refused::Protocol(_))), "{url}"),
                 (false, _) => assert_eq!(got, Err(Refused::Scheme(s.into())), "{url}"),
             }
         }
-        assert_eq!(Url::parse(b"https://h/\xff"), Err(Refused::Invalid));
-        assert_eq!(
-            Url::parse(b"https://example.com/%ZZ"),
-            Err(Refused::Invalid)
-        );
-        assert_eq!(Url::parse(b"http://:8080/path"), Err(Refused::Invalid));
-        assert_eq!(
-            Url::parse(b"http://example.com:65536/path"),
-            Err(Refused::Invalid)
-        );
+        for raw in [
+            "https://example.com/%ZZ",
+            "http://:8080/path",
+            "http://example.com:65536/path",
+        ] {
+            assert!(matches!(
+                Url::parse(raw.as_bytes()),
+                Err(Refused::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn url_causes_survive_target_validation() {
+        use std::error::Error;
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [b"https://h/\xff".as_slice(), b"https://h/%ZZ"] {
+            let arg = OsStr::from_bytes(bytes);
+            let error = build_target(Target::External(arg)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{}: {INVALID_URL}", arg.to_string_lossy())
+            );
+            let cause = error.source().unwrap().source().unwrap();
+            if bytes.is_ascii() {
+                assert!(cause.is::<crate::protocol::ProtocolError>());
+            } else {
+                assert!(cause.is::<std::str::Utf8Error>());
+            }
+        }
     }
 
     #[test]
     fn parse_window_id_accepts_decimal_and_hex_and_rejects_zero_or_malformed() {
-        assert_eq!(parse_window_id("1"), NonZeroU64::new(1));
-        assert_eq!(parse_window_id("37748743"), NonZeroU64::new(37_748_743));
-        assert_eq!(parse_window_id("0x2400007"), NonZeroU64::new(0x0240_0007));
-        assert_eq!(parse_window_id("0X2400007"), NonZeroU64::new(0x0240_0007));
-        assert_eq!(parse_window_id(" 0xFF "), NonZeroU64::new(0xFF));
+        assert_eq!(parse_window_id("1").ok(), NonZeroU64::new(1));
         assert_eq!(
-            parse_window_id("18446744073709551615"),
+            parse_window_id("37748743").ok(),
+            NonZeroU64::new(37_748_743)
+        );
+        assert_eq!(
+            parse_window_id("0x2400007").ok(),
+            NonZeroU64::new(0x0240_0007)
+        );
+        assert_eq!(
+            parse_window_id("0X2400007").ok(),
+            NonZeroU64::new(0x0240_0007)
+        );
+        assert_eq!(parse_window_id(" 0xFF ").ok(), NonZeroU64::new(0xFF));
+        assert_eq!(
+            parse_window_id("18446744073709551615").ok(),
             NonZeroU64::new(u64::MAX)
         );
         assert_eq!(
-            parse_window_id("0xffffffffffffffff"),
+            parse_window_id("0xffffffffffffffff").ok(),
             NonZeroU64::new(u64::MAX)
         );
 
@@ -233,7 +275,7 @@ mod tests {
             "18446744073709551616",
             "0x10000000000000000",
         ] {
-            assert_eq!(parse_window_id(bad), None, "expected None for {bad:?}");
+            assert_eq!(parse_window_id(bad).ok(), None, "expected None for {bad:?}");
         }
 
         // Explicit --window takes precedence over WINDOWID; malformed WINDOWID yields None.

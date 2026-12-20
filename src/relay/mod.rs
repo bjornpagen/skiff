@@ -21,6 +21,30 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum RelayFlagError {
+    #[error("{0} needs a value")]
+    MissingValue(String),
+    #[error("{0}: not a flag of skiff relay")]
+    Unknown(String),
+    #[error("{0} is given twice")]
+    Duplicate(&'static str),
+    #[error("{0} is required")]
+    Required(&'static str),
+    #[error("--port {0}: not a port from 1 to 65535")]
+    Port(String, #[source] std::num::ParseIntError),
+    #[error("--lane-socket {0:?}: not an absolute path")]
+    RelativeSocket(String),
+    #[error(
+        "--ssh {0:?}: not an ssh destination (one word of printable ASCII, not starting with -)"
+    )]
+    Destination(String),
+    #[error("--runtime \"\": not a folder's path")]
+    EmptyRuntime,
+    #[error("--runtime {0:?}: contains control characters")]
+    RuntimeControl(String),
+}
+
 /// Parsed `skiff relay` command-line flags.
 #[derive(Debug, PartialEq, Eq)]
 struct Flags {
@@ -39,7 +63,7 @@ const USAGE: &str =
 impl Flags {
     /// Parses `--name value` or `--name=value`, requiring `--lane-socket`, `--ssh`, and `--port`
     /// once each, `--runtime` at most once, and refusing any unknown or duplicate flag.
-    fn parse(args: &[String]) -> Result<Flags, String> {
+    fn parse(args: &[String]) -> Result<Flags, RelayFlagError> {
         let mut given = FLAGS.map(|_| None);
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -48,19 +72,19 @@ impl Flags {
                 None => (
                     arg.as_str(),
                     it.next()
-                        .ok_or_else(|| format!("{arg} needs a value"))?
+                        .ok_or_else(|| RelayFlagError::MissingValue(arg.clone()))?
                         .clone(),
                 ),
             };
             let Some(index) = FLAGS.iter().position(|flag| *flag == name) else {
-                return Err(format!("{name}: not a flag of skiff relay"));
+                return Err(RelayFlagError::Unknown(name.into()));
             };
             if given[index].replace(value).is_some() {
-                return Err(format!("{name} is given twice"));
+                return Err(RelayFlagError::Duplicate(FLAGS[index]));
             }
         }
         let [socket, ssh, port, runtime] = given;
-        let need = |v: Option<String>, name: &str| v.ok_or_else(|| format!("{name} is required"));
+        let need = |v: Option<String>, name: &'static str| v.ok_or(RelayFlagError::Required(name));
         let lane = lane::Socket::parse(&need(socket, "--lane-socket")?)?;
         let port = need(port, "--port")?;
         Ok(Flags {
@@ -68,7 +92,7 @@ impl Flags {
             ssh: ssh::Destination::parse(&need(ssh, "--ssh")?)?,
             port: port
                 .parse::<NonZeroU16>()
-                .map_err(|_| format!("--port {port}: not a port from 1 to 65535"))?
+                .map_err(|source| RelayFlagError::Port(port, source))?
                 .get(),
             daemon: match runtime {
                 Some(r) => ssh::Daemon::In(ssh::Runtime::parse(&r)?),

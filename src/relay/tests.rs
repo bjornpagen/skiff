@@ -55,19 +55,11 @@ impl Drop for TempDir {
 
 struct MockControl {
     rx: DuplexStream,
-    unopened_eof: RelayEnded,
 }
 
 impl MockControl {
     fn new(rx: DuplexStream) -> Self {
-        Self {
-            rx,
-            unopened_eof: RelayEnded::NoDoor,
-        }
-    }
-
-    fn with_unopened(rx: DuplexStream, unopened_eof: RelayEnded) -> Self {
-        Self { rx, unopened_eof }
+        Self { rx }
     }
 }
 
@@ -76,23 +68,14 @@ impl session::Control for MockControl {
         self.rx.read(buf).await
     }
 
-    async fn on_eof(&mut self, stage: session::ControlStage) -> RelayEnded {
+    async fn on_eof(&mut self, stage: session::ControlStage) -> ssh::ControlError {
+        use std::os::unix::process::ExitStatusExt;
         match stage {
-            session::ControlStage::Unopened => self.unopened_eof.clone(),
-            session::ControlStage::Opened => {
-                RelayEnded::ControlEnded(ws::failure("mock control EOF"))
-            }
-        }
-    }
-
-    async fn on_read_error(
-        &mut self,
-        stage: session::ControlStage,
-        err: std::io::Error,
-    ) -> RelayEnded {
-        match stage {
-            session::ControlStage::Unopened => RelayEnded::Ssh(ws::failure(err.to_string())),
-            session::ControlStage::Opened => RelayEnded::ControlEnded(ws::failure(err.to_string())),
+            session::ControlStage::Unopened => ssh::ControlError::Exited {
+                status: std::process::ExitStatus::from_raw(255 << 8),
+                write: None,
+            },
+            session::ControlStage::Opened => ssh::ControlError::MockEof,
         }
     }
 
@@ -100,10 +83,11 @@ impl session::Control for MockControl {
         &mut self,
         stage: session::ControlStage,
         err: std::io::Error,
-    ) -> RelayEnded {
-        match stage {
-            session::ControlStage::Unopened => self.unopened_eof.clone(),
-            session::ControlStage::Opened => RelayEnded::ControlEnded(ws::failure(err.to_string())),
+    ) -> ssh::ControlError {
+        ssh::ControlError::Write {
+            stream: stage.stream(),
+            source: err,
+            wait: None,
         }
     }
 }
@@ -889,7 +873,7 @@ async fn e2e_invalid_protobuf_and_unknown_fields_refused_cleanly() {
         ws.expect_closed().await;
         let end = h.ended(name).await;
         assert!(
-            matches!(end, session::SessionEnd::Relay(RelayEnded::Malformed(_))),
+            matches!(end, session::SessionEnd::Relay(ref e) if matches!(e.wire(), RelayEnded::Malformed(_))),
             "{name}: ended with {end:?}"
         );
     }
@@ -1306,7 +1290,7 @@ async fn control_eof_and_lane_malformed_classification() {
         let mut page = ChannelPage(page_tx);
         let end = session::converse(
             MockDoor { tx: door_tx },
-            MockControl::with_unopened(control_in, RelayEnded::NoDoor),
+            MockControl::new(control_in),
             to_daemon,
             from_page,
             &mut page,
@@ -1314,7 +1298,7 @@ async fn control_eof_and_lane_malformed_classification() {
         .await;
         assert!(matches!(
             end,
-            session::SessionEnd::Relay(RelayEnded::NoDoor)
+            session::SessionEnd::Relay(ref e) if matches!(e.wire(), RelayEnded::NoDoor)
         ));
     }
 
@@ -1343,7 +1327,7 @@ async fn control_eof_and_lane_malformed_classification() {
         let _ = page_rx.recv().await;
         assert!(matches!(
             end,
-            session::SessionEnd::Relay(RelayEnded::ControlEnded(_))
+            session::SessionEnd::Relay(ref e) if matches!(e.wire(), RelayEnded::ControlEnded(_))
         ));
     }
 
@@ -1371,7 +1355,7 @@ async fn control_eof_and_lane_malformed_classification() {
         .await;
         assert!(matches!(
             end,
-            session::SessionEnd::Relay(RelayEnded::Malformed(_))
+            session::SessionEnd::Relay(ref e) if matches!(e.wire(), RelayEnded::Malformed(_))
         ));
     }
 
@@ -1423,7 +1407,7 @@ async fn control_eof_and_lane_malformed_classification() {
         let end = handle.await.unwrap();
         assert!(matches!(
             end,
-            session::SessionEnd::Relay(RelayEnded::Malformed(_))
+            session::SessionEnd::Relay(ref e) if matches!(e.wire(), RelayEnded::Malformed(_))
         ));
     }
 }
@@ -1555,7 +1539,9 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
     append_len_field(4, &[0x12, 0x00], &mut overlong_frame);
     assert_eq!(
         envelope::inspect_frame(&overlong_frame),
-        Err(crate::protocol::ProtocolError::OverlongVarint)
+        Err(envelope::EnvelopeError::Protocol(
+            ProtocolError::OverlongVarint
+        ))
     );
 
     // Overflowing u32 frame.version (`u64::from(u32::MAX) + 1`).
@@ -1566,7 +1552,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
     append_len_field(4, &[0x12, 0x00], &mut overflow_frame);
     assert!(matches!(
         envelope::inspect_frame(&overflow_frame),
-        Err(crate::protocol::ProtocolError::WireDecode(_))
+        Err(envelope::EnvelopeError::FieldRange { .. })
     ));
 
     // Overflowing u32 took.version inside FromPage -> Up -> Took (field 10).
@@ -1578,7 +1564,7 @@ fn zero_copy_wrappers_match_protocol_encoders_byte_for_byte() {
     append_len_field(1, &up_took, &mut from_page_took);
     assert!(matches!(
         envelope::parse_from_page(&from_page_took),
-        Err(crate::protocol::ProtocolError::WireDecode(_))
+        Err(envelope::EnvelopeError::FieldRange { .. })
     ));
 }
 
@@ -1663,6 +1649,30 @@ fn the_relay_takes_exactly_its_flags() {
         }
     }
     assert!(read > 40, "{read} lines read");
+}
+
+#[test]
+fn relay_flag_errors_keep_the_rejected_argument() {
+    use super::RelayFlagError;
+    assert_eq!(
+        ssh::Destination::parse("-v"),
+        Err(RelayFlagError::Destination("-v".into()))
+    );
+    let err = lane::Socket::parse("relative").unwrap_err();
+    assert_eq!(err, RelayFlagError::RelativeSocket("relative".into()));
+    assert_eq!(
+        err.to_string(),
+        "--lane-socket \"relative\": not an absolute path"
+    );
+    let args = ["--lane-socket=/tmp/lane", "--ssh=host", "--port=0"].map(String::from);
+    let error = Flags::parse(&args).unwrap_err();
+    assert!(matches!(&error, RelayFlagError::Port(value, _) if value == "0"));
+    let source = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<std::num::ParseIntError>()
+        .unwrap();
+    assert_eq!(source.kind(), &std::num::IntErrorKind::Zero);
+    assert_eq!(error.to_string(), "--port 0: not a port from 1 to 65535");
 }
 
 #[test]
@@ -2030,5 +2040,71 @@ async fn lane_open_times_out_when_door_stalls() {
     let res = lane::Lane::<DuplexStream>::Closed
         .open(HangingDoor, &raw)
         .await;
-    assert!(matches!(res, Err(RelayEnded::LaneRefused(_))));
+    let err = res.err().unwrap();
+    assert!(matches!(err, lane::LaneOpenError::Timeout(_)));
+    assert_eq!(
+        session::RelayError::Lane(err).wire(),
+        RelayEnded::LaneRefused(ws::failure("timed out opening lane socket"))
+    );
+}
+
+#[test]
+fn relay_keeps_the_source_until_classification_and_truncation() {
+    use session::{ControlStage, RelayError, SessionEnd};
+    use ssh::ControlError;
+    use std::error::Error;
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+
+    let long = "é".repeat(Failure::MAX_LEN + 50);
+    let io = io::Error::other(long.clone());
+    let end = SessionEnd::Relay(RelayError::Lane(lane::LaneOpenError::Connect(io)));
+    let error = end.source().unwrap().source().unwrap().source().unwrap();
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().to_string(), long);
+    let bounded = ws::failure(format!("connecting lane socket: {long}"));
+    assert_eq!(
+        end.to_string(),
+        format!("lane refused: {}", bounded.detail())
+    );
+    let SessionEnd::Relay(error) = end else {
+        unreachable!()
+    };
+    assert_eq!(error.wire(), RelayEnded::LaneRefused(bounded));
+
+    let status = std::process::ExitStatus::from_raw(255 << 8);
+    for stage in [ControlStage::Unopened, ControlStage::Opened] {
+        let err = RelayError::Control(
+            stage,
+            ControlError::Exited {
+                status,
+                write: Some(io::ErrorKind::BrokenPipe.into()),
+            },
+        );
+        assert_eq!(
+            err.source()
+                .unwrap()
+                .source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let expected = match stage {
+            ControlStage::Unopened => RelayEnded::NoDoor,
+            ControlStage::Opened => {
+                RelayEnded::ControlEnded(ws::failure(format!("ssh exited ({status})")))
+            }
+        };
+        assert_eq!(err.wire(), expected);
+    }
+
+    let e = envelope::inspect_frame(&[8, 128, 128, 128, 128, 16]).unwrap_err();
+    assert!(e.source().unwrap().is::<std::num::TryFromIntError>());
+    assert_eq!(
+        RelayError::Malformed("lane frame", e).wire(),
+        RelayEnded::Malformed(ws::failure(
+            "lane frame: protobuf wire decode failed: frame.version exceeds u32"
+        ))
+    );
 }

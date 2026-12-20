@@ -6,6 +6,60 @@ use crate::video::Band;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConvertError {
+    #[error("{kind} [{x0}..{x1})x[{y0}..{y1}) out of bounds for {width}x{height}")]
+    Bounds {
+        kind: &'static str,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        width: usize,
+        height: usize,
+    },
+    #[error("{kind} origin ({x0}, {y0}) must be even-aligned for 4:2:0")]
+    Alignment {
+        kind: &'static str,
+        x0: usize,
+        y0: usize,
+    },
+    #[error("convert {name} {val} exceeds i32::MAX")]
+    Range { name: &'static str, val: usize },
+    #[error("{0} row bytes overflow")]
+    RowOverflow(&'static str),
+    #[error("{0} size overflow")]
+    SizeOverflow(&'static str),
+    #[cfg(test)]
+    #[error("NV12 Y stride {src_y_stride} smaller than band x1 {x1}")]
+    YStride { src_y_stride: usize, x1: usize },
+    #[error("{name} {stride} smaller than required {needed}")]
+    Stride {
+        name: &'static str,
+        stride: usize,
+        needed: usize,
+    },
+    #[error("{name} length {len} smaller than required {needed}")]
+    Length {
+        name: &'static str,
+        len: usize,
+        needed: usize,
+    },
+    #[error("no conversion thread: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("a conversion thread has ended")]
+    WorkerEnded,
+    #[cfg(target_os = "linux")]
+    #[error("libyuv ARGBToJ420 failed: {0}")]
+    Libyuv(i32),
+    #[cfg(target_os = "macos")]
+    #[error("vImageConvert_ARGBToYpCbCr_GenerateConversion failed: {0}")]
+    VImageSetup(isize),
+    #[cfg(target_os = "macos")]
+    #[error("vImageConvert_ARGB8888To420Yp8_Cb8_Cr8 failed: {0}")]
+    VImageConvert(isize),
+}
+
 /// Closed color representation shared by `I420` initialization, pixel conversion, and
 /// `av1::color` CICP sequence-header signaling. Changing the pipeline's color space updates
 /// this single enum and forces exhaustive updates across every consumer.
@@ -158,7 +212,7 @@ pub fn convert_nv12_to_i420(
     src_uv_stride: usize,
     dst: &mut I420,
     bands: &[Band],
-) -> Result<(), String> {
+) -> Result<(), ConvertError> {
     let w = dst.width;
     let h = dst.height;
     let suv = dst.stride_uv();
@@ -172,52 +226,62 @@ pub fn convert_nv12_to_i420(
             band.y1 as usize,
         );
         if x0 > x1 || y0 > y1 || x1 > w || y1 > h {
-            return Err(format!(
-                "NV12 band [{x0}..{x1})x[{y0}..{y1}) out of bounds for {w}x{h}"
-            ));
+            return Err(ConvertError::Bounds {
+                kind: "NV12 band",
+                x0,
+                y0,
+                x1,
+                y1,
+                width: w,
+                height: h,
+            });
         }
         if x0 == x1 || y0 == y1 {
             continue;
         }
         if (x0 & 1) != 0 || (y0 & 1) != 0 {
-            return Err(format!(
-                "NV12 band origin ({x0}, {y0}) must be even-aligned for 4:2:0"
-            ));
+            return Err(ConvertError::Alignment {
+                kind: "NV12 band",
+                x0,
+                y0,
+            });
         }
         if src_y_stride < x1 {
-            return Err(format!(
-                "NV12 Y stride {src_y_stride} smaller than band x1 {x1}"
-            ));
+            return Err(ConvertError::YStride { src_y_stride, x1 });
         }
         let y_need = (y1 - 1)
             .checked_mul(src_y_stride)
             .and_then(|o| o.checked_add(x1))
-            .ok_or_else(|| "NV12 Y plane size overflow".to_string())?;
+            .ok_or(ConvertError::SizeOverflow("NV12 Y plane"))?;
         if src_y.len() < y_need {
-            return Err(format!(
-                "NV12 Y buffer length {} smaller than required {y_need}",
-                src_y.len()
-            ));
+            return Err(ConvertError::Length {
+                name: "NV12 Y buffer",
+                len: src_y.len(),
+                needed: y_need,
+            });
         }
         let cx1 = x1.div_ceil(2);
         let cy1 = y1.div_ceil(2);
         let uv_row_bytes = cx1
             .checked_mul(2)
-            .ok_or_else(|| "NV12 UV row bytes overflow".to_string())?;
+            .ok_or(ConvertError::RowOverflow("NV12 UV"))?;
         if src_uv_stride < uv_row_bytes {
-            return Err(format!(
-                "NV12 UV stride {src_uv_stride} smaller than required {uv_row_bytes}"
-            ));
+            return Err(ConvertError::Stride {
+                name: "NV12 UV stride",
+                stride: src_uv_stride,
+                needed: uv_row_bytes,
+            });
         }
         let uv_need = (cy1 - 1)
             .checked_mul(src_uv_stride)
             .and_then(|o| o.checked_add(uv_row_bytes))
-            .ok_or_else(|| "NV12 UV plane size overflow".to_string())?;
+            .ok_or(ConvertError::SizeOverflow("NV12 UV plane"))?;
         if src_uv.len() < uv_need {
-            return Err(format!(
-                "NV12 UV buffer length {} smaller than required {uv_need}",
-                src_uv.len()
-            ));
+            return Err(ConvertError::Length {
+                name: "NV12 UV buffer",
+                len: src_uv.len(),
+                needed: uv_need,
+            });
         }
     }
 
@@ -262,7 +326,7 @@ pub fn convert_nv12_to_i420(
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{ColorSpace, ConvertJob, COLOR};
+    use super::{ColorSpace, ConvertError, ConvertJob, COLOR};
 
     extern "C" {
         fn ARGBToJ420(
@@ -281,7 +345,7 @@ mod platform {
 
     /// SAFETY: all pointers, strides, and dimensions in `job` have been validated in bounds
     /// and non-overlapping with any concurrent worker band.
-    pub(super) unsafe fn convert_bgrx_to_i420(job: ConvertJob) -> Result<(), String> {
+    pub(super) unsafe fn convert_bgrx_to_i420(job: ConvertJob) -> Result<(), ConvertError> {
         let ConvertJob {
             src,
             src_stride,
@@ -310,7 +374,7 @@ mod platform {
                     rows as i32,
                 );
                 if rc != 0 {
-                    return Err(format!("libyuv ARGBToJ420 failed: {rc}"));
+                    return Err(ConvertError::Libyuv(rc));
                 }
                 Ok(())
             }
@@ -320,7 +384,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{ColorSpace, ConvertJob, COLOR};
+    use super::{ColorSpace, ConvertError, ConvertJob, COLOR};
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
@@ -403,9 +467,9 @@ mod platform {
         ) -> VImageError;
     }
 
-    static FULL_RANGE_BT601: OnceLock<Result<VImageArgbToYpCbCr, String>> = OnceLock::new();
+    static FULL_RANGE_BT601: OnceLock<Result<VImageArgbToYpCbCr, VImageError>> = OnceLock::new();
 
-    fn bt601_full_info() -> Result<&'static VImageArgbToYpCbCr, String> {
+    fn bt601_full_info() -> Result<&'static VImageArgbToYpCbCr, ConvertError> {
         FULL_RANGE_BT601
             .get_or_init(|| {
                 let range = VImageYpCbCrPixelRange {
@@ -432,14 +496,12 @@ mod platform {
                     )
                 };
                 if err != KV_IMAGE_NO_ERROR {
-                    return Err(format!(
-                        "vImageConvert_ARGBToYpCbCr_GenerateConversion failed: {err}"
-                    ));
+                    return Err(err);
                 }
                 Ok(info)
             })
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(|&status| ConvertError::VImageSetup(status))
     }
 
     /// Computes exact full-range BT.601 Y/Cb/Cr for one pixel `[B, G, R, _]`, used only for
@@ -461,7 +523,7 @@ mod platform {
 
     /// SAFETY: all pointers, strides, and dimensions in `job` have been validated in bounds
     /// and non-overlapping with any concurrent worker band.
-    pub(super) unsafe fn convert_bgrx_to_i420(job: ConvertJob) -> Result<(), String> {
+    pub(super) unsafe fn convert_bgrx_to_i420(job: ConvertJob) -> Result<(), ConvertError> {
         let ConvertJob {
             src,
             src_stride,
@@ -516,9 +578,7 @@ mod platform {
                         KV_IMAGE_DO_NOT_TILE,
                     );
                     if err != KV_IMAGE_NO_ERROR {
-                        return Err(format!(
-                            "vImageConvert_ARGB8888To420Yp8_Cb8_Cr8 failed: {err}"
-                        ));
+                        return Err(ConvertError::VImageConvert(err));
                     }
                 }
 
@@ -587,7 +647,7 @@ pub struct Rows {
 
 struct Worker {
     task: Option<SyncSender<WorkBatch>>,
-    done: Receiver<Result<(), String>>,
+    done: Receiver<Result<(), ConvertError>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -629,7 +689,7 @@ unsafe impl Sync for ConvertJob {}
 impl ConvertJob {
     /// SAFETY: pointers are valid for `[x0..x0+cols) x [y0..y0+rows)` and disjoint from all
     /// concurrently executing jobs.
-    unsafe fn run(self) -> Result<(), String> {
+    unsafe fn run(self) -> Result<(), ConvertError> {
         platform::convert_bgrx_to_i420(self)
     }
 }
@@ -647,7 +707,7 @@ unsafe impl Send for WorkBatch {}
 
 impl WorkBatch {
     /// SAFETY: `ptr..ptr+len` remains live and immutable until the worker sends completion.
-    unsafe fn run(self) -> Result<(), String> {
+    unsafe fn run(self) -> Result<(), ConvertError> {
         let jobs = std::slice::from_raw_parts(self.ptr, self.len);
         for &job in jobs {
             job.run()?;
@@ -661,7 +721,7 @@ impl WorkBatch {
 struct DrainGuard<'a> {
     workers: &'a [Worker],
     handed: usize,
-    error: Option<String>,
+    error: Option<ConvertError>,
 }
 
 impl<'a> DrainGuard<'a> {
@@ -673,7 +733,7 @@ impl<'a> DrainGuard<'a> {
         }
     }
 
-    fn record_error(&mut self, err: String) {
+    fn record_error(&mut self, err: ConvertError) {
         if self.error.is_none() {
             self.error = Some(err);
         }
@@ -684,13 +744,13 @@ impl<'a> DrainGuard<'a> {
             match w.done.recv() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.record_error(e),
-                Err(_) => self.record_error("a conversion thread has ended".into()),
+                Err(_) => self.record_error(ConvertError::WorkerEnded),
             }
         }
         self.handed = 0;
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    fn finish(mut self) -> Result<(), ConvertError> {
         self.drain_now();
         match self.error.take() {
             None => Ok(()),
@@ -743,20 +803,27 @@ fn validate_rect(
     y0: usize,
     x1: usize,
     y1: usize,
-) -> Result<Option<ValidRect>, String> {
+) -> Result<Option<ValidRect>, ConvertError> {
     if x0 > x1 || y0 > y1 || x1 > dst.width || y1 > dst.height {
-        return Err(format!(
-            "convert rect [{x0}..{x1})x[{y0}..{y1}) out of bounds for {}x{}",
-            dst.width, dst.height
-        ));
+        return Err(ConvertError::Bounds {
+            kind: "convert rect",
+            x0,
+            y0,
+            x1,
+            y1,
+            width: dst.width,
+            height: dst.height,
+        });
     }
     if x0 == x1 || y0 == y1 {
         return Ok(None);
     }
     if (x0 & 1) != 0 || (y0 & 1) != 0 {
-        return Err(format!(
-            "convert origin ({x0}, {y0}) must be even-aligned for 4:2:0"
-        ));
+        return Err(ConvertError::Alignment {
+            kind: "convert",
+            x0,
+            y0,
+        });
     }
     let cols = x1 - x0;
     let rows = y1 - y0;
@@ -768,26 +835,29 @@ fn validate_rect(
         ("height", rows),
     ] {
         if i32::try_from(val).is_err() {
-            return Err(format!("convert {name} {val} exceeds i32::MAX"));
+            return Err(ConvertError::Range { name, val });
         }
     }
     let row_bytes = x1
         .checked_mul(4)
-        .ok_or_else(|| "convert row bytes overflow".to_string())?;
+        .ok_or(ConvertError::RowOverflow("convert"))?;
     if src_stride < row_bytes {
-        return Err(format!(
-            "convert src_stride {src_stride} smaller than required {row_bytes}"
-        ));
+        return Err(ConvertError::Stride {
+            name: "convert src_stride",
+            stride: src_stride,
+            needed: row_bytes,
+        });
     }
     let needed = (y1 - 1)
         .checked_mul(src_stride)
         .and_then(|o| o.checked_add(row_bytes))
-        .ok_or_else(|| "convert source size overflow".to_string())?;
+        .ok_or(ConvertError::SizeOverflow("convert source"))?;
     if src.len() < needed {
-        return Err(format!(
-            "convert src length {} smaller than required {needed}",
-            src.len()
-        ));
+        return Err(ConvertError::Length {
+            name: "convert src",
+            len: src.len(),
+            needed,
+        });
     }
     Ok(Some(ValidRect { x0, y0, x1, y1 }))
 }
@@ -805,11 +875,11 @@ fn all_chroma_disjoint(rects: &[ValidRect]) -> bool {
 
 impl Rows {
     /// `threads` in all: the caller's own thread and `threads - 1` persistent workers.
-    pub fn new(threads: usize) -> Result<Rows, String> {
+    pub fn new(threads: usize) -> Result<Rows, ConvertError> {
         let mut workers = Vec::with_capacity(threads.saturating_sub(1));
         for _ in 1..threads.max(1) {
             let (task, tasks) = mpsc::sync_channel::<WorkBatch>(1);
-            let (finished, done) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (finished, done) = mpsc::sync_channel::<Result<(), ConvertError>>(1);
             let handle = std::thread::Builder::new()
                 .name("convert".into())
                 .spawn(move || {
@@ -821,8 +891,7 @@ impl Rows {
                             return;
                         }
                     }
-                })
-                .map_err(|e| format!("no conversion thread: {e}"))?;
+                })?;
             workers.push(Worker {
                 task: Some(task),
                 done,
@@ -845,7 +914,7 @@ impl Rows {
         y0: usize,
         x1: usize,
         y1: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), ConvertError> {
         let Some(rect) = validate_rect(src, src_stride, dst, x0, y0, x1, y1)? else {
             return Ok(());
         };
@@ -860,7 +929,7 @@ impl Rows {
         src_stride: usize,
         dst: &mut I420,
         bands: &[Band],
-    ) -> Result<(), String> {
+    ) -> Result<(), ConvertError> {
         if bands.is_empty() {
             return Ok(());
         }
@@ -890,7 +959,7 @@ impl Rows {
         src_stride: usize,
         dst: &mut I420,
         rects: &[ValidRect],
-    ) -> Result<(), String> {
+    ) -> Result<(), ConvertError> {
         debug_assert_eq!(dst.y.len(), dst.width * dst.height);
         debug_assert_eq!(dst.u.len(), dst.stride_uv() * dst.chroma_height());
         debug_assert_eq!(dst.v.len(), dst.stride_uv() * dst.chroma_height());
@@ -985,13 +1054,13 @@ impl Rows {
                 len: slice.len(),
             };
             let Some(tx) = self.workers[guard.handed].task.as_ref() else {
-                guard.record_error("a conversion thread has ended".into());
+                guard.record_error(ConvertError::WorkerEnded);
                 break;
             };
             match tx.send(batch) {
                 Ok(()) => guard.handed += 1,
                 Err(_) => {
-                    guard.record_error("a conversion thread has ended".into());
+                    guard.record_error(ConvertError::WorkerEnded);
                     break;
                 }
             }
@@ -1014,6 +1083,34 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_rect_preserves_stride_and_dimensions() {
+        let dst = I420::new(8, 4);
+        let Err(err) = validate_rect(&[], 24, &dst, 0, 0, 8, 4) else {
+            panic!("short stride accepted")
+        };
+        assert!(matches!(
+            err,
+            ConvertError::Stride {
+                stride: 24,
+                needed: 32,
+                ..
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "convert src_stride 24 smaller than required 32"
+        );
+        assert!(matches!(
+            validate_rect(&[], 32, &dst, 0, 0, 8, 5),
+            Err(ConvertError::Bounds {
+                y1: 5,
+                height: 4,
+                ..
+            })
+        ));
+    }
 
     fn fill_bgrx(w: usize, h: usize, stride: usize, bgrx: [u8; 4]) -> Vec<u8> {
         let mut buf = vec![0u8; stride * h];

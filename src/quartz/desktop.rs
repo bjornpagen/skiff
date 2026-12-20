@@ -14,6 +14,7 @@
 
 use super::ffi::*;
 use super::DisplayGeometry;
+use crate::backend::BackendError;
 pub use crate::backend::{
     build_selection as build_pasteboard_selection, canonical_mime as canonicalize_mime,
 };
@@ -124,12 +125,15 @@ impl ClipboardSink for QuartzClipboard {
 pub fn spawn(
     sink: Arc<dyn DesktopSink>,
     geometry: Arc<Mutex<DisplayGeometry>>,
-) -> Result<Arc<dyn ClipboardSink>, String> {
+) -> Result<Arc<dyn ClipboardSink>, BackendError> {
     let (tx, rx) = mpsc::channel::<ClipboardCommand>();
     std::thread::Builder::new()
         .name("quartz-desktop".into())
         .spawn(move || desktop_loop(sink, geometry, rx))
-        .map_err(|e| format!("no quartz-desktop thread: {e}"))?;
+        .map_err(|source| BackendError::Spawn {
+            name: "quartz-desktop",
+            source,
+        })?;
     Ok(Arc::new(QuartzClipboard { tx }))
 }
 

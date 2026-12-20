@@ -308,7 +308,7 @@ impl Desk {
         }
     }
 
-    pub fn refuse(&self, token: SeatToken, detail: &str) {
+    pub fn refuse(&self, token: SeatToken, detail: impl std::fmt::Display) {
         let removed = {
             let mut seat = self.seat.lock();
             let removed = seat.take_matching(token);
@@ -320,7 +320,7 @@ impl Desk {
             removed
         };
         if let Some(session) = removed {
-            let trimmed: String = detail.chars().take(Failure::MAX_LEN).collect();
+            let trimmed: String = detail.to_string().chars().take(Failure::MAX_LEN).collect();
             let failure = Failure::new(if trimmed.is_empty() {
                 "protocol violation".to_string()
             } else {

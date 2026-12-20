@@ -32,12 +32,12 @@ enum Out {
 fn ok(what: &'static str, error: ffi::AomCodecErr) -> Result<(), Failed> {
     match error {
         ffi::AOM_CODEC_OK => Ok(()),
-        error => Err(Failed::new(what, error)),
+        error => Err(Failed::Codec { what, error }),
     }
 }
 
 fn broken(what: &'static str) -> Failed {
-    Failed::new(what, ffi::AOM_CODEC_ERROR)
+    Failed::Invariant(what)
 }
 
 /// Initialised libaom codec context, destroyed on drop.

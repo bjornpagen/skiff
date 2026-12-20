@@ -26,23 +26,13 @@ impl Mode {
 }
 
 /// A socket that could not be made, and why.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the {what} socket {path}: {error}")]
 pub struct Unbound {
     what: &'static str,
     path: std::path::PathBuf,
+    #[source]
     error: std::io::Error,
-}
-
-impl std::fmt::Display for Unbound {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "the {} socket {}: {}",
-            self.what,
-            self.path.display(),
-            self.error
-        )
-    }
 }
 
 fn unbound<'a>(what: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> Unbound + 'a {

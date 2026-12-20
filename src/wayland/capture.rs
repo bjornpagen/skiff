@@ -97,6 +97,7 @@ pub fn cursor_from_shm_bgra(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::backend::{BackendError, WaylandBackendError};
     use crate::backend::{Capture, CaptureFactory, DesktopSink, EventSource};
     use crate::convert::{Rows, I420};
     use crate::video::{ActiveMap, Band, Damage, Pending};
@@ -147,6 +148,10 @@ mod linux {
         type Capturer = WaylandCapturer;
 
         fn build(&mut self, convert_threads: usize) -> Result<Self::Capturer, String> {
+            self.build_typed(convert_threads).map_err(|e| e.to_string())
+        }
+
+        fn build_typed(&mut self, convert_threads: usize) -> Result<Self::Capturer, BackendError> {
             WaylandCapturer::new(
                 &self.display,
                 self.desk.clone(),
@@ -180,23 +185,23 @@ mod linux {
             height: u32,
             stride: usize,
             format: wl_shm::Format,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, BackendError> {
             let len = stride
                 .checked_mul(height as usize)
-                .ok_or("Wayland SHM size overflow")?
+                .ok_or(WaylandBackendError::ShmOverflow)?
                 .max(4);
             let name = c"skiff-wl-shm";
             // SAFETY: valid NUL-terminated name and `MFD_CLOEXEC` flag.
             let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
             if raw_fd < 0 {
-                return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+                return Err(WaylandBackendError::Memfd(std::io::Error::last_os_error()).into());
             }
             // SAFETY: freshly created file descriptor owned solely by us.
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             // SAFETY: valid owned fd and positive length.
             let rc = unsafe { libc::ftruncate(raw_fd, len as libc::off_t) };
             if rc < 0 {
-                return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
+                return Err(WaylandBackendError::Truncate(std::io::Error::last_os_error()).into());
             }
             // SAFETY: valid fd of length `len`, mapping read-write shared for `wl_shm`.
             let ptr = unsafe {
@@ -210,7 +215,7 @@ mod linux {
                 )
             };
             if ptr == libc::MAP_FAILED {
-                return Err(format!("mmap: {}", std::io::Error::last_os_error()));
+                return Err(WaylandBackendError::Map(std::io::Error::last_os_error()).into());
             }
             let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
             let buffer = pool.create_buffer(
@@ -771,23 +776,31 @@ mod linux {
             desk: Arc<dyn DesktopSink>,
             shared_size: Arc<AtomicU64>,
             convert_threads: usize,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, BackendError> {
             let conn = connect_wayland(display)?;
-            let (globals, mut queue) = registry_queue_init::<CaptureState>(&conn)
-                .map_err(|e| format!("Wayland capture registry: {e}"))?;
+            let (globals, mut queue) =
+                registry_queue_init::<CaptureState>(&conn).map_err(|source| {
+                    WaylandBackendError::Registry {
+                        operation: "Wayland capture registry",
+                        source,
+                    }
+                })?;
             let qh = queue.handle();
             let mut state = CaptureState::new();
 
             let shm: wl_shm::WlShm = globals
                 .bind(&qh, 1..=1, ())
-                .map_err(|_| "Wayland compositor missing wl_shm".to_string())?;
+                .map_err(WaylandBackendError::MissingShm)?;
             let output: wl_output::WlOutput = globals
                 .bind(&qh, 1..=4, ())
-                .map_err(|_| "Wayland compositor has no wl_output".to_string())?;
+                .map_err(WaylandBackendError::MissingOutput)?;
             let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=9, ()).ok();
             queue
                 .roundtrip(&mut state)
-                .map_err(|e| format!("Wayland initial roundtrip: {e}"))?;
+                .map_err(|source| WaylandBackendError::Dispatch {
+                    operation: "Wayland initial roundtrip",
+                    source,
+                })?;
 
             let ext_source_mgr: Option<
                 ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
@@ -814,9 +827,7 @@ mod linux {
 
             let wlr_mgr: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 = globals
                 .bind(&qh, 1..=3, ())
-                .map_err(|_| {
-                    "Wayland compositor supports neither ext_image_copy_capture_v1 nor zwlr_screencopy_v1".to_string()
-                })?;
+                .map_err(WaylandBackendError::NoCapture)?;
             Self::open_wlr(
                 conn,
                 queue,
@@ -843,7 +854,7 @@ mod linux {
             desk: Arc<dyn DesktopSink>,
             shared_size: Arc<AtomicU64>,
             convert_threads: usize,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, BackendError> {
             let qh = queue.handle();
             let source = source_mgr.create_source(&output, &qh, ());
             let cursor = match (seat, state.has_pointer_cap) {
@@ -869,20 +880,21 @@ mod linux {
             };
             let session = copy_mgr.create_session(&source, options, &qh, SessionRole::Output);
             while !state.out_constraints_done && !state.out_stopped {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|e| format!("ext capture constraints dispatch: {e}"))?;
+                queue.blocking_dispatch(&mut state).map_err(|source| {
+                    WaylandBackendError::Dispatch {
+                        operation: "ext capture constraints dispatch",
+                        source,
+                    }
+                })?;
             }
             if state.out_stopped {
-                return Err("Wayland ext_image_copy_capture session stopped immediately".into());
+                return Err(WaylandBackendError::ExtStopped.into());
             }
             let (width, height) = state
                 .out_size
                 .filter(|&(w, h)| w > 0 && h > 0)
-                .ok_or("Wayland ext capture gave no valid buffer_size")?;
-            let format = state
-                .out_format
-                .ok_or("Wayland ext capture supports neither XRGB8888 nor ARGB8888 SHM")?;
+                .ok_or(WaylandBackendError::ExtSize)?;
+            let format = state.out_format.ok_or(WaylandBackendError::ExtFormat)?;
             let stride = (width as usize) * 4;
             shared_size.store(pack_size(width, height), Ordering::Relaxed);
 
@@ -899,13 +911,16 @@ mod linux {
             init_frame.damage_buffer(0, 0, width as i32, height as i32);
             init_frame.capture();
             while state.out_frame_outcome == FrameOutcome::Pending {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|e| format!("ext initial frame dispatch: {e}"))?;
+                queue.blocking_dispatch(&mut state).map_err(|source| {
+                    WaylandBackendError::Dispatch {
+                        operation: "ext initial frame dispatch",
+                        source,
+                    }
+                })?;
             }
             init_frame.destroy();
             if state.out_frame_outcome != FrameOutcome::Ready {
-                return Err("Wayland initial ext_image_copy_capture frame failed".into());
+                return Err(WaylandBackendError::ExtFrame.into());
             }
             state.out_frame_damage.clear();
             state.out_frame_outcome = FrameOutcome::Pending;
@@ -955,23 +970,24 @@ mod linux {
             desk: Arc<dyn DesktopSink>,
             shared_size: Arc<AtomicU64>,
             convert_threads: usize,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, BackendError> {
             let qh = queue.handle();
             // Probe format/dimensions and acquire initial synchronous frame into buffer 0.
             let probe = mgr.capture_output(1, &output, &qh, ());
             while !state.out_wlr_buffer_ready && state.out_frame_outcome == FrameOutcome::Pending {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|e| format!("wlr screencopy probe dispatch: {e}"))?;
+                queue.blocking_dispatch(&mut state).map_err(|source| {
+                    WaylandBackendError::Dispatch {
+                        operation: "wlr screencopy probe dispatch",
+                        source,
+                    }
+                })?;
             }
             let (width, height) = state
                 .out_size
                 .filter(|&(w, h)| w > 0 && h > 0)
-                .ok_or("wlr screencopy gave no valid buffer size")?;
+                .ok_or(WaylandBackendError::WlrSize)?;
             let stride = state.out_stride.unwrap_or((width as usize) * 4);
-            let format = state
-                .out_format
-                .ok_or("wlr screencopy supports neither XRGB8888 nor ARGB8888")?;
+            let format = state.out_format.ok_or(WaylandBackendError::WlrFormat)?;
             shared_size.store(pack_size(width, height), Ordering::Relaxed);
 
             let mut buffers = [
@@ -980,13 +996,16 @@ mod linux {
             ];
             probe.copy(&buffers[0].buffer);
             while state.out_frame_outcome == FrameOutcome::Pending {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|e| format!("wlr initial frame dispatch: {e}"))?;
+                queue.blocking_dispatch(&mut state).map_err(|source| {
+                    WaylandBackendError::Dispatch {
+                        operation: "wlr initial frame dispatch",
+                        source,
+                    }
+                })?;
             }
             probe.destroy();
             if state.out_frame_outcome != FrameOutcome::Ready {
-                return Err("Wayland initial wlr_screencopy frame failed".into());
+                return Err(WaylandBackendError::WlrFrame.into());
             }
             if state.out_frame_y_invert {
                 flip_bgrx_rows_in_place(buffers[0].as_mut_slice(), stride, height as usize);
@@ -1023,7 +1042,7 @@ mod linux {
             Ok(cap)
         }
 
-        fn submit_next_frame(&mut self) -> Result<(), String> {
+        fn submit_next_frame(&mut self) -> Result<(), BackendError> {
             if !self.active || self.needs_rebuild {
                 return Ok(());
             }
@@ -1072,11 +1091,14 @@ mod linux {
             }
             self.queue
                 .flush()
-                .map_err(|e| format!("Wayland capture flush: {e}"))?;
+                .map_err(|source| WaylandBackendError::Transport {
+                    operation: "Wayland capture flush",
+                    source,
+                })?;
             Ok(())
         }
 
-        fn pump_cursor(&mut self) -> Result<(), String> {
+        fn pump_cursor(&mut self) -> Result<(), BackendError> {
             let CaptureProtocol::ExtCopy(ext) = &mut self.proto else {
                 return Ok(());
             };
@@ -1182,22 +1204,41 @@ mod linux {
         }
 
         fn pump(&mut self) -> Result<(), String> {
+            self.pump_typed().map_err(|e| e.to_string())
+        }
+
+        fn pump_typed(&mut self) -> Result<(), BackendError> {
             self.queue
                 .flush()
-                .map_err(|e| format!("Wayland flush: {e}"))?;
+                .map_err(|source| WaylandBackendError::Transport {
+                    operation: "Wayland flush",
+                    source,
+                })?;
             self.queue
                 .dispatch_pending(&mut self.state)
-                .map_err(|e| format!("Wayland dispatch: {e}"))?;
+                .map_err(|source| WaylandBackendError::Dispatch {
+                    operation: "Wayland dispatch",
+                    source,
+                })?;
             if let Some(guard) = self.queue.prepare_read() {
                 match guard.read() {
                     Ok(_) => {}
                     Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(format!("Wayland read: {e}")),
+                    Err(e) => {
+                        return Err(WaylandBackendError::Transport {
+                            operation: "Wayland read",
+                            source: e,
+                        }
+                        .into())
+                    }
                 }
             }
             self.queue
                 .dispatch_pending(&mut self.state)
-                .map_err(|e| format!("Wayland dispatch: {e}"))?;
+                .map_err(|source| WaylandBackendError::Dispatch {
+                    operation: "Wayland dispatch",
+                    source,
+                })?;
 
             if self.state.out_stopped
                 || self
@@ -1231,7 +1272,10 @@ mod linux {
                     *copied = true;
                     self.queue
                         .flush()
-                        .map_err(|e| format!("Wayland screencopy copy flush: {e}"))?;
+                        .map_err(|source| WaylandBackendError::Transport {
+                            operation: "Wayland screencopy copy flush",
+                            source,
+                        })?;
                 }
             }
 
@@ -1317,6 +1361,10 @@ mod linux {
         }
 
         fn set_active(&mut self, active: bool) -> Result<(), String> {
+            self.set_active_typed(active).map_err(|e| e.to_string())
+        }
+
+        fn set_active_typed(&mut self, active: bool) -> Result<(), BackendError> {
             if self.active == active {
                 return Ok(());
             }
@@ -1351,7 +1399,10 @@ mod linux {
                 }
                 self.queue
                     .flush()
-                    .map_err(|e| format!("Wayland pause flush: {e}"))?;
+                    .map_err(|source| WaylandBackendError::Transport {
+                        operation: "Wayland pause flush",
+                        source,
+                    })?;
             }
             Ok(())
         }
@@ -1382,6 +1433,10 @@ mod linux {
         }
 
         fn snapshot(&mut self) -> Result<Vec<u8>, String> {
+            self.snapshot_typed().map_err(|e| e.to_string())
+        }
+
+        fn snapshot_typed(&mut self) -> Result<Vec<u8>, BackendError> {
             Ok(copy_contiguous_bgrx(
                 self.buffers[self.front].as_slice(),
                 self.stride,
@@ -1391,11 +1446,21 @@ mod linux {
         }
 
         fn capture_into(&mut self, dst: &mut I420, bands: &[Band]) -> Result<(), String> {
+            self.capture_into_typed(dst, bands)
+                .map_err(|e| e.to_string())
+        }
+
+        fn capture_into_typed(
+            &mut self,
+            dst: &mut I420,
+            bands: &[Band],
+        ) -> Result<(), BackendError> {
             if bands.is_empty() {
                 return Ok(());
             }
             self.rows
                 .convert_bands(self.buffers[self.front].as_slice(), self.stride, dst, bands)
+                .map_err(BackendError::from)
         }
     }
 }

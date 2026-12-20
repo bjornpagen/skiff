@@ -12,8 +12,8 @@
 //!   the daemon without failing the session.
 
 use super::envelope::{self, DownKind, PageFrame};
-use super::lane::{Door, Lane, Socket, Socketed, READ_BUF};
-use super::ssh;
+use super::lane::{Door, Lane, LaneOpenError, Socket, Socketed, READ_BUF};
+use super::ssh::{self, ControlError};
 use super::ws::{self, Page};
 use crate::protocol::{write_framed_bytes, Framer, RelayEnded};
 use axum::extract::ws::{Message, WebSocket};
@@ -55,54 +55,84 @@ pub enum ControlStage {
     Opened,
 }
 
+impl ControlStage {
+    pub fn stream(self) -> &'static str {
+        match self {
+            Self::Unopened => "ssh",
+            Self::Opened => "control stream",
+        }
+    }
+}
+
 /// Inbound daemon control stream abstraction (`SshControl` in production; mockable in tests).
 pub trait Control {
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = std::io::Result<usize>> + Send;
-    fn on_eof(&mut self, stage: ControlStage) -> impl Future<Output = RelayEnded> + Send;
-    fn on_read_error(
-        &mut self,
-        stage: ControlStage,
-        err: std::io::Error,
-    ) -> impl Future<Output = RelayEnded> + Send;
+    fn on_eof(&mut self, stage: ControlStage) -> impl Future<Output = ControlError> + Send;
     fn on_write_error(
         &mut self,
         stage: ControlStage,
         err: std::io::Error,
-    ) -> impl Future<Output = RelayEnded> + Send;
+    ) -> impl Future<Output = ControlError> + Send;
+}
+
+/// Keep the cause until the final log and ToPage::Ended conversion. Only
+/// the wire format applies the Failure length limit and SSH exit policy.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    #[error("{1}")]
+    Control(ControlStage, #[source] ControlError),
+    #[error("{0}")]
+    Lane(#[from] LaneOpenError),
+    #[error("{0}: {1}")]
+    Malformed(&'static str, #[source] envelope::EnvelopeError),
+    #[error("text WebSocket messages are not allowed")]
+    Text,
+}
+
+impl RelayError {
+    pub fn wire(&self) -> RelayEnded {
+        let detail = || ws::failure(self.to_string());
+        match self {
+            Self::Control(ControlStage::Unopened, ControlError::Exited { status, .. })
+                if ssh::Unopened::of(*status) == ssh::Unopened::NoDoor =>
+            {
+                RelayEnded::NoDoor
+            }
+            Self::Control(ControlStage::Unopened, _) => RelayEnded::Ssh(detail()),
+            Self::Control(ControlStage::Opened, _) => RelayEnded::ControlEnded(detail()),
+            Self::Lane(
+                LaneOpenError::Connect(_) | LaneOpenError::Write(_) | LaneOpenError::Timeout(_),
+            ) => RelayEnded::LaneRefused(detail()),
+            Self::Lane(LaneOpenError::AlreadyOpen | LaneOpenError::Framing(_))
+            | Self::Malformed(..)
+            | Self::Text => RelayEnded::Malformed(detail()),
+        }
+    }
 }
 
 /// Why a relay session terminated.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SessionEnd {
-    /// Browser closed the WebSocket cleanly.
+    #[error("page closed WebSocket")]
     PageClosed,
-    /// Browser WebSocket errored.
-    PageLost(axum::Error),
-    /// Daemon sent `Down::Ended`, already flushed to the browser before closing.
+    #[error("page WebSocket failed: {0}")]
+    PageLost(#[source] axum::Error),
+    #[error("daemon ended session")]
     DaemonEnded,
-    /// Relay ended the session and will send `ToPage::Ended(why)` before closing.
-    Relay(RelayEnded),
+    #[error("{}", Diagnostic(.0.wire()))]
+    Relay(#[source] RelayError),
 }
 
-impl fmt::Display for SessionEnd {
+struct Diagnostic(RelayEnded);
+
+impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SessionEnd::PageClosed => write!(f, "page closed WebSocket"),
-            SessionEnd::PageLost(e) => write!(f, "page WebSocket failed: {e}"),
-            SessionEnd::DaemonEnded => write!(f, "daemon ended session"),
-            SessionEnd::Relay(RelayEnded::NoDoor) => {
-                write!(f, "ssh has no active master connection (no door)")
-            }
-            SessionEnd::Relay(RelayEnded::Ssh(why)) => write!(f, "ssh failed: {}", why.detail()),
-            SessionEnd::Relay(RelayEnded::ControlEnded(why)) => {
-                write!(f, "control stream ended: {}", why.detail())
-            }
-            SessionEnd::Relay(RelayEnded::LaneRefused(why)) => {
-                write!(f, "lane refused: {}", why.detail())
-            }
-            SessionEnd::Relay(RelayEnded::Malformed(why)) => {
-                write!(f, "malformed message: {}", why.detail())
-            }
+        match &self.0 {
+            RelayEnded::NoDoor => write!(f, "ssh has no active master connection (no door)"),
+            RelayEnded::Ssh(why) => write!(f, "ssh failed: {}", why.detail()),
+            RelayEnded::ControlEnded(why) => write!(f, "control stream ended: {}", why.detail()),
+            RelayEnded::LaneRefused(why) => write!(f, "lane refused: {}", why.detail()),
+            RelayEnded::Malformed(why) => write!(f, "malformed message: {}", why.detail()),
         }
     }
 }
@@ -121,9 +151,10 @@ pub async fn run(socket: WebSocket, cfg: Arc<Config>) {
             )
             .await
         }
-        Err(e) => SessionEnd::Relay(RelayEnded::Ssh(ws::failure(format!(
-            "ssh could not start: {e}"
-        )))),
+        Err(e) => SessionEnd::Relay(RelayError::Control(
+            ControlStage::Unopened,
+            ControlError::Start(e),
+        )),
     };
     finish(&mut page, end).await;
 }
@@ -141,10 +172,8 @@ where
     finish(&mut page, end).await
 }
 
-fn malformed(context: &str, err: impl fmt::Display) -> SessionEnd {
-    SessionEnd::Relay(RelayEnded::Malformed(ws::failure(format!(
-        "{context}: {err}"
-    ))))
+fn malformed(context: &'static str, err: impl Into<envelope::EnvelopeError>) -> SessionEnd {
+    SessionEnd::Relay(RelayError::Malformed(context, err.into()))
 }
 
 /// Flushes final `ToPage::Ended` (when relay-initiated) and WebSocket Close frame.
@@ -158,7 +187,7 @@ async fn finish(page: &mut impl Page, end: SessionEnd) -> SessionEnd {
             }
         }
         SessionEnd::Relay(why) => {
-            let encoded = envelope::encode_relay_ended(why.clone());
+            let encoded = envelope::encode_relay_ended(why.wire());
             if page.send(Message::Binary(encoded)).await.is_ok()
                 && page.send(Message::Close(None)).await.is_err()
             {
@@ -281,7 +310,7 @@ where
                     if let Err(e) = control_framer.0.finish() {
                         return malformed("control stream truncated", e);
                     }
-                    return SessionEnd::Relay(control.on_eof(stage).await);
+                    return SessionEnd::Relay(RelayError::Control(stage,control.on_eof(stage).await));
                 }
                 Ok(n) => {
                     control_framer.0.push(&control_buf[..n]);
@@ -289,14 +318,14 @@ where
                         ws::zeroize(&mut control_buf[..n]);
                     }
                 }
-                Err(e) => return SessionEnd::Relay(control.on_read_error(stage, e).await),
+                Err(e) => return SessionEnd::Relay(RelayError::Control(stage, ControlError::Read {stream:stage.stream(),source:e})),
             },
 
             err = &mut write_err_rx => {
                 let io_err = err.unwrap_or_else(|_| {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "control writer exited")
                 });
-                return SessionEnd::Relay(control.on_write_error(stage, io_err).await);
+                return SessionEnd::Relay(RelayError::Control(stage,control.on_write_error(stage, io_err).await));
             }
 
             permit = up_tx.reserve(), if pending_up.is_some() => match permit {
@@ -314,7 +343,7 @@ where
                             "control writer closed",
                         )
                     });
-                    return SessionEnd::Relay(control.on_write_error(stage, io_err).await);
+                    return SessionEnd::Relay(RelayError::Control(stage,control.on_write_error(stage, io_err).await));
                 }
             },
 
@@ -339,7 +368,7 @@ where
                                     lane = open;
                                     Ok(None)
                                 }
-                                Err(ended) => Err(SessionEnd::Relay(ended)),
+                                Err(ended) => Err(SessionEnd::Relay(ended.into())),
                             }
                         }
                         Err(e) => Err(malformed("from_page", e)),
@@ -366,9 +395,7 @@ where
                                         "control writer closed",
                                     )
                                 });
-                                return SessionEnd::Relay(
-                                    control.on_write_error(stage, io_err).await,
-                                );
+                                return SessionEnd::Relay(RelayError::Control(stage,control.on_write_error(stage, io_err).await));
                             }
                         },
                         Ok(None) => {}
@@ -376,9 +403,7 @@ where
                     }
                 }
                 Some(Ok(Message::Text(_))) => {
-                    return SessionEnd::Relay(RelayEnded::Malformed(ws::failure(
-                        "text WebSocket messages are not allowed",
-                    )));
+                    return SessionEnd::Relay(RelayError::Text);
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_))) | None => return SessionEnd::PageClosed,

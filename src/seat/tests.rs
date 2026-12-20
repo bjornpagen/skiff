@@ -403,7 +403,7 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                     let enter = KeyboardEnter::new(pressed.clone(), locked.clone()).unwrap();
                     let res = st.on_keyboard_enter(&enter);
                     if model_focused {
-                        assert_eq!(res, Err(InputRefused("keyboard already entered")));
+                        assert_eq!(res, Err(InputRefused::KeyboardAlreadyEntered));
                         assert_eq!(st, snapshot);
                     } else {
                         assert_eq!(res, Ok(()));
@@ -422,21 +422,17 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                     };
                     let res = st.on_key(Key { usage, state });
                     let expected = if !model_focused {
-                        Err(InputRefused("key before keyboard_enter"))
+                        Err(InputRefused::KeyBeforeEnter)
                     } else {
                         match (state, model_keys.contains(&usage)) {
-                            (KeyState::Pressed, true) => Err(InputRefused("key already held")),
+                            (KeyState::Pressed, true) => Err(InputRefused::KeyAlreadyHeld),
                             (KeyState::Pressed, false) => {
                                 model_keys.insert(usage);
                                 Ok(())
                             }
-                            (KeyState::Repeated, false) => {
-                                Err(InputRefused("repeat of unheld key"))
-                            }
+                            (KeyState::Repeated, false) => Err(InputRefused::RepeatUnheldKey),
                             (KeyState::Repeated, true) => Ok(()),
-                            (KeyState::Released, false) => {
-                                Err(InputRefused("release of unheld key"))
-                            }
+                            (KeyState::Released, false) => Err(InputRefused::ReleaseUnheldKey),
                             (KeyState::Released, true) => {
                                 model_keys.remove(&usage);
                                 Ok(())
@@ -489,14 +485,14 @@ fn input_state_matches_reference_model_and_refuses_atomically() {
                     for ch in &changes {
                         match (ch.state, next_buttons.contains(&ch.button)) {
                             (ButtonState::Pressed, true) => {
-                                expected = Err(InputRefused("button already held"));
+                                expected = Err(InputRefused::ButtonAlreadyHeld);
                                 break;
                             }
                             (ButtonState::Pressed, false) => {
                                 next_buttons.insert(ch.button);
                             }
                             (ButtonState::Released, false) => {
-                                expected = Err(InputRefused("release of unheld button"));
+                                expected = Err(InputRefused::ReleaseUnheldButton);
                                 break;
                             }
                             (ButtonState::Released, true) => {
@@ -551,11 +547,11 @@ fn input_state_validates_tablet_proximity_poses_buttons_gesture_and_resets_on_le
     ));
     assert_eq!(
         st.on_tablet(&update_hover),
-        Err(InputRefused("tablet update outside proximity"))
+        Err(InputRefused::UpdateOutsideProximity)
     );
     assert_eq!(
         st.on_tablet(&TabletFrame::ProximityOut),
-        Err(InputRefused("tablet proximity_out outside proximity"))
+        Err(InputRefused::UnexpectedProximityOut)
     );
 
     // Enter proximity -> hover (tip up, no buttons).
@@ -578,7 +574,7 @@ fn input_state_validates_tablet_proximity_poses_buttons_gesture_and_resets_on_le
     // Duplicate ProximityIn refused.
     assert_eq!(
         st.on_tablet(&prox_in),
-        Err(InputRefused("tablet already in proximity"))
+        Err(InputRefused::AlreadyInProximity)
     );
 
     // Contact pose + Stylus press succeeds and sets tip_down.
@@ -610,7 +606,7 @@ fn input_state_validates_tablet_proximity_poses_buttons_gesture_and_resets_on_le
     ));
     assert_eq!(
         st.on_tablet(&bad_atomic),
-        Err(InputRefused("release of unheld tablet button"))
+        Err(InputRefused::ReleaseUnheldTabletButton)
     );
     assert_eq!(st, snap);
 
@@ -624,7 +620,7 @@ fn input_state_validates_tablet_proximity_poses_buttons_gesture_and_resets_on_le
     ));
     assert_eq!(
         st.on_tablet(&dup_press),
-        Err(InputRefused("tablet button already held"))
+        Err(InputRefused::TabletButtonAlreadyHeld)
     );
 
     // Hover pose lifts tip while keeping Stylus button held.

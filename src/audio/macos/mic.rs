@@ -6,7 +6,7 @@
 //! `AudioStatus::Unavailable`.
 
 use crate::audio::jitter::JitterBuffer;
-use crate::audio::MicSink;
+use crate::audio::{AudioError, MicSink, OnError};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -102,12 +102,17 @@ impl MicSink for CoreAudioMicSink {}
 
 impl CoreAudioMicSink {
     pub fn start(
-        _jitter: Arc<Mutex<JitterBuffer>>,
-        _on_error: Arc<dyn Fn(String) + Send + Sync>,
+        jitter: Arc<Mutex<JitterBuffer>>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, String> {
-        Err(
-            "macOS virtual microphone requires an AudioServerPlugIn HAL driver (not installed)"
-                .into(),
-        )
+        Self::start_typed(jitter, crate::audio::text_callback(on_error)).map_err(|e| e.to_string())
+    }
+
+    /// Starts the device and retains the underlying platform error.
+    pub fn start_typed(
+        _jitter: Arc<Mutex<JitterBuffer>>,
+        _on_error: OnError,
+    ) -> Result<Self, AudioError> {
+        Err(super::CoreAudioError::MissingMicDriver.into())
     }
 }

@@ -434,6 +434,7 @@ fn hold_excludes_gate_shut_time_from_pipeline_origin() {
 
 #[test]
 fn rebuilds_for_only_when_screen_dimensions_actually_change() {
+    // Exercise an existing implementation through the typed capture loop.
     struct MockScreen((u32, u32));
     impl Resize for MockScreen {
         fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {

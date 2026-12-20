@@ -5,8 +5,7 @@
 //! splicing stdin/stdout, so this stream speaks pure varint-framed `Up` / `Down` from byte 0.
 
 use super::session::{Control, ControlStage};
-use super::ws::failure;
-use crate::protocol::RelayEnded;
+use super::RelayFlagError;
 use std::fmt;
 use std::process::{ExitStatus, Stdio};
 use tokio::io::AsyncReadExt;
@@ -17,13 +16,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 pub struct Destination(String);
 
 impl Destination {
-    pub fn parse(v: &str) -> Result<Destination, String> {
+    pub fn parse(v: &str) -> Result<Destination, RelayFlagError> {
         let valid = !v.is_empty() && !v.starts_with('-') && v.chars().all(|c| c.is_ascii_graphic());
         match valid {
             true => Ok(Destination(v.to_string())),
-            false => Err(format!(
-                "--ssh {v:?}: not an ssh destination (one word of printable ASCII, not starting with -)"
-            )),
+            false => Err(RelayFlagError::Destination(v.into())),
         }
     }
 }
@@ -39,12 +36,12 @@ impl fmt::Display for Destination {
 pub struct Runtime(String);
 
 impl Runtime {
-    pub fn parse(v: &str) -> Result<Runtime, String> {
+    pub fn parse(v: &str) -> Result<Runtime, RelayFlagError> {
         if v.is_empty() {
-            return Err("--runtime \"\": not a folder's path".to_string());
+            return Err(RelayFlagError::EmptyRuntime);
         }
         if v.chars().any(char::is_control) {
-            return Err(format!("--runtime {v:?}: contains control characters"));
+            return Err(RelayFlagError::RuntimeControl(v.into()));
         }
         Ok(Runtime(v.to_string()))
     }
@@ -126,16 +123,41 @@ pub fn attach(to: &Destination, daemon: &Daemon) -> std::io::Result<(SshControl,
     Ok((SshControl { stdout, child }, stdin))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("ssh could not start: {0}")]
+    Start(#[source] std::io::Error),
+    #[error("waiting for ssh: {0}")]
+    Wait(#[source] std::io::Error),
+    #[error("ssh exited ({status})")]
+    Exited {
+        status: ExitStatus,
+        #[source]
+        write: Option<std::io::Error>,
+    },
+    #[error("reading {stream}: {source}")]
+    Read {
+        stream: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("writing to {stream}: {source}")]
+    Write {
+        stream: &'static str,
+        #[source]
+        source: std::io::Error,
+        // try_wait can also fail while classifying an earlier write failure.
+        wait: Option<std::io::Error>,
+    },
+    #[cfg(test)]
+    #[error("mock control EOF")]
+    MockEof,
+}
+
 /// Control stream backed by a spawned `ssh ... skiff attach` child process.
 pub struct SshControl {
     stdout: ChildStdout,
     child: Child,
-}
-
-impl SshControl {
-    async fn wait_status(&mut self) -> Result<ExitStatus, std::io::Error> {
-        self.child.wait().await
-    }
 }
 
 impl Control for SshControl {
@@ -143,45 +165,34 @@ impl Control for SshControl {
         self.stdout.read(buf).await
     }
 
-    async fn on_eof(&mut self, stage: ControlStage) -> RelayEnded {
-        match (stage, self.wait_status().await) {
-            (ControlStage::Unopened, Ok(status)) => match Unopened::of(status) {
-                Unopened::NoDoor => RelayEnded::NoDoor,
-                Unopened::Exited(s) => RelayEnded::Ssh(failure(format!("ssh exited ({s})"))),
+    async fn on_eof(&mut self, _: ControlStage) -> ControlError {
+        match self.child.wait().await {
+            Ok(status) => ControlError::Exited {
+                status,
+                write: None,
             },
-            (ControlStage::Unopened, Err(e)) => {
-                RelayEnded::Ssh(failure(format!("waiting for ssh: {e}")))
-            }
-            (ControlStage::Opened, Ok(status)) => {
-                RelayEnded::ControlEnded(failure(format!("ssh exited ({status})")))
-            }
-            (ControlStage::Opened, Err(e)) => {
-                RelayEnded::ControlEnded(failure(format!("waiting for ssh: {e}")))
-            }
+            Err(e) => ControlError::Wait(e),
         }
     }
 
-    async fn on_read_error(&mut self, stage: ControlStage, err: std::io::Error) -> RelayEnded {
-        match stage {
-            ControlStage::Unopened => RelayEnded::Ssh(failure(format!("reading ssh: {err}"))),
-            ControlStage::Opened => {
-                RelayEnded::ControlEnded(failure(format!("reading control stream: {err}")))
-            }
-        }
-    }
-
-    async fn on_write_error(&mut self, stage: ControlStage, err: std::io::Error) -> RelayEnded {
-        match stage {
+    async fn on_write_error(&mut self, stage: ControlStage, err: std::io::Error) -> ControlError {
+        let wait = match stage {
             ControlStage::Unopened => match self.child.try_wait() {
-                Ok(Some(status)) => match Unopened::of(status) {
-                    Unopened::NoDoor => RelayEnded::NoDoor,
-                    Unopened::Exited(s) => RelayEnded::Ssh(failure(format!("ssh exited ({s})"))),
-                },
-                Ok(None) | Err(_) => RelayEnded::Ssh(failure(format!("writing to ssh: {err}"))),
+                Ok(Some(status)) => {
+                    return ControlError::Exited {
+                        status,
+                        write: Some(err),
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => Some(e),
             },
-            ControlStage::Opened => {
-                RelayEnded::ControlEnded(failure(format!("writing to control stream: {err}")))
-            }
+            ControlStage::Opened => None,
+        };
+        ControlError::Write {
+            stream: stage.stream(),
+            source: err,
+            wait,
         }
     }
 }

@@ -4,12 +4,13 @@ use super::{
     Answer, AudioChannels, AudioPacket, AudioStatus, Button, ButtonChange, ButtonState, Capability,
     Coding, ContactPose, ContinuousScroll, Cursor, CursorImage, Deliver, DeliverPayload,
     DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose, Key,
-    KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, Open, OpenTarget, Opening, Point,
-    PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded, Representation,
-    RepresentationPayload, Scroll, ScrollMove, ScrollMovePhase, ScrollStop, Selection, StreamWish,
-    SurfaceAction, SurfaceShow, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
-    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate,
-    TextCommit, TextDelete, ToPage, Told, Up, Url, WatchState, WireMessage,
+    KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, MessageDecodeError, Open, OpenTarget,
+    Opening, Point, PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded,
+    Representation, RepresentationPayload, Scroll, ScrollMove, ScrollMovePhase, ScrollStop,
+    Selection, StreamWish, SurfaceAction, SurfaceShow, TabletButton, TabletButtonChange,
+    TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses, TabletProximityIn,
+    TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url, WatchState,
+    WireMessage,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;
@@ -696,8 +697,12 @@ macro_rules! impl_wire_message {
             }
 
             fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+                Self::decode_typed(bytes).map_err(ProtocolError::from)
+            }
+
+            fn decode_typed(bytes: &[u8]) -> Result<Self, MessageDecodeError> {
                 let raw: $proto = super::codec_decode::decode_proto(bytes)?;
-                Self::try_from(raw)
+                Self::try_from(raw).map_err(MessageDecodeError::Protocol)
             }
         }
     };
@@ -740,8 +745,12 @@ macro_rules! impl_wire_message_scrubbed {
             }
 
             fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+                Self::decode_typed(bytes).map_err(ProtocolError::from)
+            }
+
+            fn decode_typed(bytes: &[u8]) -> Result<Self, MessageDecodeError> {
                 let raw: $proto = super::codec_decode::decode_proto(bytes)?;
-                Self::try_from(raw)
+                Self::try_from(raw).map_err(MessageDecodeError::Protocol)
             }
         }
     };

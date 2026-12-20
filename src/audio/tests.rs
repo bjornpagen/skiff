@@ -11,10 +11,11 @@ use super::constants::{
     MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_MONO_SAMPLES, SAMPLE_RATE,
 };
 use super::jitter::{JitterBuffer, JitterPhase, MAX_QUEUED_SAMPLES, PREFILL_SAMPLES};
-use super::opus::{OpusDecoder, OpusEncoder};
+use super::opus::{OpusDecoder, OpusEncoder, OpusError};
 use super::spsc::spsc_ring;
 use super::{
-    AudioBackend, AudioCommand, AudioController, AudioEvent, AudioSink, AudioSource, MicSink,
+    AudioBackend, AudioCommand, AudioController, AudioError, AudioEvent, AudioSink, AudioSource,
+    MicSink, OnError, StreamError,
 };
 use crate::protocol::{AudioChannels, AudioPacket, AudioSamples, AudioStatus, StreamWish};
 use crate::seat::token::TokenMint;
@@ -137,6 +138,103 @@ fn sine_pcm(channels: AudioChannels, frames: usize, freq_hz: f64, frame_offset: 
 }
 
 #[test]
+fn pipewire_state_and_bytes_survive_until_the_wire_boundary() {
+    use super::{PipeWireEndpoint, PipeWireStreamError};
+    use std::error::Error;
+
+    for (endpoint, fallback) in [
+        (
+            PipeWireEndpoint::Desktop,
+            "PipeWire desktop capture stream entered error state",
+        ),
+        (
+            PipeWireEndpoint::Microphone,
+            "PipeWire virtual microphone entered error state",
+        ),
+    ] {
+        let mut state = PipeWireStreamError {
+            endpoint,
+            previous_state: 3,
+            state: -1,
+            detail: None,
+        };
+        assert_eq!(state.to_string(), fallback);
+        state.detail = Some(b"failed \xff".to_vec());
+        let err = StreamError::from(state.clone());
+        assert_eq!(err.source().unwrap().downcast_ref(), Some(&state));
+        assert_eq!(super::failure_detail(&err).detail(), "failed \u{fffd}");
+        state.detail = Some(Vec::new());
+        assert_eq!(
+            super::failure_detail(&state).detail(),
+            "audio backend unavailable"
+        );
+    }
+}
+
+#[test]
+fn stream_failures_keep_the_wire_detail_bounds_and_fallback() {
+    let empty = StreamError::Device(String::new());
+    assert_eq!(
+        super::failure_detail(&empty).detail(),
+        "audio backend unavailable"
+    );
+    let max = crate::protocol::Failure::MAX_LEN;
+    let long = StreamError::Device("é".repeat(max + 1));
+    assert_eq!(super::failure_detail(&long).detail(), "é".repeat(max));
+}
+
+#[test]
+fn opus_refusals_are_typed_before_native_calls() {
+    let mut enc =
+        OpusEncoder::new_typed(DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE).unwrap();
+    let expected = DESKTOP_FRAME_SAMPLES.as_u32() as usize * channel_count(DESKTOP_CHANNELS);
+    let err = enc.encode_i16_typed(&[], &mut []).unwrap_err();
+    assert_eq!(
+        err,
+        OpusError::PcmLength {
+            expected,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("opus encode expected {expected} interleaved samples, got 0")
+    );
+    let mut dec = OpusDecoder::new_typed(MIC_CHANNELS).unwrap();
+    assert_eq!(
+        dec.decode_i16_typed(&[], &mut []),
+        Err(OpusError::EmptyPacket)
+    );
+    assert_eq!(
+        dec.decode_i16_typed(&[1], &mut []),
+        Err(OpusError::OutputTooSmall)
+    );
+}
+
+#[test]
+fn opus_legacy_question_mark_and_typed_sources_agree() {
+    use std::error::Error;
+
+    fn legacy() -> Result<usize, String> {
+        let mut decoder = OpusDecoder::new(MIC_CHANNELS)?;
+        let samples = decoder.decode_i16(&[], &mut [])?;
+        Ok(samples)
+    }
+    fn typed() -> Result<usize, AudioError> {
+        let mut decoder = OpusDecoder::new_typed(MIC_CHANNELS)?;
+        Ok(decoder.decode_i16_typed(&[], &mut [])?)
+    }
+
+    let error = typed().unwrap_err();
+    assert!(matches!(error, AudioError::Opus(OpusError::EmptyPacket)));
+    assert_eq!(
+        error.source().unwrap().downcast_ref(),
+        Some(&OpusError::EmptyPacket)
+    );
+    assert_eq!(legacy().unwrap_err(), error.to_string());
+}
+
+#[test]
 fn opus_round_trip_stereo_10ms_and_mono_20ms() {
     for (channels, frame_samples, bitrate) in [
         (DESKTOP_CHANNELS, DESKTOP_FRAME_SAMPLES, DESKTOP_BITRATE),
@@ -202,7 +300,7 @@ impl AudioSource for StubSource {}
 struct StubMic;
 impl MicSink for StubMic {}
 
-type ErrorCbSlot = Arc<Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>>;
+type ErrorCbSlot = Arc<Mutex<Option<OnError>>>;
 
 struct MockBackend {
     fail_desktop: bool,
@@ -232,9 +330,18 @@ impl AudioBackend for MockBackend {
         on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Box<dyn AudioSource>, String> {
+        self.start_desktop_typed(on_packet, super::text_callback(on_error))
+            .map_err(|e| e.to_string())
+    }
+
+    fn start_desktop_typed(
+        &mut self,
+        on_packet: Arc<dyn Fn(AudioPacket) + Send + Sync>,
+        on_error: OnError,
+    ) -> Result<Box<dyn AudioSource>, AudioError> {
         self.desktop_starts += 1;
         if self.fail_desktop {
-            return Err("no audio monitor".into());
+            return Err(AudioError::NoMonitor);
         }
         *self.desktop_error_cb.lock() = Some(on_error);
         let pkt =
@@ -245,16 +352,78 @@ impl AudioBackend for MockBackend {
 
     fn start_mic(
         &mut self,
-        _jitter: Arc<Mutex<JitterBuffer>>,
+        jitter: Arc<Mutex<JitterBuffer>>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Box<dyn MicSink>, String> {
+        self.start_mic_typed(jitter, super::text_callback(on_error))
+            .map_err(|e| e.to_string())
+    }
+
+    fn start_mic_typed(
+        &mut self,
+        _jitter: Arc<Mutex<JitterBuffer>>,
+        on_error: OnError,
+    ) -> Result<Box<dyn MicSink>, AudioError> {
         self.mic_starts += 1;
         if self.fail_mic {
-            return Err("no virtual mic".into());
+            return Err(AudioError::NoMic);
         }
         *self.mic_error_cb.lock() = Some(on_error);
         Ok(Box::new(StubMic))
     }
+}
+
+#[test]
+fn legacy_backend_preserves_opaque_text_in_both_error_channels() {
+    struct Legacy;
+    impl AudioBackend for Legacy {
+        fn start_desktop(
+            &mut self,
+            _: Arc<dyn Fn(AudioPacket) + Send + Sync>,
+            on_error: Arc<dyn Fn(String) + Send + Sync>,
+        ) -> Result<Box<dyn AudioSource>, String> {
+            on_error("empty opus packet".into());
+            Ok(Box::new(StubSource))
+        }
+
+        fn start_mic(
+            &mut self,
+            _: Arc<Mutex<JitterBuffer>>,
+            _: Arc<dyn Fn(String) + Send + Sync>,
+        ) -> Result<Box<dyn MicSink>, String> {
+            Err("no virtual mic".into())
+        }
+    }
+
+    let mut backend = Legacy;
+    let backend: &mut dyn AudioBackend = &mut backend;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _stream = backend
+        .start_desktop_typed(Arc::new(|_| {}), Arc::new(move |err| tx.send(err).unwrap()))
+        .unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        StreamError::Device("empty opus packet".into())
+    );
+    let failure =
+        backend.start_mic_typed(Arc::new(Mutex::new(JitterBuffer::new())), Arc::new(|_| {}));
+    assert!(matches!(failure, Err(AudioError::Legacy(msg)) if msg == "no virtual mic"));
+}
+
+#[test]
+fn legacy_callback_formats_the_typed_stream_failure_once() {
+    let mut backend = MockBackend::new(false, false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _stream = backend
+        .start_desktop(
+            Arc::new(|_| {}),
+            Arc::new(move |msg: String| tx.send(msg).unwrap()),
+        )
+        .unwrap();
+    let report = backend.desktop_error_cb.lock().clone().unwrap();
+    report(StreamError::Opus(OpusError::EmptyPacket));
+    assert_eq!(rx.try_recv().unwrap(), "empty opus packet");
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -323,7 +492,7 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     assert_eq!(ctrl.jitter().lock().len(), MIC_MONO_SAMPLES);
 
     // Async backend runtime error on t1 transitions desktop audio to Unavailable & notifies viewer.
-    (desktop_err_slot.lock().clone().unwrap())("PipeWire disconnected".into());
+    (desktop_err_slot.lock().clone().unwrap())(StreamError::Device("PipeWire disconnected".into()));
     ctrl.drain_events();
     assert!(matches!(ctrl.desktop_status(), AudioStatus::Unavailable(_)));
     assert_eq!(sink.audio_statuses.lock().len(), 2);
@@ -334,7 +503,7 @@ fn audio_controller_wish_channel_validation_and_token_isolation() {
     ));
 
     // Async backend runtime error on t1 mic transitions mic to Unavailable and clears jitter.
-    (mic_err_slot.lock().clone().unwrap())("virtual mic vanished".into());
+    (mic_err_slot.lock().clone().unwrap())(StreamError::Device("virtual mic vanished".into()));
     ctrl.drain_events();
     assert!(matches!(ctrl.mic_status(), AudioStatus::Unavailable(_)));
     assert!(ctrl.jitter().lock().is_empty());
@@ -453,6 +622,34 @@ fn macos_stereo_resampler_converts_44100_to_48000() {
         "expected >=8 resampled 10ms frames, got {frames_out}"
     );
     assert!(energy > 5_000_000, "resampled signal too quiet: {energy}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_mic_start_keeps_the_cause_until_the_text_boundary() {
+    use super::macos::{mic::CoreAudioMicSink, CoreAudioError, MacOsBackend};
+    use std::error::Error;
+
+    let jitter = Arc::new(Mutex::new(JitterBuffer::new()));
+    let mut backend = MacOsBackend::new();
+    let typed = backend
+        .start_mic_typed(jitter.clone(), Arc::new(|_| {}))
+        .err()
+        .unwrap();
+    assert!(matches!(
+        typed,
+        AudioError::CoreAudio(CoreAudioError::MissingMicDriver)
+    ));
+    assert!(typed.source().unwrap().is::<CoreAudioError>());
+    let legacy = backend
+        .start_mic(jitter.clone(), Arc::new(|_| {}))
+        .err()
+        .unwrap();
+    assert_eq!(legacy, typed.to_string());
+    assert_eq!(
+        CoreAudioMicSink::start(jitter, Arc::new(|_| {})).err(),
+        Some(legacy)
+    );
 }
 
 #[cfg(target_os = "macos")]

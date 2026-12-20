@@ -12,19 +12,32 @@ use crate::protocol::{
 use std::collections::HashSet;
 
 /// Why a syntactically valid protocol input message violates session input state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InputRefused(pub &'static str);
-
-impl InputRefused {
-    pub const fn detail(self) -> &'static str {
-        self.0
-    }
-}
-
-impl std::fmt::Display for InputRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InputRefused {
+    #[error("keyboard already entered")]
+    KeyboardAlreadyEntered,
+    #[error("key before keyboard_enter")]
+    KeyBeforeEnter,
+    #[error("key already held")]
+    KeyAlreadyHeld,
+    #[error("repeat of unheld key")]
+    RepeatUnheldKey,
+    #[error("release of unheld key")]
+    ReleaseUnheldKey,
+    #[error("button already held")]
+    ButtonAlreadyHeld,
+    #[error("release of unheld button")]
+    ReleaseUnheldButton,
+    #[error("tablet already in proximity")]
+    AlreadyInProximity,
+    #[error("tablet update outside proximity")]
+    UpdateOutsideProximity,
+    #[error("tablet button already held")]
+    TabletButtonAlreadyHeld,
+    #[error("release of unheld tablet button")]
+    ReleaseUnheldTabletButton,
+    #[error("tablet proximity_out outside proximity")]
+    UnexpectedProximityOut,
 }
 
 const fn button_bit(button: Button) -> u8 {
@@ -152,7 +165,7 @@ impl InputState {
     /// Validates and applies `KeyboardEnter`. Refuses if already focused.
     pub fn on_keyboard_enter(&mut self, enter: &KeyboardEnter) -> Result<(), InputRefused> {
         if matches!(self.keyboard, KeyboardFocus::Focused { .. }) {
-            return Err(InputRefused("keyboard already entered"));
+            return Err(InputRefused::KeyboardAlreadyEntered);
         }
         let held_keys = enter.pressed().iter().copied().collect();
         let locked = enter
@@ -166,23 +179,23 @@ impl InputState {
     /// Validates and applies a physical `Key` transition.
     pub fn on_key(&mut self, key: Key) -> Result<(), InputRefused> {
         let KeyboardFocus::Focused { held_keys, .. } = &mut self.keyboard else {
-            return Err(InputRefused("key before keyboard_enter"));
+            return Err(InputRefused::KeyBeforeEnter);
         };
         match key.state {
             KeyState::Pressed => {
                 if held_keys.contains(&key.usage) {
-                    return Err(InputRefused("key already held"));
+                    return Err(InputRefused::KeyAlreadyHeld);
                 }
                 held_keys.insert(key.usage);
             }
             KeyState::Repeated => {
                 if !held_keys.contains(&key.usage) {
-                    return Err(InputRefused("repeat of unheld key"));
+                    return Err(InputRefused::RepeatUnheldKey);
                 }
             }
             KeyState::Released => {
                 if !held_keys.remove(&key.usage) {
-                    return Err(InputRefused("release of unheld key"));
+                    return Err(InputRefused::ReleaseUnheldKey);
                 }
             }
         }
@@ -197,11 +210,11 @@ impl InputState {
             let held = next_buttons & bit != 0;
             match (change.state, held) {
                 (ButtonState::Pressed, true) => {
-                    return Err(InputRefused("button already held"));
+                    return Err(InputRefused::ButtonAlreadyHeld);
                 }
                 (ButtonState::Pressed, false) => next_buttons |= bit,
                 (ButtonState::Released, false) => {
-                    return Err(InputRefused("release of unheld button"));
+                    return Err(InputRefused::ReleaseUnheldButton);
                 }
                 (ButtonState::Released, true) => next_buttons &= !bit,
             }
@@ -228,7 +241,7 @@ impl InputState {
         match frame {
             TabletFrame::ProximityIn(prox) => {
                 if matches!(self.tablet, TabletState::InProximity { .. }) {
-                    return Err(InputRefused("tablet already in proximity"));
+                    return Err(InputRefused::AlreadyInProximity);
                 }
                 self.tablet = TabletState::InProximity {
                     tool: prox.tool,
@@ -244,7 +257,7 @@ impl InputState {
                     held_buttons,
                 } = self.tablet
                 else {
-                    return Err(InputRefused("tablet update outside proximity"));
+                    return Err(InputRefused::UpdateOutsideProximity);
                 };
                 let next_tip_down = match update {
                     TabletUpdate::Poses(poses) => {
@@ -258,11 +271,11 @@ impl InputState {
                     let held = next_buttons & bit != 0;
                     match (change.state, held) {
                         (ButtonState::Pressed, true) => {
-                            return Err(InputRefused("tablet button already held"));
+                            return Err(InputRefused::TabletButtonAlreadyHeld);
                         }
                         (ButtonState::Pressed, false) => next_buttons |= bit,
                         (ButtonState::Released, false) => {
-                            return Err(InputRefused("release of unheld tablet button"));
+                            return Err(InputRefused::ReleaseUnheldTabletButton);
                         }
                         (ButtonState::Released, true) => next_buttons &= !bit,
                     }
@@ -276,7 +289,7 @@ impl InputState {
             }
             TabletFrame::ProximityOut => {
                 if !matches!(self.tablet, TabletState::InProximity { .. }) {
-                    return Err(InputRefused("tablet proximity_out outside proximity"));
+                    return Err(InputRefused::UnexpectedProximityOut);
                 }
                 self.tablet = TabletState::OutOfProximity;
                 Ok(())

@@ -29,7 +29,7 @@ impl Snapshot {
         out
     }
 
-    pub fn png(&self) -> Result<Vec<u8>, String> {
+    pub fn png(&self) -> Result<Vec<u8>, png::EncodingError> {
         let (w, h) = (self.width as u32, self.height as u32);
         let mut out = Vec::new();
         let mut enc = png::Encoder::new(&mut out, w, h);
@@ -37,26 +37,35 @@ impl Snapshot {
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
         enc.write_header()
-            .and_then(|mut w| w.write_image_data(&self.to_rgb()))
-            .map_err(|e| e.to_string())?;
+            .and_then(|mut w| w.write_image_data(&self.to_rgb()))?;
         Ok(out)
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ScreenshotError {
+    #[error("the capture has ended")]
+    CaptureEnded(#[from] oneshot::error::RecvError),
+    #[error("{0}")]
+    Task(#[from] tokio::task::JoinError),
+    #[error("{0}")]
+    Encode(#[from] png::EncodingError),
+    #[error("{0}")]
+    Protocol(#[from] crate::protocol::ProtocolError),
+}
+
 /// Captures one screenshot off the capture thread and encodes it as PNG on a blocking task.
-pub async fn screenshot(desk: &Desk) -> Result<Png, String> {
+pub async fn screenshot(desk: &Desk) -> Result<Png, ScreenshotError> {
     let (tx, rx) = oneshot::channel();
     desk.snapshots.lock().push(tx);
     desk.wake();
-    let shot = rx.await.map_err(|_| "the capture has ended".to_string())?;
-    let bytes = tokio::task::spawn_blocking(move || shot.png())
-        .await
-        .map_err(|e| e.to_string())??;
-    Png::new(bytes).map_err(|e| e.to_string())
+    let shot = rx.await?;
+    let bytes = tokio::task::spawn_blocking(move || shot.png()).await??;
+    Ok(Png::new(bytes)?)
 }
 
-fn failure(msg: &str) -> Failure {
-    let trimmed: String = msg.chars().take(Failure::MAX_LEN).collect();
+fn failure(error: impl std::fmt::Display) -> Failure {
+    let trimmed: String = error.to_string().chars().take(Failure::MAX_LEN).collect();
     Failure::new(if trimmed.is_empty() {
         "query failed".to_string()
     } else {
@@ -74,11 +83,11 @@ pub async fn answer(
     let reply = match opening {
         Opening::Stats => match StatsJson::new(desk.stats().to_string()) {
             Ok(json) => Answer::StatsJson(json),
-            Err(e) => Answer::Failed(failure(&e.to_string())),
+            Err(e) => Answer::Failed(failure(e)),
         },
         Opening::Screenshot => match screenshot(&desk).await {
             Ok(png) => Answer::Png(png),
-            Err(e) => Answer::Failed(failure(&e)),
+            Err(e) => Answer::Failed(failure(e)),
         },
         Opening::Open(target) => {
             let viewer_target = match target {
@@ -158,7 +167,7 @@ pub async fn answer(
 
     let bytes = match reply.encode_framed() {
         Ok(b) => b,
-        Err(e) => Answer::Failed(failure(&e.to_string()))
+        Err(e) => Answer::Failed(failure(e))
             .encode_framed()
             .expect("small Answer::Failed always fits"),
     };
@@ -210,7 +219,15 @@ pub fn run(opening: Opening, control: &Path) -> ! {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Answered,
-    Refused(String),
+    Refused(QueryRefusal),
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum QueryRefusal {
+    #[error("no viewer is attached to open the target")]
+    Nobody,
+    #[error("{}", .0.detail())]
+    Daemon(Failure),
 }
 
 pub async fn ask(
@@ -221,7 +238,7 @@ pub async fn ask(
     let (mut from, mut to) = socket.into_split();
     let req = opening
         .encode_framed()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     to.write_all(&req).await?;
     to.shutdown().await?;
 
@@ -230,16 +247,12 @@ pub async fn ask(
     let answer = loop {
         match framer.next_frame() {
             Ok(Some(payload)) => {
-                break Answer::decode(payload).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })?;
+                break Answer::decode_typed(payload)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             }
             Ok(None) => {}
             Err(e) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    e.to_string(),
-                ));
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
         }
         let n = from.read(&mut buf).await?;
@@ -264,10 +277,8 @@ pub async fn ask(
             Ok(Asked::Answered)
         }
         (Opening::Open(_), Answer::Told(Told::Viewer)) => Ok(Asked::Answered),
-        (Opening::Open(_), Answer::Told(Told::Nobody)) => Ok(Asked::Refused(
-            "no viewer is attached to open the target".into(),
-        )),
-        (_, Answer::Failed(f)) => Ok(Asked::Refused(f.into_string())),
+        (Opening::Open(_), Answer::Told(Told::Nobody)) => Ok(Asked::Refused(QueryRefusal::Nobody)),
+        (_, Answer::Failed(f)) => Ok(Asked::Refused(QueryRefusal::Daemon(f))),
         (
             Opening::Stats | Opening::Screenshot | Opening::Open(_) | Opening::Join,
             Answer::StatsJson(_) | Answer::Png(_) | Answer::Told(_),

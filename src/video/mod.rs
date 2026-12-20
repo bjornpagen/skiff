@@ -17,6 +17,23 @@ mod tests;
 pub use damage::{ActiveMap, Band, Damage, Pending};
 pub use runner::spawn;
 
+#[derive(Debug, thiserror::Error)]
+pub enum VideoError {
+    #[error("{0}")]
+    Backend(#[from] crate::backend::BackendError),
+    #[error("{0}")]
+    Level(#[from] crate::av1::Unleveled),
+    #[error("no {name} thread: {source}")]
+    Spawn {
+        name: &'static str,
+        source: std::io::Error,
+    },
+    #[error("the capture loop's wait: {0}")]
+    Wait(#[source] std::io::Error),
+    #[error("encoder gone")]
+    EncoderGone,
+}
+
 /// Maximum desktop capture, RandR/display refresh, and AV1 encode framerate.
 ///
 /// @limitKind published

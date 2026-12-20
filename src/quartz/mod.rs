@@ -24,7 +24,7 @@ mod tests;
 pub use capture::QuartzCaptureFactory;
 pub use screen::QuartzScreen;
 
-use crate::backend::{ClipboardSink, NoopWindowResolver, WindowResolver};
+use crate::backend::{BackendError, ClipboardSink, NoopWindowResolver, WindowResolver};
 use crate::event::Input;
 use crate::seat::Desk;
 use ffi::{
@@ -33,6 +33,83 @@ use ffi::{
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
+
+/// Owned fields copied while the ScreenCaptureKit callback's NSError is valid.
+#[derive(Debug, thiserror::Error)]
+#[error("{description}")]
+pub struct ScreenCaptureError {
+    pub domain: Option<String>,
+    pub code: isize,
+    pub description: String,
+}
+
+impl ScreenCaptureError {
+    fn message(error: Option<&Self>) -> &str {
+        error.map_or("unknown error", |err| err.description.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum QuartzError {
+    #[error("CVPixelBufferLockBaseAddress failed: {0}")]
+    Lock(i32),
+    #[error(
+        "CVPixelBuffer geometry {w}x{h} (stride {stride}) smaller than {expected_w}x{expected_h}"
+    )]
+    Geometry {
+        w: usize,
+        h: usize,
+        stride: usize,
+        expected_w: u32,
+        expected_h: u32,
+    },
+    #[error("{} (grant Screen Recording in System Settings > Privacy & Security)", ScreenCaptureError::message(.0.as_ref()))]
+    ShareableContent(#[source] Option<ScreenCaptureError>),
+    #[error("display {0} not found in SCShareableContent")]
+    DisplayMissing(CGDirectDisplayID),
+    #[error("SCStream addStreamOutput failed: {}", ScreenCaptureError::message(.0.as_ref()))]
+    AddOutput(#[source] Option<ScreenCaptureError>),
+    #[error("SCStream startCapture failed: {}", ScreenCaptureError::message(.0.as_ref()))]
+    Start(#[source] Option<ScreenCaptureError>),
+    #[error("CGDisplayCopyDisplayMode failed for display {0}")]
+    DisplayMode(CGDirectDisplayID),
+    #[error("CGBeginDisplayConfiguration failed: {0}")]
+    BeginConfiguration(i32),
+    #[error("CGConfigureDisplayWithDisplayMode failed: {0}")]
+    ConfigureDisplay(i32),
+    #[error("CGCompleteDisplayConfiguration failed: {0}")]
+    CompleteConfiguration(i32),
+    #[error("CVPixelBufferGetBaseAddress returned null")]
+    NoBaseAddress,
+    #[error("CVPixelBuffer byte size overflow")]
+    BufferOverflow,
+    #[error("ScreenCaptureKit SCShareableContent unavailable (macOS 12.3+ required)")]
+    ShareableContentUnavailable,
+    #[error("timed out querying SCShareableContent for displays")]
+    QueryTimeout(#[source] std::sync::mpsc::RecvTimeoutError),
+    #[error("SCShareableContent returned no displays")]
+    NoDisplays,
+    #[error("SCStreamConfiguration class unavailable")]
+    ConfigurationUnavailable,
+    #[error("SCStreamConfiguration init failed")]
+    Configuration,
+    #[error("CGDisplayCreateImage returned null (check Screen Recording permission)")]
+    DisplayImage,
+    #[error("CGBitmapContextCreate failed for display snapshot")]
+    BitmapContext,
+    #[error("allocating SkiffSCStreamOutput delegate failed")]
+    Delegate,
+    #[error("SCContentFilter initWithDisplay:excludingWindows: failed")]
+    ContentFilter,
+    #[error("SCStream initWithFilter:configuration:delegate: failed")]
+    Stream,
+    #[error("dispatch_queue_create failed")]
+    DispatchQueue,
+    #[error("timed out starting ScreenCaptureKit stream")]
+    StartTimeout(#[source] std::sync::mpsc::RecvTimeoutError),
+    #[error("CGEventSourceCreate(kCGEventSourceStateHIDSystemState) failed")]
+    EventSource,
+}
 
 /// Rounds `(width, height)` down to even 4:2:0-compatible pixel dimensions (`>= 2`).
 #[inline]
@@ -132,7 +209,7 @@ pub struct QuartzBackend {
 }
 
 /// Opens the macOS Quartz host desktop backend for the main display.
-pub fn open(desk: Arc<Desk>) -> Result<QuartzBackend, String> {
+pub fn open(desk: Arc<Desk>) -> Result<QuartzBackend, BackendError> {
     if !ffi::preflight_screen_capture_access() {
         let _ = ffi::request_screen_capture_access();
         log::error!(

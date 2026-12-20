@@ -10,6 +10,8 @@ use super::keys::{
 };
 use super::pointer::{point_to_x11, x11_button, DiscreteWheelAccumulator, SmoothScroll};
 use super::text::{tap_strokes, ScratchKeymap};
+use super::X11Error;
+use crate::backend::BackendError;
 use crate::backend::{
     classify_wm_class, plan_paste_chord, plan_submit_enter, x11_paste_chord, ChordStep,
     DeliveryOutcome, FallbackPointerOp, FocusKind, PasteChord, ScrollAccumulator,
@@ -74,7 +76,7 @@ struct EwmhAtoms {
 }
 
 impl EwmhAtoms {
-    fn intern(conn: &RustConnection) -> Result<Self, String> {
+    fn intern(conn: &RustConnection) -> Result<Self, X11Error> {
         Ok(Self {
             wm_desktop: intern_atom(conn, "_NET_WM_DESKTOP")?,
             current_desktop: intern_atom(conn, "_NET_CURRENT_DESKTOP")?,
@@ -106,8 +108,8 @@ impl Injector {
         keymap: PathBuf,
         delivery: X11DeliveryBridge,
         targets: Arc<Mutex<SurfaceTargetRegistry>>,
-    ) -> Result<Self, String> {
-        let (conn, n) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
+    ) -> Result<Self, X11Error> {
+        let (conn, n) = RustConnection::connect(Some(display))?;
         let (root, screen_w, screen_h) = {
             let s = &conn.setup().roots[n];
             (
@@ -829,7 +831,7 @@ pub fn spawn(
     keymap: PathBuf,
     delivery: X11DeliveryBridge,
     targets: Arc<Mutex<SurfaceTargetRegistry>>,
-) -> Result<Input, String> {
+) -> Result<Input, BackendError> {
     let inj = Injector::open(display, keymap, delivery, targets)?;
     crate::event::spawn(move || inj)
 }

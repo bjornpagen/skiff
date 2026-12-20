@@ -1,7 +1,7 @@
 //! Spawns the capture thread and handles seamless resolution rebuilds across any backend.
 
 use super::capture::{build, capture_loop};
-use super::VideoConfig;
+use super::{VideoConfig, VideoError};
 use crate::backend::{CaptureFactory, Resize};
 use crate::seat::Desk;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ pub fn spawn<F: CaptureFactory, R: Resize>(
     desk: Arc<Desk>,
     mut factory: F,
     mut screen: R,
-) -> Result<(), String> {
+) -> Result<(), VideoError> {
     let (mut cap, mut coded) = build(&cfg, &desk, &mut factory)?;
     std::thread::Builder::new()
         .name("capture".into())
@@ -30,6 +30,9 @@ pub fn spawn<F: CaptureFactory, R: Resize>(
                 }
             };
         })
-        .map_err(|e| format!("no capture thread: {e}"))?;
+        .map_err(|source| VideoError::Spawn {
+            name: "capture",
+            source,
+        })?;
     Ok(())
 }

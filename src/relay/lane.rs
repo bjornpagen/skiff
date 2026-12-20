@@ -4,8 +4,8 @@
 //! gated here). [`Lane`] makes illegal states unrepresentable: a 1-frame [`Gate`] and read
 //! buffer exist only while a lane socket is open.
 
-use super::{envelope, ws};
-use crate::protocol::{write_framed_bytes, Framer, ProtocolError, RelayEnded};
+use super::{envelope, ws, RelayFlagError};
+use crate::protocol::{write_framed_bytes, Framer, ProtocolError};
 use bytes::Bytes;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,28 @@ pub const READ_BUF: usize = 64 << 10;
 
 /// Maximum time allowed to connect to `--lane-socket` and write `LaneOpening`.
 pub const LANE_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum LaneOpenError {
+    #[error("open_lane while a lane is already open")]
+    AlreadyOpen,
+    #[error("lane_opening framing: {0}")]
+    Framing(#[from] ProtocolError),
+    #[error("connecting lane socket: {0}")]
+    Connect(#[source] std::io::Error),
+    #[error("writing lane_opening: {0}")]
+    Write(#[source] std::io::Error),
+    #[error("timed out opening lane socket")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LaneReadError {
+    #[error("lane closed by peer")]
+    Closed,
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
 
 struct ScrubVec(Vec<u8>);
 
@@ -32,10 +54,10 @@ impl Drop for ScrubVec {
 pub struct Socket(PathBuf);
 
 impl Socket {
-    pub fn parse(v: &str) -> Result<Socket, String> {
+    pub fn parse(v: &str) -> Result<Socket, RelayFlagError> {
         match Path::new(v).is_absolute() {
             true => Ok(Socket(PathBuf::from(v))),
-            false => Err(format!("--lane-socket {v:?}: not an absolute path")),
+            false => Err(RelayFlagError::RelativeSocket(v.into())),
         }
     }
 
@@ -102,39 +124,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Lane<S> {
     /// `raw_open_lane` verbatim, zeroing the transient framing buffer immediately afterward.
     ///
     /// Calling `open` while already [`Lane::Open`] is a protocol violation (`RelayEnded::Malformed`).
-    pub async fn open<D>(self, door: D, raw_open_lane: &[u8]) -> Result<Self, RelayEnded>
+    pub async fn open<D>(self, door: D, raw_open_lane: &[u8]) -> Result<Self, LaneOpenError>
     where
         D: Door<Stream = S>,
     {
         match self {
-            Lane::Open(_) => Err(RelayEnded::Malformed(ws::failure(
-                "open_lane while a lane is already open",
-            ))),
+            Lane::Open(_) => Err(LaneOpenError::AlreadyOpen),
             Lane::Closed => {
                 let mut framed =
                     ScrubVec(Vec::with_capacity(raw_open_lane.len().saturating_add(5)));
-                if let Err(e) = write_framed_bytes(raw_open_lane, &mut framed.0) {
-                    return Err(RelayEnded::Malformed(ws::failure(format!(
-                        "lane_opening framing: {e}"
-                    ))));
-                }
+                write_framed_bytes(raw_open_lane, &mut framed.0)?;
                 let open_fut = async {
-                    let mut stream = door.connect().await.map_err(|e| {
-                        RelayEnded::LaneRefused(ws::failure(format!("connecting lane socket: {e}")))
-                    })?;
-                    stream.write_all(&framed.0).await.map_err(|e| {
-                        RelayEnded::LaneRefused(ws::failure(format!("writing lane_opening: {e}")))
-                    })?;
-                    stream.flush().await.map_err(|e| {
-                        RelayEnded::LaneRefused(ws::failure(format!("writing lane_opening: {e}")))
-                    })?;
-                    Ok(stream)
+                    let mut stream = door.connect().await.map_err(LaneOpenError::Connect)?;
+                    stream
+                        .write_all(&framed.0)
+                        .await
+                        .map_err(LaneOpenError::Write)?;
+                    stream.flush().await.map_err(LaneOpenError::Write)?;
+                    Ok::<_, LaneOpenError>(stream)
                 };
-                let stream = tokio::time::timeout(LANE_OPEN_TIMEOUT, open_fut)
-                    .await
-                    .map_err(|_| {
-                        RelayEnded::LaneRefused(ws::failure("timed out opening lane socket"))
-                    })??;
+                let stream = tokio::time::timeout(LANE_OPEN_TIMEOUT, open_fut).await??;
                 drop(framed);
                 Ok(Lane::Open(OpenLane::new(stream)))
             }
@@ -154,7 +163,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Lane<S> {
 
     /// Pops at most one buffered `Frame` when open and [`Gate::Ready`], wrapping it verbatim
     /// into `ToPage.frame` and arming [`Gate::InFlight`].
-    pub fn next_frame(&mut self) -> Result<Option<Bytes>, ProtocolError> {
+    pub fn next_frame(&mut self) -> Result<Option<Bytes>, envelope::EnvelopeError> {
         let Lane::Open(open) = self else {
             return Ok(None);
         };
@@ -174,17 +183,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Lane<S> {
     /// Reads newly arrived bytes from an open lane into its framer (cancel-safe).
     ///
     /// Call only when [`Lane::is_ready`] is true.
-    pub async fn read(&mut self) -> Result<(), String> {
+    pub async fn read(&mut self) -> Result<(), LaneReadError> {
         let Lane::Open(open) = self else {
             return std::future::pending().await;
         };
         match open.stream.read(&mut open.read_buf).await {
-            Ok(0) => Err("lane closed by peer".to_string()),
+            Ok(0) => Err(LaneReadError::Closed),
             Ok(n) => {
                 open.framer.push(&open.read_buf[..n]);
                 Ok(())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.into()),
         }
     }
 

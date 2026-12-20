@@ -49,6 +49,7 @@ pub fn select_head_index(heads: &[HeadSummary]) -> Option<usize> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::backend::{BackendError, WaylandBackendError};
     use crate::wayland::{connect_wayland, pack_size};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,10 +358,18 @@ mod linux {
     }
 
     impl WaylandScreen {
-        pub fn open(display: &str, shared_size: Arc<AtomicU64>) -> Result<Self, String> {
+        pub fn open(
+            display: &str,
+            shared_size: Arc<AtomicU64>,
+        ) -> Result<Self, WaylandBackendError> {
             let conn = connect_wayland(display)?;
-            let (globals, mut queue) = registry_queue_init::<ScreenState>(&conn)
-                .map_err(|e| format!("Wayland registry: {e}"))?;
+            let (globals, mut queue) =
+                registry_queue_init::<ScreenState>(&conn).map_err(|source| {
+                    WaylandBackendError::Registry {
+                        operation: "Wayland registry",
+                        source,
+                    }
+                })?;
             let qh = queue.handle();
             let mut state = ScreenState::new();
 
@@ -370,11 +379,17 @@ mod linux {
 
             queue
                 .roundtrip(&mut state)
-                .map_err(|e| format!("Wayland output roundtrip: {e}"))?;
+                .map_err(|source| WaylandBackendError::Dispatch {
+                    operation: "Wayland output roundtrip",
+                    source,
+                })?;
             if manager.is_some() && !state.done_seen {
                 queue
                     .roundtrip(&mut state)
-                    .map_err(|e| format!("Wayland output manager sync: {e}"))?;
+                    .map_err(|source| WaylandBackendError::Dispatch {
+                        operation: "Wayland output manager sync",
+                        source,
+                    })?;
             }
 
             let (cw, ch) = state.current_target_size();
@@ -420,12 +435,12 @@ mod linux {
             target_h: u32,
             refresh_mhz: i32,
             scale: f64,
-        ) -> Result<ConfigResult, String> {
+        ) -> Result<ConfigResult, WaylandBackendError> {
             let Some(manager) = self.manager.clone() else {
                 return Ok(ConfigResult::Succeeded);
             };
             let Some(target_idx) = self.state.target_head_index() else {
-                return Err("Wayland output manager has no active head".into());
+                return Err(WaylandBackendError::NoActiveHead);
             };
 
             let qh = self.queue.handle();
@@ -479,7 +494,10 @@ mod linux {
             while self.state.config_result == ConfigResult::Pending {
                 self.queue
                     .blocking_dispatch(&mut self.state)
-                    .map_err(|e| format!("Wayland output config dispatch: {e}"))?;
+                    .map_err(|source| WaylandBackendError::Dispatch {
+                        operation: "Wayland output config dispatch",
+                        source,
+                    })?;
             }
             let res = self.state.config_result;
             cfg.destroy();
@@ -490,6 +508,10 @@ mod linux {
 
     impl crate::backend::Resize for WaylandScreen {
         fn resize(&mut self, wish: DisplayWish) -> Result<(u32, u32), String> {
+            self.resize_typed(wish).map_err(|e| e.to_string())
+        }
+
+        fn resize_typed(&mut self, wish: DisplayWish) -> Result<(u32, u32), BackendError> {
             let _ = self.queue.dispatch_pending(&mut self.state);
             if self.manager.is_none() {
                 return Ok(self.state.current_target_size());
@@ -528,12 +550,8 @@ mod linux {
                     );
                     Ok(actual)
                 }
-                ConfigResult::Failed => {
-                    Err(format!("Wayland compositor rejected output mode {w}x{h}"))
-                }
-                ConfigResult::Cancelled => {
-                    Err("Wayland output configuration cancelled repeatedly".into())
-                }
+                ConfigResult::Failed => Err(WaylandBackendError::ModeRejected { w, h }.into()),
+                ConfigResult::Cancelled => Err(WaylandBackendError::Cancelled.into()),
                 ConfigResult::Pending => unreachable!(),
             }
         }
