@@ -191,6 +191,15 @@ actor StandInDaemon {
             desktop.commit(commit.text)
             await checkCommandLine()
 
+        case .deliver(let delivery):
+            // The stand-in has a single text field and no addressable windows or image sink.
+            guard delivery.target == nil, case .text(let text) = delivery.payload else { break }
+            desktop.commit(text)
+            if delivery.submit {
+                desktop.commit("\n")
+                await checkCommandLine()
+            }
+
         case .textDelete(let del):
             desktop.deleteBackward(del.beforeCount)
 
