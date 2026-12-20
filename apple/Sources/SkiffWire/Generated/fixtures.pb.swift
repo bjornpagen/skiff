@@ -899,7 +899,7 @@ nonisolated extension Skiff_Fixtures_WireCase: SwiftProtobuf.Message, SwiftProto
         var hadOneofValue = false
         if let current = self.input {
           hadOneofValue = true
-          if case .message(let m) = current {v = m}
+          if case .message(let m) = current {v = m; self.input = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1210,7 +1210,7 @@ nonisolated extension Skiff_Fixtures_SessionEvent: SwiftProtobuf.Message, SwiftP
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .down(let m) = current {v = m}
+          if case .down(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1231,7 +1231,7 @@ nonisolated extension Skiff_Fixtures_SessionEvent: SwiftProtobuf.Message, SwiftP
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .laneConnected(let m) = current {v = m}
+          if case .laneConnected(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1260,7 +1260,7 @@ nonisolated extension Skiff_Fixtures_SessionEvent: SwiftProtobuf.Message, SwiftP
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .frame(let m) = current {v = m}
+          if case .frame(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1305,7 +1305,7 @@ nonisolated extension Skiff_Fixtures_SessionEvent: SwiftProtobuf.Message, SwiftP
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .say(let m) = current {v = m}
+          if case .say(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1334,7 +1334,7 @@ nonisolated extension Skiff_Fixtures_SessionEvent: SwiftProtobuf.Message, SwiftP
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .close(let m) = current {v = m}
+          if case .close(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1474,7 +1474,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .connectLane(let m) = current {v = m}
+          if case .connectLane(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1487,7 +1487,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .attachLane(let m) = current {v = m}
+          if case .attachLane(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1500,7 +1500,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .send(let m) = current {v = m}
+          if case .send(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1513,7 +1513,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .decode(let m) = current {v = m}
+          if case .decode(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1526,7 +1526,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .play(let m) = current {v = m}
+          if case .play(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1539,7 +1539,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .audioStatus(let m) = current {v = m}
+          if case .audioStatus(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1552,7 +1552,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .micStatus(let m) = current {v = m}
+          if case .micStatus(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1565,7 +1565,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .cursor(let m) = current {v = m}
+          if case .cursor(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1578,7 +1578,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .selection(let m) = current {v = m}
+          if case .selection(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -1591,7 +1591,7 @@ nonisolated extension Skiff_Fixtures_SessionAction: SwiftProtobuf.Message, Swift
         var hadOneofValue = false
         if let current = self.`is` {
           hadOneofValue = true
-          if case .openTarget(let m) = current {v = m}
+          if case .openTarget(let m) = current {v = m; self.`is` = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {

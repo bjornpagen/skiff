@@ -177,10 +177,7 @@ pub(crate) struct X11DesktopHandles {
 
 /// Spawns the X11 desktop thread (cursor tracking + async two-way MIME clipboard sync +
 /// verified window origin resolution).
-pub fn spawn(
-    display: String,
-    desk: Arc<dyn DesktopSink>,
-) -> Result<X11DesktopHandles, String> {
+pub fn spawn(display: String, desk: Arc<dyn DesktopSink>) -> Result<X11DesktopHandles, String> {
     let (conn, n) = RustConnection::connect(Some(&display)).map_err(|e| e.to_string())?;
     let root = conn.setup().roots[n].root;
     conn.xfixes_query_version(5, 0)

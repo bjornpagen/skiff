@@ -6,19 +6,22 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROTO_DIR="$ROOT/proto"
 
-for bin in buf protoc-gen-buffa protoc-gen-buffa-packaging protoc-gen-swift; do
+for bin in buf protoc-gen-buffa protoc-gen-buffa-packaging swift; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "proto/generate: missing required tool '$bin' on PATH" >&2
     exit 1
   fi
 done
 
-if [ -x "$ROOT/node_modules/.bin/esbuild" ]; then
-  ESBUILD_BIN="$ROOT/node_modules/.bin/esbuild"
-elif command -v esbuild >/dev/null 2>&1; then
-  ESBUILD_BIN="$(command -v esbuild)"
-else
-  echo "proto/generate: missing esbuild (run pnpm install or install esbuild)" >&2
+# Generate with the same SwiftProtobuf revision the app compiles against.
+swift build --package-path "$ROOT/apple" --disable-automatic-resolution --product protoc-gen-swift -j 4
+SWIFT_BIN="$(swift build --package-path "$ROOT/apple" --disable-automatic-resolution --show-bin-path)"
+test -x "$SWIFT_BIN/protoc-gen-swift"
+export PATH="$SWIFT_BIN:$PATH"
+
+ESBUILD_BIN="$ROOT/node_modules/.bin/esbuild"
+if [ ! -x "$ESBUILD_BIN" ]; then
+  echo "proto/generate: missing locked esbuild (run pnpm install --frozen-lockfile)" >&2
   exit 1
 fi
 

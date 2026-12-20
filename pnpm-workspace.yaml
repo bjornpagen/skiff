@@ -1,0 +1,3 @@
+# Only this reviewed esbuild release may verify its platform executable during install.
+allowBuilds:
+  'esbuild@0.28.2': true

@@ -25,7 +25,7 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: brew install buf swift-protobuf esbuild
+      - run: brew install buf
       - uses: actions/cache@v4
         with:
           path: |
@@ -82,8 +82,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'shell.nix', '.github/workflows/ci.yml') }}
       - name: Format
         run: nix-shell --run 'cargo fmt --check'
       - name: Clippy
@@ -112,8 +111,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'shell.nix', '.github/workflows/ci.yml') }}
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -122,4 +120,4 @@ jobs:
         run: cargo test --locked
       - name: Test Swift
         working-directory: apple
-        run: swift test -j 4
+        run: swift test --disable-automatic-resolution -j 4

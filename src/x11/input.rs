@@ -473,14 +473,10 @@ impl Injector {
             {
                 break;
             }
-            if let Ok(prop_cookie) = self.conn.get_property(
-                false,
-                win,
-                AtomEnum::WM_CLASS,
-                AtomEnum::ANY,
-                0,
-                1024,
-            ) {
+            if let Ok(prop_cookie) =
+                self.conn
+                    .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, 1024)
+            {
                 if let Ok(prop) = prop_cookie.reply() {
                     if !prop.value.is_empty() {
                         return prop.value;
@@ -634,11 +630,8 @@ impl Injector {
             let deadline = Instant::now() + DELIVER_DESKTOP_TIMEOUT;
             let mut switched = false;
             loop {
-                if self.read_u32_property(
-                    self.root,
-                    self.ewmh.current_desktop,
-                    AtomEnum::CARDINAL,
-                ) == Some(target_desk)
+                if self.read_u32_property(self.root, self.ewmh.current_desktop, AtomEnum::CARDINAL)
+                    == Some(target_desk)
                 {
                     switched = true;
                     break;
@@ -712,7 +705,12 @@ impl Injector {
                 return;
             }
             focused_wid = Some(target_wid);
-        } else if let Some(reply) = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()) {
+        } else if let Some(reply) = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
             let focus_win = reply.focus;
             if focus_win != x11rb::NONE
                 && focus_win != u32::from(xproto::InputFocus::POINTER_ROOT)

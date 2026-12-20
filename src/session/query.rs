@@ -93,10 +93,7 @@ pub async fn answer(
                     let viewer_show = match resolved {
                         Some(resolved) => {
                             let token = desk.register_surface_target(resolved.native_id);
-                            let origin = resolved
-                                .title
-                                .as_deref()
-                                .and_then(sanitize_origin_title);
+                            let origin = resolved.title.as_deref().and_then(sanitize_origin_title);
                             SurfaceShow::new(show.into_url(), Some(token), origin)
                                 .expect("sanitized origin title always satisfies SurfaceShow")
                         }

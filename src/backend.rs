@@ -448,10 +448,7 @@ pub fn plan_paste_chord(chord: PasteChord, held: &HashSet<KeyUsage>) -> Vec<Chor
         });
         synthetic.push(KeyUsage::ControlLeft);
     }
-    if need_shift
-        && !held.contains(&KeyUsage::ShiftLeft)
-        && !held.contains(&KeyUsage::ShiftRight)
-    {
+    if need_shift && !held.contains(&KeyUsage::ShiftLeft) && !held.contains(&KeyUsage::ShiftRight) {
         steps.push(ChordStep {
             usage: KeyUsage::ShiftLeft,
             pressed: true,

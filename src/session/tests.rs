@@ -398,7 +398,10 @@ async fn queries_use_opening_and_answer_and_respect_single_seat() {
     let token = delivered.target().expect("opaque daemon reply token");
     assert_ne!(token.get(), 0x0240_0007, "raw native ID must never leak");
     assert_eq!(delivered.origin(), Some("agent-1 — bash"));
-    assert_eq!(desk.surface_targets().lock().lookup(token), Some(0x0240_0007));
+    assert_eq!(
+        desk.surface_targets().lock().lookup(token),
+        Some(0x0240_0007)
+    );
 
     let surface_dismiss = OpenTarget::Surface(SurfaceAction::Dismiss);
     assert_eq!(
@@ -640,10 +643,7 @@ async fn deliver_forwards_without_keyboard_enter() {
     settle().await;
 
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_text));
-    assert_eq!(
-        in_rx.try_recv().unwrap(),
-        DesktopInput::Deliver(d_targeted)
-    );
+    assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_targeted));
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::Deliver(d_png));
     assert!(!desk.is_empty());
 }

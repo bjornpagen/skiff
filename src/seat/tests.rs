@@ -717,7 +717,10 @@ async fn pending_surfaces_queue_dedup_cap_expire_dismiss_and_drain_on_join() {
 
     // Join drains all 8 in chronological FIFO order (oldest first, refreshed #3 last).
     let mut joined = desk.join_at(t0 + Duration::from_secs(120)).unwrap();
-    assert!(matches!(joined.control_rx.recv().await, Some(Down::Open(_))));
+    assert!(matches!(
+        joined.control_rx.recv().await,
+        Some(Down::Open(_))
+    ));
     let expected_order = [2usize, 4, 5, 6, 7, 8, 9, 3];
     for expected_n in expected_order {
         let Some(Down::OpenTarget(OpenTarget::Surface(SurfaceAction::Show(got)))) =

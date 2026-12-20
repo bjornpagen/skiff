@@ -3,14 +3,13 @@
 use super::{
     Answer, AudioChannels, AudioPacket, AudioStatus, Button, ButtonChange, ButtonState, Capability,
     Coding, ContactPose, ContinuousScroll, Cursor, CursorImage, Deliver, DeliverPayload,
-    DiscreteScroll, DisplayWish, Down,
-    Ended, Failure, Frame, FromPage, Holds, HoverPose, Key, KeyState, KeyUsage, KeyboardEnter,
-    LaneOpening, Lock, Open, OpenTarget, Opening, Point, PointerButtons, PointerEvent, PointerMove,
-    ProtocolError, RelayEnded, Representation, RepresentationPayload, Scroll, ScrollMove,
-    ScrollMovePhase, ScrollStop, Selection, StreamWish, SurfaceAction, SurfaceShow, TabletButton,
-    TabletButtonChange, TabletButtons, TabletFrame, TabletGesture, TabletPose, TabletPoses,
-    TabletProximityIn, TabletTool, TabletUpdate, TextCommit, TextDelete, ToPage, Told, Up, Url,
-    WatchState, WireMessage,
+    DiscreteScroll, DisplayWish, Down, Ended, Failure, Frame, FromPage, Holds, HoverPose, Key,
+    KeyState, KeyUsage, KeyboardEnter, LaneOpening, Lock, Open, OpenTarget, Opening, Point,
+    PointerButtons, PointerEvent, PointerMove, ProtocolError, RelayEnded, Representation,
+    RepresentationPayload, Scroll, ScrollMove, ScrollMovePhase, ScrollStop, Selection, StreamWish,
+    SurfaceAction, SurfaceShow, TabletButton, TabletButtonChange, TabletButtons, TabletFrame,
+    TabletGesture, TabletPose, TabletPoses, TabletProximityIn, TabletTool, TabletUpdate,
+    TextCommit, TextDelete, ToPage, Told, Up, Url, WatchState, WireMessage,
 };
 use crate::proto::skiff as pb;
 use crate::proto::skiff::__buffa::oneof;

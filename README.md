@@ -165,9 +165,11 @@ The limit is 16 MiB of UTF-8 text without NUL characters.
 
 ## Codegen & verification
 
-Schema changes are regenerated with `./proto/generate` (requires `buf`,
-`protoc-gen-buffa`, `protoc-gen-buffa-packaging`, `protoc-gen-swift`, `esbuild`, and
-`pnpm install`) and checked for drift with `./proto/check`.
+Run `pnpm install --frozen-lockfile` and install Buf, Swift, `protoc-gen-buffa`
+and `protoc-gen-buffa-packaging` (both at 0.9.2). Run `./proto/generate` after
+a schema change and `./proto/check` to check for drift. The generator builds
+`protoc-gen-swift` from the revision in `apple/Package.resolved` and uses
+the workspace's locked esbuild binary.
 
 ```sh
 # 1. Protocol lint + zero-drift codegen check

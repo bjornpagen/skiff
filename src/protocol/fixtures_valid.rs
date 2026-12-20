@@ -721,7 +721,9 @@ pub(super) fn build_valid_cases() -> Vec<fpb::WireCase> {
     v.push(valid_roundtrip(
         "valid/up/up_deliver_png_no_submit",
         K::MESSAGE_KIND_UP,
-        &Up::Deliver(Deliver::png(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], false).unwrap()),
+        &Up::Deliver(
+            Deliver::png(vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], false).unwrap(),
+        ),
     ));
 
     // --- LaneOpening & Frame ---

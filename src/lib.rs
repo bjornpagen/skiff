@@ -406,11 +406,16 @@ async fn serve(runtime: session::Runtime, desktop: env::Desktop) {
         #[cfg(target_os = "linux")]
         env::Desktop::X11 { display } => {
             log::info!("starting X11 backend on {display}");
-            let b = x11::open(display, runtime.keymap(), desk.clone(), desk.surface_targets())
-                .unwrap_or_else(|e| {
-                    log::error!("X11 backend init failed: {e}");
-                    logging::exit(1)
-                });
+            let b = x11::open(
+                display,
+                runtime.keymap(),
+                desk.clone(),
+                desk.surface_targets(),
+            )
+            .unwrap_or_else(|e| {
+                log::error!("X11 backend init failed: {e}");
+                logging::exit(1)
+            });
             start_backend(
                 &desk,
                 vcfg,
@@ -615,12 +620,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse_open(&[
-                "--surface",
-                "--window",
-                "0x2400007",
-                "https://example.com"
-            ]),
+            parse_open(&["--surface", "--window", "0x2400007", "https://example.com"]),
             Ok((
                 std::path::PathBuf::from("/run/skiff"),
                 OpenRequest::SurfaceShow {
