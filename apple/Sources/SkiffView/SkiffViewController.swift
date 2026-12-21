@@ -1,5 +1,19 @@
+import Foundation
+#if canImport(CoreGraphics)
+    import CoreGraphics
+#endif
+
+/// The safe area is in the container's coordinates. A split desktop or an already
+/// inset host may cover only part of the window. Leave the bottom edge to the
+/// screen's keyboard layout guide, which extends to the bottom when hidden.
+func desktopFrame(in bounds: CGRect, safeArea: CGRect) -> CGRect {
+    let visible = bounds.intersection(safeArea)
+    guard !visible.isEmpty else { return .zero }
+    return CGRect(
+        x: visible.minX, y: visible.minY, width: visible.width, height: bounds.maxY - visible.minY)
+}
+
 #if canImport(UIKit)
-    import Foundation
     import Skiff
     import SkiffVideoToolbox
     import SkiffWire
@@ -23,7 +37,25 @@
         }
 
         public override func loadView() {
-            view = screen
+            let container = UIView()
+            container.backgroundColor = .black
+            screen.clipsToBounds = true
+            container.addSubview(screen)
+            view = container
+        }
+
+        public override func viewWillLayoutSubviews() {
+            super.viewWillLayoutSubviews()
+            // SwiftUI can ignore the safe area. Use this screen's own window,
+            // including when the drawer leaves the desktop only part of it.
+            var safe = view.bounds.inset(by: view.safeAreaInsets)
+            if let window = view.window {
+                let windowSafe = window.bounds.inset(by: window.safeAreaInsets)
+                safe = safe.intersection(view.convert(windowSafe, from: window))
+            }
+            // Keep DisplayWish, pointer coordinates and the live or dimmed
+            // picture in the same local coordinate space.
+            screen.frame = desktopFrame(in: view.bounds, safeArea: safe)
         }
 
         /// Attaches a session to the lifetime screen (no-op if `attachment.id` is already active).

@@ -107,6 +107,11 @@
                 equalTo: layoutMarginsGuide.bottomAnchor)
             resting.priority = .defaultHigh
 
+            // Before window attachment the hidden keyboard guide can start
+            // below the view. Keep the picture and display request in bounds.
+            let aboveKeyboard = room.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor)
+            aboveKeyboard.priority = UILayoutPriority(999)
+
             let writeBarPreferredWidth = writeBar.widthAnchor.constraint(
                 equalToConstant: WriteBar.maxWidth)
             writeBarPreferredWidth.priority = .defaultHigh
@@ -122,7 +127,8 @@
                 room.topAnchor.constraint(equalTo: topAnchor),
                 room.leadingAnchor.constraint(equalTo: leadingAnchor),
                 room.trailingAnchor.constraint(equalTo: trailingAnchor),
-                room.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+                room.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
+                aboveKeyboard,
                 controlStack.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
                 controlStack.bottomAnchor.constraint(
                     lessThanOrEqualTo: layoutMarginsGuide.bottomAnchor),

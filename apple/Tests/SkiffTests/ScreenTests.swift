@@ -5,12 +5,43 @@ import Testing
 #if canImport(CoreGraphics)
     import CoreGraphics
 #endif
+#if canImport(UIKit)
+    import UIKit
+#endif
 
 @testable import Skiff
 @testable import SkiffView
 @testable import SkiffWire
 
 @Suite struct ScreenTests {
+    @Test func desktopClearsHousingButKeepsTheBottomForTheKeyboardGuide() throws {
+        let portrait = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let safe = CGRect(x: 0, y: 59, width: 393, height: 759)
+        let frame = desktopFrame(in: portrait, safeArea: safe)
+        #expect(frame == CGRect(x: 0, y: 59, width: 393, height: 793))
+        let size = WindowSize(width: frame.width, height: frame.height)
+        let wish = DisplayTarget.wish(for: size, scale: 3)
+        #expect(wish == (try DisplayWish(width: 1179, height: 2379, scale120: 360)))
+
+        let tablet = CGRect(x: 0, y: 0, width: 1194, height: 834)
+        #expect(desktopFrame(in: tablet, safeArea: tablet) == tablet)
+        #expect(desktopFrame(in: tablet, safeArea: .null) == .zero)
+    }
+
+    @Test func desktopOnlyInsetsSidesThatOverlapTheHousing() {
+        let landscape = CGRect(x: 0, y: 0, width: 852, height: 393)
+        let safe = CGRect(x: 59, y: 0, width: 734, height: 372)
+        let full = desktopFrame(in: landscape, safeArea: safe)
+        #expect(full == CGRect(x: 59, y: 0, width: 734, height: 393))
+
+        // Opening the drawer narrows the desktop from the right. An already
+        // inset host sees the same window safe area in its own coordinates.
+        let split = CGRect(x: 0, y: 0, width: 500, height: 393)
+        let left = desktopFrame(in: split, safeArea: safe)
+        #expect(left == CGRect(x: 59, y: 0, width: 441, height: 393))
+        #expect(desktopFrame(in: split, safeArea: safe.offsetBy(dx: -59, dy: 0)) == split)
+    }
+
     @Test func fitSnapsHeightToWholeDisplayPixelsAndCentersSurface() throws {
         var rng = Xorshift(0x9E37_79B9_7F4A_7C15)
         for _ in 0..<1000 {
@@ -444,6 +475,39 @@ import Testing
         #expect(controller.deliverPNG(png, submit: true, target: 88))
         #expect(recordedPNG?.0 == png && recordedPNG?.1 == true && recordedPNG?.2 == 88)
     }
+
+    #if canImport(UIKit)
+        @MainActor
+        @Test func dimmedPictureUsesTheSameScreenAcrossResizeAndReconnect() throws {
+            let controller = SkiffViewController()
+            let host = try #require(controller.view)
+            host.frame = CGRect(x: 0, y: 0, width: 734, height: 393)
+            host.layoutIfNeeded()
+            let screen = try #require(host.subviews.compactMap { $0 as? ScreenView }.first)
+            #expect(screen.room.layoutFrame == host.bounds)
+            let desk = try Desk(width: 1468, height: 786)
+            screen.showing.receiveFrame(desk)
+            screen.lay()
+            screen.mark()
+            let live = screen.pictureLayer.frame
+            #expect(live == screen.bounds)
+
+            screen.rest()
+            screen.mark()
+            #expect(screen.pictureLayer.frame == live)
+            #expect(screen.pictureLayer.opacity == ScreenView.dimmedOpacity)
+
+            host.frame.size.width = 441
+            host.layoutIfNeeded()
+            let dimmed = screen.pictureLayer.frame
+            #expect(dimmed != live)
+            screen.showing.receiveFrame(desk)
+            screen.lay()
+            screen.mark()
+            #expect(screen.pictureLayer.frame == dimmed)
+            #expect(screen.pictureLayer.opacity == 1)
+        }
+    #endif
 
     #if canImport(AppKit) && !canImport(UIKit)
         @MainActor
