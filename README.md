@@ -200,7 +200,17 @@ On iOS hardware, both apps link the Rust session machine and the same canonical 
 parser that the daemon uses. The Xcode projects run `apple/build-session`. The repository
 toolchain and its `aarch64-apple-ios` target must already be installed. The script runs the
 local compiler directly, checks the Swift tags and rejects unresolved runtime symbols.
-Regenerate existing Xcode projects after changing the build phases.
+Regenerate existing Xcode projects after changing the build phases. Both projects need
+the Rust phase before compilation and the archive in the device-only linker flags.
+
+Run `apple/build-session --preflight` to check the local device inputs before an Xcode
+build. It looks for the compiler and nonempty iOS `core` and `compiler_builtins` libraries
+without compiling or downloading anything. A device build still needs to verify the
+toolchain and link the archive. For an offline cross-check set `SKIFF_VIEWER_RUSTC`
+to an installed compiler's absolute path. If using separately built target libraries,
+set `SKIFF_VIEWER_RLIBS` to the directory containing the matching `libcore.rlib` and
+`libcompiler_builtins.rlib`. Use the same overrides for the check and build.
+`sh apple/Tests/build-session.sh` exercises the input checks with local fixtures.
 
 Other iOS device apps using the Swift package must link the archive in their final app
 target as well. From the checkout, run `apple/build-session "$DERIVED_FILE_DIR/libskiff_viewer.a"`
