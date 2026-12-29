@@ -59,7 +59,7 @@ private enum Build {
         }
         guard
             let folder = FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: group)
+                forSecurityApplicationGroupIdentifier: group)?.appendingPathComponent("dg", isDirectory: true)
         else {
             self = .lacks("It is not signed for its app group's folder.")
             return
