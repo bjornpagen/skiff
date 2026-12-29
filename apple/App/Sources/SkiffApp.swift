@@ -95,6 +95,8 @@ private struct DeskView: View {
     @State private var connection = Connection<SocketTransport>.asleep
     @State private var screenController: SkiffScreenController
     @State private var surface: SurfaceState
+    @State private var mountTask: Task<Void, Never>?
+    @State private var mounting = false
     @State private var graceTask: Task<Void, Never>?
     @State private var reconnectTask: Task<Void, Never>?
     @State private var connectTask: Task<Void, Never>?
@@ -139,6 +141,11 @@ private struct DeskView: View {
             onEnd: { end in happen(.ended(id, end)) })
     }
 
+    private var screenID: String {
+        if case .on(_, _, .live) = connection { return "skiff.desktop.live" }
+        return "skiff.desktop.waiting"
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
@@ -150,6 +157,7 @@ private struct DeskView: View {
                 // is never dismantled or recreated. Keeps the last frame natively dimmed while
                 // reconnecting.
                 SkiffScreen(session: activeSession, controller: screenController)
+                    .accessibilityIdentifier(screenID)
                     .frame(width: desktopWidth, height: size.height)
                     .transaction { $0.animation = nil }
 
@@ -176,6 +184,7 @@ private struct DeskView: View {
                     audioEnabled: Self.audioEnabled,
                     micEnabled: Self.micEnabled)
             case .background:
+                cancelMount()
                 beginBackgroundGrace()
             case .inactive:
                 break
@@ -213,7 +222,9 @@ private struct DeskView: View {
     }
 
     @ViewBuilder private var connectionOverlay: some View {
-        if let fault = connection.prolongedTransientFault {
+        if mounting && connection.needsMount {
+            Reaching()
+        } else if let fault = connection.prolongedTransientFault {
             transientNotice(fault)
         } else {
             switch connection {
@@ -283,7 +294,45 @@ private struct DeskView: View {
         }
     }
 
+    private func cancelMount() {
+        mountTask?.cancel()
+        mountTask = nil
+        mounting = false
+    }
+
+    // The extension can wake after the view, and publication can beat the
+    // directory observer. Bound both races to one foreground recovery.
+    private func requestMountIfNeeded() {
+        guard phase == .active, connection.needsMount, mountTask == nil else { return }
+        mounting = true
+        mountTask = Task { @MainActor in
+            for delay in [0, 350, 1500, 4000] {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard !Task.isCancelled else { return }
+                guard phase == .active, connection.needsMount else { break }
+                MountRequest.send(in: folder)
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                guard phase == .active else { break }
+                if case .stuck = connection, connection.needsMount { happen(.asked) }
+            }
+            if !Task.isCancelled { mounting = false }
+        }
+    }
+
+    private func retry() {
+        cancelMount()
+        happen(.asked)
+    }
+
     private func happen(_ event: Connection<SocketTransport>.Event) {
+        if case .front = event { cancelMount() }
+        defer {
+            switch connection {
+            case .asleep, .resting, .on(_, _, .live): cancelMount()
+            default: requestMountIfNeeded()
+            }
+        }
         var effect = connection.step(event)
         while true {
             switch connection {
@@ -349,7 +398,7 @@ private struct DeskView: View {
             retrying: true
         ) {
             HStack(spacing: 12) {
-                Button("Try again") { happen(.asked) }.buttonStyle(.glassProminent)
+                Button("Try again") { retry() }.buttonStyle(.glassProminent)
                 if let mounter {
                     Button("Open the mounting app") { open(mounter) }.buttonStyle(.glass)
                 }
@@ -368,11 +417,11 @@ private struct DeskView: View {
             ) { mend("Look again") }
         case .unreadable(let why):
             Notice(title: "The desktops' folder cannot be read.", cause: why) {
-                Button("Look again") { happen(.asked) }.buttonStyle(.glassProminent)
+                Button("Look again") { retry() }.buttonStyle(.glassProminent)
             }
         case .broken(let mount, let end):
             Notice(title: end.headline(of: mount), cause: "\(end)") {
-                Button("Connect again") { happen(.asked) }.buttonStyle(.glassProminent)
+                Button("Connect again") { retry() }.buttonStyle(.glassProminent)
             }
         }
     }
@@ -381,10 +430,10 @@ private struct DeskView: View {
         if let mounter {
             HStack(spacing: 12) {
                 Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
-                Button(again) { happen(.asked) }.buttonStyle(.glass)
+                Button(again) { retry() }.buttonStyle(.glass)
             }
         } else {
-            Button(again) { happen(.asked) }.buttonStyle(.glassProminent)
+            Button(again) { retry() }.buttonStyle(.glassProminent)
         }
     }
 

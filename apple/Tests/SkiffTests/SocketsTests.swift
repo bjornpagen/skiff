@@ -189,3 +189,20 @@ private func read(_ count: Int, of stream: UnixStream) async -> Data {
             Mounts(in: ["a.skiff", "a.skiff-lane", "b.skiff", "b.skiff-lane"]) == .multiple)
     }
 }
+
+@Test func mountRequestUsesOnlyTheProvidersPrivateFile() throws {
+    let dir = try Folder()
+    let path = dir.path + "/desktop.request"
+    #expect(chmod(dir.path, 0o700) == 0)
+    #expect(!MountRequest.send(in: dir.path))
+    #expect(try dir.listing.isEmpty)
+    let fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0o600)
+    defer { close(fd) }
+    try #require(fd >= 0)
+    #expect(MountRequest.send(in: dir.path))
+    #expect(MountRequest.send(in: dir.path))
+    #expect(lseek(fd, 0, SEEK_END) == 1)
+    #expect(unlink(path) == 0)
+    #expect(symlink("/dev/null", path) == 0)
+    #expect(!MountRequest.send(in: dir.path))
+}

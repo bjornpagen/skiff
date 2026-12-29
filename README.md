@@ -227,7 +227,11 @@ and kept out of version control:
   `apple/build-release` from this checkout for the M5 iPad. The app and its Swift packages use speed optimization and whole-module compilation. Rust and native code use level 3. For interactive development, run `cd apple/App && xcodegen && open Skiff.xcodeproj`. Uses a single lifetime `ScreenView`,
   off-main-thread `AVSampleBufferVideoRenderer`, zero-copy `CMBlockBuffer`, native
   `AudioToolbox` Opus audio & mic, Apple Pencil Pro 240 Hz `Up::Tablet` streaming, and
-  `SkiffSockets` Unix socket mounts.
+  `SkiffSockets` Unix socket mounts. If the pair disappears during a
+  background stay, the foreground viewer can request it again through
+  the mounting app’s existing private `dg/desktop.request` file. The mounting
+  app observes writes and chooses the desktop. The viewer writes a constant
+  byte, briefly retries around wake, and never creates a grant or starts a VPN.
 - **Smoke (`apple/Smoke`)**: Run `cd apple/Smoke && xcodegen && open Smoke.xcodeproj` to
   decode `apple/Fixtures/av1.binpb` on-device via VideoToolbox or exercise the stand-in
   desktop.

@@ -250,3 +250,28 @@ private struct World {
         #expect(world.hold.heldSession == nil)
     }
 }
+
+@Test func foregroundRecoversOnlyAMissingOrStaleMount() {
+    typealias State = Connection<Fake>
+    let mount = Mount(name: "1")
+    var state = State.on(mount, Fake(id: 1), .live)
+    #expect(state.step(.enteredBackground) == .nothing)
+    #expect(!state.needsMount)
+    #expect(state.step(.background) == .nothing)
+    #expect(!state.needsMount)
+    #expect(state.step(.front) == .look)
+    #expect(state.step(.looked(.none)) == .nothing)
+    #expect(state.needsMount)
+    #expect(state.step(.asked) == .look)
+    #expect(state.step(.looked(.one(mount))) == .connect(mount))
+    #expect(state.step(.refused(mount, "stale")) == .wait(milliseconds: 250))
+    #expect(state.needsMount)
+    #expect(state.step(.retry) == .look)
+    #expect(state.step(.looked(.one(mount))) == .connect(mount))
+    #expect(state.step(.opened(mount, Fake(id: 2))) == .nothing)
+    #expect(state.step(.live(2)) == .nothing)
+    #expect(!state.needsMount)
+    #expect(!State.stuck(.multiple).needsMount)
+    #expect(!State.stuck(.broken(mount, .displaced)).needsMount)
+    #expect(!State.stuck(.broken(mount, .mismatch)).needsMount)
+}
