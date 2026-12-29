@@ -49,9 +49,15 @@ targets:
         PRODUCT_NAME: Skiff
         PRODUCT_MODULE_NAME: SkiffApp
         SWIFT_VERSION: "6.0"
-        TARGETED_DEVICE_FAMILY: "1,2"
+        TARGETED_DEVICE_FAMILY: "2"
+        "ARCHS[sdk=iphoneos*]": arm64
+        "OTHER_SWIFT_FLAGS[sdk=iphoneos*]": "$(inherited) -target-cpu apple-m5"
+        "OTHER_CFLAGS[sdk=iphoneos*]": "$(inherited) -mcpu=apple-m5"
+        SWIFT_COMPILATION_MODE: wholemodule
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        GCC_OPTIMIZATION_LEVEL: "3"
         MARKETING_VERSION: "1"
-        CURRENT_PROJECT_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "3"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: Skiff.entitlements
         INFOPLIST_FILE: Info.plist

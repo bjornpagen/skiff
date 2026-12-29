@@ -1,0 +1,14 @@
+#!/bin/sh
+# Apply the device settings to every Swift package in the viewer as well as
+# the app target. Xcode project settings alone do not reach Swift packages.
+set -eu
+cd "$(dirname "$0")/App"
+../build-session --preflight
+xcodegen generate
+exec xcodebuild -project Skiff.xcodeproj -scheme SkiffApp -configuration Release \
+  -destination 'generic/platform=iOS' -skipPackageUpdates \
+  'OTHER_SWIFT_FLAGS=$(inherited) -target-cpu apple-m5' \
+  'OTHER_CFLAGS=$(inherited) -mcpu=apple-m5' \
+  'OTHER_CPLUSPLUSFLAGS=$(inherited) -mcpu=apple-m5' \
+  ARCHS=arm64 SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule \
+  GCC_OPTIMIZATION_LEVEL=3 "$@" build

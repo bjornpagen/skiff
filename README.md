@@ -224,7 +224,7 @@ and kept out of version control:
 
 - **App (`apple/App`)**: Create `apple/App/Local.xcconfig` defining `DEVELOPMENT_TEAM`,
   `PRODUCT_BUNDLE_IDENTIFIER`, `SKIFF_APP_GROUP`, and optionally `SKIFF_MOUNTER_URL`, then run
-  `cd apple/App && xcodegen && open Skiff.xcodeproj`. Uses a single lifetime `ScreenView`,
+  `apple/build-release` from this checkout for the M5 iPad. The app and its Swift packages use speed optimization and whole-module compilation. Rust and native code use level 3. For interactive development, run `cd apple/App && xcodegen && open Skiff.xcodeproj`. Uses a single lifetime `ScreenView`,
   off-main-thread `AVSampleBufferVideoRenderer`, zero-copy `CMBlockBuffer`, native
   `AudioToolbox` Opus audio & mic, Apple Pencil Pro 240 Hz `Up::Tablet` streaming, and
   `SkiffSockets` Unix socket mounts.

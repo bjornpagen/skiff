@@ -53,7 +53,7 @@ work=$(mktemp -d "${TEMP_DIR:-${TMPDIR:-/tmp}}/skiff-viewer.XXXXXXXX")
 trap 'rm -f "$work/session.o" "$work/check" "$work/viewer.a"; rmdir "$work"' EXIT
 "$rustc" --edition=2021 src/viewer/generate.rs -o "$work/check"
 "$work/check" --check-apple
-"$rustc" "$@" --edition=2021 --crate-type=lib --emit=obj -Cpanic=abort -O \
+"$rustc" "$@" --edition=2021 --crate-type=lib --emit=obj -Cpanic=abort -Copt-level=3 -Ctarget-cpu=apple-m5 \
     src/viewer/native.rs -o "$work/session.o"
 undefined=$(xcrun nm -u "$work/session.o")
 if [ -n "$undefined" ]; then echo "Unresolved viewer symbols: $undefined" >&2; exit 1; fi

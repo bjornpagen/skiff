@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "SkiffSockets", targets: ["SkiffSockets"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-protobuf.git", revision: "07bb78f7b1c7f2a6fd816f83bdf2bfd4f41ac465"),
+        .package(url: "https://github.com/apple/swift-protobuf.git", revision: "d872f9c7082449ce9319f7c427afc411422be4de"),
     ],
     targets: [
         .systemLibrary(name: "SkiffNative"),
