@@ -258,6 +258,16 @@ private actor FakeViewer: Viewer {
         let f1 = try Frame(version: 1, coding: .key, pipeUs: 250, av1: Data([0x12, 0x00, 0x01]))
         await lane.feed(.data(try f1.encodeFramed()))
         #expect(await decoder.handed.next() == f1)
+
+        // Keep the old decoder blocked. Both rotations must reach control before its first Took,
+        // and the duplicate layout between them must not trigger another write.
+        let portrait = try DisplayWish(width: wish.height, height: wish.width, scale120: 240)
+        inputs.yield(.display(portrait))
+        inputs.yield(.display(portrait))
+        inputs.yield(.display(wish))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(portrait))
+        #expect(try Up.decode(await transport.far.takeFramedMessage()) == .display(wish))
+
         await decoder.verdicts.put(.shown)
         #expect(try Up.decode(await transport.far.takeFramedMessage()) == .took(1))
 
@@ -286,6 +296,76 @@ private actor FakeViewer: Viewer {
         #expect(await transport.far.closed)
         #expect(await lane.closed)
         #expect(await decoder.configured == [open.codec])
+    }
+
+    @Test func displayTraceRequiresMatchingKeyAndAcknowledgement() throws {
+        let clip = try decodeFixtureProto(
+            Skiff_Fixtures_Av1Clip.self, from: try loadFixture("av1.binpb"))
+        let sample = try #require(clip.streams.first)
+        let key = try Frame(version: 1, coding: .key, pipeUs: 0, av1: sample.key)
+        let delta = try Frame(version: 2, coding: .delta, pipeUs: 0, av1: sample.delta)
+        // The server aligns width down to a multiple of eight and height to a multiple of two.
+        let a = try DisplayWish(width: sample.width + 7, height: sample.height + 1, scale120: 240)
+        let b = try DisplayWish(width: sample.width + 8, height: sample.height, scale120: 240)
+        var trace = Driver.DisplayTrace.idle
+        trace.sent(b, began: .now, decodeInFlight: false)
+        let before = trace
+        trace.handing(key)
+        #expect(trace == before)
+        trace.sent(a, began: .now, decodeInFlight: false)
+        let pending = trace
+        trace.handing(delta)
+        #expect(trace == pending)
+        trace.handing(key)
+        guard case .decoding(let request, .matching, _) = trace else {
+            Issue.record("the first aligned key was missed")
+            return
+        }
+        #expect(request.wish == a)
+        trace.lost()
+        #expect(trace == pending)
+        trace.handing(key)
+
+        // A → B → A while the old A is still held. Its completion cannot finish the new A.
+        trace.sent(b, began: .now, decodeInFlight: true)
+        trace.sent(a, began: .now, decodeInFlight: true)
+        guard case .decoding(let replacement, .previous, _) = trace else {
+            Issue.record("the previous decode should be pending")
+            return
+        }
+        trace.decoded(actions: [.send(.took(1))])
+        trace.acknowledged()
+        #expect(trace == .waiting(replacement))
+        trace.handing(key)
+        trace.decoded(actions: [.send(.took(1))])
+        guard case .acknowledging = trace else {
+            Issue.record("the matching decode must wait for the control write")
+            return
+        }
+        trace.acknowledged()
+        #expect(trace == .idle)
+        trace.sent(a, began: .now, decodeInFlight: false)
+        trace.handing(key)
+        trace.decoded(actions: [.connectLane])
+        #expect(trace == .idle)
+        trace.sent(b, began: .now, decodeInFlight: true)
+        trace.close()
+        trace.decoded(actions: [.send(.took(1))])
+        trace.acknowledged()
+        #expect(trace == .idle)
+    }
+
+    @Test func terminalTagsNeverContainStreamOrDecoderDetails() {
+        let detail = "private details"
+        let failures: [End] = [
+            .refused(detail), .controlEnded(detail), .laneRefused(detail),
+            .laneUnattached(detail), .laneEnded(detail), .decoder(detail),
+            .controlMalformed(.outOfRange(detail)), .laneMalformed(.outOfRange(detail)),
+        ]
+        for failure in failures {
+            #expect(!failure.tag.rawValue.contains(detail))
+            #expect(failure.code.hasPrefix(failure.tag.rawValue + ":"))
+        }
     }
 
     @Test func driverWaitsForDecoderConfigureBeforeDecodingFramesButForwardsControl() async throws {

@@ -59,7 +59,13 @@ impl Desk {
         let mut seat = self.seat.lock();
         match &mut *seat {
             Seat::Empty(_) => Part::Skipped,
-            Seat::Taken(s) => s.link.plan(gate, head, next_ver),
+            Seat::Taken(s) => {
+                let part = s.link.plan(gate, head, next_ver);
+                if part == Part::Starts {
+                    s.resize.planned(next_ver);
+                }
+                part
+            }
         }
     }
 
@@ -93,6 +99,7 @@ impl Desk {
             let mut seat = self.seat.lock();
             match seat.matching(token) {
                 Some(s) => s.link.commit_encoded_frame(
+                    &mut s.resize,
                     &lane_arc,
                     version,
                     coding,
@@ -118,6 +125,8 @@ impl Desk {
         let mut seat = self.seat.lock();
         if let Seat::Taken(s) = &mut *seat {
             s.link.restart();
+            s.resize
+                .rebuilt(s.link.look(Instant::now()).map(|(_, gate)| gate));
         }
     }
 

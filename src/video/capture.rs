@@ -11,7 +11,7 @@ use super::{VideoConfig, VideoError, FRAMERATE};
 use crate::av1;
 pub use crate::backend::{Capture, CaptureFactory, EventSource, Resize};
 use crate::protocol::DisplayWish;
-use crate::seat::{wait_slice, Chain, Desk};
+use crate::seat::{resize::Mode, wait_slice, Chain, Desk};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -76,11 +76,15 @@ impl<B> Slots<B> {
     }
 }
 
-/// Applies a viewer's [`DisplayWish`] to `screen`; returns `true` iff the desktop's actual
-/// pixel dimensions changed (requiring a stream rebuild).
-pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32, u32)) -> bool {
+/// Apply the requested mode and distinguish no change from a backend error.
+pub(super) fn apply_mode(
+    screen: &mut impl Resize,
+    wish: DisplayWish,
+    streamed: (u32, u32),
+) -> Mode {
     match screen.resize_typed(wish) {
-        Ok(size) => size != streamed,
+        Ok(size) if size != streamed => Mode::Rebuild,
+        Ok(_) => Mode::Unchanged,
         Err(e) => {
             log::warn!(
                 "resize wish {}x{}@{}/120 failed: {e}",
@@ -88,7 +92,7 @@ pub fn rebuilds_for(screen: &mut impl Resize, wish: DisplayWish, streamed: (u32,
                 wish.height(),
                 wish.scale_120()
             );
-            false
+            Mode::Failed
         }
     }
 }
@@ -221,8 +225,11 @@ pub(crate) fn capture_loop(
         if cap.needs_rebuild() {
             return Ok(());
         }
-        if let Some(wish) = desk.resize_req.lock().take() {
-            if rebuilds_for(screen, wish, cap.size()) {
+        if let Some(request) = desk.begin_resize() {
+            let mode = apply_mode(screen, request.wish, cap.size());
+            let rebuild = mode == Mode::Rebuild;
+            desk.applied_resize(request, mode);
+            if rebuild {
                 return Ok(());
             }
         }

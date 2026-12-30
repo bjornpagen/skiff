@@ -472,7 +472,7 @@ async fn audio_and_mic_commands_travel_on_control_stream() {
         AudioCommand::MicPacket(_, _)
     ));
     assert_eq!(
-        *desk.resize_req.lock(),
+        desk.begin_resize().map(|request| request.wish),
         Some(DisplayWish::new(2388, 1668, 240).unwrap())
     );
 }

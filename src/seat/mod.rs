@@ -9,6 +9,7 @@ pub mod desk;
 mod desk_media;
 pub mod input_state;
 pub mod link;
+pub(crate) mod resize;
 #[allow(clippy::module_inception)]
 pub mod seat;
 pub mod session;

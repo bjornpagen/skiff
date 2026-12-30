@@ -1,5 +1,6 @@
 import Foundation
 import SkiffWire
+import os
 
 /// Runs a `Session` over `Transport`, `VideoDecoder`, `AudioOutput`, and `Viewer`.
 ///
@@ -7,9 +8,13 @@ import SkiffWire
 /// control-stream events via `Mailbox`, and guarantees `VideoDecoder.configure(codec:)`
 /// completes before any frame is handed to `VideoDecoder.decode(_:)`.
 public enum Driver {
+    private enum ControlStage: String, Sendable {
+        case read, write, encode
+    }
+
     private enum Mail: Sendable {
         case controlMessage(Data)
-        case controlEnded(String)
+        case controlEnded(ControlStage, String)
         case controlMalformed(ProtocolError)
         case laneConnected(any ByteStream)
         case laneRefused(String)
@@ -51,6 +56,8 @@ public enum Driver {
         wantsAudio: Bool,
         inputs: some AsyncSequence<SessionInput, Never> & Sendable
     ) async -> End {
+        let began = ContinuousClock.now
+        log.notice("session started")
         let mail = Mailbox<Mail>()
         let control = transport.control
         let controlReader = MessageReader(stream: control)
@@ -66,6 +73,7 @@ public enum Driver {
             var lane: OpenLane?
             var decoderReady = false
             var displaySync = DisplaySync.waitingForOpen(initialDisplay)
+            var display = DisplayTrace.idle
 
             var session = Session.begin(watch: watch, audio: wantsAudio)
             var actions: [Action] = []
@@ -77,7 +85,7 @@ public enum Driver {
                 group.addTask {
                     switch await controlReader.next() {
                     case .message(let payload): mail.put(.controlMessage(payload), from: .control)
-                    case .ended(let how): mail.put(.controlEnded(how), from: .control)
+                    case .ended(let how): mail.put(.controlEnded(.read, how), from: .control)
                     case .malformed(let error): mail.put(.controlMalformed(error), from: .control)
                     }
                 }
@@ -100,6 +108,10 @@ public enum Driver {
             }
 
             func finish(_ end: End) async -> End {
+                log.notice(
+                    "session end \(end.tag.rawValue, privacy: .public) elapsed_ms=\(milliseconds(since: began), privacy: .public)"
+                )
+                display.close()
                 if let activeLane = lane { await activeLane.stream.close() }
                 await control.close()
                 group.cancelAll()
@@ -108,11 +120,20 @@ public enum Driver {
 
             func writeControl(_ up: Up) async {
                 do {
-                    try await control.write(try up.encodeFramed())
+                    let data = try up.encodeFramed()
+                    switch up {
+                    case .display(let wish):
+                        let start = ContinuousClock.now
+                        try await control.write(data)
+                        display.sent(wish, began: start, decodeInFlight: session.decodeInFlight)
+                    default:
+                        try await control.write(data)
+                        if case .took = up { display.acknowledged() }
+                    }
                 } catch let error as StreamFault {
-                    mail.put(.controlEnded("writing: \(error.why)"), from: .control)
+                    mail.put(.controlEnded(.write, "writing: \(error.why)"), from: .control)
                 } catch {
-                    mail.put(.controlEnded("encoding: \(error)"), from: .control)
+                    mail.put(.controlEnded(.encode, "encoding: \(error)"), from: .control)
                 }
             }
 
@@ -133,6 +154,7 @@ public enum Driver {
                 for action in actions {
                     switch action {
                     case .opened(let open):
+                        log.notice("session opened")
                         group.addTask {
                             do throws(DecoderFault) {
                                 try await video.configure(codec: open.codec)
@@ -144,6 +166,7 @@ public enum Driver {
                         await viewer.opened(open)
 
                     case .connectLane:
+                        log.notice("lane opening")
                         if let old = lane {
                             await old.stream.close()
                             lane = nil
@@ -173,6 +196,7 @@ public enum Driver {
                         await writeControl(up)
 
                     case .decode(let frame):
+                        display.handing(frame)
                         group.addTask {
                             do throws(DecoderFault) {
                                 switch try await video.decode(frame) {
@@ -204,9 +228,11 @@ public enum Driver {
                     do throws(ProtocolError) { down = try Down.decode(payload) } catch {
                         return await finish(.controlMalformed(error))
                     }
+                    if case .laneAttached = down { log.notice("lane attached") }
                     actions = session.handle(.down(down))
 
-                case .controlEnded(let how):
+                case .controlEnded(let stage, let how):
+                    log.notice("control ended \(stage.rawValue, privacy: .public)")
                     readingControl = false
                     actions = session.handle(.controlEnded(how))
 
@@ -231,6 +257,7 @@ public enum Driver {
                     actions = session.handle(.frame(frame))
 
                 case .laneEnded(let how):
+                    log.notice("lane ended")
                     lane?.reading = false
                     actions = session.handle(.laneEnded(how))
 
@@ -242,8 +269,13 @@ public enum Driver {
                     decoderReady = true
                     actions = []
 
-                case .decoded(let version): actions = session.handle(.decoded(version))
-                case .decoderLost(let version): actions = session.handle(.decoderLost(version))
+                case .decoded(let version):
+                    actions = session.handle(.decoded(version))
+                    display.decoded(actions: actions)
+                case .decoderLost(let version):
+                    log.notice("decoder lost")
+                    display.lost()
+                    actions = session.handle(.decoderLost(version))
                 case .decoderFailed(let why): actions = session.handle(.decoderFailed(why))
 
                 case .input(let input):

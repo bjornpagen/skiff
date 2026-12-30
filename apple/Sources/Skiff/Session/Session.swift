@@ -21,6 +21,7 @@ public struct Session: Equatable, Sendable {
 
     public var ended: Bool { phase == .ended }
     public var readyForLaneFrame: Bool { phase == .unconfirmed || phase == .ready }
+    var decodeInFlight: Bool { held != nil }
 
     private mutating func finish(_ end: End) -> [Action] {
         phase = .ended

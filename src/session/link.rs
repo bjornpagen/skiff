@@ -54,6 +54,7 @@ pub struct Outstanding {
 /// A frame acknowledged by `Up::Took`: coding, wire byte size, and round-trip flight time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Taken {
+    pub version: u32,
     pub coding: Coding,
     pub bytes: u64,
     pub time: Duration,
@@ -109,6 +110,7 @@ impl Outstanding {
                     Some(fastest) => fastest.min(time),
                 });
                 taken(Taken {
+                    version: frame.version,
                     coding: frame.coding,
                     bytes: frame.bytes,
                     time,

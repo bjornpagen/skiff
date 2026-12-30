@@ -33,24 +33,50 @@ public enum End: Error, Equatable, Hashable, Sendable, CustomStringConvertible {
     /// The video decoder failed irrecoverably.
     case decoder(String)
 
-    /// Stable machine-readable tag recorded in `apple/Fixtures/sessions.binpb`.
+    /// Only the tag can be logged. Fault details can include arbitrary peer or system text.
+    enum Tag: String, Sendable {
+        case closed, displaced, refused, mismatch, decoder
+        case controlEnded = "control_ended"
+        case controlMalformed = "control_malformed"
+        case laneRefused = "lane_refused"
+        case laneUnattached = "lane_unattached"
+        case laneEnded = "lane_ended"
+        case laneMalformed = "lane_malformed"
+        case beforeOpen = "before_open"
+        case unexpectedOpen = "unexpected_open"
+        case unexpectedLaneAttached = "unexpected_lane_attached"
+        case deltaBeforeKeyframe = "delta_before_keyframe"
+    }
+
+    var tag: Tag {
+        switch self {
+        case .closed: .closed
+        case .displaced: .displaced
+        case .refused: .refused
+        case .mismatch: .mismatch
+        case .controlEnded: .controlEnded
+        case .controlMalformed: .controlMalformed
+        case .laneRefused: .laneRefused
+        case .laneUnattached: .laneUnattached
+        case .laneEnded: .laneEnded
+        case .laneMalformed: .laneMalformed
+        case .beforeOpen: .beforeOpen
+        case .unexpectedOpen: .unexpectedOpen
+        case .unexpectedLaneAttached: .unexpectedLaneAttached
+        case .deltaBeforeKeyframe: .deltaBeforeKeyframe
+        case .decoder: .decoder
+        }
+    }
+
+    /// Stable machine-readable code recorded in `apple/Fixtures/sessions.binpb`.
     public var code: String {
         switch self {
-        case .closed: "closed"
-        case .displaced: "displaced"
-        case .refused(let detail): "refused:\(detail)"
-        case .mismatch: "mismatch"
-        case .controlEnded(let detail): "control_ended:\(detail)"
-        case .controlMalformed(let error): "control_malformed:\(error)"
-        case .laneRefused(let detail): "lane_refused:\(detail)"
-        case .laneUnattached(let detail): "lane_unattached:\(detail)"
-        case .laneEnded(let detail): "lane_ended:\(detail)"
-        case .laneMalformed(let error): "lane_malformed:\(error)"
-        case .beforeOpen: "before_open"
-        case .unexpectedOpen: "unexpected_open"
-        case .unexpectedLaneAttached: "unexpected_lane_attached"
-        case .deltaBeforeKeyframe: "delta_before_keyframe"
-        case .decoder(let detail): "decoder:\(detail)"
+        case .refused(let detail), .controlEnded(let detail), .laneRefused(let detail),
+            .laneUnattached(let detail), .laneEnded(let detail), .decoder(let detail):
+            "\(tag.rawValue):\(detail)"
+        case .controlMalformed(let error), .laneMalformed(let error):
+            "\(tag.rawValue):\(error)"
+        default: tag.rawValue
         }
     }
 

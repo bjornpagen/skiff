@@ -47,13 +47,16 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
 
     // Queue a pending resize on first; displacement must clear it synchronously.
     desk.resize(first.token, DisplayWish::new(1280, 720, 120).unwrap());
-    assert!(desk.resize_req.lock().is_some());
+    assert!(matches!(
+        &*desk.seat.lock(),
+        super::seat::Seat::Taken(s) if matches!(s.resize, super::resize::Progress::Requested(_))
+    ));
 
     // Displace with a second session.
     let mut second = desk.join().unwrap();
 
-    // ReleaseAll, SessionEnded(first.token), and cleared resize_req must ALREADY be in place.
-    assert!(desk.resize_req.lock().is_none());
+    // ReleaseAll, SessionEnded(first.token), and cleared resize must ALREADY be in place.
+    assert!(desk.begin_resize().is_none());
     assert_eq!(in_rx.try_recv().unwrap(), DesktopInput::ReleaseAll);
     assert!(matches!(
         au_rx.try_recv().unwrap(),
@@ -103,7 +106,7 @@ async fn displacement_flushes_ended_cancels_reader_and_releases_inputs_synchrono
     assert!(!desk.is_empty());
     assert!(in_rx.try_recv().is_err());
     assert!(au_rx.try_recv().is_err());
-    assert!(desk.resize_req.lock().is_none());
+    assert!(desk.begin_resize().is_none());
     assert_eq!(
         desk.open_target(OpenTarget::External(
             Url::parse("https://example.com").unwrap()
@@ -821,4 +824,84 @@ async fn pending_surfaces_queue_dedup_cap_expire_dismiss_and_drain_on_join() {
         futures_util::FutureExt::now_or_never(after_ttl.control_rx.recv()),
         None
     );
+}
+
+#[test]
+fn resize_rejects_stale_backend_completions_even_for_identical_wishes() {
+    use super::resize::{Mode, Progress};
+    let desk = Desk::new(test_codec()).unwrap();
+    let first = desk.join().unwrap();
+    let wish = DisplayWish::new(1024, 768, 120).unwrap();
+    desk.resize(first.token, wish);
+    let old = desk.begin_resize().unwrap();
+    let joined = desk.join().unwrap();
+    desk.resize(joined.token, wish);
+    let earlier = desk.begin_resize().unwrap();
+    // Interleave a replacement while backend work is in flight. Its wake must
+    // remain readable even before the older completion is reported.
+    desk.drain_wake();
+    desk.resize(joined.token, wish);
+    assert_eq!(nix::unistd::read(desk.waker.waitable(), &mut [0]), Ok(1));
+    let current = desk.begin_resize().unwrap();
+    for stale in [old, earlier] {
+        desk.applied_resize(stale, Mode::Rebuild);
+        desk.restart();
+        assert!(
+            matches!(&*desk.seat.lock(), super::seat::Seat::Taken(s) if matches!(s.resize, Progress::Applying(_)))
+        );
+    }
+    desk.applied_resize(current, Mode::Unchanged);
+    assert!(
+        matches!(&*desk.seat.lock(), super::seat::Seat::Taken(s) if matches!(s.resize, Progress::Idle))
+    );
+    desk.resize(joined.token, wish);
+    let failed = desk.begin_resize().unwrap();
+    desk.applied_resize(failed, Mode::Failed);
+    assert!(
+        matches!(&*desk.seat.lock(), super::seat::Seat::Taken(s) if matches!(s.resize, Progress::Idle))
+    );
+}
+
+#[tokio::test]
+async fn resize_traces_only_the_rebuilt_key_and_stops_on_supersession_or_viewer_change() {
+    use super::resize::Mode;
+    let desk = Desk::new(test_codec()).unwrap();
+    let mut joined = desk.join().unwrap();
+    let Some(Down::Open(open)) = joined.control_rx.recv().await else {
+        panic!("no open")
+    };
+    let lane_open = LaneOpening {
+        capability: open.capability,
+        holds: Holds::Nothing,
+    };
+    let (token, writer) = desk.attach(&lane_open).unwrap();
+    let lane = desk.lane_for_writer(token, &writer).unwrap();
+    desk.watch(token, Holds::Nothing);
+    let resize = || {
+        desk.resize(token, DisplayWish::new(1024, 768, 120).unwrap());
+        let request = desk.begin_resize().unwrap();
+        desk.applied_resize(request, Mode::Rebuild);
+    };
+    let key = || {
+        assert_eq!(desk.plan(Gate::Open, None), Part::Starts);
+        let v = desk.next_version();
+        assert!(desk.deliver_frame(v, Coding::Key, 5, &[1], true).is_some());
+        v
+    };
+    resize();
+    key(); // Old encoder finishing before restart.
+    assert_eq!(lane.lock().resize_version(), None);
+    desk.restart();
+    let first = key();
+    assert_eq!(lane.lock().resize_version(), Some(first));
+    resize();
+    assert_eq!(lane.lock().resize_version(), None);
+    desk.restart();
+    let second = key();
+    desk.took(token, first);
+    assert_eq!(lane.lock().resize_version(), Some(second));
+    let _next = desk.join().unwrap();
+    // A writer may retain a handle while its viewer is displaced.
+    assert_eq!(lane.lock().resize_version(), None);
+    assert!(desk.begin_resize().is_none());
 }

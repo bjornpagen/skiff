@@ -2,6 +2,7 @@
 //!
 //! By construction a [`Viewer`] exists **only** when a [`Lane`] is attached.
 
+use super::resize::Progress;
 use super::viewer::{
     planned_at, reattached, restarted, stopped, version_at_least, watching, Part, Viewer,
 };
@@ -19,7 +20,9 @@ pub(crate) struct OwnedLane(Arc<Mutex<Lane>>);
 
 impl Drop for OwnedLane {
     fn drop(&mut self) {
-        self.0.lock().notify_writer();
+        let mut lane = self.0.lock();
+        lane.stop_resize("lane_closed");
+        lane.notify_writer();
     }
 }
 
@@ -105,6 +108,12 @@ impl Link {
         };
     }
 
+    pub(super) fn stop_resize(&mut self, reason: &'static str) {
+        if let Self::Attached { lane, .. } = self {
+            lane.0.lock().stop_resize(reason);
+        }
+    }
+
     /// One capture-loop look at the seated viewer (if watching and attached).
     pub fn look(&self, now: Instant) -> Option<(Viewer, Gate)> {
         match self {
@@ -153,6 +162,7 @@ impl Link {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_encoded_frame(
         &mut self,
+        resize: &mut Progress,
         expected_lane: &Arc<Mutex<Lane>>,
         version: u32,
         coding: Coding,
@@ -172,7 +182,7 @@ impl Link {
         *viewer = Viewer::Started { through: version };
         lane.0
             .lock()
-            .push_encoded(version, coding, body_len, buf, now);
+            .push_encoded(version, coding, body_len, buf, now, resize);
         Ok(body_len)
     }
 

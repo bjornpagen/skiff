@@ -1,5 +1,6 @@
 //! `Desk`: single-seat coordinator for session join/displacement and control-stream commands.
 
+use super::resize::{Mode, Request};
 use super::seat::{PendingSurfaces, Seat};
 use super::session::Session;
 use super::sink::{self, ControlReceiver};
@@ -34,7 +35,7 @@ pub struct Joined {
 /// Shared daemon core holding the single [`Seat`].
 ///
 /// Lock hierarchy: `seat` is ALWAYS acquired before any of `latest_cursor`, `input`,
-/// `audio_cmd`, `clipboard`, `resize_req`, or a `Link`'s `Lane` mutex. None of those inner
+/// `audio_cmd`, `clipboard`, or a `Link`'s `Lane` mutex. None of those inner
 /// locks ever acquire `seat`.
 pub struct Desk {
     pub(super) seat: Mutex<Seat>,
@@ -48,7 +49,6 @@ pub struct Desk {
     clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
     window_resolver: Mutex<Arc<dyn WindowResolver>>,
     surface_targets: Arc<Mutex<SurfaceTargetRegistry>>,
-    pub resize_req: Mutex<Option<DisplayWish>>,
     pub snapshots: Mutex<Vec<oneshot::Sender<Arc<Snapshot>>>>,
     pub stats: Stats,
     pub start: Instant,
@@ -69,7 +69,6 @@ impl Desk {
             clipboard: Mutex::new(None),
             window_resolver: Mutex::new(Arc::new(NoopWindowResolver)),
             surface_targets: Arc::new(Mutex::new(SurfaceTargetRegistry::new())),
-            resize_req: Mutex::new(None),
             snapshots: Mutex::new(Vec::new()),
             stats: Stats::default(),
             start: Instant::now(),
@@ -169,7 +168,6 @@ impl Desk {
             *seat = Seat::Taken(Box::new(Session::new(
                 token, control, cancel_tx, capability,
             )));
-            *self.resize_req.lock() = None;
             if let Some(ref old) = old {
                 self.push_input(DesktopInput::ReleaseAll);
                 self.push_audio(AudioCommand::SessionEnded(old.token));
@@ -256,11 +254,26 @@ impl Desk {
     }
 
     pub fn resize(&self, token: SeatToken, wish: DisplayWish) {
-        let seat = self.seat.lock();
-        if matches!(&*seat, Seat::Taken(s) if s.token == token) {
-            *self.resize_req.lock() = Some(wish);
+        let mut seat = self.seat.lock();
+        if let Some(session) = seat.matching(token) {
+            session.link.stop_resize("superseded");
+            session.resize.request(wish);
             drop(seat);
             self.wake();
+        }
+    }
+
+    /// The capture thread never holds the seat across backend work.
+    pub(crate) fn begin_resize(&self) -> Option<Request> {
+        match &mut *self.seat.lock() {
+            Seat::Taken(s) => s.resize.begin(),
+            Seat::Empty(_) => None,
+        }
+    }
+
+    pub(crate) fn applied_resize(&self, request: Request, mode: Mode) {
+        if let Seat::Taken(s) = &mut *self.seat.lock() {
+            s.resize.applied(request, mode);
         }
     }
 
@@ -313,7 +326,6 @@ impl Desk {
             let mut seat = self.seat.lock();
             let removed = seat.take_matching(token);
             if removed.is_some() {
-                *self.resize_req.lock() = None;
                 self.push_input(DesktopInput::ReleaseAll);
                 self.push_audio(AudioCommand::SessionEnded(token));
             }
@@ -337,7 +349,6 @@ impl Desk {
             let mut seat = self.seat.lock();
             let removed = seat.take_matching(token);
             if removed.is_some() {
-                *self.resize_req.lock() = None;
                 self.push_input(DesktopInput::ReleaseAll);
                 self.push_audio(AudioCommand::SessionEnded(token));
             }

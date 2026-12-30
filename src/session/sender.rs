@@ -6,6 +6,7 @@
 
 use super::link::{Gate, Outstanding, Stats, Taken};
 use crate::protocol::{encode_varint, Coding};
+use crate::seat::resize::{Delivery, Progress};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,6 +45,7 @@ pub struct Lane {
     written: usize,
     spare: Vec<Vec<u8>>,
     sent: Outstanding,
+    resize: Option<Delivery>,
 }
 
 impl Drop for Lane {
@@ -61,6 +63,7 @@ impl Lane {
             written: 0,
             spare: Vec::new(),
             sent: Outstanding::default(),
+            resize: None,
         };
         (lane, writer)
     }
@@ -104,14 +107,32 @@ impl Lane {
         body_len: usize,
         buf: Vec<u8>,
         now: Instant,
+        resize: &mut Progress,
     ) {
+        if coding == Coding::Key {
+            if let Some(key) = resize.queued(version, self.messages.len()) {
+                self.resize = Some(key);
+            }
+        }
         self.messages.push_back(buf);
         self.sent.sent(version, coding, body_len as u64, now);
         self.writer.0.notify_one();
     }
 
-    pub fn took(&mut self, version: u32, now: Instant, taken: impl FnMut(Taken)) {
-        self.sent.took(version, now, taken);
+    pub(crate) fn stop_resize(&mut self, reason: &'static str) {
+        if let Some(key) = self.resize.take() {
+            key.finish(reason);
+        }
+    }
+
+    pub fn took(&mut self, version: u32, now: Instant, mut taken: impl FnMut(Taken)) {
+        // An acknowledgment of a later version can retire this key as well.
+        self.sent.took(version, now, |frame| {
+            if let Some(key) = self.resize.take_if(|key| key.version == frame.version) {
+                key.took();
+            }
+            taken(frame);
+        });
     }
 
     pub fn stats(&self, now: Instant) -> Stats {
@@ -130,6 +151,9 @@ impl Lane {
         match socket(rest) {
             Ok(n) if n == rest.len() => {
                 self.written = 0;
+                if let Some(key) = &mut self.resize {
+                    key.written();
+                }
                 self.recycle_spare(front);
                 Ok(Next::Write)
             }
@@ -197,6 +221,10 @@ pub(crate) fn encode_framed_video(
 
 #[cfg(test)]
 impl Lane {
+    pub(crate) fn resize_version(&self) -> Option<u32> {
+        self.resize.as_ref().map(|k| k.version)
+    }
+
     pub fn take(&mut self) -> Option<Vec<u8>> {
         let mut taken = None;
         self.write(|bytes| {
@@ -259,6 +287,42 @@ mod tests {
             assert_eq!(Frame::decode_framed(&fast).unwrap().0.version(), version);
             assert!(body_len < fast.len());
         }
+    }
+
+    #[test]
+    fn resize_waits_for_the_complete_local_write_and_cumulative_took() {
+        use crate::protocol::DisplayWish;
+        use crate::seat::resize::Mode;
+        let (mut lane, _writer) = Lane::new();
+        let mut resize = Progress::default();
+        let now = Instant::now();
+        lane.push_encoded(u32::MAX, Coding::Delta, 2, vec![1, 2], now, &mut resize);
+        resize.request(DisplayWish::new(1024, 768, 120).unwrap());
+        let request = resize.begin().unwrap();
+        resize.applied(request, Mode::Rebuild);
+        resize.rebuilt(Some(Gate::Open));
+        resize.planned(u32::MAX); // A newer key is promised before encode finishes.
+        resize.planned(0);
+        assert!(resize.queued(u32::MAX, 0).is_none());
+        lane.push_encoded(0, Coding::Key, 2, vec![3, 4], now, &mut resize);
+        lane.push_encoded(1, Coding::Delta, 1, vec![5], now, &mut resize);
+        assert_eq!(lane.take(), Some(vec![1, 2]));
+        lane.took(u32::MAX, now, |_| {});
+        assert!(matches!(
+            lane.write(|_| Err(std::io::ErrorKind::WouldBlock.into())),
+            Ok(Next::Writable)
+        ));
+        lane.write(|_| Ok(1)).unwrap();
+        assert!(!lane.resize.as_ref().unwrap().sent());
+        assert_eq!(lane.take(), Some(vec![4]));
+        assert!(lane.resize.as_ref().unwrap().sent());
+        assert_eq!(lane.take(), Some(vec![5]));
+        lane.took(2, now, |_| panic!("unknown ack"));
+        assert_eq!(lane.resize_version(), Some(0));
+        let mut retired = Vec::new();
+        lane.took(1, now, |f| retired.push(f.version));
+        assert_eq!(retired, [0, 1]);
+        assert_eq!(lane.resize_version(), None);
     }
 
     #[test]

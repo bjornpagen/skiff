@@ -1,7 +1,7 @@
 //! Tests for video damage, 16x16 active maps, pacing, commit decision (no damage loss on
 //! `Part::Skipped`), gate-hold accounting, direct-to-lane encoding, cursor packing, and resize.
 
-use super::capture::{rebuilds_for, Resize, Slots};
+use super::capture::{apply_mode, Resize, Slots};
 use super::cursor::cursor_from_argb32;
 use super::damage::{ActiveMap, Band, Damage, Pair, Pending, RowSpans, SlotId, SlotSync};
 use super::encode::{FramePlan, FrameSlot, Job, Stopped, Stream};
@@ -11,6 +11,7 @@ use super::pacing::{
 };
 use crate::av1;
 use crate::protocol::{Coding, Cursor, DisplayWish, Down, Holds, LaneOpening};
+use crate::seat::resize::Mode;
 use crate::seat::{Audience, Chain, Desk, Part, Viewer};
 use crate::session::link::Gate;
 use crate::xorshift::Xorshift;
@@ -443,16 +444,22 @@ fn rebuilds_for_only_when_screen_dimensions_actually_change() {
         }
     }
     let mut screen = MockScreen((1920, 1080));
-    assert!(!rebuilds_for(
-        &mut screen,
-        DisplayWish::new(1920, 1080, 120).unwrap(),
-        (1920, 1080)
-    ));
-    assert!(rebuilds_for(
-        &mut screen,
-        DisplayWish::new(2388, 1668, 240).unwrap(),
-        (1920, 1080)
-    ));
+    assert_eq!(
+        Mode::Unchanged,
+        apply_mode(
+            &mut screen,
+            DisplayWish::new(1920, 1080, 120).unwrap(),
+            (1920, 1080)
+        )
+    );
+    assert_eq!(
+        Mode::Rebuild,
+        apply_mode(
+            &mut screen,
+            DisplayWish::new(2388, 1668, 240).unwrap(),
+            (1920, 1080)
+        )
+    );
 }
 
 #[test]
