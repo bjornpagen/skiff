@@ -294,3 +294,20 @@ enum MicrophoneState {
         }
     }
 #endif
+
+/// An audio preference is not permission to capture in a hidden scene.
+/// A peer confirmation only applies to the open session that requested it.
+struct ForegroundMicrophone {
+    enum Action { case wait, request, start }
+    var enabled = false
+    var confirmed: UInt64?
+
+    func action(for id: UInt64, activity: SceneActivity, state: MicrophoneState) -> Action {
+        guard enabled, activity == .foregroundActive else { return .wait }
+        switch state {
+        case .off: return .request
+        case .requested where confirmed == id: return .start
+        case .requested, .unavailable, .awaitingPermission, .capturing: return .wait
+        }
+    }
+}

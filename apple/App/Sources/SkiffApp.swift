@@ -241,13 +241,7 @@ private struct DeskView: View {
     private func beginBackgroundGrace() {
         cancelBackgroundGrace()
         happen(.enteredBackground)
-        guard case .resting = connection else {
-            // Not holding a resting session: release any retained IOSurface before suspending.
-            if case .asleep = connection {
-                screenController.detachNow(clearPicture: true)
-            }
-            return
-        }
+        guard case .resting = connection else { return }
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "skiff.background-grace") {
             let teardown = {
                 MainActor.assumeIsolated {
@@ -269,12 +263,7 @@ private struct DeskView: View {
     }
 
     private func sleepNow() {
-        cancelPendingReconnectWork()
         happen(.background)
-        // Synchronously tear down sockets, audio, and IOSurface BEFORE ending the background task
-        // rather than waiting on a suspended SwiftUI updateUIViewController pass.
-        screenController.detachNow(clearPicture: true)
-        cancelBackgroundGrace()
     }
 
     private func cancelPendingReconnectWork() {
@@ -338,6 +327,9 @@ private struct DeskView: View {
             switch connection {
             case .asleep:
                 cancelPendingReconnectWork()
+                // A peer can close during grace. Release the retained IOSurface
+                // synchronously before UIKit can suspend us, on every sleep path.
+                screenController.detachNow(clearPicture: true)
                 cancelBackgroundGrace()
             case .on, .resting, .stuck:
                 reconnectTask?.cancel()

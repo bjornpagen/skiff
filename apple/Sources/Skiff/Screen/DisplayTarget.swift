@@ -165,76 +165,41 @@ public enum ScreenShowing: Equatable, Sendable {
     }
 }
 
-/// Activity-gated ProMotion display cadence state for a visible live session.
-///
-/// While `.idle` or `.primed`, `CADisplayLink` is paused so ProMotion drops to its hardware floor
-/// (10 Hz on Tandem OLED iPad Pro). Local input boosts immediately to `.boosted` (120 Hz);
-/// incoming video frames require at least two frames within `frameBurstWindowNs` so a lone
-/// terminal cursor blink or 1 Hz status tick renders immediately via `AVSampleBufferDisplayLayer`
-/// without waking 120 Hz ProMotion.
+/// This governs a refresh-rate hint only. Every decoded picture still goes
+/// straight to the renderer, including the first frame after an idle period.
 public enum DisplayCadence: Equatable, Sendable {
     case idle
     case primed(firstFrameNs: UInt64)
-    case boosted(lastActivityNs: UInt64)
+    case boosted(lastActivityNs: UInt64, lastFrameNs: UInt64? = nil)
 
     public enum Cooldown: Equatable, Sendable {
         case fellIdle
         case continueWaiting(remainingNs: UInt64)
     }
 
-    /// Hold window after the most recent motion/input before pausing `CADisplayLink` so
-    /// ProMotion can drop to 10 Hz on static screens.
-    ///
-    /// @limitKind measured
-    /// @owner Skiff Apple display pacing (DisplayCadence in DisplayTarget.swift)
-    /// @unit nanoseconds
-    /// @scope one inactivity window following boosted video motion or local pointer/scroll/key input
-    /// @evidence interactive reading and terminal sessions on a variable-refresh tablet
-    /// @observed 2026-12-09
-    /// @environment 10–120 Hz OLED display showing a remote desktop and terminal
-    /// @workload reading terminal output with ~1 Hz cursor blinks / status ticks interleaved with typing
-    /// @result a 1000 ms hold window exceeded the ~500 ms 1 Hz cursor blink half-period, trapping
-    ///   ProMotion at 120 Hz continuously while reading; 250 ms stays safely below 500 ms so the
-    ///   panel drops to 10 Hz between blinks while still bridging natural keystroke intervals
-    /// @decision set `holdDurationNs = 250_000_000` (250 ms)
-    /// @revalidate if Tandem OLED power profiling shows visible ramp stutter at 250 ms
-    public static let holdDurationNs: UInt64 = 250_000_000
+    /// A short input tail bridges brief gaps in a gesture. These provisional
+    /// thresholds leave jitter room at 60 fps without promoting 30 fps or
+    /// intermittent terminal updates. Check motion and input latency on device.
+    public static let holdDurationNs: UInt64 = 120_000_000
+    public static let frameBurstWindowNs: UInt64 = 20_000_000
 
-    /// Maximum spacing between two incoming video frames to classify remote output as sustained
-    /// motion and unpause `CADisplayLink` at 120 Hz.
-    ///
-    /// @limitKind measured
-    /// @owner Skiff Apple display pacing (DisplayCadence in DisplayTarget.swift)
-    /// @unit nanoseconds
-    /// @scope inter-frame interval required for frame-triggered `.idle -> .primed -> .boosted`
-    /// @evidence interactive reading and terminal sessions on a variable-refresh tablet
-    /// @observed 2026-12-09
-    /// @environment 10–120 Hz OLED display showing a remote desktop and terminal
-    /// @workload lone cursor blinks / 1 Hz clock ticks (>=500 ms spacing) vs scrolling/streaming (<=16 ms)
-    /// @result requiring 2 frames within 150 ms (>=6.7 Hz) lets lone cursor blinks and clock ticks
-    ///   display directly on `AVSampleBufferDisplayLayer` at 10 Hz while engaging 120 Hz by the
-    ///   second frame of any scroll, animation, or Claude Code streaming burst
-    /// @decision set `frameBurstWindowNs = 150_000_000` (150 ms)
-    /// @revalidate if slow animations (~5 Hz) show perceptible cadence judder
-    public static let frameBurstWindowNs: UInt64 = 150_000_000
-
-    /// Records local user input (touch, scroll, key, Pencil) at `nowNs`.
-    /// Boosts immediately to `.boosted`; returns `true` iff this transitioned into `.boosted`.
+    /// Local input requests high refresh immediately, without waiting for video.
     @discardableResult
     public mutating func recordInput(at nowNs: UInt64) -> Bool {
         switch self {
-        case .idle, .primed:
+        case .idle:
             self = .boosted(lastActivityNs: nowNs)
-            return true
-        case .boosted(let prev):
-            self = .boosted(lastActivityNs: max(prev, nowNs))
+        case .primed(let frame):
+            self = .boosted(lastActivityNs: nowNs, lastFrameNs: frame)
+        case .boosted(let previous, let frame):
+            self = .boosted(lastActivityNs: max(previous, nowNs), lastFrameNs: frame)
             return false
         }
+        return true
     }
 
-    /// Records an incoming decoded video frame at `nowNs`.
-    /// A single isolated frame primes cadence without waking 120 Hz; a second frame within
-    /// `burstWindowNs` transitions to `.boosted` and returns `true`.
+    /// Check consecutive frames even while boosted. A slow stream following
+    /// one touch must never renew the high-rate request indefinitely.
     @discardableResult
     public mutating func recordFrame(
         at nowNs: UInt64,
@@ -243,19 +208,19 @@ public enum DisplayCadence: Equatable, Sendable {
         switch self {
         case .idle:
             self = .primed(firstFrameNs: nowNs)
-            return false
-        case .primed(let firstFrameNs):
-            let gap = nowNs >= firstFrameNs ? nowNs - firstFrameNs : 0
-            if gap <= burstWindowNs {
-                self = .boosted(lastActivityNs: nowNs)
+        case .primed(let last):
+            guard nowNs >= last else { return false }
+            if nowNs - last <= burstWindowNs {
+                self = .boosted(lastActivityNs: nowNs, lastFrameNs: nowNs)
                 return true
             }
             self = .primed(firstFrameNs: nowNs)
-            return false
-        case .boosted(let prev):
-            self = .boosted(lastActivityNs: max(prev, nowNs))
-            return false
+        case .boosted(let activity, let frame):
+            guard nowNs >= activity, nowNs >= (frame ?? 0) else { return false }
+            let fast = frame.map { nowNs - $0 <= burstWindowNs } ?? false
+            self = .boosted(lastActivityNs: fast ? nowNs : activity, lastFrameNs: nowNs)
         }
+        return false
     }
 
     /// Evaluates whether the boosted hold window has expired at `nowNs`.
@@ -266,10 +231,16 @@ public enum DisplayCadence: Equatable, Sendable {
         switch self {
         case .idle, .primed:
             return .fellIdle
-        case .boosted(let lastActivityNs):
+        case .boosted(let lastActivityNs, let lastFrameNs):
             let elapsed = nowNs >= lastActivityNs ? nowNs - lastActivityNs : 0
             if elapsed >= holdDurationNs {
-                self = .idle
+                if let lastFrameNs, nowNs >= lastFrameNs,
+                    nowNs - lastFrameNs <= Self.frameBurstWindowNs
+                {
+                    self = .primed(firstFrameNs: lastFrameNs)
+                } else {
+                    self = .idle
+                }
                 return .fellIdle
             }
             return .continueWaiting(remainingNs: holdDurationNs - elapsed)
@@ -289,48 +260,56 @@ public enum DisplayCadence: Equatable, Sendable {
     }
 }
 
-/// Thread-safe gate wrapping `DisplayCadence` so the off-main-thread 120 fps decoder worker
-/// updates the last-activity timestamp in ~10 ns with zero `@MainActor` hops while steady-state
-/// streaming, signaling `@MainActor` only on the transition into `.boosted`.
+/// A disabled gate ignores late frames while hidden or using system pacing.
+/// The decoder only signals the main actor when a boost actually starts.
 public final class DisplayCadenceGate: Sendable {
-    private let state = Mutex<DisplayCadence>(.idle)
+    private let state: Mutex<DisplayCadence?>
     private let nowNs: @Sendable () -> UInt64
 
     public init(
+        enabled: Bool = true,
         nowNs: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     ) {
+        state = Mutex(enabled ? .idle : nil)
         self.nowNs = nowNs
     }
 
-    /// Records local input; boosts immediately and returns `true` iff cadence entered `.boosted`.
+    public func setEnabled(_ enabled: Bool) {
+        state.withLock { cadence in
+            if enabled {
+                if cadence == nil { cadence = .idle }
+            } else {
+                cadence = nil
+            }
+        }
+    }
+
     @discardableResult
     public func recordInput() -> Bool {
         let t = nowNs()
-        return state.withLock { $0.recordInput(at: t) }
+        return state.withLock { $0?.recordInput(at: t) ?? false }
     }
 
-    /// Records a decoded video frame; returns `true` iff cadence entered `.boosted` (>=2 frames
-    /// within `burstWindowNs`).
     @discardableResult
     public func recordFrame(
         burstWindowNs: UInt64 = DisplayCadence.frameBurstWindowNs
     ) -> Bool {
         let t = nowNs()
-        return state.withLock { $0.recordFrame(at: t, burstWindowNs: burstWindowNs) }
+        return state.withLock { $0?.recordFrame(at: t, burstWindowNs: burstWindowNs) ?? false }
     }
 
     public func checkCooldown(
         holdDurationNs: UInt64 = DisplayCadence.holdDurationNs
     ) -> DisplayCadence.Cooldown {
         let t = nowNs()
-        return state.withLock { $0.checkCooldown(at: t, holdDurationNs: holdDurationNs) }
+        return state.withLock { $0?.checkCooldown(at: t, holdDurationNs: holdDurationNs) ?? .fellIdle }
     }
 
     public func suspend() {
-        state.withLock { $0.suspend() }
+        state.withLock { $0?.suspend() }
     }
 
     public var isBoosted: Bool {
-        state.withLock { $0.isBoosted }
+        state.withLock { $0?.isBoosted ?? false }
     }
 }

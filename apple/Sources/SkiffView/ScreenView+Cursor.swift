@@ -44,6 +44,7 @@
 
         func drawCursor() {
             let next = cursorPresentation
+            guard next != appliedCursorPresentation else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             switch next {

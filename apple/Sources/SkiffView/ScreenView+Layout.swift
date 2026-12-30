@@ -38,9 +38,7 @@
             if showing != was {
                 mark()
             }
-            if case .requested = micState {
-                say([.mic(.on)])
-            }
+            reconcileMicrophone()
             offerClipboard(trigger: .automatic, allowAsyncImage: true)
         }
 

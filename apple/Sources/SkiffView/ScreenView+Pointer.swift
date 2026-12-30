@@ -72,8 +72,10 @@
             _ action: (Surface, Desk) -> [Up]
         ) {
             guard case .open = running, case .live(let desk, .at(let fit)) = showing else { return }
+            let messages = action(fit.surface, desk)
+            guard !messages.isEmpty else { return }
             boostPace()
-            say(action(fit.surface, desk), stamp)
+            say(messages, stamp)
         }
 
         func withPoint(

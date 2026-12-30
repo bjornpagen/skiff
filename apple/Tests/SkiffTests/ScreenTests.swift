@@ -321,15 +321,84 @@ import Testing
         #expect(showing == .stale(desk, .at(fit)))
     }
 
-    @Test func displayCadenceIgnoresLoneCursorBlinksBoostsImmediatelyOnInputAndDropsAfter250ms() {
+    @Test func microphoneWaitsForForegroundAndCurrentPeerConfirmation() {
+        var demand = ForegroundMicrophone()
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .off) == .wait)
+        demand.enabled = true
+        for phase: SceneActivity in [.background, .foregroundInactive] {
+            #expect(demand.action(for: 7, activity: phase, state: .off) == .wait)
+            #expect(demand.action(for: 7, activity: phase, state: .requested) == .wait)
+        }
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .off) == .request)
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .requested) == .wait)
+        demand.confirmed = 7
+        #expect(demand.action(for: 7, activity: .background, state: .requested) == .wait)
+        #expect(demand.action(for: 7, activity: .foregroundInactive, state: .requested) == .wait)
+        #expect(demand.action(for: 8, activity: .foregroundActive, state: .requested) == .wait)
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .requested) == .start)
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .capturing(sessionID: 7)) == .wait)
+        demand.enabled = false
+        #expect(demand.action(for: 7, activity: .foregroundActive, state: .requested) == .wait)
+    }
+
+    @Test func slowVideoCanNeitherRequestNorSustainHighRefresh() {
+        for interval: UInt64 in [33_333_333, 41_666_667, 100_000_000, 500_000_000] {
+            var cadence = DisplayCadence.idle
+            for i: UInt64 in 0..<10 {
+                #expect(cadence.recordFrame(at: interval * i) == false)
+            }
+            #expect(cadence.recordInput(at: interval * 10) == true)
+            var tick = interval * 11
+            while tick < interval * 10 + DisplayCadence.holdDurationNs {
+                #expect(cadence.recordFrame(at: tick) == false)
+                tick += interval
+            }
+            #expect(cadence.checkCooldown(at: interval * 10 + DisplayCadence.holdDurationNs) == .fellIdle)
+        }
+    }
+
+    @Test func disabledDisplayIgnoresLateFramesAndResumesWithoutStaleBoost() {
+        let now = Mutex<UInt64>(0)
+        let gate = DisplayCadenceGate(enabled: false, nowNs: { now.withLock { $0 } })
+        #expect(!gate.recordInput())
+        #expect(!gate.recordFrame())
+        #expect(!gate.recordFrame())
+        gate.setEnabled(true)
+        #expect(!gate.recordFrame())
+        now.withLock { $0 = DisplayCadence.frameBurstWindowNs }
+        #expect(gate.recordFrame())
+        gate.setEnabled(true)
+        #expect(gate.isBoosted)
+        gate.setEnabled(false)
+        #expect(!gate.isBoosted)
+        #expect(gate.checkCooldown() == .fellIdle)
+        gate.setEnabled(true)
+        #expect(!gate.recordFrame())
+        #expect(gate.recordInput())
+    }
+
+    @Test func fastPairAcrossCooldownAndOutOfOrderDelivery() {
+        var cadence = DisplayCadence.idle
+        let hold = DisplayCadence.holdDurationNs
+        #expect(cadence.recordInput(at: 0) == true)
+        #expect(cadence.recordFrame(at: hold - 1) == false)
+        #expect(cadence.checkCooldown(at: hold) == .fellIdle)
+        #expect(cadence.recordFrame(at: 1) == false)
+        #expect(cadence.recordFrame(at: hold + 1) == true)
+        #expect(cadence.recordInput(at: 1) == false)
+        #expect(cadence.recordFrame(at: 0) == false)
+        #expect(cadence.checkCooldown(at: hold + 1) == .continueWaiting(remainingNs: hold))
+    }
+
+    @Test func displayCadenceIgnoresBlinksBoostsOnInputAndSustainedVideo() {
         let now = Mutex<UInt64>(10_000_000_000)
         let gate = DisplayCadenceGate(nowNs: { now.withLock { $0 } })
 
-        #expect(DisplayCadence.holdDurationNs == 250_000_000)
-        #expect(DisplayCadence.frameBurstWindowNs == 150_000_000)
+        #expect(DisplayCadence.holdDurationNs == 120_000_000)
+        #expect(DisplayCadence.frameBurstWindowNs == 20_000_000)
         #expect(!gate.isBoosted)
 
-        // Lone cursor blinks / 1 Hz status ticks (500 ms apart > 150 ms burst window) MUST NOT
+        // Lone cursor blinks / 1 Hz status ticks (500 ms apart > 20 ms burst window) MUST NOT
         // wake 120 Hz ProMotion!
         for _ in 0..<5 {
             #expect(!gate.recordFrame())
@@ -337,7 +406,7 @@ import Testing
             now.withLock { $0 += 500_000_000 }
         }
 
-        // Two frames within 150 ms (e.g. 16 ms apart = real motion) wake 120 Hz on the 2nd frame.
+        // Two frames within 20 ms (e.g. 16 ms apart = real motion) wake 120 Hz on the 2nd frame.
         #expect(!gate.recordFrame())
         #expect(!gate.isBoosted)
         now.withLock { $0 += 16_000_000 }
@@ -351,12 +420,12 @@ import Testing
         }
         #expect(gate.isBoosted)
 
-        // Half a hold window (125 ms) after last frame: still boosted, returns exact remaining wait.
+        // Half a hold window after last frame: still boosted, returns exact remaining wait.
         now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
         #expect(gate.checkCooldown() == .continueWaiting(remainingNs: DisplayCadence.holdDurationNs / 2))
         #expect(gate.isBoosted)
 
-        // Once the full 250 ms hold window elapses with no new activity, transitions cleanly to .idle.
+        // Once the full hold window elapses with no new activity, transitions cleanly to .idle.
         now.withLock { $0 += DisplayCadence.holdDurationNs / 2 }
         #expect(gate.checkCooldown() == .fellIdle)
         #expect(!gate.isBoosted)

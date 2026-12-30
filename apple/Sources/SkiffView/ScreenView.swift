@@ -180,7 +180,7 @@
         var sceneActivity = SceneActivity.background
 
         let pictureLayer = AVSampleBufferDisplayLayer()
-        let cadence = DisplayCadenceGate()
+        let cadence = DisplayCadenceGate(enabled: false)
         private(set) lazy var presenter = SampleBufferPresenter(
             displayLayer: pictureLayer,
             onActivity: { [weak self, cadence] in
@@ -246,6 +246,7 @@
         let micCapture = MicCapture()
         var audioState = AudioPlaybackState.muted
         var micState = MicrophoneState.off
+        var microphone = ForegroundMicrophone()
 
         enum ClipboardReadState {
             case idle
@@ -359,6 +360,7 @@
             running = .detached
 
             clipboardRead.cancel()
+            microphone = ForegroundMicrophone()
             micState.transition(to: .off)
             micCapture.stop()
             audioPlayer.stop()

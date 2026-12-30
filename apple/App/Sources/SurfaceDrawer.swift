@@ -6,6 +6,7 @@
 // reloading. Injects a clean WKUserScript bridge exposing `window.skiffSurface.commit(...)`
 // on loopback origins, an Apple Pencil scroll-guard preventing accidental Scribble ink while
 // scrolling, a Pencil highlight-to-Quote/Cut pill, and native PencilKit Red-Pen markup.
+import SkiffView
 import SkiffWire
 import SwiftUI
 import UIKit
@@ -1061,6 +1062,8 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     private let onToast: @MainActor (String) -> Void
     private let onOpenExternal: @MainActor (URL) -> Void
     private var observations: [NSKeyValueObservation] = []
+    private var visible = false
+    private var recovery = SurfaceRecovery.none
     private var retryTask: Task<Void, Never>?
     private var retryAttempt = 0
     private var tornDown = false
@@ -1119,16 +1122,14 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func load(_ url: URL) {
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         page.currentURL = url
         page.loadState = .loading(progress: 0)
         webView.load(URLRequest(url: url))
     }
 
     func reload() {
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         page.loadState = .loading(progress: 0)
         if webView.url != nil {
             webView.reload()
@@ -1140,8 +1141,7 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     func teardown() {
         guard !tornDown else { return }
         tornDown = true
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         observations.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -1151,9 +1151,38 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
         webView.removeFromSuperview()
     }
 
-    private func cancelRetry() {
+    func cancelRecovery() {
         retryTask?.cancel()
         retryTask = nil
+        recovery = .none
+        retryAttempt = 0
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard self.visible != visible else { return }
+        self.visible = visible
+        updateRecovery()
+    }
+
+    private func updateRecovery() {
+        retryTask?.cancel()
+        retryTask = nil
+        guard !tornDown else { return }
+        switch recovery.next(visible: visible) {
+        case nil:
+            return
+        case .reload:
+            reload()
+        case .load(let url):
+            webView.load(URLRequest(url: url))
+        case .wait(let deadline):
+            retryTask = Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard !Task.isCancelled, let self else { return }
+                self.retryTask = nil
+                self.updateRecovery()
+            }
+        }
     }
 
     private func installObservers() {
@@ -1293,6 +1322,7 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
             }
             // Keep target="_blank" links to localhost inside the same surface webview.
             if navigationAction.targetFrame == nil {
+                cancelRecovery()
                 webView.load(navigationAction.request)
                 decisionHandler(.cancel)
                 return
@@ -1302,24 +1332,23 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if case .retrying = page.loadState {
-            // Keep `.retrying` state and retryAttempt intact until commit or exhaustion.
-        } else {
-            page.loadState = .loading(progress: webView.estimatedProgress)
+        if recovery != .none {
+            // A new navigation supersedes deferred work. A dispatched retry has
+            // already consumed its pending action and keeps its attempt count.
+            cancelRecovery()
         }
+        if retryAttempt == 0 { page.loadState = .loading(progress: webView.estimatedProgress) }
         syncFromWebView()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         page.loadState = .loading(progress: webView.estimatedProgress)
         syncFromWebView()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         page.loadState = .loaded
         syncFromWebView()
     }
@@ -1341,8 +1370,9 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // Recover transparently if iOS jetsams the WebContent process while backgrounded.
-        reload()
+        guard !tornDown else { return }
+        recovery.processTerminated()
+        updateRecovery()
     }
 
     private func handleLoadError(_ error: any Error) {
@@ -1374,19 +1404,13 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
             let nextAttempt = retryAttempt + 1
             retryAttempt = nextAttempt
             page.loadState = .retrying(attempt: nextAttempt)
-            cancelRetry()
-            retryTask = Task { [weak self] in
-                try? await Task.sleep(for: delay)
-                guard !Task.isCancelled, let self, !self.tornDown else { return }
-                self.retryTask = nil
-                self.webView.load(URLRequest(url: failingURL))
-            }
+            recovery = .retry(failingURL, at: ContinuousClock.now.advanced(by: delay))
+            updateRecovery()
             syncFromWebView()
             return
         }
 
-        cancelRetry()
-        retryAttempt = 0
+        cancelRecovery()
         page.loadState = .failed(error.localizedDescription)
         syncFromWebView()
     }
@@ -1403,6 +1427,7 @@ private final class SurfaceWebSlot: NSObject, WKNavigationDelegate, WKUIDelegate
             if SurfaceURLPolicy.shouldOpenExternally(url) {
                 onOpenExternal(url)
             } else {
+                cancelRecovery()
                 webView.load(navigationAction.request)
             }
         }
@@ -1476,6 +1501,12 @@ final class SurfaceState {
     var activeWebView: WKWebView? {
         guard let id = activePage?.id else { return nil }
         return slots[id]?.webView
+    }
+
+    func setVisiblePage(_ pageID: SurfacePage.ID?) {
+        for (id, slot) in slots {
+            slot.setVisible(id == pageID)
+        }
     }
 
     var isExpanded: Bool {
@@ -1641,14 +1672,16 @@ final class SurfaceState {
 
     func goBack() {
         cancelMarkup()
-        guard let id = activePage?.id else { return }
-        slots[id]?.webView.goBack()
+        guard let id = activePage?.id, let slot = slots[id], slot.webView.canGoBack else { return }
+        slot.cancelRecovery()
+        slot.webView.goBack()
     }
 
     func goForward() {
         cancelMarkup()
-        guard let id = activePage?.id else { return }
-        slots[id]?.webView.goForward()
+        guard let id = activePage?.id, let slot = slots[id], slot.webView.canGoForward else { return }
+        slot.cancelRecovery()
+        slot.webView.goForward()
     }
 
     func reload() {
@@ -2014,7 +2047,12 @@ struct SurfaceOverlayLayer: View {
     let containerSize: CGSize
     let safeAreaInsets: EdgeInsets
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var activeDragFraction: CGFloat?
+
+    private var visiblePageID: SurfacePage.ID? {
+        scenePhase == .active && surface.isExpanded ? surface.activePage?.id : nil
+    }
 
     var body: some View {
         let layout = SurfaceLayout(
@@ -2152,6 +2190,10 @@ struct SurfaceOverlayLayer: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
+        .onChange(of: visiblePageID, initial: true) { _, id in
+            surface.setVisiblePage(id)
+        }
+        .onDisappear { surface.setVisiblePage(nil) }
         .onChange(of: surface.presentation) { _, _ in
             activeDragFraction = nil
         }

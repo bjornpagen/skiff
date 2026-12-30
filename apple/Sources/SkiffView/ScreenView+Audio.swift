@@ -24,62 +24,56 @@
                 }
             case .muted:
                 audioPlayer.setMuted(true)
-                audioPlayer.stop()
                 if liveSync {
                     tell([.wantsAudio(false)])
                 }
             case .backgroundSilenced:
                 audioPlayer.setMuted(true)
-                audioPlayer.stop()
             case .unavailable(restoreOnReconnect: true):
                 if liveSync, sceneActivity != .background {
                     tell([.wantsAudio(true)])
                 }
             case .unavailable(restoreOnReconnect: false):
                 audioPlayer.setMuted(true)
-                audioPlayer.stop()
                 if liveSync {
                     tell([.wantsAudio(false)])
                 }
             }
+            microphone.enabled = micEnabled
             if micEnabled {
-                if case .off = micState {
-                    micState.transition(to: .requested)
-                    if liveSync, case .open = running {
-                        say([.mic(.on)])
-                    }
-                }
+                reconcileMicrophone()
             } else {
-                let wasActive = micState.isWanted || micCapture.isRunning
-                if case .unavailable = micState {
-                    // keep unavailable until session reconnect
-                } else {
-                    micState.transition(to: .off)
-                }
-                micCapture.stop()
-                if liveSync, wasActive {
-                    say([.mic(.off)])
-                }
+                stopMicrophone()
             }
+        }
+
+        /// Wait for a foreground session before asking the peer or iOS for audio.
+        /// Permission dialogs can temporarily make a scene inactive.
+        func reconcileMicrophone() {
+            guard case .open(let active) = running else { return }
+            switch microphone.action(for: active.id, activity: sceneActivity, state: micState) {
+            case .wait: return
+            case .request:
+                micState.transition(to: .requested)
+                say([.mic(.on)])
+            case .start:
+                requestAndStartMicCapture(sessionID: active.id)
+            }
+        }
+
+        private func stopMicrophone() {
+            microphone.confirmed = nil
+            guard micState.isWanted || micCapture.isRunning else { return }
+            micState.transition(to: .off)
+            micCapture.stop()
+            say([.mic(.off)])
         }
 
         /// Immediately silences mic & audio when entering background so no hot microphone or
         /// audio stream persists during the 30 s unlocked background grace window.
         func silenceAudioForBackground() {
-            let hadMic = micState.isWanted || micCapture.isRunning
-            switch micState {
-            case .unavailable:
-                break
-            case .off, .requested, .awaitingPermission, .capturing:
-                micState.transition(to: .off)
-            }
-            if hadMic {
-                micCapture.stop()
-                say([.mic(.off)])
-            }
-
+            stopMicrophone()
             audioPlayer.setMuted(true)
-            audioPlayer.stop()
             if audioState.silenceForBackground() {
                 tell([.wantsAudio(false)])
             }
@@ -100,7 +94,6 @@
             case .unavailable:
                 audioState = .unavailable(restoreOnReconnect: audioState.isControlLit)
                 audioPlayer.setMuted(true)
-                audioPlayer.stop()
             case .off, .active:
                 if case .unavailable(let restore) = audioState {
                     if restore {
@@ -117,6 +110,10 @@
 
         func updateMicStatus(_ status: AudioStatus, sessionID: UInt64) {
             guard running.activeSession?.id == sessionID else { return }
+            switch status {
+            case .off, .unavailable: microphone.confirmed = nil
+            case .active: break
+            }
             switch (micState, status) {
             case (_, .unavailable):
                 micState.transition(to: .unavailable)
@@ -125,7 +122,8 @@
                 micState.transition(to: .off)
                 micCapture.stop()
             case (.requested, .active):
-                requestAndStartMicCapture(sessionID: sessionID)
+                microphone.confirmed = sessionID
+                reconcileMicrophone()
             case (.requested, .off):
                 // Ignore stale initial `.off` status that crossed with our in-flight `Up.mic(.on)`.
                 break
@@ -148,8 +146,7 @@
             case .granted:
                 startMicCaptureDirect(sessionID: sessionID)
             case .denied:
-                micState.transition(to: .off)
-                say([.mic(.off)])
+                stopMicrophone()
             case .undetermined:
                 let task = Task { [weak self] in
                     let granted = await AVAudioApplication.requestRecordPermission()
@@ -160,21 +157,21 @@
                         active.id == sessionID
                     else { return }
                     if granted {
-                        self.startMicCaptureDirect(sessionID: sessionID)
+                        self.micState.transition(to: .requested)
+                        self.reconcileMicrophone()
                     } else {
-                        self.micState.transition(to: .off)
-                        self.say([.mic(.off)])
+                        self.stopMicrophone()
                     }
                 }
                 micState.transition(to: .awaitingPermission(sessionID: sessionID, task: task))
             @unknown default:
-                micState.transition(to: .off)
-                say([.mic(.off)])
+                stopMicrophone()
             }
         }
 
         private func startMicCaptureDirect(sessionID: UInt64) {
-            guard !micCapture.isRunning,
+            guard !micCapture.isRunning, sceneActivity == .foregroundActive,
+                microphone.enabled, microphone.confirmed == sessionID,
                 case .open(let active) = running,
                 active.id == sessionID
             else { return }
@@ -187,8 +184,7 @@
                 }
                 micState.transition(to: .capturing(sessionID: sessionID))
             } catch {
-                micState.transition(to: .off)
-                say([.mic(.off)])
+                stopMicrophone()
             }
         }
     }

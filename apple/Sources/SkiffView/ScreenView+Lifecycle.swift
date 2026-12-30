@@ -48,7 +48,10 @@
             guard paceLink != nil,
                 currentPace == .full,
                 sceneActivity == .foregroundActive,
-                window?.windowScene?.screen != nil,
+                let screen = window?.windowScene?.screen,
+                screen.maximumFramesPerSecond > 60,
+                !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
                 running.activeSession != nil,
                 case .shown = sight
             else { return false }
@@ -56,15 +59,13 @@
         }
 
         func boostPace() {
-            guard canBoostPace else { return }
-            _ = cadence.recordInput()
-            applyBoostedPace()
+            if cadence.recordInput() { updatePace() }
         }
 
         func suspendPace() {
             cooldownTimer?.invalidate()
             cooldownTimer = nil
-            cadence.suspend()
+            cadence.setEnabled(false)
             paceLink?.isPaused = true
         }
 
@@ -73,6 +74,7 @@
                 suspendPace()
                 return
             }
+            cadence.setEnabled(true)
             if cadence.isBoosted {
                 applyBoostedPace()
             } else {
@@ -184,9 +186,15 @@
             lay()
         }
 
+        @objc private nonisolated func powerChanged(_ notification: Notification) {
+            Task { @MainActor [weak self] in self?.updatePace() }
+        }
+
         func installNotifications() {
             let center = NotificationCenter.default
             for (name, action) in [
+                (Notification.Name.NSProcessInfoPowerStateDidChange, #selector(powerChanged(_:))),
+                (ProcessInfo.thermalStateDidChangeNotification, #selector(powerChanged(_:))),
                 (UIScene.didEnterBackgroundNotification, #selector(sceneLeft(_:))),
                 (UIScene.willEnterForegroundNotification, #selector(sceneCame(_:))),
                 (UIScene.didActivateNotification, #selector(sceneActive(_:))),
@@ -231,9 +239,9 @@
             takeKeys()
             see()
             resumeAudioForForeground()
+            reconcileMicrophone()
             if case .shown = sight {
                 presenter.restoreIfNeeded()
-                boostPace()
             }
             // Unified clipboard on foreground return (e.g. switching back from Safari):
             // `.automatic` reads an unseen `changeCount` at most once and never resets `.denied`,
