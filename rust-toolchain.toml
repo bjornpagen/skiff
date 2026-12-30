@@ -1,5 +1,5 @@
 # Keep local builds and both CI platforms on the same dated compiler.
 [toolchain]
-channel = "nightly-2026-12-20"
+channel = "nightly-2026-12-30"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

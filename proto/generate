@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROTO_DIR="$ROOT/proto"
+export PATH="$ROOT/target/codegen/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 for bin in buf protoc-gen-buffa protoc-gen-buffa-packaging swift; do
   if ! command -v "$bin" >/dev/null 2>&1; then

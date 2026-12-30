@@ -439,8 +439,15 @@ impl ::core::fmt::Debug for KeyTable {
     }
 }
 impl KeyTable {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyTable";
@@ -503,18 +510,22 @@ impl ::buffa::Message for KeyTable {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.rows.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -564,8 +575,15 @@ impl ::core::fmt::Debug for KeyRow {
     }
 }
 impl KeyRow {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.KeyRow";
@@ -574,7 +592,10 @@ impl KeyRow {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::usage`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_usage(mut self, value: impl Into<super::KeyUsage>) -> Self {
+    pub fn with_usage(
+        mut self,
+        value: impl ::core::convert::Into<super::KeyUsage>,
+    ) -> Self {
         self.usage = Some(value.into());
         self
     }
@@ -583,7 +604,7 @@ impl KeyRow {
     ///Sets [`Self::dom_code`] to `Some(value)`, consuming and returning `self`.
     pub fn with_dom_code(
         mut self,
-        value: impl Into<::buffa::alloc::string::String>,
+        value: impl ::core::convert::Into<::buffa::alloc::string::String>,
     ) -> Self {
         self.dom_code = Some(value.into());
         self
@@ -669,12 +690,8 @@ impl ::buffa::Message for KeyRow {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::Varint) => {
                 let __raw = ::buffa::types::decode_int32(buf)?;
                 if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
                     __raw,
@@ -689,11 +706,7 @@ impl ::buffa::Message for KeyRow {
                         });
                 }
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_string(
                     self
                         .dom_code
@@ -701,22 +714,46 @@ impl ::buffa::Message for KeyRow {
                     buf,
                 )?;
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (3u32, ::buffa::encoding::WireType::Varint) => {
                 self.evdev = ::core::option::Option::Some(
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (4u32, ::buffa::encoding::WireType::Varint) => {
                 self.mac_virtual_key = ::core::option::Option::Some(
                     ::buffa::types::decode_uint32(buf)?,
+                );
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
                 );
             }
             _ => {
@@ -758,8 +795,15 @@ impl ::core::fmt::Debug for WireCases {
     }
 }
 impl WireCases {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCases";
@@ -822,18 +866,22 @@ impl ::buffa::Message for WireCases {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.cases.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -874,8 +922,15 @@ impl ::core::fmt::Debug for WireMessage {
     }
 }
 impl WireMessage {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireMessage";
@@ -884,7 +939,7 @@ impl WireMessage {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::kind`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_kind(mut self, value: impl Into<MessageKind>) -> Self {
+    pub fn with_kind(mut self, value: impl ::core::convert::Into<MessageKind>) -> Self {
         self.kind = Some(value.into());
         self
     }
@@ -893,7 +948,7 @@ impl WireMessage {
     ///Sets [`Self::payload`] to `Some(value)`, consuming and returning `self`.
     pub fn with_payload(
         mut self,
-        value: impl Into<::buffa::alloc::vec::Vec<u8>>,
+        value: impl ::core::convert::Into<::buffa::alloc::vec::Vec<u8>>,
     ) -> Self {
         self.payload = Some(value.into());
         self
@@ -953,12 +1008,8 @@ impl ::buffa::Message for WireMessage {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::Varint) => {
                 let __raw = ::buffa::types::decode_int32(buf)?;
                 if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
                     __raw,
@@ -973,15 +1024,27 @@ impl ::buffa::Message for WireMessage {
                         });
                 }
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_bytes(
                     self.payload.get_or_insert_with(::buffa::alloc::vec::Vec::new),
                     buf,
                 )?;
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1024,8 +1087,15 @@ impl ::core::fmt::Debug for WireCase {
     }
 }
 impl WireCase {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.WireCase";
@@ -1036,7 +1106,7 @@ impl WireCase {
     ///Sets [`Self::name`] to `Some(value)`, consuming and returning `self`.
     pub fn with_name(
         mut self,
-        value: impl Into<::buffa::alloc::string::String>,
+        value: impl ::core::convert::Into<::buffa::alloc::string::String>,
     ) -> Self {
         self.name = Some(value.into());
         self
@@ -1140,22 +1210,14 @@ impl ::buffa::Message for WireCase {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_string(
                     self.name.get_or_insert_with(::buffa::alloc::string::String::new),
                     buf,
                 )?;
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::wire_case::Input::Message(ref mut existing),
                 ) = self.input
@@ -1163,6 +1225,9 @@ impl ::buffa::Message for WireCase {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.input = ::core::option::Option::Some(
                         __buffa::oneof::wire_case::Input::Message(
@@ -1171,33 +1236,21 @@ impl ::buffa::Message for WireCase {
                     );
                 }
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (3u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.input = ::core::option::Option::Some(
                     __buffa::oneof::wire_case::Input::Framed(
                         ::buffa::types::decode_bytes(buf)?,
                     ),
                 );
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (4u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.verdict = ::core::option::Option::Some(
                     __buffa::oneof::wire_case::Verdict::Canonical(
                         ::buffa::types::decode_bytes(buf)?,
                     ),
                 );
             }
-            5u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (5u32, ::buffa::encoding::WireType::Varint) => {
                 let __raw = ::buffa::types::decode_int32(buf)?;
                 if let ::core::option::Option::Some(__v) = ::buffa::Enumeration::from_i32(
                     __raw,
@@ -1213,6 +1266,46 @@ impl ::buffa::Message for WireCase {
                             data: ::buffa::UnknownFieldData::Varint(__raw as u64),
                         });
                 }
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (5u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1237,6 +1330,7 @@ impl ::buffa::ExtensionSet for WireCase {
         &mut self.__buffa_unknown_fields
     }
 }
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod wire_case {
     #[allow(unused_imports)]
     use super::*;
@@ -1260,8 +1354,15 @@ impl ::core::fmt::Debug for Av1Clip {
     }
 }
 impl Av1Clip {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Clip";
@@ -1324,18 +1425,22 @@ impl ::buffa::Message for Av1Clip {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.streams.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1394,8 +1499,15 @@ impl ::core::fmt::Debug for Av1Stream {
     }
 }
 impl Av1Stream {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.Av1Stream";
@@ -1420,7 +1532,7 @@ impl Av1Stream {
     ///Sets [`Self::codec`] to `Some(value)`, consuming and returning `self`.
     pub fn with_codec(
         mut self,
-        value: impl Into<::buffa::alloc::string::String>,
+        value: impl ::core::convert::Into<::buffa::alloc::string::String>,
     ) -> Self {
         self.codec = Some(value.into());
         self
@@ -1437,7 +1549,7 @@ impl Av1Stream {
     ///Sets [`Self::sequence_header`] to `Some(value)`, consuming and returning `self`.
     pub fn with_sequence_header(
         mut self,
-        value: impl Into<::buffa::alloc::vec::Vec<u8>>,
+        value: impl ::core::convert::Into<::buffa::alloc::vec::Vec<u8>>,
     ) -> Self {
         self.sequence_header = Some(value.into());
         self
@@ -1445,21 +1557,30 @@ impl Av1Stream {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::av1c`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_av1c(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
+    pub fn with_av1c(
+        mut self,
+        value: impl ::core::convert::Into<::buffa::alloc::vec::Vec<u8>>,
+    ) -> Self {
         self.av1c = Some(value.into());
         self
     }
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::key`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_key(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
+    pub fn with_key(
+        mut self,
+        value: impl ::core::convert::Into<::buffa::alloc::vec::Vec<u8>>,
+    ) -> Self {
         self.key = Some(value.into());
         self
     }
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::delta`] to `Some(value)`, consuming and returning `self`.
-    pub fn with_delta(mut self, value: impl Into<::buffa::alloc::vec::Vec<u8>>) -> Self {
+    pub fn with_delta(
+        mut self,
+        value: impl ::core::convert::Into<::buffa::alloc::vec::Vec<u8>>,
+    ) -> Self {
         self.delta = Some(value.into());
         self
     }
@@ -1554,49 +1675,29 @@ impl ::buffa::Message for Av1Stream {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::Varint) => {
                 self.width = ::core::option::Option::Some(
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (2u32, ::buffa::encoding::WireType::Varint) => {
                 self.height = ::core::option::Option::Some(
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (3u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_string(
                     self.codec.get_or_insert_with(::buffa::alloc::string::String::new),
                     buf,
                 )?;
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (4u32, ::buffa::encoding::WireType::Varint) => {
                 self.level = ::core::option::Option::Some(
                     ::buffa::types::decode_uint32(buf)?,
                 );
             }
-            5u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (5u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_bytes(
                     self
                         .sequence_header
@@ -1604,35 +1705,87 @@ impl ::buffa::Message for Av1Stream {
                     buf,
                 )?;
             }
-            6u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (6u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_bytes(
                     self.av1c.get_or_insert_with(::buffa::alloc::vec::Vec::new),
                     buf,
                 )?;
             }
-            7u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (7u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_bytes(
                     self.key.get_or_insert_with(::buffa::alloc::vec::Vec::new),
                     buf,
                 )?;
             }
-            8u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (8u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_bytes(
                     self.delta.get_or_insert_with(::buffa::alloc::vec::Vec::new),
                     buf,
                 )?;
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (5u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (6u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (7u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (8u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1677,8 +1830,15 @@ impl ::core::fmt::Debug for SessionTraces {
     }
 }
 impl SessionTraces {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTraces";
@@ -1741,18 +1901,22 @@ impl ::buffa::Message for SessionTraces {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.traces.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1799,8 +1963,15 @@ impl ::core::fmt::Debug for SessionTrace {
     }
 }
 impl SessionTrace {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionTrace";
@@ -1811,7 +1982,7 @@ impl SessionTrace {
     ///Sets [`Self::name`] to `Some(value)`, consuming and returning `self`.
     pub fn with_name(
         mut self,
-        value: impl Into<::buffa::alloc::string::String>,
+        value: impl ::core::convert::Into<::buffa::alloc::string::String>,
     ) -> Self {
         self.name = Some(value.into());
         self
@@ -1907,46 +2078,62 @@ impl ::buffa::Message for SessionTrace {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::types::merge_string(
                     self.name.get_or_insert_with(::buffa::alloc::string::String::new),
                     buf,
                 )?;
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (2u32, ::buffa::encoding::WireType::Varint) => {
                 self.initial_watch = ::core::option::Option::Some(
                     ::buffa::types::decode_bool(buf)?,
                 );
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (3u32, ::buffa::encoding::WireType::Varint) => {
                 self.initial_audio = ::core::option::Option::Some(
                     ::buffa::types::decode_bool(buf)?,
                 );
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (4u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.steps.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -1990,8 +2177,15 @@ impl ::core::fmt::Debug for SessionStep {
     }
 }
 impl SessionStep {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionStep";
@@ -2016,9 +2210,9 @@ impl ::buffa::Message for SessionStep {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if self.event.is_set() {
+        if let ::core::option::Option::Some(__v) = self.event.as_option() {
             let __slot = __cache.reserve();
-            let inner_size = self.event.compute_size(__cache);
+            let inner_size = __v.compute_size(__cache);
             __cache.set(__slot, inner_size);
             size
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
@@ -2042,13 +2236,13 @@ impl ::buffa::Message for SessionStep {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if self.event.is_set() {
+        if let ::core::option::Option::Some(__v) = self.event.as_option() {
             ::buffa::types::put_len_delimited_header(
                 1u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
-            self.event.write_to(__cache, buf);
+            __v.write_to(__cache, buf);
         }
         for v in &self.actions {
             ::buffa::types::put_len_delimited_header(
@@ -2070,29 +2264,37 @@ impl ::buffa::Message for SessionStep {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 ::buffa::Message::merge_length_delimited(
                     self.event.get_or_insert_default(),
                     buf,
                     ctx,
                 )?;
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 let mut elem = ::core::default::Default::default();
                 ctx.register_element_memory(
                     ::buffa::__private::element_footprint(&elem),
                 )?;
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.actions.push(elem);
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -2128,8 +2330,15 @@ impl ::core::fmt::Debug for SessionEvent {
     }
 }
 impl SessionEvent {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionEvent";
@@ -2318,12 +2527,8 @@ impl ::buffa::Message for SessionEvent {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::Down(ref mut existing),
                 ) = self.is
@@ -2331,6 +2536,9 @@ impl ::buffa::Message for SessionEvent {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_event::Is::Down(
@@ -2339,22 +2547,14 @@ impl ::buffa::Message for SessionEvent {
                     );
                 }
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::ControlEnded(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (3u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::LaneConnected(ref mut existing),
                 ) = self.is
@@ -2362,6 +2562,9 @@ impl ::buffa::Message for SessionEvent {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_event::Is::LaneConnected(
@@ -2370,33 +2573,21 @@ impl ::buffa::Message for SessionEvent {
                     );
                 }
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (4u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::LaneRefused(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
             }
-            5u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (5u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::LaneUnattached(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
             }
-            6u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (6u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::Frame(ref mut existing),
                 ) = self.is
@@ -2404,6 +2595,9 @@ impl ::buffa::Message for SessionEvent {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_event::Is::Frame(
@@ -2412,55 +2606,35 @@ impl ::buffa::Message for SessionEvent {
                     );
                 }
             }
-            7u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (7u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::LaneEnded(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
             }
-            8u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (8u32, ::buffa::encoding::WireType::Varint) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::Decoded(
                         ::buffa::types::decode_uint32(buf)?,
                     ),
                 );
             }
-            9u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (9u32, ::buffa::encoding::WireType::Varint) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::DecoderLost(
                         ::buffa::types::decode_uint32(buf)?,
                     ),
                 );
             }
-            10u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (10u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::DecoderFailed(
                         ::buffa::types::decode_string(buf)?,
                     ),
                 );
             }
-            11u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (11u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::Say(ref mut existing),
                 ) = self.is
@@ -2468,6 +2642,9 @@ impl ::buffa::Message for SessionEvent {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_event::Is::Say(
@@ -2476,33 +2653,21 @@ impl ::buffa::Message for SessionEvent {
                     );
                 }
             }
-            12u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (12u32, ::buffa::encoding::WireType::Varint) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::WantsVideo(
                         ::buffa::types::decode_bool(buf)?,
                     ),
                 );
             }
-            13u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
+            (13u32, ::buffa::encoding::WireType::Varint) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::WantsAudio(
                         ::buffa::types::decode_bool(buf)?,
                     ),
                 );
             }
-            14u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (14u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_event::Is::Close(ref mut existing),
                 ) = self.is
@@ -2510,6 +2675,9 @@ impl ::buffa::Message for SessionEvent {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_event::Is::Close(
@@ -2517,6 +2685,118 @@ impl ::buffa::Message for SessionEvent {
                         ),
                     );
                 }
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (5u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (6u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (7u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (8u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (9u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (10u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (11u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (12u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (13u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::Varint,
+                    ),
+                );
+            }
+            (14u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -2539,6 +2819,7 @@ impl ::buffa::ExtensionSet for SessionEvent {
         &mut self.__buffa_unknown_fields
     }
 }
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod session_event {
     #[allow(unused_imports)]
     use super::*;
@@ -2556,8 +2837,15 @@ impl ::core::fmt::Debug for LaneConnected {
     }
 }
 impl LaneConnected {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.LaneConnected";
@@ -2604,7 +2892,7 @@ impl ::buffa::Message for LaneConnected {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
+        match (tag.field_number(), tag.wire_type()) {
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2636,8 +2924,15 @@ impl ::core::fmt::Debug for SessionClose {
     }
 }
 impl SessionClose {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionClose";
@@ -2684,7 +2979,7 @@ impl ::buffa::Message for SessionClose {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
+        match (tag.field_number(), tag.wire_type()) {
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2717,8 +3012,15 @@ impl ::core::fmt::Debug for SessionAction {
     }
 }
 impl SessionAction {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.SessionAction";
@@ -2939,12 +3241,8 @@ impl ::buffa::Message for SessionAction {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+        match (tag.field_number(), tag.wire_type()) {
+            (1u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::ConnectLane(ref mut existing),
                 ) = self.is
@@ -2952,6 +3250,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::ConnectLane(
@@ -2960,11 +3261,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (2u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::AttachLane(ref mut existing),
                 ) = self.is
@@ -2972,6 +3269,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::AttachLane(
@@ -2980,11 +3280,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (3u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::Send(ref mut existing),
                 ) = self.is
@@ -2992,6 +3288,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::Send(
@@ -3000,11 +3299,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            4u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (4u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::Decode(ref mut existing),
                 ) = self.is
@@ -3012,6 +3307,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::Decode(
@@ -3020,11 +3318,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            5u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (5u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::Play(ref mut existing),
                 ) = self.is
@@ -3032,6 +3326,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::Play(
@@ -3040,11 +3337,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            6u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (6u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::AudioStatus(ref mut existing),
                 ) = self.is
@@ -3052,6 +3345,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::AudioStatus(
@@ -3060,11 +3356,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            7u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (7u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::MicStatus(ref mut existing),
                 ) = self.is
@@ -3072,6 +3364,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::MicStatus(
@@ -3080,11 +3375,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            8u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (8u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::Cursor(ref mut existing),
                 ) = self.is
@@ -3092,6 +3383,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::Cursor(
@@ -3100,11 +3394,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            9u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (9u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::Selection(ref mut existing),
                 ) = self.is
@@ -3112,6 +3402,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::Selection(
@@ -3120,11 +3413,7 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            10u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (10u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 if let ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::OpenTarget(ref mut existing),
                 ) = self.is
@@ -3132,6 +3421,9 @@ impl ::buffa::Message for SessionAction {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
                 } else {
                     let mut val = ::core::default::Default::default();
+                    ctx.register_boxed_message(
+                        ::buffa::__private::element_footprint(&val),
+                    )?;
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.is = ::core::option::Option::Some(
                         __buffa::oneof::session_action::Is::OpenTarget(
@@ -3140,14 +3432,98 @@ impl ::buffa::Message for SessionAction {
                     );
                 }
             }
-            11u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
+            (11u32, ::buffa::encoding::WireType::LengthDelimited) => {
                 self.is = ::core::option::Option::Some(
                     __buffa::oneof::session_action::Is::End(
                         ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            (1u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (2u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (3u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (4u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (5u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (6u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (7u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (8u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (9u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (10u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
+                    ),
+                );
+            }
+            (11u32, _) => {
+                return ::core::result::Result::Err(
+                    ::buffa::encoding::wire_type_mismatch(
+                        tag,
+                        ::buffa::encoding::WireType::LengthDelimited,
                     ),
                 );
             }
@@ -3172,6 +3548,7 @@ impl ::buffa::ExtensionSet for SessionAction {
         &mut self.__buffa_unknown_fields
     }
 }
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod session_action {
     #[allow(unused_imports)]
     use super::*;
@@ -3189,8 +3566,15 @@ impl ::core::fmt::Debug for ConnectLane {
     }
 }
 impl ConnectLane {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
+    /// Protobuf type URL for this message, the same as
+    /// [`::buffa::MessageName::TYPE_URL`].
+    ///
+    /// Most callers want `Any::pack_message`, which packs under this URL,
+    /// and `Any::unpack_message`, which matches the message's full name
+    /// under any prefix (`Any` is in `buffa_types`). `Any::pack` and
+    /// `Any::unpack_if` take a URL argument; `unpack_if` compares the
+    /// whole URL, prefix included, so it returns `Ok(None)` for this
+    /// message packed under another prefix.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/skiff.fixtures.ConnectLane";
@@ -3237,7 +3621,7 @@ impl ::buffa::Message for ConnectLane {
         use ::buffa::bytes::Buf as _;
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        match tag.field_number() {
+        match (tag.field_number(), tag.wire_type()) {
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);

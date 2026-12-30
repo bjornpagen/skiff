@@ -4,6 +4,7 @@ plugins:
     out: ../src/proto
     opt:
       - views=false
+      - reject_wire_type_mismatch=true
   - local: protoc-gen-buffa-packaging
     out: ../src/proto
   - local: protoc-gen-swift

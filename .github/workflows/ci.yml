@@ -31,14 +31,14 @@ jobs:
           path: |
             ~/.cargo/bin/protoc-gen-buffa
             ~/.cargo/bin/protoc-gen-buffa-packaging
-          key: buffa-codegen-${{ runner.os }}-0.9.2
+          key: buffa-codegen-${{ runner.os }}-0.10.0
       - name: Install buffa codegen plugins
         run: |
           if [ ! -x "$HOME/.cargo/bin/protoc-gen-buffa" ]; then
-            cargo install --locked --version 0.9.2 protoc-gen-buffa
+            cargo install --locked --version 0.10.0 protoc-gen-buffa
           fi
           if [ ! -x "$HOME/.cargo/bin/protoc-gen-buffa-packaging" ]; then
-            cargo install --locked --version 0.9.2 protoc-gen-buffa-packaging
+            cargo install --locked --version 0.10.0 protoc-gen-buffa-packaging
           fi
       - name: Check proto lint & committed generated code
         run: ./proto/check

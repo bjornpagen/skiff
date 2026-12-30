@@ -166,7 +166,10 @@ The limit is 16 MiB of UTF-8 text without NUL characters.
 ## Codegen & verification
 
 Run `pnpm install --frozen-lockfile` and install Buf, Swift, `protoc-gen-buffa`
-and `protoc-gen-buffa-packaging` (both at 0.9.2). Run `./proto/generate` after
+and `protoc-gen-buffa-packaging` at 0.10.0. For project-local binaries run
+`cargo install --root target/codegen --locked --version 0.10.0 protoc-gen-buffa protoc-gen-buffa-packaging`.
+The generator rejects wire-type mismatches so all clients classify malformed
+messages consistently. Run `./proto/generate` after
 a schema change and `./proto/check` to check for drift. The generator builds
 `protoc-gen-swift` from the revision in `apple/Package.resolved` and uses
 the workspace's locked esbuild binary.

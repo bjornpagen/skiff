@@ -10,12 +10,13 @@ pub mod wire_case {
         Framed(::buffa::alloc::vec::Vec<u8>),
     }
     impl ::buffa::Oneof for Input {}
-    impl From<super::super::super::WireMessage> for Input {
+    impl ::core::convert::From<super::super::super::WireMessage> for Input {
         fn from(v: super::super::super::WireMessage) -> Self {
             Self::Message(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::WireMessage> for ::core::option::Option<Input> {
+    impl ::core::convert::From<super::super::super::WireMessage>
+    for ::core::option::Option<Input> {
         fn from(v: super::super::super::WireMessage) -> Self {
             Self::Some(Input::from(v))
         }
@@ -48,52 +49,57 @@ pub mod session_event {
         Close(::buffa::alloc::boxed::Box<super::super::super::SessionClose>),
     }
     impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::super::Down> for Is {
+    impl ::core::convert::From<super::super::super::super::Down> for Is {
         fn from(v: super::super::super::super::Down) -> Self {
             Self::Down(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Down> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Down>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Down) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::LaneConnected> for Is {
+    impl ::core::convert::From<super::super::super::LaneConnected> for Is {
         fn from(v: super::super::super::LaneConnected) -> Self {
             Self::LaneConnected(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::LaneConnected> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::LaneConnected>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::LaneConnected) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Frame> for Is {
+    impl ::core::convert::From<super::super::super::super::Frame> for Is {
         fn from(v: super::super::super::super::Frame) -> Self {
             Self::Frame(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Frame> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Frame>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Frame) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Up> for Is {
+    impl ::core::convert::From<super::super::super::super::Up> for Is {
         fn from(v: super::super::super::super::Up) -> Self {
             Self::Say(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Up> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Up>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Up) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::SessionClose> for Is {
+    impl ::core::convert::From<super::super::super::SessionClose> for Is {
         fn from(v: super::super::super::SessionClose) -> Self {
             Self::Close(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::SessionClose> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::SessionClose>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::SessionClose) -> Self {
             Self::Some(Is::from(v))
         }
@@ -117,82 +123,90 @@ pub mod session_action {
         End(::buffa::alloc::string::String),
     }
     impl ::buffa::Oneof for Is {}
-    impl From<super::super::super::ConnectLane> for Is {
+    impl ::core::convert::From<super::super::super::ConnectLane> for Is {
         fn from(v: super::super::super::ConnectLane) -> Self {
             Self::ConnectLane(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::ConnectLane> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::ConnectLane>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::ConnectLane) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::LaneOpening> for Is {
+    impl ::core::convert::From<super::super::super::super::LaneOpening> for Is {
         fn from(v: super::super::super::super::LaneOpening) -> Self {
             Self::AttachLane(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::LaneOpening> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::LaneOpening>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::LaneOpening) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Up> for Is {
+    impl ::core::convert::From<super::super::super::super::Up> for Is {
         fn from(v: super::super::super::super::Up) -> Self {
             Self::Send(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Up> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Up>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Up) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Frame> for Is {
+    impl ::core::convert::From<super::super::super::super::Frame> for Is {
         fn from(v: super::super::super::super::Frame) -> Self {
             Self::Decode(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Frame> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Frame>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Frame) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::AudioPacket> for Is {
+    impl ::core::convert::From<super::super::super::super::AudioPacket> for Is {
         fn from(v: super::super::super::super::AudioPacket) -> Self {
             Self::Play(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::AudioPacket> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::AudioPacket>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::AudioPacket) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Cursor> for Is {
+    impl ::core::convert::From<super::super::super::super::Cursor> for Is {
         fn from(v: super::super::super::super::Cursor) -> Self {
             Self::Cursor(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Cursor> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Cursor>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Cursor) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::Selection> for Is {
+    impl ::core::convert::From<super::super::super::super::Selection> for Is {
         fn from(v: super::super::super::super::Selection) -> Self {
             Self::Selection(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::Selection> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::Selection>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::Selection) -> Self {
             Self::Some(Is::from(v))
         }
     }
-    impl From<super::super::super::super::OpenTarget> for Is {
+    impl ::core::convert::From<super::super::super::super::OpenTarget> for Is {
         fn from(v: super::super::super::super::OpenTarget) -> Self {
             Self::OpenTarget(::buffa::alloc::boxed::Box::new(v))
         }
     }
-    impl From<super::super::super::super::OpenTarget> for ::core::option::Option<Is> {
+    impl ::core::convert::From<super::super::super::super::OpenTarget>
+    for ::core::option::Option<Is> {
         fn from(v: super::super::super::super::OpenTarget) -> Self {
             Self::Some(Is::from(v))
         }
