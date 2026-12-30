@@ -97,10 +97,14 @@ private struct DeskView: View {
     @State private var surface: SurfaceState
     @State private var mountTask: Task<Void, Never>?
     @State private var mounting = false
-    @State private var graceTask: Task<Void, Never>?
+    private struct BackgroundLease {
+        let id: UIBackgroundTaskIdentifier
+        let expiration: Task<Void, Never>
+    }
+
+    @State private var grace: BackgroundLease?
     @State private var reconnectTask: Task<Void, Never>?
     @State private var connectTask: Task<Void, Never>?
-    @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
 
@@ -178,8 +182,8 @@ private struct DeskView: View {
         .onChange(of: phase, initial: true) { _, now in
             switch now {
             case .active:
-                cancelBackgroundGrace()
                 happen(.front)
+                cancelBackgroundGrace()
                 screenController.applyAudioPreferences(
                     audioEnabled: Self.audioEnabled,
                     micEnabled: Self.micEnabled)
@@ -197,7 +201,7 @@ private struct DeskView: View {
                 for: UIApplication.protectedDataWillBecomeUnavailableNotification)
         ) { _ in
             // Screen locked: tear down sockets & IOSurface immediately for zero overnight power.
-            sleepNow()
+            happen(.background)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
@@ -239,13 +243,13 @@ private struct DeskView: View {
     }
 
     private func beginBackgroundGrace() {
-        cancelBackgroundGrace()
+        guard grace == nil else { return }
         happen(.enteredBackground)
-        guard case .resting = connection else { return }
+        guard case .resting(_, _, _, let stay) = connection else { return }
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "skiff.background-grace") {
             let teardown = {
                 MainActor.assumeIsolated {
-                    sleepNow()
+                    happen(.expired(stay))
                 }
             }
             if Thread.isMainThread {
@@ -254,16 +258,20 @@ private struct DeskView: View {
                 DispatchQueue.main.sync(execute: teardown)
             }
         }
-        backgroundTaskID = taskID
-        graceTask = Task {
+        guard taskID != .invalid else {
+            happen(.expired(stay))
+            return
+        }
+        guard case .resting(_, _, _, let current) = connection, current === stay else {
+            UIApplication.shared.endBackgroundTask(taskID)
+            return
+        }
+        let expiration = Task {
             try? await Task.sleep(for: .seconds(Self.backgroundGraceSeconds))
             guard !Task.isCancelled else { return }
-            sleepNow()
+            happen(.expired(stay))
         }
-    }
-
-    private func sleepNow() {
-        happen(.background)
+        grace = BackgroundLease(id: taskID, expiration: expiration)
     }
 
     private func cancelPendingReconnectWork() {
@@ -274,13 +282,10 @@ private struct DeskView: View {
     }
 
     private func cancelBackgroundGrace() {
-        graceTask?.cancel()
-        graceTask = nil
-        if backgroundTaskID != .invalid {
-            let id = backgroundTaskID
-            backgroundTaskID = .invalid
-            UIApplication.shared.endBackgroundTask(id)
-        }
+        guard let lease = grace else { return }
+        grace = nil
+        lease.expiration.cancel()
+        UIApplication.shared.endBackgroundTask(lease.id)
     }
 
     private func cancelMount() {

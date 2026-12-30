@@ -465,6 +465,15 @@ private func buildCanonicalSessionTraces() throws -> [SessionTracesEncoder.Trace
         #expect(session.handle(.frame(f7)) == [.decode(f7)])
         #expect(session.handle(.decoded(7)) == [.send(.took(7))])
         #expect(session.expecting == .any(7))
+
+        // A resize can retire wholly unwritten frames. A replacement key advances directly,
+        // while a late completion cannot consume its acknowledgement.
+        let resized = try testFrame(11, .key)
+        #expect(session.handle(.frame(resized)) == [.decode(resized)])
+        #expect(session.handle(.decoded(7)).isEmpty)
+        #expect(session.decodeInFlight)
+        #expect(session.handle(.decoded(11)) == [.send(.took(11))])
+        #expect(session.expecting == .any(11))
     }
 
     @Test func randomizedSessionInvariantsOverThreeHundredRuns() throws {

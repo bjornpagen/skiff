@@ -4,7 +4,7 @@
 //! protobuf `skiff.Frame` messages (zero `Arenas`, bounded spare pool, zero steady-state
 //! heap allocations).
 
-use super::link::{Gate, Outstanding, Stats, Taken};
+use super::link::{Gate, Outstanding, Stats, Taken, Ticket};
 use crate::protocol::{encode_varint, Coding};
 use crate::seat::resize::{Delivery, Progress};
 use std::collections::VecDeque;
@@ -38,10 +38,17 @@ pub(super) enum Next {
     Idle,
 }
 
+/// Only a complete local write moves a ticket to the acknowledgment queue.
+struct Queued {
+    ticket: Ticket,
+    buf: Vec<u8>,
+}
+
 /// An attached video lane holding its spare/queued wire buffers and delivery tracker.
 pub struct Lane {
     writer: Writer,
-    messages: VecDeque<Vec<u8>>,
+    messages: VecDeque<Queued>,
+    superseded: u64,
     written: usize,
     spare: Vec<Vec<u8>>,
     sent: Outstanding,
@@ -60,6 +67,7 @@ impl Lane {
         let lane = Self {
             writer: writer.clone(),
             messages: VecDeque::new(),
+            superseded: 0,
             written: 0,
             spare: Vec::new(),
             sent: Outstanding::default(),
@@ -77,7 +85,8 @@ impl Lane {
     }
 
     pub fn gate(&self, now: Instant) -> Gate {
-        self.sent.gate(now)
+        self.sent
+            .gate(now, self.messages.front().map(|f| f.ticket.at))
     }
 
     /// Takes a recycled wire buffer (or allocates an empty `Vec`) for encoding outside locks.
@@ -98,8 +107,21 @@ impl Lane {
         self.spare.push(buf);
     }
 
-    /// Pushes an already varint-framed `skiff.Frame` buffer to the socket queue, records it
-    /// in `Outstanding`, and wakes the writer.
+    /// The rebuilt encoder always starts a new key chain. Do not make it
+    /// wait for frames of the old geometry which never reached the socket.
+    /// A prefix already on the wire commits us to finishing precisely that
+    /// frame. Its payload cannot be split or replaced in a varint stream.
+    pub(crate) fn restart(&mut self) {
+        self.stop_resize("restarted");
+        let keep = usize::from(self.written != 0);
+        while self.messages.len() > keep {
+            let frame = self.messages.pop_back().expect("unwritten frame");
+            self.recycle_spare(frame.buf);
+            self.superseded = self.superseded.saturating_add(1);
+        }
+    }
+
+    /// Queue an already varint-framed video buffer and wake the writer.
     pub fn push_encoded(
         &mut self,
         version: u32,
@@ -114,8 +136,15 @@ impl Lane {
                 self.resize = Some(key);
             }
         }
-        self.messages.push_back(buf);
-        self.sent.sent(version, coding, body_len as u64, now);
+        self.messages.push_back(Queued {
+            ticket: Ticket {
+                version,
+                coding,
+                bytes: body_len as u64,
+                at: now,
+            },
+            buf,
+        });
         self.writer.0.notify_one();
     }
 
@@ -129,14 +158,19 @@ impl Lane {
         // An acknowledgment of a later version can retire this key as well.
         self.sent.took(version, now, |frame| {
             if let Some(key) = self.resize.take_if(|key| key.version == frame.version) {
-                key.took();
+                key.finish("took");
             }
             taken(frame);
         });
     }
 
     pub fn stats(&self, now: Instant) -> Stats {
-        self.sent.stats(now)
+        self.sent.stats(
+            now,
+            self.messages.iter().map(|m| &m.ticket),
+            self.messages.iter().map(|m| m.buf.len()).sum::<usize>() - self.written,
+            self.superseded,
+        )
     }
 
     /// Writes the front queued buffer into `socket`, recycling completed buffers into `spare`.
@@ -144,28 +178,29 @@ impl Lane {
         &mut self,
         socket: impl FnOnce(&[u8]) -> std::io::Result<usize>,
     ) -> std::io::Result<Next> {
-        let Some(front) = self.messages.pop_front() else {
+        let Some(front) = self.messages.front() else {
             return Ok(Next::Idle);
         };
-        let rest = &front[self.written..];
+        let rest = &front.buf[self.written..];
         match socket(rest) {
             Ok(n) if n == rest.len() => {
+                let frame = self.messages.pop_front().expect("completed frame");
                 self.written = 0;
-                if let Some(key) = &mut self.resize {
-                    key.written();
+                if let Some(key) = &self.resize {
+                    if key.version == frame.ticket.version {
+                        key.finish("sent");
+                    }
                 }
-                self.recycle_spare(front);
+                self.sent.sent(frame.ticket);
+                self.recycle_spare(frame.buf);
                 Ok(Next::Write)
             }
+            Ok(0) => Err(std::io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 self.written += n;
-                self.messages.push_front(front);
                 Ok(Next::Write)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                self.messages.push_front(front);
-                Ok(Next::Writable)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(Next::Writable),
             Err(e) => Err(e),
         }
     }
@@ -313,9 +348,11 @@ mod tests {
             Ok(Next::Writable)
         ));
         lane.write(|_| Ok(1)).unwrap();
-        assert!(!lane.resize.as_ref().unwrap().sent());
+        assert_eq!(lane.stats(now).awaiting_took_frames, 0);
+        lane.took(0, now, |_| panic!("partial key retired"));
+        assert_eq!(lane.resize_version(), Some(0));
         assert_eq!(lane.take(), Some(vec![4]));
-        assert!(lane.resize.as_ref().unwrap().sent());
+        assert_eq!(lane.stats(now).awaiting_took_frames, 1);
         assert_eq!(lane.take(), Some(vec![5]));
         lane.took(2, now, |_| panic!("unknown ack"));
         assert_eq!(lane.resize_version(), Some(0));
@@ -323,6 +360,122 @@ mod tests {
         lane.took(1, now, |f| retired.push(f.version));
         assert_eq!(retired, [0, 1]);
         assert_eq!(lane.resize_version(), None);
+    }
+
+    #[test]
+    fn resize_abandons_a_blocked_unwritten_stream_before_waiting_for_took() {
+        use crate::protocol::Holds;
+        use crate::seat::link::Link;
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        // Drive an actual local socket to backpressure without assuming its capacity.
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        tx.set_nonblocking(true).unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match tx.write(&[0; 4096]) {
+                Ok(0) => panic!("peer closed while filling socket"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("filling socket: {e}"),
+            }
+        }
+
+        let mut link = Link::new();
+        let _writer = link.attach(Holds::Nothing);
+        link.watch(Holds::Nothing);
+        let lane = link.lane_arc().unwrap();
+        let start = Instant::now();
+        let late = start + super::super::link::RESPONSE * 2;
+        let mut progress = Progress::default();
+        {
+            let mut l = lane.lock();
+            l.push_encoded(7, Coding::Key, 4096, vec![1; 4096], start, &mut progress);
+            l.push_encoded(8, Coding::Delta, 1, vec![3], start, &mut progress);
+            assert!(matches!(
+                l.write(|bytes| tx.write(bytes)),
+                Ok(Next::Writable)
+            ));
+        }
+        assert_eq!(link.look(late).unwrap().1, Gate::Late);
+        link.restart();
+        assert_eq!(link.look(late).unwrap().1, Gate::Open);
+        let mut l = lane.lock();
+        let stats = l.stats(late);
+        assert_eq!(stats.superseded_frames, 2);
+        assert_eq!(stats.outstanding_frames, 0);
+        l.took(8, late, |_| panic!("unwritten frame retired"));
+
+        let mut key = l.take_spare();
+        let len = encode_framed_video(9, Coding::Key, 10, &[4, 5], &mut key);
+        let wire = key.len();
+        l.push_encoded(9, Coding::Key, len, key, late, &mut progress);
+        rx.read_exact(&mut vec![0; filled]).unwrap();
+        assert!(matches!(l.write(|bytes| tx.write(bytes)), Ok(Next::Write)));
+        let mut bytes = vec![0; wire];
+        rx.read_exact(&mut bytes).unwrap();
+        let (frame, rest) = Frame::decode_framed(&bytes).unwrap();
+        assert_eq!(frame.version(), 9);
+        assert!(rest.is_empty());
+        assert_eq!(l.take(), None);
+        let mut retired = Vec::new();
+        l.took(9, late, |f| retired.push(f.version));
+        assert_eq!(retired, [9]);
+    }
+
+    #[test]
+    fn resize_preserves_sent_frames_and_finishes_partial_writes_before_the_key() {
+        use crate::protocol::Holds;
+        use crate::seat::link::Link;
+        let mut link = Link::new();
+        let _writer = link.attach(Holds::Nothing);
+        link.watch(Holds::Nothing);
+        let lane = link.lane_arc().unwrap();
+        let start = Instant::now();
+        let late = start + super::super::link::RESPONSE * 2;
+        let mut progress = Progress::default();
+        {
+            let mut l = lane.lock();
+            l.push_encoded(5, Coding::Key, 2, vec![1, 2], start, &mut progress);
+            assert_eq!(l.take(), Some(vec![1, 2]));
+            l.push_encoded(6, Coding::Delta, 3, vec![3, 4, 5], start, &mut progress);
+            l.write(|_| Ok(1)).unwrap();
+            l.push_encoded(7, Coding::Delta, 2, vec![6, 7], start, &mut progress);
+        }
+        link.restart();
+        let mut l = lane.lock();
+        let stats = l.stats(late);
+        assert_eq!(stats.outstanding_frames, 2);
+        assert_eq!(stats.queued_frames, 1);
+        assert_eq!(stats.queued_wire_bytes, 2);
+        assert_eq!(stats.awaiting_took_frames, 1);
+        assert_eq!(stats.superseded_frames, 1);
+        assert_eq!(l.gate(late), Gate::Late);
+        l.took(6, late, |_| panic!("partial frame retired"));
+        assert_eq!(l.take(), Some(vec![4, 5]));
+        assert_eq!(l.take(), None);
+        let mut retired = Vec::new();
+        l.took(6, late, |f| {
+            assert_eq!(f.time, late - start);
+            retired.push(f.version);
+        });
+        assert_eq!(retired, [5, 6]);
+        assert_eq!(l.gate(late), Gate::Open);
+        l.push_encoded(8, Coding::Key, 1, vec![8], late, &mut progress);
+        assert_eq!(l.take(), Some(vec![8]));
+    }
+
+    #[test]
+    fn zero_write_ends_delivery_instead_of_spinning_or_awaiting_took() {
+        let (mut lane, _writer) = Lane::new();
+        let now = Instant::now();
+        lane.push_encoded(1, Coding::Key, 1, vec![1], now, &mut Progress::default());
+        assert!(
+            matches!(lane.write(|_| Ok(0)), Err(e) if e.kind() == std::io::ErrorKind::WriteZero)
+        );
+        assert_eq!(lane.stats(now).awaiting_took_frames, 0);
     }
 
     #[test]

@@ -143,14 +143,16 @@ async fn write_lane(desk: &Desk, token: SeatToken, writer: &Writer, socket: &Own
         match step {
             Ok(Next::Write) => {}
             Ok(Next::Writable) => tokio::select! {
-                ready = socket.writable() => if ready.is_err() {
+                ready = socket.writable() => if let Err(e) = ready {
+                    log::info!("lane writable failed: {:?}", e.kind());
                     desk.lose_lane(token, writer);
                     return;
                 },
                 () = writer.woken() => {}
             },
             Ok(Next::Idle) => writer.woken().await,
-            Err(_) => {
+            Err(e) => {
+                log::info!("lane write failed: {:?}", e.kind());
                 desk.lose_lane(token, writer);
                 return;
             }

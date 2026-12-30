@@ -4,8 +4,8 @@ import Foundation
 import Skiff
 import SkiffWire
 
-/// Unix domain socket `FramedByteStream` backed by ONE reused growable read buffer
-/// drained until `EAGAIN` directly into `SkiffWire.Framer`.
+/// Unix domain stream with a reused growable buffer. Hand off a complete message
+/// before reading another chunk, even if the writer keeps the socket readable.
 ///
 /// Zero per-read heap allocations on steady-state reads.
 public final class UnixStream: FramedByteStream, @unchecked Sendable {
@@ -22,7 +22,6 @@ public final class UnixStream: FramedByteStream, @unchecked Sendable {
     // Owned exclusively by `reads` serial queue.
     private var readBuffer: [UInt8]
     private var framer = Framer()
-    private var eofReason: String?
 
     /// Connects a Unix domain socket off the caller's thread (never blocks `@MainActor` or
     /// Swift's cooperative thread pool).
@@ -98,8 +97,7 @@ public final class UnixStream: FramedByteStream, @unchecked Sendable {
         }
     }
 
-    /// Reads the next complete varint-framed payload by draining socket bytes directly into
-    /// `SkiffWire.Framer` using the reused growable read buffer until `EAGAIN`.
+    /// Reads enough bytes to complete one varint-framed payload, retaining any excess.
     public func readMessage() async -> FramedArrived {
         await withCheckedContinuation { done in
             reads.async { done.resume(returning: self.receiveMessage()) }
@@ -121,14 +119,18 @@ public final class UnixStream: FramedByteStream, @unchecked Sendable {
 
     // MARK: Private (`reads` queue only)
 
-    private func receiveRaw() -> Arrived {
+    private func receiveChunk() throws(StreamFault) -> Int {
         let capacity = readBuffer.count
-        do throws(StreamFault) {
-            let count = try checked {
-                readBuffer.withUnsafeMutableBytes { buf in
-                    recv(descriptor, buf.baseAddress, capacity, 0)
-                }
+        return try checked {
+            readBuffer.withUnsafeMutableBytes { buf in
+                recv(descriptor, buf.baseAddress, capacity, 0)
             }
+        }
+    }
+
+    private func receiveRaw() -> Arrived {
+        do throws(StreamFault) {
+            let count = try receiveChunk()
             if count == 0 { return .ended("the connection closed") }
             return .data(Data(readBuffer[0..<count]))
         } catch {
@@ -146,48 +148,27 @@ public final class UnixStream: FramedByteStream, @unchecked Sendable {
                 return .malformed(error)
             }
 
-            if let reason = eofReason {
-                do throws(ProtocolError) {
-                    try framer.finish()
-                    return .ended(reason)
-                } catch {
-                    return .malformed(error)
-                }
+            let count: Int
+            do throws(StreamFault) {
+                count = try receiveChunk()
+            } catch {
+                return finishReading(error.why)
             }
+            guard count > 0 else { return finishReading("the connection closed") }
+            framer.push(readBuffer[..<count])
+            if count == readBuffer.count, count < Self.maxReadBufferBytes {
+                let growth = min(count, Self.maxReadBufferBytes - count)
+                readBuffer.append(contentsOf: repeatElement(0, count: growth))
+            }
+        }
+    }
 
-            // Wait for at least one chunk, then drain non-blockingly until EAGAIN.
-            var flags: Int32 = 0
-            while true {
-                let capacity = readBuffer.count
-                let n: Int = readBuffer.withUnsafeMutableBytes { buf in
-                    while true {
-                        let r = recv(descriptor, buf.baseAddress, capacity, flags)
-                        if r >= 0 { return r }
-                        if errno == EINTR { continue }
-                        return -1
-                    }
-                }
-                if n > 0 {
-                    framer.push(readBuffer[0..<n])
-                    if n == capacity && capacity < Self.maxReadBufferBytes {
-                        readBuffer.append(
-                            contentsOf: repeatElement(
-                                0, count: min(capacity, Self.maxReadBufferBytes - capacity)))
-                    }
-                    flags = MSG_DONTWAIT
-                    continue
-                }
-                if n == 0 {
-                    eofReason = "the connection closed"
-                    break
-                }
-                let err = errno
-                if flags == MSG_DONTWAIT && (err == EAGAIN || err == EWOULDBLOCK) {
-                    break
-                }
-                eofReason = String(cString: strerror(err))
-                break
-            }
+    private func finishReading(_ reason: String) -> FramedArrived {
+        do throws(ProtocolError) {
+            try framer.finish()
+            return .ended(reason)
+        } catch {
+            return .malformed(error)
         }
     }
 

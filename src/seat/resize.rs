@@ -118,11 +118,7 @@ impl Progress {
         }
         *self = Self::Idle;
         req.event("queued", format_args!("version={version} ahead={ahead}"));
-        Some(Delivery {
-            req,
-            version,
-            state: Write::Queued { ahead },
-        })
+        Some(Delivery { req, version })
     }
 
     pub fn stop(&mut self, reason: &'static str) {
@@ -142,41 +138,9 @@ impl Progress {
 pub(crate) struct Delivery {
     req: Request,
     pub version: u32,
-    state: Write,
-}
-
-enum Write {
-    Queued { ahead: usize },
-    Sent,
 }
 
 impl Delivery {
-    /// Only full socket writes advance the FIFO. An older partially written
-    /// frame still counts as one entry ahead of the key.
-    pub fn written(&mut self) {
-        if let Write::Queued { ahead } = &mut self.state {
-            if *ahead > 0 {
-                *ahead -= 1;
-            } else {
-                self.state = Write::Sent;
-                self.req
-                    .event("sent", format_args!("version={}", self.version));
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn sent(&self) -> bool {
-        matches!(self.state, Write::Sent)
-    }
-
-    pub fn took(self) {
-        self.finish(match self.state {
-            Write::Sent => "took",
-            Write::Queued { .. } => "early_took",
-        });
-    }
-
     pub fn finish(&self, reason: &'static str) {
         self.req
             .event(reason, format_args!("version={}", self.version));

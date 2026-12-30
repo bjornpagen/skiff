@@ -41,10 +41,16 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
     /// Session kept warm during a short background grace window (`Up.unwatch` already sent);
     /// returning to foreground resumes immediately with zero reconnect, while expiry, screen
     /// lock, or a remote drop transitions straight to `.asleep` without background reconnects.
-    case resting(Mount, Session, Shown)
+    case resting(Mount, Session, Shown, Stay)
     case stuck(Stuck)
 
     public static var reaching: Self { .reaching(attempt: 0, fault: nil) }
+
+    /// One background stay. The same session can outlive several trips to Home.
+    public final class Stay: Sendable, Equatable {
+        fileprivate init() {}
+        public static func == (lhs: Stay, rhs: Stay) -> Bool { lhs === rhs }
+    }
 
     public enum Shown: Equatable, Sendable {
         case notYet(attempt: Int, fault: TransientFault?)
@@ -59,7 +65,9 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
         /// App moved into background with screen still unlocked: keep an `.on` session warm
         /// in `.resting` until grace expires or screen locks (`.background`).
         case enteredBackground
-        /// Teardown trigger: background grace expired or device locked -> `.asleep`.
+        /// UIKit or the app has exhausted this particular stay's background time.
+        case expired(Stay)
+        /// Protected data is unavailable. Tear down regardless of the current stay.
         case background
         case changed
         case retry
@@ -99,7 +107,7 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
     /// The session currently held alive (foreground `.on` or background grace `.resting`).
     public var heldSession: Session? {
         switch self {
-        case .on(_, let session, _), .resting(_, let session, _): session
+        case .on(_, let session, _), .resting(_, let session, _, _): session
         case .asleep, .reaching, .waiting, .stuck: nil
         }
     }
@@ -120,6 +128,11 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
 
     public mutating func step(_ event: Event) -> Effect {
         switch (self, event) {
+        case (.resting(_, _, _, let current), .expired(let stay)) where current === stay:
+            self = .asleep
+            return .nothing
+        case (_, .expired):
+            return .nothing
         case (.asleep, .front):
             return reach(attempt: 0, fault: nil)
         case (.asleep, .enteredBackground), (.asleep, .background), (.asleep, .changed),
@@ -135,16 +148,16 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
             return .nothing
 
         case (.on(let mount, let session, let shown), .enteredBackground):
-            self = .resting(mount, session, shown)
+            self = .resting(mount, session, shown, Stay())
             return .nothing
 
-        case (.resting(let mount, let session, let shown), .front):
+        case (.resting(let mount, let session, let shown, _), .front):
             self = .on(mount, session, shown)
             return .nothing
-        case (.resting(let mount, let session, .notYet), .live(let id)) where id == session.id:
-            self = .resting(mount, session, .live)
+        case (.resting(let mount, let session, .notYet, let stay), .live(let id)) where id == session.id:
+            self = .resting(mount, session, .live, stay)
             return .nothing
-        case (.resting(_, let session, _), .ended(let id, _)) where id == session.id:
+        case (.resting(_, let session, _, _), .ended(let id, _)) where id == session.id:
             // Never reconnect in the background; sleep cleanly until foregrounded.
             self = .asleep
             return .nothing

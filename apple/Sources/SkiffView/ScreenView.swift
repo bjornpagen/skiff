@@ -5,6 +5,7 @@
     import SkiffVideoToolbox
     import SkiffWire
     import UIKit
+    import os
 
     /// Single lifetime desktop screen owning one `AVSampleBufferDisplayLayer`,
     /// off-main-thread `SampleBufferPresenter`, native 48 kHz Opus `AudioPlayer` + `MicCapture`,
@@ -180,6 +181,8 @@
         var sceneActivity = SceneActivity.background
 
         let pictureLayer = AVSampleBufferDisplayLayer()
+        private var displayRecovery = DisplayRecovery.awaitingFirstImage
+        private static let displayLog = Logger(subsystem: "skiff", category: "display")
         let cadence = DisplayCadenceGate(enabled: false)
         private(set) lazy var presenter = SampleBufferPresenter(
             displayLayer: pictureLayer,
@@ -358,6 +361,7 @@
         private func teardownSession(notifyEnd: End?, clearPicture: Bool) {
             let previous = running
             running = .detached
+            displayRecovery = .awaitingFirstImage
 
             clipboardRead.cancel()
             microphone = ForegroundMicrophone()
@@ -461,6 +465,28 @@
         private func sessionEnded(id: UInt64, end: End) {
             guard running.activeSession?.id == id else { return }
             teardownSession(notifyEnd: end, clearPicture: false)
+        }
+
+        /// Called only on readiness, first picture or visibility changes. This is a
+        /// local redisplay. It never sends a second Took or requests a new key.
+        func reconcileDisplay() {
+            guard let active = running.activeSession, case .live = showing else { return }
+            let visible = sceneActivity == .foregroundActive && sight != .hidden
+            let ready = pictureLayer.isReadyForDisplay
+            let restoring = displayRecovery == .restoring
+            if displayRecovery.shouldReplay(
+                ready: ready, visible: visible, needsFlush: presenter.needsFlush)
+            {
+                Self.displayLog.notice("layer lost picture, restoring")
+                do {
+                    try presenter.restoreCurrentImage(sessionID: active.id)
+                } catch {
+                    Self.displayLog.notice("layer restoration failed")
+                    sessionEnded(id: active.id, end: .decoder("the display could not restore its picture"))
+                }
+            } else if displayRecovery == .ready && restoring {
+                Self.displayLog.notice("layer picture restored")
+            }
         }
 
         func tell(_ inputs: [SessionInput]) {

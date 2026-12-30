@@ -23,6 +23,14 @@ impl Drop for OwnedLane {
         let mut lane = self.0.lock();
         lane.stop_resize("lane_closed");
         lane.notify_writer();
+        if log::log_enabled!(log::Level::Info) {
+            let stats = lane.stats(Instant::now());
+            drop(lane);
+            log::info!(
+                "lane detached gate={:?} queued_frames={} queued_wire_bytes={} awaiting_took_frames={} superseded_frames={}",
+                stats.gate, stats.queued_frames, stats.queued_wire_bytes, stats.awaiting_took_frames, stats.superseded_frames
+            );
+        }
     }
 }
 
@@ -81,7 +89,10 @@ impl Link {
     pub fn restart(&mut self) {
         match self {
             Link::Unattached { .. } => {}
-            Link::Attached { viewer, .. } => *viewer = restarted(*viewer),
+            Link::Attached { lane, viewer } => {
+                lane.0.lock().restart();
+                *viewer = restarted(*viewer);
+            }
         }
     }
 

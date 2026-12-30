@@ -1,7 +1,7 @@
 //! Delivery tracking and capture gate (`Gate`, `Outstanding`) keyed solely by video frame
 //! `version: u32` (no `Sequence`, no audio on the video lane).
 //!
-//! A lane's gate is `Open` while the oldest unacknowledged video frame was sent no longer
+//! A lane's gate is `Open` while the oldest unacknowledged video frame was queued no longer
 //! ago than `fastest + RESPONSE` (`RESPONSE` before the first `Took`).
 
 use crate::protocol::Coding;
@@ -34,20 +34,20 @@ pub enum Gate {
     Late,
 }
 
-/// One video frame sent on the lane and not yet acknowledged by `Up::Took`.
+/// The original enqueue time stays with a frame through local writes and
+/// acknowledgment, so socket backpressure still counts against the gate.
 #[derive(Clone, Copy, Debug)]
-pub struct Sent {
+pub(super) struct Ticket {
     pub version: u32,
     pub coding: Coding,
     pub at: Instant,
     pub bytes: u64,
-    pub alone: bool,
 }
 
-/// Frames currently in flight on a lane, oldest first, plus the lane's fastest flight time.
+/// Completely written frames waiting for the viewer, oldest first.
 #[derive(Clone, Debug, Default)]
 pub struct Outstanding {
-    frames: VecDeque<Sent>,
+    frames: VecDeque<Ticket>,
     fastest: Option<Duration>,
 }
 
@@ -70,6 +70,11 @@ pub const MAX_FASTEST_BASELINE: Duration = Duration::from_millis(500);
 pub struct Stats {
     pub outstanding_bytes: u64,
     pub outstanding_frames: usize,
+    /// Includes a partially written first frame. Wire bytes exclude its written prefix.
+    pub queued_frames: usize,
+    pub queued_wire_bytes: usize,
+    pub awaiting_took_frames: usize,
+    pub superseded_frames: u64,
     #[serde(rename = "fastest_us", serialize_with = "micros")]
     pub fastest: Option<Duration>,
     pub gate: Gate,
@@ -83,28 +88,19 @@ fn micros<S: serde::Serializer>(time: &Option<Duration>, to: S) -> Result<S::Ok,
 }
 
 impl Outstanding {
-    /// Records video frame `version` going onto the lane at `now`.
-    pub fn sent(&mut self, version: u32, coding: Coding, bytes: u64, now: Instant) {
-        let alone = self.frames.is_empty();
-        self.frames.push_back(Sent {
-            version,
-            coding,
-            at: now,
-            bytes,
-            alone,
-        });
+    pub(super) fn sent(&mut self, frame: Ticket) {
+        self.frames.push_back(frame);
     }
 
     /// Acknowledges `version` and every earlier frame in flight on this lane.
     ///
     /// Once a baseline is established, `fastest` only tightens (`min`), and the initial
-    /// baseline is clamped to [`MAX_FASTEST_BASELINE`], so a multi-second radio hole on an
-    /// `alone` frame can never inflate `allowed()` and disable [`Gate::Late`].
+    /// baseline is clamped to [`MAX_FASTEST_BASELINE`], so a multi-second radio hole on a
+    /// solitary frame can never inflate `allowed()` and disable [`Gate::Late`].
     pub fn took(&mut self, version: u32, now: Instant, mut taken: impl FnMut(Taken)) {
         if let Some(at) = self.frames.iter().position(|s| s.version == version) {
             for frame in self.frames.drain(..=at) {
                 let time = now.saturating_duration_since(frame.at);
-                let _ = frame.alone;
                 self.fastest = Some(match self.fastest {
                     None => time.min(MAX_FASTEST_BASELINE),
                     Some(fastest) => fastest.min(time),
@@ -119,10 +115,6 @@ impl Outstanding {
         }
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.frames.iter().map(|s| s.bytes).sum()
-    }
-
     pub fn allowed(&self) -> Duration {
         match self.fastest {
             Some(fastest) => fastest.saturating_add(RESPONSE),
@@ -130,22 +122,34 @@ impl Outstanding {
         }
     }
 
-    pub fn gate(&self, now: Instant) -> Gate {
-        match self.frames.front() {
-            None => Gate::Open,
-            Some(oldest) => match now.saturating_duration_since(oldest.at) > self.allowed() {
-                true => Gate::Late,
-                false => Gate::Open,
-            },
+    pub fn gate(&self, now: Instant, queued_at: Option<Instant>) -> Gate {
+        let oldest = self.frames.front().map(|f| f.at).or(queued_at);
+        if oldest.is_some_and(|at| now.saturating_duration_since(at) > self.allowed()) {
+            Gate::Late
+        } else {
+            Gate::Open
         }
     }
 
-    pub fn stats(&self, now: Instant) -> Stats {
+    pub(super) fn stats<'a>(
+        &'a self,
+        now: Instant,
+        queued: impl ExactSizeIterator<Item = &'a Ticket>,
+        queued_wire_bytes: usize,
+        superseded_frames: u64,
+    ) -> Stats {
+        let queued_frames = queued.len();
+        let mut queued = queued.peekable();
+        let gate = self.gate(now, queued.peek().map(|frame| frame.at));
         Stats {
-            outstanding_bytes: self.bytes(),
-            outstanding_frames: self.frames.len(),
+            outstanding_bytes: self.frames.iter().chain(queued).map(|f| f.bytes).sum(),
+            outstanding_frames: self.frames.len() + queued_frames,
+            queued_frames,
+            queued_wire_bytes,
+            awaiting_took_frames: self.frames.len(),
+            superseded_frames,
             fastest: self.fastest,
-            gate: self.gate(now),
+            gate,
         }
     }
 }
@@ -165,7 +169,12 @@ pub(crate) mod tests {
 
     impl Link {
         pub(crate) fn sent(&mut self, version: u32, bytes: u64, now: Instant) {
-            self.on.sent(version, Coding::Delta, bytes, now);
+            self.on.sent(super::Ticket {
+                version,
+                coding: Coding::Delta,
+                bytes,
+                at: now,
+            });
         }
 
         pub(crate) fn took(&mut self, version: u32, now: Instant) {
@@ -173,7 +182,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn gate(&self, now: Instant) -> Gate {
-            self.on.gate(now)
+            self.on.gate(now, None)
         }
 
         pub(crate) fn allowed(&self) -> Duration {

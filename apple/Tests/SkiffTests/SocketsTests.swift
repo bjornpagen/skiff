@@ -136,6 +136,33 @@ private func read(_ count: Int, of stream: UnixStream) async -> Data {
         #expect(received == payloads)
     }
 
+    @Test func completedFrameDoesNotWaitForTheSocketToGoQuiet() async throws {
+        var sockets: [Int32] = [-1, -1]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[1]) }
+        let reader = try UnixStream(owning: sockets[0])
+        var capacity: Int32 = 512 * 1024
+        for (fd, option) in [(sockets[0], SO_RCVBUF), (sockets[1], SO_SNDBUF)] {
+            let status = setsockopt(fd, SOL_SOCKET, option, &capacity, socklen_t(MemoryLayout<Int32>.size))
+            try #require(status == 0)
+        }
+        let first = Data([1])
+        let second = Data(repeating: 7, count: 300_000)
+        var wire = Data()
+        try writeFramedBytes(first, into: &wire)
+        try writeFramedBytes(second, into: &wire)
+        let sent = wire.withUnsafeBytes { send(sockets[1], $0.baseAddress, $0.count, MSG_DONTWAIT) }
+        try #require(sent == wire.count)
+
+        #expect(await reader.readMessage() == .message(first))
+        // The later picture exceeds even the maximum read chunk. Returning the first
+        // message promptly must leave the rest subject to kernel backpressure.
+        var byte: UInt8 = 0
+        let unread = recv(sockets[0], &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        #expect(unread == 1)
+        #expect(await reader.readMessage() == .message(second))
+    }
+
     @Test func framedReadMessageReportsTruncatedAndOverlongErrors() async throws {
         // Truncated frame at EOF.
         do {

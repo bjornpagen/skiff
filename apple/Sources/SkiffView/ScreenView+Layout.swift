@@ -25,6 +25,7 @@
             if notice.isFirstFrame {
                 mark()
                 active.onLive()
+                reconcileDisplay()
             } else if case .stale = was {
                 mark()
             }

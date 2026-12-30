@@ -33,7 +33,7 @@ public enum Driver {
     private struct OpenLane {
         let stream: any ByteStream
         let reader: MessageReader
-        var reading = false
+        var progress = FrameProgress.ready
 
         init(stream: any ByteStream) {
             self.stream = stream
@@ -93,9 +93,8 @@ public enum Driver {
 
             func startLaneReadIfReady() {
                 guard decoderReady, session.readyForLaneFrame, var activeLane = lane,
-                    !activeLane.reading
+                    activeLane.progress.beginRead()
                 else { return }
-                activeLane.reading = true
                 lane = activeLane
                 let reader = activeLane.reader
                 group.addTask {
@@ -111,6 +110,7 @@ public enum Driver {
                 log.notice(
                     "session end \(end.tag.rawValue, privacy: .public) elapsed_ms=\(milliseconds(since: began), privacy: .public)"
                 )
+                lane?.progress.complete(interrupted: true)
                 display.close()
                 if let activeLane = lane { await activeLane.stream.close() }
                 await control.close()
@@ -126,9 +126,13 @@ public enum Driver {
                         let start = ContinuousClock.now
                         try await control.write(data)
                         display.sent(wish, began: start, decodeInFlight: session.decodeInFlight)
+                    case .took:
+                        let tracking = lane?.progress.beginAcknowledgment() == true
+                        try await control.write(data)
+                        if tracking { lane?.progress.complete() }
+                        display.acknowledged()
                     default:
                         try await control.write(data)
-                        if case .took = up { display.acknowledged() }
                     }
                 } catch let error as StreamFault {
                     mail.put(.controlEnded(.write, "writing: \(error.why)"), from: .control)
@@ -196,6 +200,7 @@ public enum Driver {
                         await writeControl(up)
 
                     case .decode(let frame):
+                        lane?.progress = .decoding(frame.version, .now)
                         display.handing(frame)
                         group.addTask {
                             do throws(DecoderFault) {
@@ -249,7 +254,7 @@ public enum Driver {
                 case .laneUnattached(let why): actions = session.handle(.laneUnattached(why))
 
                 case .laneMessage(let payload):
-                    lane?.reading = false
+                    lane?.progress.complete()
                     let frame: Frame
                     do throws(ProtocolError) { frame = try Frame.decode(payload) } catch {
                         return await finish(.laneMalformed(error))
@@ -258,11 +263,11 @@ public enum Driver {
 
                 case .laneEnded(let how):
                     log.notice("lane ended")
-                    lane?.reading = false
+                    lane?.progress.complete(interrupted: true)
                     actions = session.handle(.laneEnded(how))
 
                 case .laneMalformed(let error):
-                    lane?.reading = false
+                    lane?.progress.complete(interrupted: true)
                     return await finish(.laneMalformed(error))
 
                 case .decoderConfigured:
@@ -270,9 +275,11 @@ public enum Driver {
                     actions = []
 
                 case .decoded(let version):
+                    lane?.progress.didDecode(version)
                     actions = session.handle(.decoded(version))
                     display.decoded(actions: actions)
                 case .decoderLost(let version):
+                    lane?.progress.didDecode(version)
                     log.notice("decoder lost")
                     display.lost()
                     actions = session.handle(.decoderLost(version))

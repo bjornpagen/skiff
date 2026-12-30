@@ -117,6 +117,61 @@ import Testing
         #expect(backgrounded == .hidden)
     }
 
+    @Test func transientViewportLossHoldsVideoButLeavingTheWindowStopsIt() throws {
+        let valid = WindowSize(width: 1032, height: 1376)
+        let old = Sight(inWindow: true, activity: .foregroundActive, size: valid, scale: 2)
+        let empty = WindowSize(width: 0, height: 0)
+        for size in [empty, WindowSize(width: 1032, height: 0), WindowSize(width: .nan, height: 50)] {
+            let interim = old.updatingViewport(
+                inWindow: true, activity: .foregroundActive, size: size, scale: 2)
+            #expect(old.inputs(becoming: interim).isEmpty)
+            #expect(Sight.hidden.updatingViewport(
+                inWindow: true, activity: .foregroundActive, size: size, scale: 2) == .hidden)
+            let settled = interim.updatingViewport(
+                inWindow: true, activity: .foregroundActive,
+                size: WindowSize(width: 1032, height: 1054), scale: 2)
+            let wish = try DisplayWish(width: 2064, height: 2108, scale120: 240)
+            #expect(interim.inputs(becoming: settled) == [.display(wish)])
+        }
+        let away = old.updatingViewport(
+            inWindow: true, activity: .foregroundInactive, size: empty, scale: 2)
+        #expect(away == old)
+        for next in [
+            away.updatingViewport(inWindow: false, activity: .foregroundActive, size: valid, scale: 2),
+            away.updatingViewport(inWindow: true, activity: .background, size: empty, scale: 2),
+        ] {
+            #expect(away.inputs(becoming: next) == [.say(.leave), .wantsVideo(false)])
+        }
+    }
+
+    @Test func layerLossRestoresOnceWithoutNewFramesOrLocalInput() {
+        var layer = DisplayRecovery.awaitingFirstImage
+        func observe(
+            ready: Bool, visible: Bool = true, flush: Bool = false,
+            replay: Bool = false, expect state: DisplayRecovery
+        ) {
+            let result = layer.shouldReplay(ready: ready, visible: visible, needsFlush: flush)
+            #expect(result == replay)
+            #expect(layer == state)
+        }
+        observe(ready: false, expect: .awaitingFirstImage)
+        observe(ready: true, expect: .ready)
+        observe(ready: false, replay: true, expect: .restoring)
+        observe(ready: false, expect: .restoring)
+        observe(ready: true, expect: .ready)
+        observe(ready: false, visible: false, expect: .lostWhileInactive)
+        observe(ready: false, replay: true, expect: .restoring)
+        observe(ready: false, expect: .restoring)
+        observe(ready: true, visible: false, expect: .ready)
+        observe(ready: true, expect: .ready)
+
+        layer = .awaitingFirstImage
+        observe(ready: false, flush: true, replay: true, expect: .restoring)
+        observe(ready: false, flush: true, expect: .restoring)
+        observe(ready: true, expect: .ready)
+        observe(ready: true, flush: true, replay: true, expect: .restoring)
+    }
+
     @Test func cursorImageDrawsWithinBoundsAndCreatesBGRA8CGImage() throws {
         // 2x2 premultiplied BGRA8 image.
         let bgra = Data([

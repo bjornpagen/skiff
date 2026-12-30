@@ -217,15 +217,30 @@ public final class SampleBufferPresenter: @unchecked Sendable {
     /// Re-enqueues the last displayed frame after the system required a flush or failed the
     /// display layer while backgrounded or inactive.
     public func restoreIfNeeded() {
-        guard renderer.requiresFlushToResumeDecoding || renderer.status == .failed else { return }
+        guard needsFlush else { return }
         state.withLock { state in
             guard let sample = state.lastSample?.buffer else { return }
             _ = try? enqueueLocked(sample)
         }
     }
 
+    public var needsFlush: Bool {
+        renderer.requiresFlushToResumeDecoding || renderer.status == .failed
+    }
+
+    /// A display layer can stop showing an image without the decoder failing.
+    /// Never replay the retained backdrop from a prior session as the new live image.
+    public func restoreCurrentImage(sessionID: UInt64) throws(DecoderFault) {
+        try state.withLock { state throws(DecoderFault) in
+            guard case .presenting(let id, _, _) = state.phase, id == sessionID,
+                let sample = state.lastSample?.buffer
+            else { return }
+            try enqueueLocked(sample)
+        }
+    }
+
     private func enqueueLocked(_ sample: CMSampleBuffer) throws(DecoderFault) {
-        if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
+        if needsFlush {
             renderer.flush()
         }
         renderer.enqueue(sample)

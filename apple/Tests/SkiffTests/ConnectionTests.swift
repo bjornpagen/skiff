@@ -223,7 +223,12 @@ private struct World {
 
         // Brief switch to Safari -> .resting keeps session alive with zero signals!
         #expect(world.happen(.enteredBackground).isEmpty)
-        #expect(world.hold == .resting(Self.mountA, Fake(id: 1), .live))
+        guard case .resting(let mount, let session, .live, _) = world.hold else {
+            Issue.record("background entry did not keep the live viewer")
+            return
+        }
+        #expect(mount == Self.mountA)
+        #expect(session == Fake(id: 1))
         #expect(!world.hold.needsSignals)
         #expect(world.hold.heldSession == Fake(id: 1))
 
@@ -248,6 +253,33 @@ private struct World {
         #expect(world.happen(.background).isEmpty)
         #expect(world.hold == .asleep)
         #expect(world.hold.heldSession == nil)
+    }
+
+    @Test func expiredGraceBelongsToOneBackgroundStayEvenWhenTheSessionIsReused() {
+        var state = Connection<Fake>.on(Self.mountA, Fake(id: 1), .notYet)
+        #expect(state.step(.enteredBackground) == .nothing)
+        guard case .resting(_, _, _, let old) = state else {
+            Issue.record("missing initial background stay")
+            return
+        }
+        #expect(state.step(.live(1)) == .nothing)
+        #expect(state.step(.front) == .nothing)
+        #expect(state.step(.expired(old)) == .nothing)
+        #expect(state == .on(Self.mountA, Fake(id: 1), .live))
+
+        #expect(state.step(.enteredBackground) == .nothing)
+        guard case .resting(_, _, _, let current) = state else {
+            Issue.record("missing second background stay")
+            return
+        }
+        #expect(current !== old)
+        #expect(state.step(.expired(old)) == .nothing)
+        #expect(state == .resting(Self.mountA, Fake(id: 1), .live, current))
+        #expect(state.step(.expired(current)) == .nothing)
+        #expect(state == .asleep)
+        #expect(state.step(.front) == .look)
+        #expect(state.step(.expired(current)) == .nothing)
+        #expect(state == .reaching)
     }
 }
 

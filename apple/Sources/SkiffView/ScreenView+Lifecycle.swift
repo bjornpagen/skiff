@@ -1,11 +1,12 @@
 #if canImport(UIKit)
+    import AVFoundation
     import GameController
     import Skiff
     import UIKit
 
     extension ScreenView {
         func see() {
-            let next = sight.updated(
+            let next = sight.updatingViewport(
                 inWindow: window != nil,
                 activity: sceneActivity,
                 size: WindowSize(width: room.layoutFrame.width, height: room.layoutFrame.height),
@@ -22,7 +23,7 @@
             }
             showing.sightChanged(from: was, to: next)
             if case (.hidden, .shown) = (was, next) {
-                presenter.restoreIfNeeded()
+                reconcileDisplay()
             }
             updatePace()
         }
@@ -190,8 +191,16 @@
             Task { @MainActor [weak self] in self?.updatePace() }
         }
 
+        @objc private nonisolated func layerReadinessChanged(_ notification: Notification) {
+            // The renderer can notify synchronously during enqueue under the presenter lock.
+            Task { @MainActor [weak self] in self?.reconcileDisplay() }
+        }
+
         func installNotifications() {
             let center = NotificationCenter.default
+            center.addObserver(
+                self, selector: #selector(layerReadinessChanged(_:)),
+                name: .AVSampleBufferDisplayLayerReadyForDisplayDidChange, object: pictureLayer)
             for (name, action) in [
                 (Notification.Name.NSProcessInfoPowerStateDidChange, #selector(powerChanged(_:))),
                 (ProcessInfo.thermalStateDidChangeNotification, #selector(powerChanged(_:))),
@@ -240,9 +249,7 @@
             see()
             resumeAudioForForeground()
             reconcileMicrophone()
-            if case .shown = sight {
-                presenter.restoreIfNeeded()
-            }
+            reconcileDisplay()
             // Unified clipboard on foreground return (e.g. switching back from Safari):
             // `.automatic` reads an unseen `changeCount` at most once and never resets `.denied`,
             // so declining an iOS paste prompt can never trigger an infinite alert loop.

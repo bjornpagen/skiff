@@ -295,7 +295,9 @@ pub(crate) async fn serve_listener(
                             match UnixStream::connect(&*control).await {
                                 Ok(daemon) => {
                                     let (peer_read, peer_write) = peer.into_split();
-                                    let _ = attach_over(peer_read, peer_write, daemon).await;
+                                    if let Err(e) = attach_over(peer_read, peer_write, daemon).await {
+                                        eprintln!("skiff attach --accept: relay failed: {:?}", e.kind());
+                                    }
                                 }
                                 Err(e) => {
                                     eprintln!("skiff attach --accept: {}: {e}", control.display());
