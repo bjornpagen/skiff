@@ -58,7 +58,7 @@ private struct World {
         // Removing the second mount mends via bounded 250 ms backoff on the next folder signal.
         world.served = [Self.mountA]
         #expect(world.happen(.changed) == [.wait(milliseconds: 250)])
-        #expect(world.hold == .waiting(delayMs: 250, attempt: 1, fault: nil))
+        #expect(world.hold == .waiting(.scheduled(1), fault: nil))
         #expect(world.hold.needsSignals)
         #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])
         #expect(world.hold == .on(Self.mountA, Fake(id: 1), .notYet(attempt: 1)))
@@ -101,47 +101,49 @@ private struct World {
         var world = World(served: [Self.mountA], listening: [])
         // First refusal immediately schedules 250 ms retry (attempt 1) instead of dead-ending!
         #expect(world.happen(.front) == [.look, .connect(Self.mountA), .wait(milliseconds: 250)])
-        #expect(world.hold == .waiting(delayMs: 250, attempt: 1, fault: silentFault))
+        #expect(world.hold == .waiting(.scheduled(1), fault: silentFault))
         #expect(world.hold.needsSignals)
         #expect(world.hold.prolongedTransientFault == nil)
+
+        for _ in 0..<128 { #expect(world.happen(.changed).isEmpty) }
 
         // Subsequent automatic retries escalate 500 -> 1000 -> 2000 -> 5000 -> 5000 ms!
         let nextDelays: [UInt64] = [500, 1_000, 2_000, 5_000, 5_000]
         for (offset, delay) in nextDelays.enumerated() {
             let attempt = offset + 2
             #expect(world.happen(.retry) == [.look, .connect(Self.mountA), .wait(milliseconds: delay)])
-            #expect(world.hold == .waiting(delayMs: delay, attempt: attempt, fault: silentFault))
+            #expect(world.hold == .waiting(.scheduled(attempt), fault: silentFault))
             #expect(
                 world.hold.prolongedTransientFault == (attempt >= 3 ? silentFault : nil),
                 "attempt \(attempt)")
         }
 
-        // Network/mount signal cuts short a 5 s wait to a bounded 250 ms debounce while preserving notice.
+        // An event storm can accelerate a pending retry once. It cannot postpone it.
         #expect(world.happen(.changed) == [.wait(milliseconds: 250)])
-        #expect(world.hold == .waiting(delayMs: 250, attempt: 1, fault: silentFault))
-
-        // Socket comes up -> connecting keeps fault through .notYet until first frame arrives!
+        for _ in 0..<128 { #expect(world.happen(.changed).isEmpty) }
+        #expect(world.hold == .waiting(.expedited(6), fault: silentFault))
+        #expect(world.hold.prolongedTransientFault == silentFault)
         world.listening = [Self.mountA]
         #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])
-        #expect(world.hold == .on(Self.mountA, Fake(id: 1), .notYet(attempt: 1, fault: silentFault)))
+        #expect(world.hold == .on(Self.mountA, Fake(id: 1), .notYet(attempt: 6, fault: silentFault)))
+        #expect(world.hold.prolongedTransientFault == silentFault)
 
-        // Dropping BEFORE showing a picture auto-retries at attempt 2 (500 ms), then attempt 3 (1 s)
-        // where prolongedTransientFault surfaces steadily without flickering across retries!
+        // Until a picture arrives, failed retries stay at their existing backoff.
         let laneDrop = End.laneEnded("the connection closed")
         let dropFault = TransientFault.dropped(Self.mountA, laneDrop)
-        #expect(world.happen(.ended(1, laneDrop)) == [.wait(milliseconds: 500)])
-        #expect(world.hold == .waiting(delayMs: 500, attempt: 2, fault: dropFault))
-        #expect(world.hold.prolongedTransientFault == nil)
-
-        #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])
-        #expect(world.hold == .on(Self.mountA, Fake(id: 2), .notYet(attempt: 2, fault: dropFault)))
-        #expect(world.happen(.ended(2, laneDrop)) == [.wait(milliseconds: 1_000)])
-        #expect(world.hold == .waiting(delayMs: 1_000, attempt: 3, fault: dropFault))
+        #expect(world.happen(.ended(1, laneDrop)) == [.wait(milliseconds: 5_000)])
+        #expect(world.hold == .waiting(.scheduled(7), fault: dropFault))
         #expect(world.hold.prolongedTransientFault == dropFault)
 
-        // Retry #3 stays non-flickering during .on(.notYet) until first frame (.live) clears it!
         #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])
-        #expect(world.hold == .on(Self.mountA, Fake(id: 3), .notYet(attempt: 3, fault: dropFault)))
+        #expect(world.hold == .on(Self.mountA, Fake(id: 2), .notYet(attempt: 7, fault: dropFault)))
+        #expect(world.happen(.ended(2, laneDrop)) == [.wait(milliseconds: 5_000)])
+        #expect(world.hold == .waiting(.scheduled(8), fault: dropFault))
+        #expect(world.hold.prolongedTransientFault == dropFault)
+
+        // The notice stays non-flickering during .on(.notYet) until first frame (.live) clears it!
+        #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])
+        #expect(world.hold == .on(Self.mountA, Fake(id: 3), .notYet(attempt: 8, fault: dropFault)))
         #expect(world.hold.prolongedTransientFault == dropFault)
         #expect(world.happen(.live(3)).isEmpty)
         #expect(world.hold == .on(Self.mountA, Fake(id: 3), .live))
@@ -150,7 +152,7 @@ private struct World {
         // Next transient drop after live starts fresh at 250 ms (attempt 1)!
         let eof = End.controlEnded("eof")
         #expect(world.happen(.ended(3, eof)) == [.wait(milliseconds: 250)])
-        #expect(world.hold == .waiting(delayMs: 250, attempt: 1, fault: .dropped(Self.mountA, eof)))
+        #expect(world.hold == .waiting(.scheduled(1), fault: .dropped(Self.mountA, eof)))
 
         // Manual retry (.asked) during a stalled .on(.notYet) tears down and reconnects immediately!
         #expect(world.happen(.retry) == [.look, .connect(Self.mountA)])

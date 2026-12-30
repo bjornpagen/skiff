@@ -26,7 +26,7 @@ extension Connection {
     /// Never reclaim a displaced desktop or retry a protocol refusal.
     public var needsMount: Bool {
         switch self {
-        case .stuck(.nothing), .stuck(.unreadable), .waiting(_, _, .silent): true
+        case .stuck(.nothing), .stuck(.unreadable), .waiting(_, .silent): true
         default: false
         }
     }

@@ -103,7 +103,11 @@ private struct DeskView: View {
     }
 
     @State private var grace: BackgroundLease?
-    @State private var reconnectTask: Task<Void, Never>?
+    private struct RetryAlarm {
+        let deadline: ContinuousClock.Instant
+        let task: Task<Void, Never>
+    }
+    @State private var retryAlarm: RetryAlarm?
     @State private var connectTask: Task<Void, Never>?
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var open
@@ -275,8 +279,8 @@ private struct DeskView: View {
     }
 
     private func cancelPendingReconnectWork() {
-        reconnectTask?.cancel()
-        reconnectTask = nil
+        retryAlarm?.task.cancel()
+        retryAlarm = nil
         connectTask?.cancel()
         connectTask = nil
     }
@@ -336,10 +340,10 @@ private struct DeskView: View {
                 // synchronously before UIKit can suspend us, on every sleep path.
                 screenController.detachNow(clearPicture: true)
                 cancelBackgroundGrace()
-            case .on, .resting, .stuck:
-                reconnectTask?.cancel()
-                reconnectTask = nil
-            case .reaching, .waiting:
+            case .on, .resting, .stuck, .reaching:
+                retryAlarm?.task.cancel()
+                retryAlarm = nil
+            case .waiting:
                 break
             }
 
@@ -372,12 +376,17 @@ private struct DeskView: View {
                 }
                 return
             case .wait(let milliseconds):
-                reconnectTask?.cancel()
-                reconnectTask = Task {
-                    try? await Task.sleep(for: .milliseconds(milliseconds))
+                let deadline = ContinuousClock.now.advanced(by: .milliseconds(milliseconds))
+                if let alarm = retryAlarm, alarm.deadline <= deadline { return }
+                retryAlarm?.task.cancel()
+                let task = Task {
+                    do { try await Task.sleep(until: deadline, clock: .continuous) }
+                    catch { return }
                     guard !Task.isCancelled else { return }
+                    retryAlarm = nil
                     happen(.retry)
                 }
+                retryAlarm = RetryAlarm(deadline: deadline, task: task)
                 return
             }
         }

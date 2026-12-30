@@ -12,6 +12,26 @@ public enum ReconnectBackoff {
     }
 }
 
+/// Only a scheduled delay can be shortened. An expedited retry retains its
+/// original failure count and cannot be deferred by further network events.
+public enum RetrySchedule: Equatable, Sendable {
+    case scheduled(Int)
+    case expedited(Int)
+
+    var attempt: Int {
+        switch self {
+        case .scheduled(let n), .expedited(let n): n
+        }
+    }
+
+    var delayMs: UInt64 {
+        switch self {
+        case .scheduled(let n): ReconnectBackoff.delayMs(forAttempt: n)
+        case .expedited: ReconnectBackoff.delayMs(forAttempt: 1)
+        }
+    }
+}
+
 /// Last transient failure context carried across automatic reconnect retries so the UI can
 /// explain a prolonged outage and offer manual controls without ever halting automatic recovery.
 public enum TransientFault: Equatable, Sendable {
@@ -36,7 +56,7 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
     case asleep
     case reaching(attempt: Int, fault: TransientFault?)
     /// Waiting for bounded exponential backoff (`250 ms ... 5 s`) before next reconnect attempt.
-    case waiting(delayMs: UInt64, attempt: Int, fault: TransientFault?)
+    case waiting(RetrySchedule, fault: TransientFault?)
     case on(Mount, Session, Shown)
     /// Session kept warm during a short background grace window (`Up.unwatch` already sent);
     /// returning to foreground resumes immediately with zero reconnect, while expiry, screen
@@ -117,8 +137,9 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
     /// without flickering between retries and clears structurally on `.live` or `.asked`.
     public var prolongedTransientFault: TransientFault? {
         switch self {
-        case .waiting(_, let attempt, let fault),
-            .reaching(let attempt, let fault),
+        case .waiting(let retry, let fault):
+            retry.attempt >= Self.prolongedNoticeAttempt ? fault : nil
+        case .reaching(let attempt, let fault),
             .on(_, _, .notYet(let attempt, let fault)):
             attempt >= Self.prolongedNoticeAttempt ? fault : nil
         case .asleep, .on(_, _, .live), .resting, .stuck:
@@ -166,13 +187,16 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
             (.resting, .refused), (.resting, .live), (.resting, .ended):
             return .nothing
 
-        case (.waiting(_, let attempt, let fault), .retry):
-            return reach(attempt: attempt, fault: fault)
+        case (.waiting(let retry, let fault), .retry):
+            return reach(attempt: retry.attempt, fault: fault)
         case (.waiting, .asked):
             return reach(attempt: 0, fault: nil)
-        case (.waiting(_, _, let fault), .changed):
-            // Network/mount recovery cuts short a multi-second backoff to a bounded 250 ms debounce.
-            return backoff(after: 0, fault: fault)
+        case (.waiting(.scheduled(let n), let fault), .changed) where n > 1:
+            let retry = RetrySchedule.expedited(n)
+            self = .waiting(retry, fault: fault)
+            return .wait(milliseconds: retry.delayMs)
+        case (.waiting, .changed):
+            return .nothing
         case (.waiting, .front), (.waiting, .looked), (.waiting, .unread),
             (.waiting, .opened), (.waiting, .refused), (.waiting, .live), (.waiting, .ended):
             return .nothing
@@ -255,9 +279,9 @@ public enum Connection<Session: Identifiable & Sendable>: Sendable where Session
 
     private mutating func backoff(after previousAttempt: Int, fault: TransientFault?) -> Effect {
         let nextAttempt = previousAttempt + 1
-        let delay = ReconnectBackoff.delayMs(forAttempt: nextAttempt)
-        self = .waiting(delayMs: delay, attempt: nextAttempt, fault: fault)
-        return .wait(milliseconds: delay)
+        let retry = RetrySchedule.scheduled(nextAttempt)
+        self = .waiting(retry, fault: fault)
+        return .wait(milliseconds: retry.delayMs)
     }
 
     private mutating func connect(_ mount: Mount, attempt: Int, fault: TransientFault?) -> Effect {
