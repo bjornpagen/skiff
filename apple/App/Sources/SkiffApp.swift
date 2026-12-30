@@ -393,14 +393,14 @@ private struct DeskView: View {
             case .dropped(_, let end): "\(end)"
             }
         Notice(
-            title: "Reconnecting to desktop \(fault.mount.name)…",
+            title: "Reconnecting to \(fault.mount.name)",
             cause: cause,
             retrying: true
         ) {
-            HStack(spacing: 12) {
+            AdaptiveActions {
                 Button("Try again") { retry() }.buttonStyle(.glassProminent)
                 if let mounter {
-                    Button("Open the mounting app") { open(mounter) }.buttonStyle(.glass)
+                    Button("Open Device Gate") { open(mounter) }.buttonStyle(.glass)
                 }
             }
         }
@@ -409,15 +409,15 @@ private struct DeskView: View {
     @ViewBuilder private func notice(_ stuck: Stuck) -> some View {
         switch stuck {
         case .nothing:
-            Notice(title: "No desktop is mounted.") { mend("Look again") }
+            Notice(title: "Desktop unavailable", cause: "Turn on Device Gate, then open Skiff again.") { mend("Try again") }
         case .multiple:
             Notice(
-                title: "Multiple desktops are mounted.",
-                cause: "Configure the host app that mounts the sockets to mount one desktop."
-            ) { mend("Look again") }
+                title: "Choose one desktop",
+                cause: "Check the desktop connection in Device Gate."
+            ) { mend("Try again") }
         case .unreadable(let why):
-            Notice(title: "The desktops' folder cannot be read.", cause: why) {
-                Button("Look again") { retry() }.buttonStyle(.glassProminent)
+            Notice(title: "Can’t read the desktop folder", cause: why) {
+                Button("Try again") { retry() }.buttonStyle(.glassProminent)
             }
         case .broken(let mount, let end):
             Notice(title: end.headline(of: mount), cause: "\(end)") {
@@ -428,8 +428,8 @@ private struct DeskView: View {
 
     @ViewBuilder private func mend(_ again: String) -> some View {
         if let mounter {
-            HStack(spacing: 12) {
-                Button("Open the mounting app") { open(mounter) }.buttonStyle(.glassProminent)
+            AdaptiveActions {
+                Button("Open Device Gate") { open(mounter) }.buttonStyle(.glassProminent)
                 Button(again) { retry() }.buttonStyle(.glass)
             }
         } else {
@@ -472,12 +472,53 @@ private struct DeskView: View {
     }
 }
 
+/// Keep the live video surface out of the glass hierarchy.
+private struct SkiffSignature: View {
+    var body: some View {
+        HStack(spacing: 9) {
+            Canvas { context, size in
+                let scale = min(size.width / 752, size.height / 661)
+                context.scaleBy(x: scale, y: scale)
+                var hull = Path()
+                hull.addLines([CGPoint(x: 0, y: 521), CGPoint(x: 752, y: 521),
+                    CGPoint(x: 618, y: 661), CGPoint(x: 128, y: 661)])
+                hull.closeSubpath()
+                hull.addLines([CGPoint(x: 410, y: 465), CGPoint(x: 410, y: 167),
+                    CGPoint(x: 698, y: 465)])
+                hull.closeSubpath()
+                context.fill(hull, with: .foreground)
+                var sail = Path()
+                sail.addLines([CGPoint(x: 46, y: 465), CGPoint(x: 354, y: 0),
+                    CGPoint(x: 354, y: 465)])
+                sail.closeSubpath()
+                context.fill(sail, with: .color(Color(.displayP3, red: 1, green: 0.255, blue: 0.155)))
+            }
+            .frame(width: 26, height: 23)
+            .accessibilityHidden(true)
+            Text("Skiff").font(.title3.bold()).tracking(-0.65)
+        }
+    }
+}
+
 private struct Reaching: View {
     var body: some View {
-        ProgressView()
-            .padding(14)
-            .glassEffect(.regular, in: .circle)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        HStack(spacing: 18) {
+            SkiffSignature()
+            ProgressView().controlSize(.small).accessibilityLabel("Connecting to desktop")
+        }
+        .padding(.vertical, 14).padding(.horizontal, 22)
+        .glassEffect(.regular, in: .capsule)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct AdaptiveActions<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { content }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 12) { content }
+        }
     }
 }
 
@@ -550,32 +591,43 @@ private struct Notice<Controls: View>: View {
     var cause: String?
     var retrying: Bool = false
     @ViewBuilder var controls: Controls
-    @State private var come = false
 
     var body: some View {
-        GlassEffectContainer(spacing: 24) {
-            VStack(spacing: 24) {
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) {
-                        if retrying { ProgressView() }
-                        Text(title).font(.title3.weight(.semibold))
-                    }
-                    if let cause {
-                        Text(cause).font(.footnote.monospaced()).foregroundStyle(.secondary)
-                    }
-                }
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
-                .glassEffect(.regular, in: .rect(cornerRadius: 26))
-                .frame(maxWidth: 440)
-                controls.controlSize(.large)
-            }
-            .padding(32)
+        ViewThatFits(in: .vertical) {
+            message.fixedSize(horizontal: false, vertical: true)
+            ScrollView { message }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .opacity(come ? 1 : 0)
-        .onAppear { withAnimation(.easeOut) { come = true } }
+    }
+
+    private var message: some View {
+        GlassEffectContainer(spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        SkiffSignature()
+                        Spacer()
+                        if retrying { ProgressView().controlSize(.small) }
+                    }
+                    Divider()
+                    Text(title)
+                        .font(.title.bold()).tracking(-0.75)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    if let cause {
+                        Text(cause).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(26)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassEffect(.regular, in: .rect(cornerRadius: 28))
+                controls.controlSize(.large)
+            }
+            .frame(maxWidth: 456, alignment: .leading)
+            .padding(24)
+        }
     }
 }
 

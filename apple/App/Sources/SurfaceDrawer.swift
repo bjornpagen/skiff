@@ -2349,7 +2349,7 @@ private struct SurfaceToolbar: View {
             }
             .frame(height: 2)
         }
-        .background(.ultraThinMaterial)
+        .glassEffect(.regular, in: .rect)
     }
 
     @ViewBuilder
@@ -2397,7 +2397,7 @@ private struct SurfaceToolbar: View {
             HStack(spacing: 5) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(page.displayTitle)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline).tracking(-0.35)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let origin = page.originTitle {
@@ -2462,10 +2462,10 @@ private struct SurfaceLoadErrorOverlay: View {
         GlassEffectContainer(spacing: 16) {
             VStack(spacing: 16) {
                 VStack(spacing: 8) {
-                    Text("This page could not be loaded.")
-                        .font(.headline)
+                    Text("Page unavailable")
+                        .font(.title2.bold()).tracking(-0.5)
                     Text(message)
-                        .font(.footnote.monospaced())
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
@@ -2474,7 +2474,7 @@ private struct SurfaceLoadErrorOverlay: View {
                 .glassEffect(.regular, in: .rect(cornerRadius: 22))
                 .frame(maxWidth: 360)
 
-                HStack(spacing: 10) {
+                AdaptiveActions {
                     Button("Reload", action: onReload).buttonStyle(.glassProminent)
                     Button("Open in Safari", action: onOpenInSafari).buttonStyle(.glass)
                     Button("Close", action: onClose).buttonStyle(.glass)
